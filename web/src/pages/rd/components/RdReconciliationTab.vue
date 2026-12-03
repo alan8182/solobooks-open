@@ -79,6 +79,21 @@ function navigateToVoucher(entryId: string) {
           </div>
         </NAlert>
 
+        <!-- 资本化支出边界提示：4301002 是资产性质，不参与费用化归集与当期加计 -->
+        <NAlert
+          v-if="reconciliation.capitalizedExpenseNote"
+          type="warning"
+          :bordered="false"
+          class="recon-alert mb-4"
+        >
+          <div class="alert-row">
+            <i class="ri-information-fill recon-icon" />
+            <div class="alert-desc">
+              <span>{{ reconciliation.capitalizedExpenseNote }}</span>
+            </div>
+          </div>
+        </NAlert>
+
         <!-- KPI 指标网格 -->
         <NGrid :cols="4" :x-gap="12" class="kpi-grid mb-4">
           <NGridItem>

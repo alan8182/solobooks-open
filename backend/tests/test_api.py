@@ -1593,6 +1593,107 @@ class TestBankReconciliation:
 
 
     @pytest.mark.asyncio
+    async def test_confirm_new_owner_transfer_payment_resigns_by_statement_sign(self, temp_bank_db):
+        """付款流水 + owner_transfer 按流水符号重新定号，防「股东垫付」反向入账。
+
+        生产事故原型（2026-11 杨云飞 434）：前端各入口都传 Math.abs，付款流水被
+        当成「股东借给公司」记成 借银行/贷2241，银行余额与老板债权双双虚增。
+        """
+        from deps.auth import AuthContext
+        from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+        from services.bank_service import import_statements_json
+
+        company_id = "c-bank-owner-transfer-pay"
+        await import_statements_json(company_id, [{
+            "transaction_date": "2026-10-12",
+            "description": "移动支付 (对方: 杨云飞)",
+            "amount": -434,
+            "balance": 9566,
+        }], "bank-batch-owner-transfer-pay")
+        stmt = await self._statement_row("bank-batch-owner-transfer-pay")
+
+        result = await confirm_suggestion(
+            ConfirmSuggestionRequest(
+                statement_id=stmt["id"],
+                type="new",
+                new_entry={
+                    "title": "还杨云飞垫付款",
+                    # 客户端实际行为：无论方向一律传绝对值
+                    "amount": 434,
+                    "direction": "owner_transfer",
+                    "category": "股东垫付",
+                    "accountCode": "2241",
+                    "accountName": "其他应付款-股东",
+                    "occurDate": "2026-10-12",
+                },
+            ),
+            AuthContext(user_id="u-bank-test", company_id=company_id),
+        )
+        assert result["status"] == "created"
+
+        payload = await self._entry_payload(result["entryId"])
+        assert payload["direction"] == "owner_transfer"
+        # 还垫付款必须冲减其他应付款：借 2241 / 贷 1002，金额取流水绝对值
+        debit_codes = [line["accountCode"] for line in payload["voucherLines"]["debit"]]
+        credit_codes = [line["accountCode"] for line in payload["voucherLines"]["credit"]]
+        assert "2241" in debit_codes
+        assert "1002" in credit_codes
+        assert "1002" not in debit_codes
+        assert sum(Decimal(str(line["amount"])) for line in payload["voucherLines"]["debit"]) == Decimal("434.00")
+
+    @pytest.mark.asyncio
+    async def test_confirm_new_expense_settlement_category_posts_payable(self, temp_bank_db):
+        """银行付款路径的报销结算分类不再被写成费用：expense + 股东垫付报销 → owner_transfer。
+
+        历史遗留流水的快捷归类按 expense 提交「还老板垫付款」，原先会被
+        get_voucher_hint 的防互抵保护改写成「其他支出」，把往来核销记成管理费用。
+        """
+        from deps.auth import AuthContext
+        from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+        from services.bank_service import import_statements_json
+
+        company_id = "c-bank-boss-settle"
+        await import_statements_json(company_id, [{
+            "transaction_date": "2026-10-15",
+            "description": "移动支付 (对方: 杨云飞)",
+            "amount": -300,
+            "balance": 9700,
+        }], "bank-batch-boss-settle")
+        stmt = await self._statement_row("bank-batch-boss-settle")
+
+        result = await confirm_suggestion(
+            ConfirmSuggestionRequest(
+                statement_id=stmt["id"],
+                type="new",
+                new_entry={
+                    "title": "还老板垫付款",
+                    "amount": 300,
+                    # 快捷归类（handleQuickSelectCategory）按流水方向发 expense
+                    "direction": "expense",
+                    "category": "股东垫付报销",
+                    "accountCode": "2241",
+                    "accountName": "其他应付款-股东",
+                    "occurDate": "2026-10-15",
+                },
+            ),
+            AuthContext(user_id="u-bank-test", company_id=company_id),
+        )
+        assert result["status"] == "created"
+
+        payload = await self._entry_payload(result["entryId"])
+        # 结算分类必须保留：方向改写为 owner_transfer，绝不落损益科目
+        assert payload["direction"] == "owner_transfer"
+        assert payload["category"] == "股东垫付报销"
+        all_codes = [
+            line["accountCode"]
+            for side in ("debit", "credit")
+            for line in payload["voucherLines"][side]
+        ]
+        assert "5602999" not in all_codes
+        assert "2241" in [line["accountCode"] for line in payload["voucherLines"]["debit"]]
+        assert "1002" in [line["accountCode"] for line in payload["voucherLines"]["credit"]]
+
+    @pytest.mark.asyncio
     async def test_confirm_new_interest_income_ignores_stale_frontend_voucher(self, temp_bank_db):
         from deps.auth import AuthContext
         from routers.bank import ConfirmSuggestionRequest, confirm_suggestion

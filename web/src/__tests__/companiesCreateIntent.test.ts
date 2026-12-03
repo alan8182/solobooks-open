@@ -38,7 +38,8 @@ vi.mock('@/api/auth', () => ({
   recognizeCompanyLicense: (...args: unknown[]) => harness.recognizeLicense(...args),
   requestStepUp: (...args: unknown[]) => harness.requestStepUp(...args),
 }))
-vi.mock('@/utils/verificationCode', () => ({
+vi.mock('@/utils/verificationCode', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/utils/verificationCode')>(),
   sendVerificationCode: (...args: unknown[]) => harness.sendVerificationCode(...args),
 }))
 vi.mock('@/api/tax-registration', () => ({
@@ -76,7 +77,7 @@ async function mountPage(
   harness.route = makeRoute(query)
   harness.auth = {
     companies,
-    user: { companies },
+    user: { companies, phone: '13900001111' },
     currentCompanyId: 'c_demo',
     switchCompanyContext: vi.fn(),
   }
@@ -443,8 +444,9 @@ describe('删除主体后列表即时更新', () => {
     await wrapper.find('input[placeholder="请输入完整主体名称"]').setValue('待删除公司')
     await flushPromises()
     await clickButton(wrapper, '下一步')
-    // 永久删除必须完成短信二次认证
-    await wrapper.find('input[placeholder="账号绑定手机号"]').setValue('13900001111')
+    // 永久删除必须完成短信二次认证（自动带入账号绑定手机号，不再手填）
+    expect(wrapper.find('input[placeholder="账号绑定手机号"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('139****1111')
     await clickButton(wrapper, '发送验证码')
     await wrapper.find('input[placeholder="6 位短信验证码"]').setValue('123456')
     await flushPromises()

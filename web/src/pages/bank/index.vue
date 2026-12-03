@@ -5,7 +5,7 @@ import { accountingErrorText } from '@/utils/errors'
 import { useRouter } from 'vue-router'
 import {
   NAlert, NCard, NButton, NTag, NSpace, useMessage, NSpin,
-  NInput, NModal, NDataTable, NSelect, NDatePicker, useDialog,
+  NInput, NModal, NDataTable, NSelect, NDatePicker, NSwitch, useDialog,
   NCollapse, NCollapseItem,
 } from 'naive-ui'
 import apiClient from '@/api/client'
@@ -21,19 +21,26 @@ import {
   type VoucherAttachmentItem,
 } from '@/api/attachments'
 import { saveBlobFile } from '@/utils/download'
+import { isInvoiceReimbursementPosted } from '@/utils/closingWizard'
 import { applySalaryPayment, applyPayrollLiability } from '@/api/salary'
 import { getRdExpenseTypes, getRdProjects } from '@/api/rd'
 import type { RdExpenseTypeOption, RdProject } from '@/api/types'
 import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import {
+  bankFileRejection,
   buildBankRows,
   detectBankColumnMapping,
+  detectOwnBankAccountFromRows,
+  matchBankAccountOption,
   parseBankWorkbookData,
   bankColumnDescriptionRole,
   extractStatementCounterparty,
   isBankCounterpartySourceBlocked,
+  type DetectedOwnBankInfo,
 } from '@/utils/bankImport'
+import { fetchBankAccounts, type BankAccountItem } from '@/api/bankAccounts'
+import { readFileAsArrayBuffer } from '@/utils/workbookFile'
 import { SoloDrawer, SoloEmpty, SoloStatusBadge } from '@/components/ui'
 import FileDropzone from '@/components/business/FileDropzone.vue'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
@@ -41,6 +48,7 @@ import MailInboxCard from '@/components/business/MailInboxCard.vue'
 import OpeningGateAlert from '@/components/business/OpeningGateAlert.vue'
 import BossTrackNav from '@/components/business/BossTrackNav.vue'
 import BankCategoryRulesDrawer from './components/BankCategoryRulesDrawer.vue'
+import BankAccountsDrawer from './components/BankAccountsDrawer.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 
@@ -319,6 +327,69 @@ const matchStatusOptions = [
   { label: '未匹配', value: 'unmatched' },
 ]
 
+// 多对公银行账户状态（仅活跃账户 >= 2 时展开选卡、筛选与按户余额明细）
+const showBankAccounts = ref(false)
+const bankAccounts = ref<BankAccountItem[]>([])
+const defaultBankAccountId = ref<string>('')
+const selectedAccountFilter = ref<string>('all')
+const importBankAccountId = ref<string>('')
+const detectedOwnBankInfo = ref<DetectedOwnBankInfo>({ accountNo: '', bankName: '' })
+
+const activeBankAccounts = computed(() => bankAccounts.value.filter(a => a.isActive))
+const isMultiAccount = computed(() => activeBankAccounts.value.length >= 2)
+const bankAccountFilterOptions = computed(() => [
+  { label: '全部银行账户', value: 'all' },
+  ...activeBankAccounts.value.map(a => ({
+    label: a.accountNoLast4 ? `${a.name}（尾号 ${a.accountNoLast4}）` : a.name,
+    value: a.id,
+  })),
+])
+const importBankAccountOptions = computed(() =>
+  activeBankAccounts.value.map(a => ({
+    label: a.accountNoLast4 ? `${a.name}（尾号 ${a.accountNoLast4}）` : a.name,
+    value: a.id,
+  })),
+)
+const autoMatchedImportAccount = computed(() =>
+  matchBankAccountOption(activeBankAccounts.value, detectedOwnBankInfo.value),
+)
+const importAccountMismatch = computed(() => Boolean(
+  isMultiAccount.value
+  && autoMatchedImportAccount.value
+  && importBankAccountId.value
+  && autoMatchedImportAccount.value.id !== importBankAccountId.value,
+))
+
+async function loadBankAccounts() {
+  try {
+    const res = await fetchBankAccounts(false)
+    bankAccounts.value = res.items || []
+    defaultBankAccountId.value = res.defaultAccountId || activeBankAccounts.value[0]?.id || ''
+    if (!importBankAccountId.value && defaultBankAccountId.value) {
+      importBankAccountId.value = defaultBankAccountId.value
+    }
+    if (
+      selectedAccountFilter.value !== 'all'
+      && !activeBankAccounts.value.some(a => a.id === selectedAccountFilter.value)
+    ) {
+      selectedAccountFilter.value = 'all'
+    }
+  } catch {
+    // 账户档案读取失败不阻断流水主列表
+  }
+}
+
+async function handleBankAccountsChanged() {
+  await loadBankAccounts()
+  await loadStatements()
+}
+
+function balanceSourceLabel(source: string) {
+  if (source === 'prior_statement') return '本月无流水 · 沿用上月余额'
+  if (source === 'opening_balance') return '本月无流水 · 沿用建账期初'
+  return ''
+}
+
 function toDateKey(timestamp: number) {
   const date = new Date(timestamp)
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
@@ -330,6 +401,13 @@ const filteredStatements = computed(() => {
   const endDate = dateRange.value ? toDateKey(dateRange.value[1]) : ''
 
   return statements.value.filter((row) => {
+    if (
+      isMultiAccount.value
+      && selectedAccountFilter.value !== 'all'
+      && String(row.bank_account_id || '') !== selectedAccountFilter.value
+    ) {
+      return false
+    }
     const rowDate = String(row.transaction_date || '').slice(0, 10)
     if (startDate && rowDate < startDate) return false
     if (endDate && rowDate > endDate) return false
@@ -340,7 +418,7 @@ const filteredStatements = computed(() => {
     if (!keyword) return true
 
     const counterparty = row.counterparty || extractStatementCounterparty(row.description)
-    return [rowDate, row.description, counterparty, row.amount, row.balance]
+    return [rowDate, row.description, counterparty, row.bank_account_name, row.amount, row.balance]
       .some(value => String(value ?? '').toLowerCase().includes(keyword))
   })
 })
@@ -350,6 +428,7 @@ const hasActiveFilters = computed(() => Boolean(
   || dateRange.value
   || amountDirection.value !== 'all'
   || matchStatus.value !== 'all'
+  || (isMultiAccount.value && selectedAccountFilter.value !== 'all')
 ))
 
 const tablePagination = computed(() => ({
@@ -365,9 +444,10 @@ function resetStatementFilters() {
   dateRange.value = null
   amountDirection.value = 'all'
   matchStatus.value = 'all'
+  selectedAccountFilter.value = 'all'
 }
 
-watch([searchKeyword, dateRange, amountDirection, matchStatus], () => {
+watch([searchKeyword, dateRange, amountDirection, matchStatus, selectedAccountFilter], () => {
   tablePage.value = 1
   checkedRowKeys.value = []
 })
@@ -381,7 +461,7 @@ const ruleSuggestedIds = ref<string[]>([])
 const remainingAfterRules = ref(0)
 const rdProjects = ref<RdProject[]>([])
 const rdExpenseTypes = ref<RdExpenseTypeOption[]>([])
-const rdSelections = ref<Record<string, { projectId: string; expenseType: string }>>({})
+const rdSelections = ref<Record<string, { projectId: string; expenseType: string; isOverseas: boolean }>>({})
 
 function isRdSuggestion(suggestion: any) {
   return suggestion?.type === 'new'
@@ -390,7 +470,7 @@ function isRdSuggestion(suggestion: any) {
 
 function rdSelectionFor(statementId: string) {
   if (!rdSelections.value[statementId]) {
-    rdSelections.value[statementId] = { projectId: '', expenseType: '' }
+    rdSelections.value[statementId] = { projectId: '', expenseType: '', isOverseas: false }
   }
   return rdSelections.value[statementId]
 }
@@ -411,9 +491,14 @@ const excelStep = ref<'upload' | 'preview'>('upload')
 const excelRows = ref<any[]>([])
 const excelColumns = ref<string[]>([])
 const excelFileName = ref('')
+const excelFileError = ref('')
 const excelImporting = ref(false)
 const columnMapping = ref<Record<string, string>>({})
 const advancedPanels = ref<string[]>([])
+
+watch(showExcelImport, () => {
+  excelFileError.value = ''
+})
 
 // 预览与真正提交的数据必须同源：解析一次，核对和导入都用它，改映射即时重算
 const importPreview = computed(() => buildBankRows(excelRows.value, columnMapping.value))
@@ -546,6 +631,18 @@ const statementColumns = computed(() => [
     sorter: (a: any, b: any) => String(a.transaction_date || '').localeCompare(String(b.transaction_date || '')),
     defaultSortOrder: 'descend' as const,
   },
+  ...(isMultiAccount.value
+    ? [{
+        title: '账户',
+        key: 'bank_account_name',
+        width: 120,
+        render: (row: any) => h(
+          NTag,
+          { size: 'small', bordered: false },
+          () => row.bank_account_name || '默认账户',
+        ),
+      }]
+    : []),
   {
     title: '对方户名', key: 'counterparty', width: 160,
     render: (row: any) => {
@@ -791,6 +888,7 @@ async function confirmSuggestion(
         ...(isRdSuggestion(suggestion) ? {
           rdProjectId: rdSelection.projectId,
           rdExpenseType: rdSelection.expenseType,
+          rdIsOverseas: rdSelection.isOverseas,
           rdOriginalAmount: Math.abs(suggestion.statement.amount),
           rdAllocationMethod: 'direct',
         } : {}),
@@ -868,27 +966,38 @@ function handleInboxImport({ kind, file }: { kind: string; file: File }) {
   handleFile(file)
 }
 
-function handleFile(file: File) {
+async function handleFile(file: File) {
   excelFileName.value = file.name
-  const reader = new FileReader()
-  reader.onload = (ev) => {
-    try {
-      const data = new Uint8Array(ev.target?.result as ArrayBuffer)
-      const json = parseBankWorkbookData(data)
-      if (json.length === 0) {
-        message.warning('流水文件为空')
-        return
-      }
-      excelColumns.value = Object.keys(json[0] as any)
-      excelRows.value = json as any[]
-      columnMapping.value = detectBankColumnMapping(excelColumns.value)
-      advancedPanels.value = []
-      excelStep.value = 'preview'
-    } catch {
-      message.error('解析文件失败')
+  try {
+    const data = new Uint8Array(await readFileAsArrayBuffer(file))
+    const json = parseBankWorkbookData(data)
+    if (json.length === 0) {
+      message.warning('流水文件为空')
+      return
     }
+    const columns = Object.keys(json[0] as any)
+    const rejection = bankFileRejection(columns)
+    if (rejection) {
+      excelFileError.value = rejection
+      message.error(rejection)
+      return
+    }
+    excelFileError.value = ''
+    excelColumns.value = columns
+    excelRows.value = json as any[]
+    columnMapping.value = detectBankColumnMapping(excelColumns.value)
+    detectedOwnBankInfo.value = detectOwnBankAccountFromRows(excelRows.value)
+    const autoMatched = matchBankAccountOption(activeBankAccounts.value, detectedOwnBankInfo.value)
+    if (autoMatched) {
+      importBankAccountId.value = autoMatched.id
+    } else if (!importBankAccountId.value && defaultBankAccountId.value) {
+      importBankAccountId.value = defaultBankAccountId.value
+    }
+    advancedPanels.value = []
+    excelStep.value = 'preview'
+  } catch (err) {
+    message.error(accountingErrorText(err, '解析文件失败'))
   }
-  reader.readAsArrayBuffer(file)
 }
 
 async function handleExcelImport() {
@@ -897,12 +1006,17 @@ async function handleExcelImport() {
     message.error('未在文件中解析到带有效交易日期的流水行')
     return
   }
+  if (isMultiAccount.value && !importBankAccountId.value) {
+    message.warning('请先选择这份流水所属的对公银行账户')
+    return
+  }
 
   excelImporting.value = true
   try {
     const result: any = await apiClient.post('/api/bank/import-json', {
       rows: importable,
       statement_id: excelFileName.value,
+      bank_account_id: importBankAccountId.value || '',
     })
     const parts = [`导入成功：${result.imported} 条`]
     if (result.skipped > 0) parts.push(`自动过滤 ${result.skipped} 条重复流水`)
@@ -966,10 +1080,13 @@ function openExcelImport() {
   excelFileName.value = ''
   columnMapping.value = {}
   advancedPanels.value = []
+  detectedOwnBankInfo.value = { accountNo: '', bankName: '' }
+  importBankAccountId.value =
+    (selectedAccountFilter.value !== 'all' ? selectedAccountFilter.value : defaultBankAccountId.value) || ''
   showExcelImport.value = true
 }
 
-onMounted(() => Promise.all([loadStatements(), loadRdOptions()]))
+onMounted(() => Promise.all([loadBankAccounts(), loadStatements(), loadRdOptions()]))
 // 切回标签时静默重拉流水：凭证那边冲销凭证会改动匹配状态
 usePageRefresh(loadStatements)
 </script>
@@ -986,6 +1103,9 @@ usePageRefresh(loadStatements)
       </div>
       <div class="header-right">
         <NSpace>
+          <NButton size="small" @click="showBankAccounts = true">
+            银行账户<template v-if="activeBankAccounts.length >= 2"> ({{ activeBankAccounts.length }})</template>
+          </NButton>
           <NButton size="small" @click="showCategoryRules = true">分类规则</NButton>
           <NButton size="small" :loading="matching" @click="handleMatch">智能对账</NButton>
           <NButton size="small" @click="openExcelImport">导入文件</NButton>
@@ -1108,6 +1228,39 @@ usePageRefresh(loadStatements)
               {{ showUnmatched ? '收起未匹配项' : `查看未匹配项 (${unmatchedCount})` }}
             </NButton>
           </div>
+
+          <div
+            v-if="balanceSummary.is_multi_account && Array.isArray(balanceSummary.accounts) && balanceSummary.accounts.length > 0"
+            class="account-recon-list"
+          >
+            <div
+              v-for="acct in balanceSummary.accounts"
+              :key="acct.account_id"
+              class="account-recon-row"
+              :class="{ 'is-broken': !acct.flow_balanced }"
+            >
+              <div class="account-recon-name">
+                <strong>{{ acct.account_name }}</strong>
+                <span v-if="acct.account_no_last4" class="account-recon-last4">尾号 {{ acct.account_no_last4 }}</span>
+                <span v-if="balanceSourceLabel(acct.balance_source)" class="account-recon-dormant">
+                  {{ balanceSourceLabel(acct.balance_source) }}
+                </span>
+              </div>
+              <div class="account-recon-metrics">
+                <span>期初 {{ formatMoney(acct.opening_balance) }}</span>
+                <span>收入 {{ formatMoney(acct.income_total) }}</span>
+                <span>支出 {{ formatMoney(acct.expense_total) }}</span>
+                <span>期末 <strong>{{ formatMoney(acct.bank_closing_balance) }}</strong></span>
+                <NTag
+                  size="small"
+                  :bordered="false"
+                  :type="acct.flow_balanced ? 'success' : 'error'"
+                >
+                  {{ acct.flow_balanced ? '连续正常' : `断链差 ${formatMoney(acct.flow_difference)}` }}
+                </NTag>
+              </div>
+            </div>
+          </div>
         </template>
         <SoloEmpty
           v-else
@@ -1222,6 +1375,12 @@ usePageRefresh(loadStatements)
 
       <NCard :bordered="false" class="table-card">
         <div class="statement-toolbar">
+          <NSelect
+            v-if="isMultiAccount"
+            v-model:value="selectedAccountFilter"
+            :options="bankAccountFilterOptions"
+            style="min-width: 170px;"
+          />
           <NInput v-model:value="searchKeyword" clearable placeholder="搜索摘要、金额、余额">
             <template #prefix><i class="ri-search-line" /></template>
           </NInput>
@@ -1350,12 +1509,19 @@ usePageRefresh(loadStatements)
                   placeholder="选择费用类别"
                   size="small"
                 />
+                <label
+                  v-if="rdSelectionFor(s.statementId).expenseType === 'outsourced'"
+                  style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--solo-text-secondary); cursor: pointer;"
+                >
+                  <NSwitch v-model:value="rdSelectionFor(s.statementId).isOverseas" size="small" />
+                  <span>{{ rdSelectionFor(s.statementId).isOverseas ? '委托境外研发' : '委托境内研发' }}</span>
+                </label>
               </div>
               <div class="suggestion-reason">{{ s.reason }}</div>
             </div>
             <div class="suggestion-actions">
               <NButton
-                v-if="s.invoiceReimbursement"
+                v-if="s.invoiceReimbursement && !isInvoiceReimbursementPosted(s)"
                 size="small"
                 type="primary"
                 :loading="aiConfirming[s.statementId]"
@@ -1363,6 +1529,12 @@ usePageRefresh(loadStatements)
               >
                 按垫付报销入账（两步）
               </NButton>
+              <div
+                v-else-if="isInvoiceReimbursementPosted(s)"
+                class="suggestion-posted-reim-hint"
+              >
+                发票凭证已过账：请到结账向导改垫付去向（自动红冲重记）后再两步入账
+              </div>
               <NButton
                 v-if="s.invoiceReimbursement"
                 size="small"
@@ -1393,6 +1565,7 @@ usePageRefresh(loadStatements)
     </SoloDrawer>
 
     <BankCategoryRulesDrawer v-model:show="showCategoryRules" />
+    <BankAccountsDrawer v-model:show="showBankAccounts" @changed="handleBankAccountsChanged" />
 
     <!-- 统一导入弹窗（流水表格走预览导入；回单 ZIP/PDF/图片自动拆单挂流水） -->
     <NModal v-model:show="showExcelImport" title="导入银行流水 / 银行回单" preset="card" style="width: min(760px, 92vw);">
@@ -1400,6 +1573,23 @@ usePageRefresh(loadStatements)
         <OpeningGateAlert v-if="openingBlocked" />
         <template v-else>
           <MailInboxCard collapsible :kinds="['bank']" @import="handleInboxImport" @error="message.error($event)" />
+          <NAlert
+            v-if="excelFileError"
+            type="error"
+            :bordered="false"
+            style="margin-bottom: 12px;"
+          >
+            {{ excelFileError }}
+            <NButton
+              text
+              type="primary"
+              size="small"
+              style="margin-left: 6px; font-weight: 600;"
+              @click="showExcelImport = false; router.push('/invoices')"
+            >
+              前往发票页面
+            </NButton>
+          </NAlert>
           <FileDropzone
             :accept="`.xlsx,.xls,.csv,${BANK_RECEIPT_ACCEPT}`"
             :multiple="true"
@@ -1415,7 +1605,7 @@ usePageRefresh(loadStatements)
           <h4>导入说明</h4>
           <ul>
             <li><strong>银行流水明细（.xlsx / .xls / .csv）：</strong>使用网银「交易明细 / 流水」导出，上传后先预览解析结果，确认后再写入流水，重复流水会自动跳过。</li>
-            <li><strong>银行回单附件（.zip / .pdf / 图片）：</strong>上传网银导出的回单压缩包或单笔回单，系统自动拆单并匹配挂接到对应银行流水，不重复生成流水。</li>
+            <li><strong>银行回单附件（.zip / .pdf / 图片）：</strong>登录企业网银，在「回单查询 / 电子回单」里搜索「回单」并按月份筛选，导出 PDF 即可；一页多张回单也能识别，系统会自动拆单并匹配挂接到对应银行流水，不重复生成流水。</li>
           </ul>
           <GuideTrigger guide="bank-statement" label="不知道去哪下载？" hint="手机银行导出步骤" />
         </div>
@@ -1423,6 +1613,28 @@ usePageRefresh(loadStatements)
 
       <template v-if="excelStep === 'preview'">
         <p class="excel-info">文件：{{ excelFileName }} · 共 {{ excelRows.length }} 行</p>
+
+        <div v-if="isMultiAccount" class="import-account-picker">
+          <span class="import-account-label">归属对公账户</span>
+          <NSelect
+            v-model:value="importBankAccountId"
+            :options="importBankAccountOptions"
+            size="small"
+            placeholder="请选择该流水所属银行账户"
+            style="width: 260px;"
+          />
+          <span v-if="autoMatchedImportAccount" class="import-account-hint">
+            已按文件己方账号自动匹配：{{ autoMatchedImportAccount.name }}
+          </span>
+        </div>
+        <NAlert
+          v-if="importAccountMismatch && autoMatchedImportAccount"
+          type="warning"
+          :bordered="false"
+          style="margin-bottom: 10px;"
+        >
+          文件中识别到的己方账号更匹配「{{ autoMatchedImportAccount.name }}」，请确认是否选错银行账户，避免两张卡流水混导。
+        </NAlert>
 
         <div class="detect-row">
           <button
@@ -2290,6 +2502,14 @@ usePageRefresh(loadStatements)
   color: var(--solo-text-secondary);
   margin-top: 6px;
 }
+.suggestion-posted-reim-hint {
+  font-size: 12px;
+  color: var(--solo-text-secondary);
+  background: var(--solo-bg-muted);
+  border-radius: 6px;
+  padding: 6px 10px;
+  line-height: 1.6;
+}
 .suggestion-actions {
   display: flex;
   gap: 8px;
@@ -2373,5 +2593,68 @@ usePageRefresh(loadStatements)
   font-size: 12.5px;
   color: var(--solo-text-secondary);
   margin-bottom: 6px;
+}
+.account-recon-list {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--solo-border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.account-recon-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+  font-size: 12.5px;
+}
+.account-recon-row.is-broken {
+  border-color: var(--solo-expense);
+}
+.account-recon-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--solo-text-primary);
+}
+.account-recon-last4,
+.account-recon-dormant {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+}
+.account-recon-metrics {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--solo-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.import-account-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+}
+.import-account-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+.import-account-hint {
+  font-size: 12px;
+  color: var(--solo-text-secondary);
 }
 </style>

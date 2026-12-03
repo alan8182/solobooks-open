@@ -22,6 +22,7 @@ import db.models  # noqa: F401
 from db.models import JournalEntry, SourceTransaction
 from services.account_mapper import get_voucher_hint
 from services.accounting_core_service import (
+    _resolve_custom_account_override,
     _sync_projection,
     apply_rd_detail_to_voucher,
     create_entry,
@@ -55,6 +56,8 @@ def _deterministic_entry(entry: Dict[str, Any], *, trusted_voucher: bool = False
             str(prepared.get("payer") or "company_account"),
             vat_rate=prepared.get("vatRate") if prepared.get("vatSeparated") else None,
             payment_status=prepared.get("paymentStatus"),
+            account_code=prepared.get("accountCode"),
+            account_name=prepared.get("accountName"),
         ))
     else:
         prepared = {**prepared, "voucherLines": apply_rd_detail_to_voucher(
@@ -82,6 +85,17 @@ async def save_entry(
 ) -> Dict[str, Any]:
     async with session_scope() as session:
         await ensure_tenant(session, company_id, user_id)
+        if not trusted_voucher and entry.get("accountCode"):
+            resolved_acct = await _resolve_custom_account_override(
+                session,
+                company_id,
+                direction=str(entry.get("direction") or "expense"),
+                category=str(entry.get("category") or "其他支出"),
+                account_code=entry.get("accountCode"),
+                account_name=entry.get("accountName"),
+            )
+            if resolved_acct is not None:
+                entry = {**entry, "accountCode": resolved_acct[0], "accountName": resolved_acct[1]}
         entry = _deterministic_entry(entry, trusted_voucher=trusted_voucher)
         entry_id = str(entry.get("id") or uuid4())
         entry = {**entry, "id": entry_id}

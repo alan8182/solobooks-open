@@ -19,10 +19,9 @@ export const TAB_PATHS = [
   '/copilot',
   '/todos',
   // 账务
-  '/ledger',
+  '/vouchers',
   '/invoices',
   '/bank',
-  '/vouchers',
   '/ledger/books',
   '/ledger/book',
   '/reports/archive',
@@ -87,10 +86,12 @@ export function matchTabPath(path: string | null | undefined): string | null {
  */
 export function resolveActiveTab(path: string | null | undefined): string | null {
   if (!path) return null
-  // 无形资产已合并至长期资产，详情与新增页归属 /assets 标签
-  if (path.startsWith('/intangibles')) return '/assets'
   const exact = matchTabPath(path)
   if (exact) return exact
+  // 无形资产已合并至长期资产，详情与新增页归属 /assets 标签
+  if (path.startsWith('/intangibles')) return '/assets'
+  // 经营账本已合并至记账凭证，/ledger/:id 详情页归属 /vouchers 标签（精确命中的 /ledger/book(s) 已在上方提前返回）
+  if (path === '/ledger' || path.startsWith('/ledger/')) return '/vouchers'
   const parents = (TAB_PATHS as readonly string[]).filter(
     (candidate) => candidate !== HOME_TAB_PATH && path.startsWith(`${candidate}/`),
   )

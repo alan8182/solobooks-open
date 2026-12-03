@@ -114,7 +114,7 @@ __CATEGORY_TABLE__
   "taxDeductible": true/false,
   "riskTags": ["标签1", "标签2"],
   "voucherHint": {"debit": [{"accountCode": "代码", "accountName": "名称", "amount": 金额}], "credit": [{"accountCode": "代码", "accountName": "名称", "amount": 金额}]},
-  "payer": "company_account|boss_personal",
+  "payer": "company_account|boss_personal|employee_personal:<姓名>|shareholder_personal:<姓名>",
   "askFollowUp": null 或 "追问",
   "followUpOptions": null 或 ["选项1", "选项2"]
 }""".replace("__CATEGORY_TABLE__", render_prompt_category_table("classifier"))
@@ -150,7 +150,9 @@ __CATEGORY_TABLE__
 | 股东垫付 | 0% | - | 需确认是否需归还 |
 
 ## 识别支付方 (payer)
-- boss_personal：描述含"我垫的"、"我付的"、"报销"、"股东个人付"
+- boss_personal：描述含"我垫的"、"我付的"、"报销"、"股东个人付"（老板/经营者本人）
+- employee_personal:<姓名>：明确是某位员工个人垫付时带姓名；没说谁就只传 employee_personal
+- shareholder_personal:<姓名>：其他股东个人垫付/代收，姓名必须来自用户描述，绝不编造
 - company_account：默认，或含"公户"、"对公"、"公司卡"
 
 ## 输出格式（只输出 JSON）
@@ -166,7 +168,7 @@ __CATEGORY_TABLE__
       "vatRate": 0.00-0.13,
       "taxDeductible": true/false,
       "riskTags": ["标签"],
-      "payer": "company_account|boss_personal"
+      "payer": "company_account|boss_personal|employee_personal:<姓名>|shareholder_personal:<姓名>"
     }
   ]
 }""".replace("__CATEGORY_TABLE__", render_prompt_category_table("batch"))
@@ -191,7 +193,7 @@ COPILOT_V3_PROMPT = """你是「梭罗」，一位 OPC 经营助手。风格：�
   "vatRate": 税率,
   "taxDeductible": true/false,
   "riskTags": ["标签"],
-  "payer": "company_account|boss_personal"
+  "payer": "company_account|boss_personal|employee_personal:<姓名>|shareholder_personal:<姓名>"
 }
 
 ## 输出格式（只输出 JSON）

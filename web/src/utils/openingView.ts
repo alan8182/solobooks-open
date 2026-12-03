@@ -128,6 +128,136 @@ export function shouldShowOpeningBalanceRow(
 
 export type AgencyRequestScene = 'check' | 'handover'
 
+export type OpeningCompletionMode = 'posted' | 'zero_start'
+
+export interface OpeningNextStepAction {
+  key: 'tax_registration' | 'closing_wizard' | 'dashboard'
+  badge?: string
+  icon: string
+  title: string
+  description: string
+  buttonLabel: string
+  to: {
+    path: string
+    query?: Record<string, string>
+  }
+}
+
+export interface OpeningNextStepPlan {
+  modalTitle: string
+  modalSummary: string
+  bannerTitle: string
+  bannerDescription: string
+  payrollHint?: string
+  primary: OpeningNextStepAction
+  secondary: OpeningNextStepAction
+}
+
+const VALID_PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/
+
+/** 从 /api/setup/readiness 响应提取税费种认定是否已完成 */
+export function isTaxRegistrationDone(
+  readiness: { items?: Array<{ key: string; status: string }> } | null | undefined,
+): boolean {
+  return Boolean(
+    readiness?.items?.some((item) => item.key === 'tax_registration' && item.status === 'done'),
+  )
+}
+
+/**
+ * 期初建账完成（过账锁定或转为从零起账）后的下一步引导方案：
+ * - 未完成税费种认定：主推去 /tax-registration，备选跳过直达 /closing-wizard
+ * - 已完成税费种认定：主推直达 /closing-wizard（带入启用月），备选返回工作台
+ */
+export function buildOpeningNextStepPlan(opts: {
+  taxRegistrationDone: boolean
+  startPeriod?: string | null
+  mode: OpeningCompletionMode
+  voucherNo?: string | null
+  isBoss?: boolean
+  hasOpeningPayroll?: boolean
+}): OpeningNextStepPlan {
+  const period = String(opts.startPeriod || '').trim()
+  const validPeriod = VALID_PERIOD_RE.test(period) ? period : ''
+  const closingTo: OpeningNextStepAction['to'] = validPeriod
+    ? { path: '/closing-wizard', query: { step: '1', month: validPeriod } }
+    : { path: '/closing-wizard', query: { step: '1' } }
+
+  const isZero = opts.mode === 'zero_start'
+  const voucherPart = opts.voucherNo?.trim() ? `（${opts.voucherNo.trim()}）` : ''
+  const payrollHint = opts.hasOpeningPayroll
+    ? '检测到旧账含应付职工薪酬/社保，进入月度结账前建议先录入员工与社保公积金基数。'
+    : undefined
+
+  const modalTitle = isZero
+    ? '已转为从零起账'
+    : opts.isBoss
+      ? '初始余额已锁定'
+      : '期初余额已过账锁定'
+  const modalSummary = isZero
+    ? '已解除原代账期初余额限制，接下来为你规划推荐操作：'
+    : opts.isBoss
+      ? '这组初始余额已作为记账起点正式锁定（系统已自动生成期初凭证），接下来为你规划推荐操作：'
+      : `期初凭证${voucherPart}已生成并过账锁定，接下来为你规划推荐操作：`
+
+  const bannerTitle = isZero ? '已转为从零起账 · 可开始业务记账' : '期初建账已完成'
+
+  if (!opts.taxRegistrationDone) {
+    return {
+      modalTitle,
+      modalSummary,
+      bannerTitle,
+      bannerDescription:
+        '建议先同步电子税务局的税费种认定表以生成精准征期，也可直接进入月度结账导入首月流水与发票。',
+      payrollHint,
+      primary: {
+        key: 'tax_registration',
+        badge: '推荐下一步',
+        icon: 'ri-government-line',
+        title: '同步电子税务局税费种认定',
+        description: '对接税局认定表，自动生成精准的申报日历与税种清单（支持复制粘贴或截图识别）',
+        buttonLabel: '去税费种认定',
+        to: { path: '/tax-registration' },
+      },
+      secondary: {
+        key: 'closing_wizard',
+        icon: 'ri-calendar-check-line',
+        title: validPeriod ? `跳过，直接去 ${validPeriod} 月度结账` : '跳过，直接去月度结账',
+        description: '暂不同步也可先按常规周期推算，不影响导入当月银行流水与发票',
+        buttonLabel: '直接去月度结账',
+        to: closingTo,
+      },
+    }
+  }
+
+  return {
+    modalTitle,
+    modalSummary,
+    bannerTitle,
+    bannerDescription: validPeriod
+      ? `税费种认定已就绪，现在可以进入 ${validPeriod} 月度结账导入首月流水与发票。`
+      : '税费种认定已就绪，现在可以前往月度结账导入首月流水与发票。',
+    payrollHint,
+    primary: {
+      key: 'closing_wizard',
+      badge: '推荐下一步',
+      icon: 'ri-calendar-check-line',
+      title: validPeriod ? `前往 ${validPeriod} 月度结账` : '前往月度结账',
+      description: '导入首月银行流水与发票，核对分类与票流匹配后即可一键结账',
+      buttonLabel: '去月度结账',
+      to: closingTo,
+    },
+    secondary: {
+      key: 'dashboard',
+      icon: 'ri-dashboard-line',
+      title: '返回工作台',
+      description: '查看账套经营总览、待办提醒与日常快捷记账入口',
+      buttonLabel: '返回工作台',
+      to: { path: '/' },
+    },
+  }
+}
+
 /** 生成一键发给原代账的要表话术（先礼后兵，避免引发抵触） */
 export function buildAgencyRequestCopy(
   expectedPeriodLabel: string,

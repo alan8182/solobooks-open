@@ -25,7 +25,7 @@ import argparse
 import asyncio
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -158,7 +158,7 @@ async def run(execute: bool) -> int:
         # 备份先行：整行快照 + 原 id，--restore 可原样恢复
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         backup_path = BACKUP_DIR / (
-            f"tax_misimport_{MISIMPORT_COMPANY_ID}_{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}.json"
+            f"tax_misimport_{MISIMPORT_COMPANY_ID}_{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json"
         )
         backup = {
             "company_id": MISIMPORT_COMPANY_ID,

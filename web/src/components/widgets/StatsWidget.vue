@@ -74,16 +74,24 @@ const periodEntries = computed(() => entryStore.activeEntries.filter((entry) => 
 )))
 
 const privatePeriodEntries = computed(() => privateExpenses.value.filter((entry) => {
-  const isAlreadyRecorded = entry.invoice_status === 'substitute' && Boolean(entry.substitute_entry_id)
+  const isAlreadyRecorded =
+    entry.settlement_status === 'transferred'
+    || entry.settlement_status === 'returned'
+    || (entry.invoice_status === 'substitute' && Boolean(entry.substitute_entry_id))
   return entry.occur_date?.startsWith(periodMeta.value.key) && !isAlreadyRecorded
 }))
 
 const privateIncome = computed(() => privatePeriodEntries.value
-  .filter(entry => entry.direction === 'income')
+  .filter(entry => entry.record_type ? entry.record_type === 'income' : entry.direction === 'income')
   .reduce((sum, entry) => sum + Number(entry.amount || 0), 0))
 
 const privateExpense = computed(() => privatePeriodEntries.value
-  .filter(entry => entry.direction !== 'income' && entry.category !== '押金保证金')
+  .filter(entry => {
+    if (entry.record_type) {
+      return entry.record_type === 'expense' || entry.record_type === 'platform_deduction'
+    }
+    return entry.direction !== 'income' && entry.category !== '押金保证金'
+  })
   .reduce((sum, entry) => sum + Number(entry.amount || 0), 0))
 
 const officialIncome = computed(() => periodEntries.value

@@ -106,7 +106,20 @@ function notifyQuotaExceeded(errorData?: unknown): void {
   if (!quotaNotifyApi) {
     quotaNotifyApi = createDiscreteApi(['notification']).notification
   }
-  const detail = (errorData as { detail?: { context?: { promoEligible?: unknown } } } | undefined)?.detail
+  const detail = (
+    errorData as
+      | { detail?: { context?: { promoEligible?: unknown; isCompanyOwner?: unknown } } }
+      | undefined
+  )?.detail
+  const isCompanyOwner = detail?.context?.isCompanyOwner !== false
+  if (!isCompanyOwner) {
+    quotaNotifyApi.error({
+      title: '当前企业 AI 额度已用完',
+      content: '当前账套的 AI 额度归企业所有者账号统一配额，请联系企业所有者扩容或充值。',
+      duration: 8000,
+    })
+    return
+  }
   const promoEligible = detail?.context?.promoEligible === true
   const handle = quotaNotifyApi.error({
     title: '本期体验额度已用完',
@@ -157,6 +170,26 @@ function notifyQuotaExceeded(errorData?: unknown): void {
   })
 }
 
+let forbiddenToastAt = 0
+function notifyForbidden(errorData?: unknown): void {
+  const now = Date.now()
+  if (now - forbiddenToastAt < 2500) return
+  forbiddenToastAt = now
+  if (!quotaNotifyApi) {
+    quotaNotifyApi = createDiscreteApi(['notification']).notification
+  }
+  const rawDetail = (errorData as { detail?: unknown } | undefined)?.detail
+  const msg =
+    typeof rawDetail === 'string'
+      ? rawDetail
+      : (rawDetail as { message?: string } | undefined)?.message || '当前角色无权执行此操作'
+  quotaNotifyApi.warning({
+    title: '权限提示',
+    content: msg,
+    duration: 4500,
+  })
+}
+
 apiClient.interceptors.response.use(
   (response) => normalizeMoneyForDisplay(response.data),
   async (error) => {
@@ -167,6 +200,16 @@ apiClient.interceptors.response.use(
     }
     if (error.response?.status === 402) {
       notifyQuotaExceeded(error.response?.data)
+    }
+    if (error.response?.status === 403) {
+      const rawDetail = error.response?.data?.detail
+      const detailText = typeof rawDetail === 'string' ? rawDetail : ''
+      notifyForbidden(error.response?.data)
+      if (detailText.includes('无权访问该企业账套')) {
+        window.setTimeout(() => {
+          window.location.assign('/mine/companies')
+        }, 1200)
+      }
     }
     // 文件下载类请求（responseType: 'blob'）失败时响应体是 Blob，
     // 还原成 JSON 让调用方的 err.response.data.detail 能取到具体原因。

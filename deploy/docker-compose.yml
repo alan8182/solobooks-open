@@ -103,6 +103,9 @@ services:
       - WECHAT_PAY_PUBLIC_KEY=${WECHAT_PAY_PUBLIC_KEY:-}
       - WECHAT_PAY_PUBLIC_KEY_ID=${WECHAT_PAY_PUBLIC_KEY_ID:-}
       - WECHAT_PAY_ORDER_TIMEOUT=${WECHAT_PAY_ORDER_TIMEOUT:-2h}
+      # 企业微信群机器人推送（docs/billing-runbook.md 企业微信章节）：Webhook 地址
+      # 含密钥只放 env 文件；留空 = 推送静默，注册/下单/支付主流程零感知
+      - WECOM_WEBHOOK_URL=${WECOM_WEBHOOK_URL:-}
       # 商业化额度卡口：开源自部署默认 0（不限制）；官方云端 SaaS 设 1 开启免费试用月 10 万 token 限制
       - QUOTA_ENFORCEMENT_ENABLED=${QUOTA_ENFORCEMENT_ENABLED:-0}
     depends_on:

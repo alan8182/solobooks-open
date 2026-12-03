@@ -132,7 +132,7 @@ def _compute_salary_base(
         if entry.get("direction") != "expense" or not _in_period(entry, period_start, period_end):
             continue
         source_type = str(entry.get("sourceType") or "")
-        if source_type == "salary_accrual":
+        if source_type in ("salary_accrual", "annual_bonus_accrual"):
             credit_lines = (entry.get("voucherLines") or {}).get("credit") or []
             matched = sum(
                 (money(line.get("amount") or ZERO)

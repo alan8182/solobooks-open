@@ -86,33 +86,45 @@ def _is_active_token_row(row: MCPAccessToken | None) -> bool:
     return True
 
 
-async def has_company_access(session, *, user_id: str, company_id: str) -> bool:
-    """用户对该公司的访问权，与 ensure_tenant 门禁严格同口径。
+async def get_company_role(session, *, user_id: str, company_id: str) -> str | None:
+    """查询用户在指定公司的有效角色；无访问权返回 None。
 
-    ensure_tenant 的判定顺序：成员行**存在**时必须 status == 'active'（owner 的行
-    被停用同样拒绝）；行**缺失**且是 owner 时自动补建放行；其余拒绝。
+    与 ensure_tenant 门禁严格同口径：
+    - 成员行存在时：仅 status == 'active' 返回 member.role（owner 行被停用同样拒绝）；
+    - 成员行缺失且 company.owner_user_id == user_id 时返回 'owner'；
+    - 其余返回 None。
     """
     from sqlalchemy import select
 
     from db.models import Company, CompanyMember
 
+    if not company_id:
+        return None
+
     member = (
         await session.execute(
-            select(CompanyMember.status).where(
+            select(CompanyMember.status, CompanyMember.role).where(
                 CompanyMember.user_id == user_id,
                 CompanyMember.company_id == company_id,
             )
         )
     ).first()
     if member is not None:
-        return member[0] == "active"
+        return str(member[1]) if member[0] == "active" else None
 
     owner = (
         await session.execute(
             select(Company.owner_user_id).where(Company.company_id == company_id)
         )
     ).first()
-    return owner is not None and owner[0] == user_id
+    if owner is not None and owner[0] == user_id:
+        return "owner"
+    return None
+
+
+async def has_company_access(session, *, user_id: str, company_id: str) -> bool:
+    """用户对该公司的访问权，与 ensure_tenant 门禁严格同口径。"""
+    return (await get_company_role(session, user_id=user_id, company_id=company_id)) is not None
 
 
 async def validate_token(raw: str) -> PatIdentity | None:
@@ -146,12 +158,13 @@ async def validate_token(raw: str) -> PatIdentity | None:
         # 与 ensure_tenant 同口径：持有人必须是绑定公司的 owner/有效成员。
         # 离线签发路径（如开发脚本）曾造出「测试账号令牌绑到他人公司」的错绑，
         # 读类工具只按 company_id 过滤，不校验此处就会跨账号读账本（2026-10-20）。
-        if not await has_company_access(session=session, user_id=row.user_id, company_id=row.company_id):
+        role = await get_company_role(session=session, user_id=row.user_id, company_id=row.company_id)
+        if role is None:
             return None
 
         row.last_used_at = _utcnow()
         return PatIdentity(
-            context=AuthContext(user_id=row.user_id, company_id=row.company_id),
+            context=AuthContext(user_id=row.user_id, company_id=row.company_id, role=role),
             token_id=row.id,
             scopes=frozenset(s.strip() for s in row.scopes.split(",") if s.strip()),
         )
@@ -228,11 +241,26 @@ async def is_company_member(*, user_id: str, company_id: str) -> bool:
         return await has_company_access(session=session, user_id=user_id, company_id=company_id)
 
 
-async def revoke_token(*, token_id: str, user_id: str) -> bool:
-    """吊销 token（只能吊销自己的），返回是否发生实际变更。"""
+async def get_user_company_role(*, user_id: str, company_id: str) -> str | None:
+    """独立查询用户在目标公司的有效角色（供签发 MCP 令牌等路由校验）。"""
+    async with session_scope() as session:
+        return await get_company_role(session=session, user_id=user_id, company_id=company_id)
+
+
+async def revoke_token(
+    *,
+    token_id: str,
+    user_id: str,
+    company_id: str | None = None,
+    allow_company_owner: bool = False,
+) -> bool:
+    """吊销 token（本人可吊销，或企业所有者可吊销本公司名下令牌），返回是否发生实际变更。"""
     async with session_scope() as session:
         row = await session.get(MCPAccessToken, token_id)
-        if row is None or row.user_id != user_id or row.revoked_at is not None:
+        if row is None or row.revoked_at is not None:
             return False
+        if row.user_id != user_id:
+            if not (allow_company_owner and company_id and row.company_id == company_id):
+                return False
         row.revoked_at = _utcnow()
         return True

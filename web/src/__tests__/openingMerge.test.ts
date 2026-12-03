@@ -204,4 +204,32 @@ describe('mergeYtdRows', () => {
     expect(Number(rows[0].credit_balance)).toBe(120000)
     expect(Number(rows[1].debit_balance)).toBe(80000)
   })
+
+  it('将红字负数翻转为对向正数，防止负值流入期初保存', () => {
+    const existing = [
+      row({ account_code: '5603005', account_name: '财务费用-利息收入' }),
+      row({ account_code: '5001', account_name: '主营业务收入' }),
+    ]
+    const { rows, matchedCount } = mergeYtdRows(existing, [
+      row({ account_code: '5603005', debit_balance: -21.05, credit_balance: 0 }),
+      row({ account_code: '5001', debit_balance: 0, credit_balance: -100.5 }),
+    ])
+    expect(matchedCount).toBe(2)
+    expect(Number(rows[0].debit_balance)).toBe(0)
+    expect(Number(rows[0].credit_balance)).toBe(21.05)
+    expect(Number(rows[1].debit_balance)).toBe(100.5)
+    expect(Number(rows[1].credit_balance)).toBe(0)
+  })
+})
+
+describe('mergeOpeningRows non-zero preservation', () => {
+  it('preserves negative-only incoming rows instead of silently dropping them', () => {
+    const existing = [
+      row({ account_code: '2202', account_name: '应付账款' }),
+    ]
+    const merged = mergeOpeningRows(existing, [
+      row({ account_code: '2202', credit_balance: -9277.35 }),
+    ])
+    expect(Number(merged[0].credit_balance)).toBe(-9277.35)
+  })
 })

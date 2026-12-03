@@ -14,7 +14,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from services import mcp_token_service as svc
 
 router = APIRouter(prefix="/api/mcp", tags=["mcp"])
@@ -47,13 +47,16 @@ async def list_tokens(ctx: AuthContext = Depends(require_auth)):
 
 
 @router.post("/tokens", status_code=201)
-async def create_token(body: CreateTokenRequest, ctx: AuthContext = Depends(require_auth)):
+async def create_token(body: CreateTokenRequest, ctx: AuthContext = Depends(require_posting_role)):
     scopes = _parse_scopes(body.scopes)
     company_id = body.company_id or ctx.company_id
     # 无条件校验（不对 ctx.company_id 走捷径）：JWT 的公司上下文不保证持有人
-    # 仍是该公司的 owner/成员，错绑令牌会经 MCP 读到他人账本（2026-10-20）
-    if not await svc.is_company_member(user_id=ctx.user_id, company_id=company_id):
+    # 仍是该公司的 owner/会计，错绑或越权签发令牌会经 MCP 操作账本（2026-10-20）
+    target_role = await svc.get_user_company_role(user_id=ctx.user_id, company_id=company_id)
+    if target_role is None:
         raise HTTPException(status_code=403, detail="只能为已加入的公司签发令牌")
+    if target_role not in {"owner", "accountant"}:
+        raise HTTPException(status_code=403, detail="当前角色无权为该公司签发 MCP 令牌")
     raw, row = await svc.issue_token(
         user_id=ctx.user_id,
         company_id=company_id,
@@ -77,7 +80,12 @@ async def create_token(body: CreateTokenRequest, ctx: AuthContext = Depends(requ
 
 @router.delete("/tokens/{token_id}")
 async def revoke_token(token_id: str, ctx: AuthContext = Depends(require_auth)):
-    ok = await svc.revoke_token(token_id=token_id, user_id=ctx.user_id)
+    ok = await svc.revoke_token(
+        token_id=token_id,
+        user_id=ctx.user_id,
+        company_id=ctx.company_id,
+        allow_company_owner=(ctx.role == "owner"),
+    )
     if not ok:
-        raise HTTPException(status_code=404, detail="令牌不存在、非本人所有或已吊销")
+        raise HTTPException(status_code=404, detail="令牌不存在、无权操作或已吊销")
     return {"revoked": True}

@@ -14,7 +14,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import StrictRequestModel
 from services.setup_readiness_service import require_migration_opening_ready
 from services.attachment_storage_service import (
@@ -49,7 +49,7 @@ class VoidRequest(StrictRequestModel):
 async def upload_invoice_attachments(
     files: list[UploadFile] = File(...),
     invoice_id: Optional[str] = Form(None),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     """上传发票原件（XML/ZIP/PDF/OFD）。ZIP 自动展开；解析后按发票号自动挂接。"""
     await require_migration_opening_ready(ctx.company_id)
@@ -76,7 +76,7 @@ async def get_parked_count(ctx: AuthContext = Depends(require_auth)):
 
 
 @router.post("/relink")
-async def run_relink(ctx: AuthContext = Depends(require_auth)):
+async def run_relink(ctx: AuthContext = Depends(require_write_role)):
     """未匹配原件按发票号幂等回挂（导入成功后自动调用，也可手动触发）。"""
     return await relink_parked_attachments(ctx.company_id, ctx.user_id)
 
@@ -105,7 +105,7 @@ async def download_invoice_attachment(attachment_id: str, ctx: AuthContext = Dep
 async def void_invoice_attachment(
     attachment_id: str,
     payload: VoidRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     """作废原件：状态标记 + 审计留痕，文件保留（A2 原件不可变）。"""
     try:

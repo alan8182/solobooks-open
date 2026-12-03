@@ -17,17 +17,19 @@ const PUBLIC_DIR = join(process.cwd(), 'public')
  * 这里守的是结构完整性与资源可达性，文案对错仍需人工核对腾讯文档。
  */
 describe('操作指引内容', () => {
-  it('每份指引都有标题、摘要、更新时间和来源链接', () => {
+  it('每份指引都有标题、摘要、更新时间，有来源时必须是腾讯文档', () => {
     GUIDE_LIST.forEach((guide) => {
       expect(guide.title.length, `${guide.id} 缺标题`).toBeGreaterThan(0)
       expect(guide.summary.length, `${guide.id} 缺摘要`).toBeGreaterThan(0)
       expect(guide.updatedAt, `${guide.id} 缺更新时间`).toMatch(/^\d{4}-\d{2}$/)
-      expect(guide.sourceUrl, `${guide.id} 缺腾讯文档来源`).toMatch(/^https:\/\/docs\.qq\.com\//)
+      if (guide.sourceUrl) {
+        expect(guide.sourceUrl, `${guide.id} 来源不是腾讯文档`).toMatch(/^https:\/\/docs\.qq\.com\//)
+      }
     })
   })
 
   it('注册表按 id 取得到，未知 id 返回 null', () => {
-    const ids: GuideId[] = ['wechat-bill', 'alipay-bill', 'bank-statement', 'invoice-list', 'tax-registration', 'iit', 'social-insurance', 'social-enrollment']
+    const ids: GuideId[] = ['wechat-bill', 'alipay-bill', 'bank-statement', 'invoice-list', 'tax-registration', 'iit', 'social-insurance', 'social-enrollment', 'social-rates-screenshot']
     ids.forEach((id) => {
       expect(getGuide(id)?.id, `${id} 未登记`).toBe(id)
     })
@@ -89,5 +91,6 @@ describe('操作指引内容', () => {
     expect(isPageGuide('tax-registration')).toBe(false)
     expect(isPageGuide('social-insurance')).toBe(false)
     expect(isPageGuide('social-enrollment')).toBe(false)
+    expect(isPageGuide('social-rates-screenshot')).toBe(false)
   })
 })

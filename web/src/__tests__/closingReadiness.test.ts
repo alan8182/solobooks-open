@@ -68,7 +68,7 @@ describe('closing readiness', () => {
   })
 
   it('does not label draft-excluded checks as complete', () => {
-    const [item] = getClosingReadiness({ checks: [{ code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'needs_review', uiStatus: 'incomplete', blockedByPendingCount: 15 }] })
+    const [item] = getClosingReadiness({ checks: [{ code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 15 }] })
     expect(item?.status).toBe('incomplete')
     expect(item?.detail).toContain('15 笔凭证未过账')
   })
@@ -93,6 +93,7 @@ describe('closing readiness', () => {
           code: 'LEDGER_TO_LEDGER',
           name: '账账核对',
           status: 'needs_review',
+          pendingPostOnly: true,
           blockedByPendingCount: 2,
         },
         {
@@ -111,6 +112,76 @@ describe('closing readiness', () => {
     expect(items[1]?.status).toBe('complete')
     expect(items[2]?.status).toBe('complete')
     expect(firstActionableReadinessItem(items)).toBeUndefined()
+  })
+
+  it('treats uiStatus=incomplete pending-post checks as ready when drafts auto-post at close', () => {
+    // 后端对「只因待过账草稿而挂起」的检查同时给 status=needs_review、uiStatus=incomplete；
+    // 之前按 uiStatus 判定，账账/账表/申报/折旧在关账前一直显示「尚未完成」（2026-11-27 实测）。
+    const checksData = {
+      checks: [
+        {
+          code: 'VOUCHER_TO_SOURCE',
+          name: '账证核对',
+          status: 'blocking',
+          draftCount: 2,
+          autoPostAtCloseCount: 2,
+          pendingReviewCount: 0,
+          orphanVoucherCount: 0,
+          records: [
+            { entryId: 'e-1', reasons: ['pending_post'] },
+            { entryId: 'e-2', reasons: ['pending_post'] },
+          ],
+        },
+        { code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 2 },
+        { code: 'LEDGER_TO_REPORT', name: '账表核对', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 2 },
+        { code: 'REPORT_TO_TAX', name: '申报校验', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 2, missingRuleVersionCount: 0 },
+        { code: 'FIXED_ASSET_DEPRECIATION', name: '固定资产折旧', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 2 },
+      ],
+    }
+
+    const items = getClosingReadiness(checksData as any)
+    expect(items.map(item => item.status)).toEqual(['complete', 'complete', 'complete', 'complete', 'complete'])
+    expect(countOtherPendingReadiness(items)).toBe(0)
+
+    const summary = summarizeFiveChecks(items)
+    expect(
+      summary
+        .filter(row => ['LEDGER_TO_LEDGER', 'LEDGER_TO_REPORT', 'REPORT_TO_TAX'].includes(row.code))
+        .every(row => row.status === 'complete'),
+    ).toBe(true)
+  })
+
+  it('keeps genuine needs_review checks pending even when drafts can auto-post', () => {
+    // 真正需要复核的检查（如减值迹象）也会带 blockedByPendingCount，但没有
+    // pendingPostOnly：不能因为草稿可过账就标成已完成，也不能伪装成「待过账后核验」。
+    const checksData = {
+      checks: [
+        {
+          code: 'VOUCHER_TO_SOURCE',
+          name: '账证核对',
+          status: 'blocking',
+          draftCount: 2,
+          autoPostAtCloseCount: 2,
+          pendingReviewCount: 0,
+          orphanVoucherCount: 0,
+          records: [
+            { entryId: 'e-1', reasons: ['pending_post'] },
+            { entryId: 'e-2', reasons: ['pending_post'] },
+          ],
+        },
+        { code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 2 },
+        { code: 'IMPAIRMENT_TEST_DUE', name: '无形资产减值迹象', status: 'needs_review', uiStatus: 'incomplete', blockedByPendingCount: 2, count: 1 },
+      ],
+    }
+
+    expect(canBatchPostDrafts(checksData as any)).toBe(false)
+
+    const items = getClosingReadiness(checksData as any)
+    const impairment = items.find(item => item.code === 'IMPAIRMENT_TEST_DUE')
+    expect(impairment?.status).toBe('incomplete')
+    expect(impairment?.waitingForPosting).toBeFalsy()
+    expect(countOtherPendingReadiness(items)).toBe(1)
+    expect(items.find(item => item.code === 'LEDGER_TO_LEDGER')?.waitingForPosting).toBe(true)
   })
 
   it('detects when drafts cannot be batch-posted due to review requirements or missing source', () => {
@@ -463,7 +534,7 @@ describe('five check summary', () => {
     const items = getClosingReadiness({
       checks: [
         { code: 'VOUCHER_TO_SOURCE', name: '凭证与来源', status: 'blocking', draftCount: 5, pendingReviewCount: 2 },
-        { code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'needs_review', uiStatus: 'incomplete', blockedByPendingCount: 7 },
+        { code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 7 },
         {
           code: 'BOOK_TO_ACTUAL',
           name: '银行核对',
@@ -474,7 +545,7 @@ describe('five check summary', () => {
             { type: 'bank_balance_mismatch', difference: '-500.00' },
           ],
         },
-        { code: 'FIXED_ASSET_DEPRECIATION', name: '固定资产折旧', status: 'needs_review', uiStatus: 'incomplete', blockedByPendingCount: 7 },
+        { code: 'FIXED_ASSET_DEPRECIATION', name: '固定资产折旧', status: 'needs_review', uiStatus: 'incomplete', pendingPostOnly: true, blockedByPendingCount: 7 },
       ],
     } as any)
 
@@ -601,6 +672,7 @@ describe('PLATFORM_CLEARING_BALANCE（平台待结算负数检查）', () => {
           name: '平台待结算核对',
           status: 'needs_review',
           uiStatus: 'incomplete',
+          pendingPostOnly: true,
           blockedByPendingCount: 1,
           accounts: [{ accountCode: '1012001', accountName: '微信支付待结算', balance: '-84.19' }],
           message: '微信支付待结算（当前 -84.19 元）待过账凭证入账后余额将恢复正常',

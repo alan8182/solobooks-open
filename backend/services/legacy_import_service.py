@@ -291,12 +291,39 @@ async def parse_balance_rows(
                 }
             )
             continue
-        if debit > ZERO and credit > ZERO:
+        if (
+            ytd_debit < ZERO
+            and code.startswith("5603")
+            and code != "5603005"
+            and (code in ("5603001", "5603") or "利息" in raw_name)
+            and "5603005" in by_code
+            and by_code["5603005"].is_leaf
+        ):
+            code = "5603005"
+            account = by_code["5603005"]
             warnings.append(
-                {"row": excel_row, "reason": f"科目 {code} 同时填了借方和贷方期初，按净额处理"}
+                {
+                    "row": excel_row,
+                    "reason": f"原表科目 {raw_code or raw_name} 本年累计借方为红字负数，已按利息收入自动落点至 5603005（{account.name}）",
+                }
+            )
+        if debit < ZERO or credit < ZERO or (debit > ZERO and credit > ZERO):
+            warnings.append(
+                {"row": excel_row, "reason": f"科目 {code} 期初存在负数或借贷同时填数，已自动按净额归正"}
             )
             net = debit - credit
             debit, credit = (net, ZERO) if net >= ZERO else (ZERO, -net)
+        if ytd_debit < ZERO or ytd_credit < ZERO:
+            new_ytd_debit = (ytd_debit if ytd_debit > ZERO else ZERO) + (
+                -ytd_credit if ytd_credit < ZERO else ZERO
+            )
+            new_ytd_credit = (ytd_credit if ytd_credit > ZERO else ZERO) + (
+                -ytd_debit if ytd_debit < ZERO else ZERO
+            )
+            ytd_debit, ytd_credit = new_ytd_debit, new_ytd_credit
+            warnings.append(
+                {"row": excel_row, "reason": f"科目 {code} 本年累计存在红字负数，已自动转为对向正数"}
+            )
 
         valid.append(
             {

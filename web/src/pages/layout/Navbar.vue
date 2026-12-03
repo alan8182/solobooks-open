@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useUsageStore } from '@/stores/usage'
 import { SoloStatusBadge } from '@/components/ui'
 import WorkspaceViewSwitch from '@/components/layout/WorkspaceViewSwitch.vue'
+import { ROLE_LABELS, normalizeRole } from '@/utils/permissions'
 
 const emit = defineEmits<{ toggleSidebar: []; openSearch: [] }>()
 
@@ -41,13 +42,17 @@ const isDemoCompany = computed(
 )
 
 const companyOptions = computed<DropdownOption[]>(() => {
-  const items: DropdownOption[] = authStore.companies.map((co) => ({
-    label: co.name,
-    key: co.company_id,
-    icon: () =>
-      co.company_id === authStore.currentCompanyId ? '✓' : '',
-  }))
+  const items: DropdownOption[] = authStore.companies.map((co) => {
+    const role = normalizeRole(co.role)
+    const suffix = co.is_owner === false || role !== 'owner' ? ` · ${ROLE_LABELS[role]}` : ''
+    return {
+      label: `${co.name}${suffix}`,
+      key: co.company_id,
+      icon: () => (co.company_id === authStore.currentCompanyId ? '✓' : ''),
+    }
+  })
   items.push({ type: 'divider' as const })
+  items.push({ label: '成员与权限', key: 'members' })
   items.push({ label: '管理主体', key: 'manage' })
   return items
 })
@@ -85,6 +90,10 @@ const userOptions = computed<DropdownOption[]>(() => {
 })
 
 async function handleCompanyAction(key: string) {
+  if (key === 'members') {
+    router.push('/mine/members')
+    return
+  }
   if (key === 'manage') {
     router.push('/mine/companies')
     return
@@ -149,6 +158,16 @@ function handleUserAction(key: string) {
           </SoloStatusBadge>
         </template>
         当前处于沙盒演示环境，样本数据仅供体验；可在「公司管理」随时建立真实企业账套。
+      </NTooltip>
+
+      <NTooltip v-if="authStore.isReadOnly" trigger="hover">
+        <template #trigger>
+          <SoloStatusBadge plain tone="warning">
+            <i class="ri-eye-line" style="margin-right: 4px;" aria-hidden="true" />
+            只读查看
+          </SoloStatusBadge>
+        </template>
+        您当前在企业内为「只读查看」角色，可浏览报表与凭证并导出底稿，不可修改账务数据。
       </NTooltip>
 
       <WorkspaceViewSwitch class="workspace-view-switch" />

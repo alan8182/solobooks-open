@@ -326,7 +326,7 @@ def match_category_by_item(item_name: str, direction: str) -> str | None:
         (("打车", "出租车", "网约车", "交通"), "交通费"),
         (("办公用品", "文具", "打印", "纸张", "耗材", "办公"), "办公费"),
         (("餐饮", "宴请", "招待", "饭"), "业务招待费"),
-        (("咨询", "顾问", "审计", "律师"), "咨询费"),
+        (("咨询", "顾问", "审计", "律师", "纳税申报代办", "代理记账", "记账报税", "财税代理", "税务代理"), "咨询费"),
         (("快递", "物流", "运输", "运费"), "运费及物流"),
         (("电费", "水费", "水电", "燃气"), "水电通讯费"),
         (("宽带", "话费", "通讯", "电信"), "通讯费"),
@@ -463,14 +463,17 @@ VAT_PAYABLE_ACCOUNT_CODE = "2221026"
 
 
 def _is_personal_advance_payer(payer: str) -> bool:
-    """付款方是否是具体的垫付人（老板，或带姓名的员工）。
+    """付款方是否是具体的垫付人（老板、带姓名的员工或其他股东）。
 
-    裸 ``employee_personal`` 不知道是谁的钱，`resolve_entry_person` 也不会建档；
-    此时仍按原逻辑挂供应商，避免 2241 行两头落空。
+    裸 ``employee_personal`` / ``shareholder_personal`` 不知道是谁的钱，
+    `resolve_entry_person` 也不会建档；此时仍按原逻辑挂供应商，
+    避免 2241 行两头落空。
     """
     if payer == PAYER_BOSS:
         return True
     if payer.startswith(f"{EMPLOYEE_PAYER_PREFIX}:"):
+        return bool(payer.split(":", 1)[1].strip())
+    if payer.startswith("shareholder_personal:"):
         return bool(payer.split(":", 1)[1].strip())
     return False
 
@@ -617,6 +620,31 @@ def _validate_invoice_voucher(
     return voucher
 
 
+_GENERIC_INVOICE_ITEM_RE = re.compile(
+    r"^(?:服务费|综合服务|其他服务|技术服务|商品|货物|货款|尾款|定金|预付款)$"
+)
+_DYNAMIC_REMARK_NO_RE = re.compile(r"(完税凭证号码\s*[:：]\s*)\S+")
+
+
+def _invoice_classify_cache_key(
+    row: Dict[str, Any], direction: str
+) -> tuple[str, str, str, str] | None:
+    """生成单批导入的 LLM 分类去重键；空品名或用户带业务说明时不复用。"""
+    if str(row.get("business_context") or "").strip():
+        return None
+    item_name = str(row.get("item_name") or "").strip().lower()
+    if not item_name:
+        return None
+    remark = re.sub(r"\s+", " ", str(row.get("remark") or "").strip())
+    norm_remark = _DYNAMIC_REMARK_NO_RE.sub(r"\1*", remark)
+    seller_key = (
+        _normalize_name(str(row.get("seller_name") or ""))
+        if _GENERIC_INVOICE_ITEM_RE.match(item_name)
+        else ""
+    )
+    return (direction, item_name, norm_remark, seller_key)
+
+
 async def import_invoices(company_id: str, user_id: str, rows: List[Dict[str, Any]],
                           classify: bool = True) -> Dict[str, Any]:
     """Import validated invoice rows as entries."""
@@ -650,65 +678,83 @@ async def import_invoices(company_id: str, user_id: str, rows: List[Dict[str, An
 
     # Concurrency control: max 5 concurrent LLM calls
     sem = asyncio.Semaphore(5)
+    # 单批 single-flight 去重：同品名同特征发票只调一次 LLM，避免如 15 张代开著作权票重复排队
+    inflight_classify: dict[tuple[str, str, str, str], asyncio.Task[Dict[str, Any]]] = {}
 
-    async def process_row(index: int, row: Dict[str, Any]) -> Dict[str, Any]:
-        async with sem:
-            if classify:
-                direction = str(row.get("direction") or "expense").strip() or "expense"
-                explicit_category = str(row.get("category") or "").strip()
-                suggested_category = str(row.get("suggestedCategory") or "").strip()
-                if explicit_category and _category_fits_direction(explicit_category, direction):
-                    # 预览里用户确认过（或按品名规则给出）的分类优先，不让 LLM 改写；
-                    # 只有缺分类 / 分类与方向不同侧时才补分类。
-                    suggestion = {
-                        "direction": direction,
-                        "category": explicit_category,
-                        "reason": "沿用导入行已确认分类",
-                    }
-                    category_source = "manual"
-                elif suggested_category and _category_fits_direction(suggested_category, direction):
-                    # 调用方没有提交 category，但 parse 已按品名给出建议：直接采用
-                    # 规则结论，省掉一次 LLM 调用。
-                    suggestion = {
-                        "direction": direction,
-                        "category": suggested_category,
-                        "reason": "沿用品名规则建议分类",
-                    }
-                    category_source = "rule"
-                elif direction == "income":
-                    # 销项票没有分类列时沿用旧口径，不为每一行发一次 LLM 请求；
-                    # 其他业务收入等特殊情况由用户在预览里显式改。
-                    suggestion = {
-                        "direction": "income",
-                        "category": "主营业务收入",
-                        "reason": "销项票按主营业务收入兜底",
-                    }
-                    category_source = "fallback"
-                else:
-                    suggestion = await classify_invoice(
+    async def _classify_with_batch_dedup(row: Dict[str, Any], direction: str) -> Dict[str, Any]:
+        cache_key = _invoice_classify_cache_key(row, direction)
+        if cache_key is None:
+            async with sem:
+                return await classify_invoice(
+                    row, company_name, user_id=user_id, company_id=company_id
+                )
+        task = inflight_classify.get(cache_key)
+        if task is None:
+            async def _run() -> Dict[str, Any]:
+                async with sem:
+                    return await classify_invoice(
                         row, company_name, user_id=user_id, company_id=company_id
                     )
-                    reason = str(suggestion.get("reason") or "")
-                    if reason.startswith("品名关键词"):
-                        category_source = "rule"
-                    elif "默认值" in reason:
-                        category_source = "fallback"
-                    else:
-                        category_source = "llm"
+
+            task = asyncio.create_task(_run())
+            inflight_classify[cache_key] = task
+        return dict(await task)
+
+    async def process_row(index: int, row: Dict[str, Any]) -> Dict[str, Any]:
+        if classify:
+            direction = str(row.get("direction") or "expense").strip() or "expense"
+            explicit_category = str(row.get("category") or "").strip()
+            suggested_category = str(row.get("suggestedCategory") or "").strip()
+            if explicit_category and _category_fits_direction(explicit_category, direction):
+                # 预览里用户确认过（或按品名规则给出）的分类优先，不让 LLM 改写；
+                # 只有缺分类 / 分类与方向不同侧时才补分类。
+                suggestion = {
+                    "direction": direction,
+                    "category": explicit_category,
+                    "reason": "沿用导入行已确认分类",
+                }
+                category_source = "manual"
+            elif suggested_category and _category_fits_direction(suggested_category, direction):
+                # 调用方没有提交 category，但 parse 已按品名给出建议：直接采用
+                # 规则结论，省掉一次 LLM 调用。
+                suggestion = {
+                    "direction": direction,
+                    "category": suggested_category,
+                    "reason": "沿用品名规则建议分类",
+                }
+                category_source = "rule"
+            elif direction == "income":
+                # 销项票没有分类列时沿用旧口径，不为每一行发一次 LLM 请求；
+                # 其他业务收入等特殊情况由用户在预览里显式改。
+                suggestion = {
+                    "direction": "income",
+                    "category": "主营业务收入",
+                    "reason": "销项票按主营业务收入兜底",
+                }
+                category_source = "fallback"
             else:
-                direction = str(row.get("direction") or "expense")
-                category = str(row.get("category") or "").strip()
-                raw_category = category
-                # 类别必须与方向同侧，否则挂账凭证会被收支校验拒绝（销项票误标支出类别
-                # 会配出贷方支出科目）：
-                #   - 销项票缺类别 / 误标支出类别 → 主营业务收入
-                #   - 支出票误标收入类别 → 其他支出
-                if direction == "income" and category not in INCOME_CATEGORIES:
-                    category = "主营业务收入"
-                elif direction == "expense" and category in INCOME_CATEGORIES:
-                    category = "其他支出"
-                suggestion = {"direction": direction, "category": category}
-                category_source = "manual" if raw_category else "fallback"
+                suggestion = await _classify_with_batch_dedup(row, direction)
+                reason = str(suggestion.get("reason") or "")
+                if reason.startswith("品名关键词"):
+                    category_source = "rule"
+                elif "默认值" in reason:
+                    category_source = "fallback"
+                else:
+                    category_source = "llm"
+        else:
+            direction = str(row.get("direction") or "expense")
+            category = str(row.get("category") or "").strip()
+            raw_category = category
+            # 类别必须与方向同侧，否则挂账凭证会被收支校验拒绝（销项票误标支出类别
+            # 会配出贷方支出科目）：
+            #   - 销项票缺类别 / 误标支出类别 → 主营业务收入
+            #   - 支出票误标收入类别 → 其他支出
+            if direction == "income" and category not in INCOME_CATEGORIES:
+                category = "主营业务收入"
+            elif direction == "expense" and category in INCOME_CATEGORIES:
+                category = "其他支出"
+            suggestion = {"direction": direction, "category": category}
+            category_source = "manual" if raw_category else "fallback"
 
         seller = str(row.get("seller_name") or "").strip()
         item = str(row.get("item_name") or "").strip()

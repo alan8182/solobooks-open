@@ -31,6 +31,7 @@ export interface RdLedgerItem {
   allocationRate: number
   allocationMethod: string
   allocationBasis?: string
+  isOverseas?: boolean
 }
 
 export interface RdUnallocatedItem {
@@ -52,6 +53,8 @@ export interface RdCorrectionAllocation {
   allocationMethod: 'direct' | 'timesheet' | 'usage' | 'area' | 'quantity' | 'other'
   allocationBasis?: string
   notes?: string
+  /** 委托研发境内/境外拆分（申报口径）；仅 expenseType=outsourced 时有意义 */
+  isOverseas?: boolean
 }
 
 export interface RdReconciliationSummary {
@@ -65,6 +68,9 @@ export interface RdReconciliationSummary {
   difference: number
   isReconciled: boolean
   unallocatedCount: number
+  /** 资本化研发支出（4301002）净额：不参与费用化归集与当期加计，仅在提示里亮边界 */
+  capitalizedExpenseAmount?: string
+  capitalizedExpenseNote?: string
   policyStatus: 'suggested' | 'waiting_review' | 'not_included'
   projectSummary: Array<{ projectId: string; projectCode: string; projectName: string; amount: number }>
   expenseTypeSummary: Array<{ value: string; label: string; accountCode: string; amount: number }>
@@ -164,4 +170,29 @@ export function getRdEvidence(params: { projectId?: string; entryId?: string } =
 
 export function createRdEvidence(data: RdEvidenceInput): Promise<RdEvidenceDocument> {
   return apiClient.post('/api/rd/evidence', data)
+}
+
+/** 官方 12 列研发支出辅助账（一项目×年度一 sheet）。后端生成 xlsx。 */
+export function exportRdOfficialAuxiliary(params: {
+  startDate: string
+  endDate: string
+  projectId?: string
+}): Promise<Blob> {
+  return apiClient.get('/api/rd/export/auxiliary', {
+    params,
+    responseType: 'blob',
+    timeout: 120000,
+  }) as unknown as Promise<Blob>
+}
+
+/** 研发费用审计底稿（汇总审定表 + 按费用类别审定表/科目检查表）。 */
+export function exportRdAuditPapers(params: {
+  startDate: string
+  endDate: string
+}): Promise<Blob> {
+  return apiClient.get('/api/rd/export/audit-papers', {
+    params,
+    responseType: 'blob',
+    timeout: 120000,
+  }) as unknown as Promise<Blob>
 }

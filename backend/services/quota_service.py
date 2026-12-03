@@ -216,6 +216,7 @@ async def _charge_balance_overage_async(
     *,
     scene: str = "",
     model: str = "",
+    actor_user_id: str | None = None,
 ) -> None:
     """套餐额度用尽后，先扣有效期内新人特惠余额，再从永久充值余额扣减并写只增流水。"""
     if not config.QUOTA_ENFORCEMENT_ENABLED or plan.token_quota is None:
@@ -271,14 +272,17 @@ async def _charge_balance_overage_async(
         ).scalar_one()
         or 0
     )
+    actor_suffix = (
+        f" (成员:{actor_user_id})" if actor_user_id and actor_user_id != user.user_id else ""
+    )
     session.add(
         AiTokenLedger(
             user_id=user.user_id,
             kind="consume",
             delta_tokens=-overage,
             balance_after=balance_after,
-            note=_overage_note(scene, model),
-            created_by=user.user_id,
+            note=_overage_note(scene, model) + actor_suffix,
+            created_by=actor_user_id or user.user_id,
         )
     )
     if balance_after < 0:
@@ -297,6 +301,7 @@ def _charge_balance_overage_sync(
     *,
     scene: str = "",
     model: str = "",
+    actor_user_id: str | None = None,
 ) -> None:
     if not config.QUOTA_ENFORCEMENT_ENABLED or plan.token_quota is None:
         return
@@ -345,14 +350,17 @@ def _charge_balance_overage_sync(
         ).scalar_one()
         or 0
     )
+    actor_suffix = (
+        f" (成员:{actor_user_id})" if actor_user_id and actor_user_id != user.user_id else ""
+    )
     session.add(
         AiTokenLedger(
             user_id=user.user_id,
             kind="consume",
             delta_tokens=-overage,
             balance_after=balance_after,
-            note=_overage_note(scene, model),
-            created_by=user.user_id,
+            note=_overage_note(scene, model) + actor_suffix,
+            created_by=actor_user_id or user.user_id,
         )
     )
     if balance_after < 0:
@@ -363,19 +371,30 @@ def _charge_balance_overage_sync(
 
 
 async def record_consumption_async(
-    session: Any, *, user_id: str, tokens: int, scene: str = "", model: str = ""
+    session: Any,
+    *,
+    user_id: str,
+    tokens: int,
+    scene: str = "",
+    model: str = "",
+    company_id: str | None = None,
 ) -> None:
     """在既有 async 埋点事务里累计周期计数，并扣减充值余额超额部分。
 
-    尽力而为，绝不抛出影响业务；余额扣减失败会打 warning 留痕。
+    多账号协作时，配额与余额统一记在企业所有者（owner_user_id）名下；
+    AiTokenLedger.created_by 与 llm_usage 仍保留真实触发用户 user_id。
     """
     try:
         from sqlalchemy import select
 
         from db.models import AuthUser
 
+        billing_user_id = await _resolve_billing_user_id_with_session_async(
+            session, user_id, company_id
+        )
+
         user = (
-            await session.execute(select(AuthUser).where(AuthUser.user_id == user_id))
+            await session.execute(select(AuthUser).where(AuthUser.user_id == billing_user_id))
         ).scalars().first()
         if user is None:
             return
@@ -385,18 +404,31 @@ async def record_consumption_async(
         await session.execute(
             _counter_upsert_stmt(
                 session.get_bind().dialect.name,
-                user_id, plan.period_type, period_start, tokens,
+                billing_user_id, plan.period_type, period_start, tokens,
             )
         )
         await _charge_balance_overage_async(
-            session, user, plan, period_start, tokens, scene=scene, model=model
+            session,
+            user,
+            plan,
+            period_start,
+            tokens,
+            scene=scene,
+            model=model,
+            actor_user_id=user_id,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("quota counter / 充值余额累计失败（忽略）: %s", exc)
 
 
 def record_consumption_sync(
-    session: Any, *, user_id: str, tokens: int, scene: str = "", model: str = ""
+    session: Any,
+    *,
+    user_id: str,
+    tokens: int,
+    scene: str = "",
+    model: str = "",
+    company_id: str | None = None,
 ) -> None:
     """同步版本：线程池上下文的埋点写路径使用。尽力而为，绝不抛出。"""
     try:
@@ -404,8 +436,12 @@ def record_consumption_sync(
 
         from db.models import AuthUser
 
+        billing_user_id = _resolve_billing_user_id_with_session_sync(
+            session, user_id, company_id
+        )
+
         user = session.execute(
-            select(AuthUser).where(AuthUser.user_id == user_id)
+            select(AuthUser).where(AuthUser.user_id == billing_user_id)
         ).scalars().first()
         if user is None:
             return
@@ -415,11 +451,18 @@ def record_consumption_sync(
         session.execute(
             _counter_upsert_stmt(
                 session.get_bind().dialect.name,
-                user_id, plan.period_type, period_start, tokens,
+                billing_user_id, plan.period_type, period_start, tokens,
             )
         )
         _charge_balance_overage_sync(
-            session, user, plan, period_start, tokens, scene=scene, model=model
+            session,
+            user,
+            plan,
+            period_start,
+            tokens,
+            scene=scene,
+            model=model,
+            actor_user_id=user_id,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("quota counter / 充值余额累计失败（忽略）: %s", exc)
@@ -625,8 +668,115 @@ async def ensure_within_company_limit(user_id: str | None) -> None:
 # ---------------------------------------------------------------------------
 
 _STATE_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_OWNER_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 _STATE_CACHE_TTL_SECONDS = 30.0
 _STATE_CACHE_LOCK = threading.Lock()
+
+
+def _pick_billing_user(
+    user_id: str, owner_id: str | None, member_role: str | None, member_status: str | None
+) -> str:
+    """只有受邀的非 owner 成员才代扣所属企业 owner 额度；owner 本人与非成员回落本人。"""
+    if not owner_id or owner_id == user_id:
+        return user_id
+    if member_status == "active" and member_role and member_role != "owner":
+        return str(owner_id)
+    return user_id
+
+
+def _resolve_billing_user_id_with_session_sync(
+    session: Any, user_id: str, company_id: str | None
+) -> str:
+    if not company_id:
+        return user_id
+    from sqlalchemy import select
+
+    from db.models import Company, CompanyMember
+
+    owner_id = session.execute(
+        select(Company.owner_user_id).where(Company.company_id == company_id)
+    ).scalar_one_or_none()
+    member = session.execute(
+        select(CompanyMember.role, CompanyMember.status).where(
+            CompanyMember.company_id == company_id,
+            CompanyMember.user_id == user_id,
+        )
+    ).first()
+    return _pick_billing_user(
+        user_id,
+        str(owner_id) if owner_id else None,
+        member[0] if member else None,
+        member[1] if member else None,
+    )
+
+
+async def _resolve_billing_user_id_with_session_async(
+    session: Any, user_id: str, company_id: str | None
+) -> str:
+    if not company_id:
+        return user_id
+    from sqlalchemy import select
+
+    from db.models import Company, CompanyMember
+
+    owner_id = (
+        await session.execute(
+            select(Company.owner_user_id).where(Company.company_id == company_id)
+        )
+    ).scalar_one_or_none()
+    member = (
+        await session.execute(
+            select(CompanyMember.role, CompanyMember.status).where(
+                CompanyMember.company_id == company_id,
+                CompanyMember.user_id == user_id,
+            )
+        )
+    ).first()
+    return _pick_billing_user(
+        user_id,
+        str(owner_id) if owner_id else None,
+        member[0] if member else None,
+        member[1] if member else None,
+    )
+
+
+def resolve_billing_user_id_sync(user_id: str | None, company_id: str | None = None) -> str | None:
+    """解析 AI 配额扣费归属账号：受邀非 owner 成员优先扣企业所有者（owner_user_id）。"""
+    if not company_id or not user_id:
+        return user_id
+    now = time.monotonic()
+    cache_key = (company_id, user_id)
+    with _STATE_CACHE_LOCK:
+        hit = _OWNER_CACHE.get(cache_key)
+        if hit and hit[0] > now:
+            return hit[1]
+    from sqlalchemy.orm import Session
+
+    from db.session import get_sync_engine
+
+    try:
+        with Session(get_sync_engine()) as session:
+            billing_uid = _resolve_billing_user_id_with_session_sync(session, user_id, company_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("resolve_billing_user_id_sync 查询失败，回退当前用户: %s", exc)
+        return user_id
+    with _STATE_CACHE_LOCK:
+        _OWNER_CACHE[cache_key] = (time.monotonic() + _STATE_CACHE_TTL_SECONDS, billing_uid)
+    return billing_uid
+
+
+async def resolve_billing_user_id_async(user_id: str | None, company_id: str | None = None) -> str | None:
+    """异步解析 AI 配额扣费归属账号。"""
+    if not company_id or not user_id:
+        return user_id
+    from db.session import session_scope
+
+    try:
+        async with session_scope() as session:
+            return await _resolve_billing_user_id_with_session_async(session, user_id, company_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("resolve_billing_user_id_async 查询失败，回退当前用户: %s", exc)
+        return user_id
 
 
 def _load_state_sync(user_id: str) -> dict[str, Any] | None:
@@ -675,14 +825,16 @@ def _cached_state(user_id: str) -> dict[str, Any] | None:
     return state
 
 
-def ensure_within_quota(user_id: str | None) -> None:
+def ensure_within_quota(user_id: str | None, company_id: str | None = None) -> None:
     """同步卡口：未开启商业化限额开关或套餐未设限时直通。
 
+    多账号协作时按目标公司 owner_user_id 的配额放行/拦截；
     用户行缺失（含开发兜底身份）按无套餐处理，放行——与鉴权层的 fail-open 口径一致。
     """
-    if not user_id or not is_quota_enforced():
+    billing_user_id = resolve_billing_user_id_sync(user_id, company_id)
+    if not billing_user_id or not is_quota_enforced():
         return
-    state = _cached_state(user_id)
+    state = _cached_state(billing_user_id)
     if state is None or state["limitTokens"] is None:
         return
     if state["remainingTokens"] is not None and state["remainingTokens"] > 0:
@@ -697,18 +849,20 @@ def ensure_within_quota(user_id: str | None) -> None:
             "tokenBalance": state.get("tokenBalance", 0),
             "promoTokenBalance": state.get("promoTokenBalance", 0),
             "promoEligible": bool(state.get("promoEligible", False)),
+            "isCompanyOwner": billing_user_id == user_id,
         },
     )
 
 
-async def ensure_within_quota_async(user_id: str | None) -> None:
+async def ensure_within_quota_async(user_id: str | None, company_id: str | None = None) -> None:
     """异步入口的卡口：未启用限额时零开销直通；启用后经线程池读库（带 TTL 缓存）。"""
-    if not user_id or not is_quota_enforced():
+    if (not user_id and not company_id) or not is_quota_enforced():
         return
-    await asyncio.to_thread(ensure_within_quota, user_id)
+    await asyncio.to_thread(ensure_within_quota, user_id, company_id)
 
 
 def clear_state_cache() -> None:
     """测试与管理端改套餐后的缓存失效口。"""
     with _STATE_CACHE_LOCK:
         _STATE_CACHE.clear()
+        _OWNER_CACHE.clear()

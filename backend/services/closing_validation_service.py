@@ -96,8 +96,14 @@ async def possible_duplicate_platform_income(
 
 
 async def bank_close_validation(session: AsyncSession, company_id: str, month_start: date) -> dict:
-    from services.bank_service import build_balance_reconciliation, diagnose_matched_statement_effect, RECONCILIATION_AMOUNT_TOLERANCE
+    from services.bank_service import (
+        RECONCILIATION_AMOUNT_TOLERANCE,
+        _order_statements_chronologically,
+        build_multi_account_balance_reconciliation,
+        diagnose_matched_statement_effect,
+    )
     from services.accounting_core_service import serialize_journal
+    from services.bank_account_service import list_bank_accounts
 
     next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
     sources = (await session.execute(select(SourceTransaction).where(
@@ -120,17 +126,48 @@ async def bank_close_validation(session: AsyncSession, company_id: str, month_st
         by_entry.setdefault(link.journal_entry_id, set()).add(source.id)
     # Read actual statement balances in this transaction; never trust projection
     # billing flags or a separate connection's possibly stale view at close time.
-    statements = [dict(row) for row in (await session.execute(text(
-        "SELECT id, transaction_date, amount, balance, source_row_index FROM bank_statements "
-        "WHERE company_id = :company AND transaction_date >= :start AND transaction_date < :end "
-        # 同秒多笔只靠日期分不出先后，按导入时保存的文件行序；与 bank_service
-        # 的 _STATEMENT_ORDER 保持一致，避免结账校验与余额核对各算一套顺序。
-        "ORDER BY transaction_date, source_row_index IS NULL, source_row_index, id"
-    ), {"company": company_id, "start": month_start.isoformat(), "end": next_month.isoformat()})).mappings()]
+    # 兼容未建 bank_account_id 列的早期隔离测试表（见各 test_*.py 内联建表）；
+    # 用 savepoint 包裹探测，避免在 PostgreSQL 事务中触发 InFailedSqlTransaction。
+    has_account_col = True
+    try:
+        async with session.begin_nested():
+            statements = [dict(row) for row in (await session.execute(text(
+                "SELECT id, transaction_date, amount, balance, source_row_index, bank_account_id FROM bank_statements "
+                "WHERE company_id = :company AND transaction_date >= :start AND transaction_date < :end "
+                # 同秒多笔只靠日期分不出先后，按导入时保存的文件行序；与 bank_service
+                # 的 _STATEMENT_ORDER 保持一致，避免结账校验与余额核对各算一套顺序。
+                "ORDER BY transaction_date, source_row_index IS NULL, source_row_index, id"
+            ), {"company": company_id, "start": month_start.isoformat(), "end": next_month.isoformat()})).mappings()]
+    except Exception:
+        has_account_col = False
+        statements = [dict(row) for row in (await session.execute(text(
+            "SELECT id, transaction_date, amount, balance, source_row_index FROM bank_statements "
+            "WHERE company_id = :company AND transaction_date >= :start AND transaction_date < :end "
+            "ORDER BY transaction_date, source_row_index IS NULL, source_row_index, id"
+        ), {"company": company_id, "start": month_start.isoformat(), "end": next_month.isoformat()})).mappings()]
     stmt_amount_by_id = {stmt["id"]: stmt.get("amount") for stmt in statements}
 
-    issues = []
+    # 一笔流水的身份是银行流水号（external_key），不是 source_transactions 的行。
+    # 同一笔流水可能有两行：导入时建的 bank 锚点，加上入账凭证的出处行
+    # （2026-11-27：AI 入账按 sourceType=bank_statement 建了第二行）。按行逐条
+    # 统计会把已核对的流水再报一次「未核对入账」，出处行的摘要还只有分类名，
+    # 用户在银行页找不到对应流水。组内已有确认核销链的行时以这些行为准；
+    # 整组都没有链路时只报一条，且优先用 bank 锚点（摘要/金额最完整）。
+    groups: dict[str, list] = {}
     for source in sources:
+        groups.setdefault(source.external_key or source.id, []).append(source)
+    evaluated: list = []
+    for group in groups.values():
+        linked_sources = [source for source in group if by_source.get(source.id)]
+        if linked_sources:
+            evaluated.extend(linked_sources)
+            continue
+        evaluated.append(
+            next((source for source in group if source.source_type == "bank"), group[0])
+        )
+
+    issues = []
+    for source in evaluated:
         links = by_source.get(source.id, [])
         base = {"statementId": source.external_key, "date": source.occurred_on.isoformat(), "description": source.description}
         if source.status != "reconciled" or not links:
@@ -201,7 +238,38 @@ async def bank_close_validation(session: AsyncSession, company_id: str, month_st
     for line, entry in bank_lines:
         if entry.period_start == month_start and entry.entry_type != "opening" and entry.id not in by_entry:
             issues.append({"entryId": entry.id, "type": "book_only", "reason": "银行存款分录未关联银行流水"})
-    reconciliation = build_balance_reconciliation(statements, balance)
+    try:
+        async with session.begin_nested():
+            bank_accounts = await list_bank_accounts(company_id, include_inactive=True, session=session)
+    except Exception:
+        bank_accounts = []
+    default_acct = next((a for a in bank_accounts if a.get("isActive") and a.get("isDefault")), None) or (
+        next((a for a in bank_accounts if a.get("isActive")), None)
+    )
+    default_acct_id = str(default_acct["id"]) if default_acct else ""
+
+    prior_latest_by_account: dict[str, dict] = {}
+    if has_account_col and len([a for a in bank_accounts if a.get("isActive")]) >= 2:
+        prior_rows = [dict(row) for row in (await session.execute(text(
+            "SELECT id, transaction_date, amount, balance, source_row_index, bank_account_id "
+            "FROM bank_statements WHERE company_id = :company AND transaction_date < :start "
+            "ORDER BY transaction_date, source_row_index IS NULL, source_row_index, id"
+        ), {"company": company_id, "start": month_start.isoformat()})).mappings()]
+        prior_groups: dict[str, list[dict]] = {}
+        for pr in prior_rows:
+            aid = str(pr.get("bank_account_id") or "").strip() or default_acct_id or "__default__"
+            prior_groups.setdefault(aid, []).append(pr)
+        for aid, items in prior_groups.items():
+            ordered_prior = _order_statements_chronologically(items)
+            if ordered_prior:
+                prior_latest_by_account[aid] = ordered_prior[-1]
+
+    reconciliation = build_multi_account_balance_reconciliation(
+        statements,
+        balance,
+        accounts=bank_accounts,
+        prior_latest_by_account=prior_latest_by_account,
+    )
     if reconciliation["has_data"]:
         draft_bank_lines = (await session.execute(select(JournalLine, JournalEntry).join(
             JournalEntry, JournalEntry.id == JournalLine.journal_entry_id,
@@ -225,7 +293,19 @@ async def bank_close_validation(session: AsyncSession, company_id: str, month_st
         reconciliation["projected_book_bank_balance"] = float(projected_balance)
         reconciliation["projected_book_difference"] = float(projected_diff)
         if not reconciliation["flow_balanced"]:
-            issues.append({"type": "statement_balance_mismatch", "reason": "流水金额与银行期末余额不连续"})
+            broken = [
+                a for a in (reconciliation.get("accounts") or [])
+                if not a.get("flow_balanced", True)
+            ]
+            if reconciliation.get("is_multi_account") and broken:
+                names = "、".join(str(a.get("account_name") or "未命名账户") for a in broken)
+                issues.append({
+                    "type": "statement_balance_mismatch",
+                    "reason": f"银行账户「{names}」的流水金额与期末余额不连续",
+                    "accountIds": [a.get("account_id") for a in broken],
+                })
+            else:
+                issues.append({"type": "statement_balance_mismatch", "reason": "流水金额与银行期末余额不连续"})
         if abs(reconciliation["book_difference"]) > RECONCILIATION_AMOUNT_TOLERANCE:
             issues.append({"type": "bank_balance_mismatch", "reason": "账面银行存款与银行期末余额不一致", "difference": money_text(reconciliation["book_difference"])})
     return {"issues": issues, "issueCount": len(issues), "balanceReconciliation": reconciliation}

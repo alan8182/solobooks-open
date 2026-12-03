@@ -1370,9 +1370,11 @@ async def test_payroll_rates_override_and_recalculate():
 
     updated = await recalculate_draft_withholdings("c-sal-rates", "2027-06")
     # 个人 = 525 社保 + 600 公积金 = 1125；单位 = 1250 + 600 = 1850
+    # 个税 = (10000 - 5000 - 1125) * 3% = 116.25；实发 = 10000 - 1125 - 116.25 = 8758.75
     assert Decimal(updated["records"][0]["personal_social_security"]) == Decimal("1125.00")
     assert Decimal(updated["records"][0]["company_social_security"]) == Decimal("1850.00")
-    assert Decimal(updated["records"][0]["net_salary"]) == Decimal("8875.00")
+    assert Decimal(updated["records"][0]["personal_tax"]) == Decimal("116.25")
+    assert Decimal(updated["records"][0]["net_salary"]) == Decimal("8758.75")
     # 拆分后两笔缴纳额：社保 525+1250，公积金 600+600
     assert Decimal(updated["socialSecurityDue"]) == Decimal("1775.00")
     assert Decimal(updated["housingFundDue"]) == Decimal("1200.00")
@@ -1448,26 +1450,86 @@ async def test_tax_preview_offsets_prepaid_tax():
 
 @pytest.mark.asyncio
 async def test_salary_sheet_export_contains_totals_and_rates():
-    """工资表导出：含明细、合计行与费率口径。"""
+    """工资表导出：可打印 xlsx，含明细、合计行、大写金额与费率口径。"""
     await _setup_company("c-sal-export")
 
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
     from services.salary_service import (
-        create_employee, export_payslip_csv, export_salary_sheet_csv,
+        create_employee, export_payslip_xlsx, export_salary_sheet_xlsx,
         get_or_create_salary_sheet,
     )
 
     await create_employee("c-sal-export", "周八", "行政部", 8000, 5000)
     sheet = await get_or_create_salary_sheet("c-sal-export", "2027-07")
-    body, filename = await export_salary_sheet_csv("c-sal-export", "2027-07")
-    assert filename == "工资表-2027-07.csv"
-    assert "合计" in body
-    assert "7075.00" in body  # 实发 = 8000 − 925
-    assert "费率口径" in body
+    body, filename = await export_salary_sheet_xlsx("c-sal-export", "2027-07")
+    assert filename == "工资表-2027-07.xlsx"
+
+    ws = load_workbook(BytesIO(body)).active
+    values = [cell.value for row in ws.iter_rows() for cell in row if cell.value is not None]
+    assert "合计" in values
+    assert 7075.0 in values  # 实发 = 8000 − 925
+    assert any("实发合计（大写）" in str(value) for value in values)
+    assert any("社保公积金费率" in str(value) for value in values)
+    assert ws.freeze_panes == "A4"
 
     record_id = sheet["records"][0]["id"]
-    slip_body, slip_name = await export_payslip_csv("c-sal-export", "2027-07", record_id)
-    assert slip_name == "工资条-2027-07-周八.csv"
-    assert "实发工资" in slip_body
+    slip_body, slip_name = await export_payslip_xlsx("c-sal-export", "2027-07", record_id)
+    assert slip_name == "工资条-2027-07-周八.xlsx"
+    slip_values = [
+        cell.value
+        for row in load_workbook(BytesIO(slip_body)).active.iter_rows()
+        for cell in row
+        if cell.value is not None
+    ]
+    assert "实发工资" in slip_values
+
+
+@pytest.mark.asyncio
+async def test_salary_record_remark_round_trip_and_export():
+    """备注能保存，并出现在可打印工资表/工资条里。"""
+    await _setup_company("c-sal-remark")
+
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from services.salary_service import (
+        create_employee, export_payslip_xlsx, export_salary_sheet_xlsx,
+        get_or_create_salary_sheet, update_salary_records,
+    )
+
+    await create_employee("c-sal-remark", "钱九", "研发部", 9000, 6000)
+    sheet = await get_or_create_salary_sheet("c-sal-remark", "2027-08")
+    record = sheet["records"][0]
+    note = "含全勤奖 300、缺勤 1 天扣 267"
+
+    updated = await update_salary_records(
+        "c-sal-remark", "2027-08", [{**record, "remark": note}],
+    )
+    assert updated["records"][0]["remark"] == note
+
+    body, _ = await export_salary_sheet_xlsx("c-sal-remark", "2027-08")
+    values = [
+        cell.value
+        for row in load_workbook(BytesIO(body)).active.iter_rows()
+        for cell in row
+        if cell.value is not None
+    ]
+    assert note in values
+
+    slip_body, _ = await export_payslip_xlsx(
+        "c-sal-remark", "2027-08", updated["records"][0]["id"]
+    )
+    slip_values = [
+        cell.value
+        for row in load_workbook(BytesIO(slip_body)).active.iter_rows()
+        for cell in row
+        if cell.value is not None
+    ]
+    assert any(note in str(value) for value in slip_values)
 
 
 # --- 2026-10-23：账套级部门字典 ---
@@ -1654,7 +1716,9 @@ async def test_parse_tax_rates_screenshot(monkeypatch):
     from services.salary_service import parse_tax_rates_screenshot
 
     def mock_chat_vision_json(prompt, image_url, **kwargs):
-        assert kwargs.get("model") == "qwen-vl-ocr"
+        # 回归：模型必须走 QWEN_VL_MODEL 配置，不得硬编码 qwen-vl-ocr，
+        # 否则生产切 DeepSeek 端点时识别直接 400。
+        assert "model" not in kwargs
         return {
             "province": "浙江省",
             "items": [
@@ -2020,6 +2084,113 @@ async def test_update_single_employee_housing_fund_base_recalculates_only_target
     sheet_accrued = await get_or_create_salary_sheet("c-sal-single-recalc", "2027-09")
     r1_accrued = next(r for r in sheet_accrued["records"] if r["employee_id"] == emp1["id"])
     assert Decimal(r1_accrued["personal_housing_fund"]) == Decimal("500.00")
+
+
+@pytest.mark.asyncio
+async def test_update_employee_special_additional_deduction_recalculates_draft_iit():
+    """调整社保/公积金比例及员工专项附加扣除时，草稿工资表个税与实发应联动重算且不影响无关员工。"""
+    from deps.auth import AuthContext
+    from routers.salary import EmployeeUpdate, update_employee
+    from services.salary_service import (
+        create_employee, get_or_create_salary_sheet, recalculate_draft_withholdings,
+        save_payroll_rates, update_salary_records,
+    )
+
+    cid = "c-sal-iit-recalc"
+    await _setup_company(cid)
+    await save_payroll_rates(cid, {
+        "socialPersonal": "0.105",
+        "socialCompany": "0.262",
+        "housingPersonal": "0.08",
+        "housingCompany": "0.08",
+    })
+    emp1 = await create_employee(
+        cid, "杨云飞", "行政部", 5000, 5122,
+        hire_date="2021-03-07", special_additional_deduction=0, housing_fund_base=5000,
+    )
+    emp2 = await create_employee(
+        cid, "王源源", "行政部", 8000, 5122,
+        hire_date="2026-10-01", special_additional_deduction=0, housing_fund_base=5000,
+    )
+    sheet = await get_or_create_salary_sheet(cid, "2026-10")
+    rec1 = next(r for r in sheet["records"] if r["employee_id"] == emp1["id"])
+    rec2 = next(r for r in sheet["records"] if r["employee_id"] == emp2["id"])
+
+    await update_salary_records(cid, "2026-10", [
+        {
+            "id": rec1["id"],
+            "base_salary": "5000.00",
+            "bonus": "1500.00",
+            "allowance": "0.00",
+            "deduction": "0.00",
+            "personal_social_insurance": "537.81",
+            "personal_housing_fund": "400.00",
+            "company_social_insurance": "1341.96",
+            "company_housing_fund": "400.00",
+            "personal_tax": "16.87",
+        },
+        {
+            "id": rec2["id"],
+            "base_salary": "8000.00",
+            "bonus": "0.00",
+            "allowance": "0.00",
+            "deduction": "0.00",
+            "personal_social_insurance": "537.81",
+            "personal_housing_fund": "400.00",
+            "company_social_insurance": "1341.96",
+            "company_housing_fund": "400.00",
+            "personal_tax": "50.00",
+        },
+    ])
+
+    # 1. 公积金比例上调到 12% 并全表重算：emp1 个人五险一金变为 1137.81，个税应从 16.87 重算为 10.87
+    await save_payroll_rates(cid, {"housingPersonal": "0.12", "housingCompany": "0.12"})
+    after_rates = await recalculate_draft_withholdings(cid, "2026-10")
+    r1_rates = next(r for r in after_rates["records"] if r["employee_id"] == emp1["id"])
+    assert Decimal(r1_rates["personal_social_security"]) == Decimal("1137.81")
+    assert Decimal(r1_rates["personal_tax"]) == Decimal("10.87")
+    assert Decimal(r1_rates["net_salary"]) == Decimal("5351.32")
+
+    # 2. 给 emp2 设回手工个税 50.00，再编辑 emp1 的专项附加扣除为 1500（带 recalculate=True）
+    await update_salary_records(cid, "2026-10", [{
+        "id": rec2["id"],
+        "base_salary": "8000.00",
+        "bonus": "0.00",
+        "allowance": "0.00",
+        "deduction": "0.00",
+        "personal_social_insurance": "537.81",
+        "personal_housing_fund": "600.00",
+        "company_social_insurance": "1341.96",
+        "company_housing_fund": "600.00",
+        "personal_tax": "50.00",
+    }])
+    ctx = AuthContext(user_id="owner-1", company_id=cid)
+    await update_employee(
+        emp1["id"],
+        EmployeeUpdate(special_additional_deduction=Decimal("1500.00")),
+        month="2026-10",
+        recalculate=True,
+        ctx=ctx,
+    )
+    after_special = await get_or_create_salary_sheet(cid, "2026-10")
+    r1_special = next(r for r in after_special["records"] if r["employee_id"] == emp1["id"])
+    r2_special = next(r for r in after_special["records"] if r["employee_id"] == emp2["id"])
+    assert Decimal(r1_special["personal_tax"]) == Decimal("0.00")
+    assert Decimal(r1_special["net_salary"]) == Decimal("5362.19")
+    assert Decimal(r2_special["personal_tax"]) == Decimal("50.00")
+
+    # 3. 专项附加改回 0 并重算：emp1 个税应重新升回 10.87
+    await update_employee(
+        emp1["id"],
+        EmployeeUpdate(special_additional_deduction=Decimal("0.00")),
+        month="2026-10",
+        recalculate=True,
+        ctx=ctx,
+    )
+    after_reset = await get_or_create_salary_sheet(cid, "2026-10")
+    r1_reset = next(r for r in after_reset["records"] if r["employee_id"] == emp1["id"])
+    assert Decimal(r1_reset["personal_tax"]) == Decimal("10.87")
+    assert Decimal(r1_reset["net_salary"]) == Decimal("5351.32")
 
 
 @pytest.mark.asyncio
@@ -3314,9 +3485,10 @@ async def test_opening_month_tax_channel_statement_exposes_opening_social_settle
     sugs = await ai_suggest_matches(cid, month="2026-10")
     assert len(sugs) == 1
     sug = sugs[0]
-    assert sug["suggestedEntry"]["category"] == "税费缴纳"
-    assert "payrollSettlement" not in sug
-    assert sug["suggestedEntry"].get("requiresSalarySettlement") is not True
+    assert sug["suggestedEntry"]["category"] == "社保公积金"
+    assert sug["suggestedEntry"].get("requiresSalarySettlement") is True
+    assert sug["requiresReview"] is False
+    assert sug["payrollSettlement"]["mode"] == "opening_balance"
 
     liab = sug["payrollLiabilitySettlement"]
     assert liab["mode"] == "opening_balance"
@@ -3363,8 +3535,407 @@ async def test_opening_month_tax_channel_statement_exposes_opening_social_settle
         }
 
 
+@pytest.mark.asyncio
+async def test_unmatch_deletes_opening_payroll_settlement_draft_and_restores_credit():
+    """撤销冲销期初应付的银行流水草稿时，必须一并删除该草稿并恢复期初可用额度。"""
+    cid = "c-sal-unmatch-restore"
+    await _setup_company(cid)
+
+    from sqlalchemy import select
+    from db.models import Company, JournalEntry
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+    from services.accounting_core_service import issue_step_up_token
+    from services.bank_service import _evaluate_opening_payroll_settlement, ensure_bank_schema
+    from services.bank_settlement_service import confirm_statement_match
+    from services.database import get_conn
+    from services.opening_balance_service import save_opening_balances
+
+    async with session_scope() as session:
+        company = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+        company.payload = {**(company.payload or {}), "startDate": "2026-10-01"}
+        token = await issue_step_up_token(
+            session, company_id=cid, user_id="owner-1", action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid,
+            2026,
+            [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "50000.00", "credit_balance": "0.00"},
+                {"account_code": "221101", "account_name": "应付职工薪酬-工资", "debit_balance": "0.00", "credit_balance": "10300.00"},
+                {"account_code": "221105", "account_name": "应付职工薪酬-住房公积金", "debit_balance": "0.00", "credit_balance": "1200.00"},
+                {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "38500.00"},
+            ],
+            user_id="owner-1",
+            step_up_token=token,
+            request_id="req-open-unmatch-restore",
+            start_period="2026-10",
+            session=session,
+        )
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            ("stmt-hpf", cid, "2026-10-21", "公积金:261020", "-2400.00", "stmt-hpf", "2026-10-21T00:00:00+00:00"),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    async with session_scope() as session:
+        res = await confirm_suggestion(
+            ConfirmSuggestionRequest(
+                statement_id="stmt-hpf",
+                type="new",
+                settleOpeningPayroll=True,
+                new_entry={
+                    "direction": "expense",
+                    "amount": 2400,
+                    "category": "社保公积金",
+                    "title": "公积金缴纳",
+                },
+            ),
+            ctx=AuthContext(user_id="owner-1", company_id=cid),
+            request=None,
+            session=session,
+            idempotency_key=None,
+        )
+    draft_entry_id = res["entryId"]
+
+    async with session_scope() as session:
+        blocked = await _evaluate_opening_payroll_settlement(
+            session,
+            cid,
+            {"transaction_date": "2026-10-12", "description": "26年9月工资", "amount": "-9250.00"},
+            "salary",
+        )
+        assert blocked["availableOpeningCredit"] == "9100.00"
+        assert blocked["canSettle"] is False
+
+        async with session.begin_nested():
+            unmatched = await confirm_statement_match(
+                session,
+                company_id=cid,
+                user_id="owner-1",
+                statement_id="stmt-hpf",
+                entry_ids=[],
+                request_id="req-unmatch-restore",
+                reverse_posted_bank_entries=True,
+            )
+        assert unmatched["status"] == "unmatched"
+        assert draft_entry_id in unmatched["handledEntryIds"]
+        assert await session.get(JournalEntry, draft_entry_id) is None
+
+        restored = await _evaluate_opening_payroll_settlement(
+            session,
+            cid,
+            {"transaction_date": "2026-10-12", "description": "26年9月工资", "amount": "-9250.00"},
+            "salary",
+        )
+        assert restored["availableOpeningCredit"] == "10300.00"
+        assert restored["canSettle"] is True
+
+
+@pytest.mark.asyncio
+async def test_opening_month_tax_channel_keeps_tax_category_when_vat_balance_covers_amount():
+    """应交税费期初余额足以覆盖流水时保持「税费缴纳」，不足覆盖且单位社保挂账充足时自动升级为「社保公积金」。"""
+    cid = "c-sal-tax-cross-infer"
+    await _setup_company(cid)
+
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+    from services.accounting_core_service import issue_step_up_token
+    from services.bank_service import ai_suggest_matches, ensure_bank_schema
+    from services.database import get_conn
+    from services.opening_balance_service import save_opening_balances
+
+    async with session_scope() as session:
+        company = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+        company.payload = {**(company.payload or {}), "startDate": "2026-10-01"}
+        token = await issue_step_up_token(
+            session, company_id=cid, user_id="owner-1", action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid,
+            2026,
+            [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "50000.00", "credit_balance": "0.00"},
+                {"account_code": "221101", "account_name": "应付职工薪酬-工资", "debit_balance": "0.00", "credit_balance": "11500.00"},
+                {"account_code": "221102", "account_name": "应付职工薪酬-单位社保", "debit_balance": "0.00", "credit_balance": "2620.00"},
+                {"account_code": "2221008", "account_name": "应交城市维护建设税", "debit_balance": "0.00", "credit_balance": "151.04"},
+                {"account_code": "2221026", "account_name": "应交增值税（小规模纳税人专用）", "debit_balance": "0.00", "credit_balance": "2225.19"},
+                {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "33503.77"},
+            ],
+            user_id="owner-1",
+            step_up_token=token,
+            request_id="req-open-cross-infer",
+            start_period="2026-10",
+            session=session,
+        )
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            (
+                "stmt-ss-3670",
+                cid,
+                "2026-10-10",
+                "税款 | 00TX:000990:20261010:实时缴税:税单号:433016261013026301 (对方: 暂收款)",
+                "-3670.00",
+                "stmt-ss-3670",
+                "2026-10-10T00:00:00+00:00",
+            ),
+        )
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            (
+                "stmt-vat-1184",
+                cid,
+                "2026-10-20",
+                "税款 | 00TX:000990:20261020:实时缴税:税单号:333016261000522728 (对方: 暂收款)",
+                "-1184.27",
+                "stmt-vat-1184",
+                "2026-10-20T00:00:00+00:00",
+            ),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    sugs = {s["statementId"]: s for s in await ai_suggest_matches(cid, month="2026-10")}
+    ss = sugs["stmt-ss-3670"]
+    assert ss["suggestedEntry"]["category"] == "社保公积金"
+    assert ss["requiresReview"] is False
+    assert ss["payrollSettlement"]["mode"] == "opening_balance"
+    assert ss["payrollSettlement"]["allocations"] == [
+        {"accountCode": "221102", "accountName": "应付职工薪酬-单位社保", "amount": "2620.00"},
+        {"accountCode": "221101", "accountName": "应付职工薪酬-工资", "amount": "1050.00"},
+    ]
+
+    vat = sugs["stmt-vat-1184"]
+    assert vat["suggestedEntry"]["category"] == "税费缴纳"
+    assert "payrollSettlement" not in vat
+
+
+@pytest.mark.asyncio
+async def test_housing_fund_without_opening_221105_does_not_steal_221101():
+    """杭州公积金当月扣缴、221105/221104 期初为 0 时，绝不借用 221101 工资期初冲销，避免挤占工资额度。"""
+    cid = "c-sal-hz-hpf-guard"
+    await _setup_company(cid)
+
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+    from services.accounting_core_service import issue_step_up_token
+    from services.bank_service import ai_suggest_matches, ensure_bank_schema
+    from services.database import get_conn
+    from services.opening_balance_service import save_opening_balances
+
+    async with session_scope() as session:
+        company = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+        company.payload = {**(company.payload or {}), "startDate": "2026-10-01"}
+        token = await issue_step_up_token(
+            session, company_id=cid, user_id="owner-1", action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid,
+            2026,
+            [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "50000.00", "credit_balance": "0.00"},
+                {"account_code": "221101", "account_name": "应付职工薪酬-工资", "debit_balance": "0.00", "credit_balance": "11500.00"},
+                {"account_code": "221102", "account_name": "应付职工薪酬-单位社保", "debit_balance": "0.00", "credit_balance": "2620.00"},
+                {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "35880.00"},
+            ],
+            user_id="owner-1",
+            step_up_token=token,
+            request_id="req-open-hz-hpf",
+            start_period="2026-10",
+            session=session,
+        )
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            (
+                "stmt-hz-sal",
+                cid,
+                "2026-10-12",
+                "APP移动代发 | 26年9月工资",
+                "-9250.00",
+                "stmt-hz-sal",
+                "2026-10-12T00:00:00+00:00",
+            ),
+        )
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            (
+                "stmt-hz-hpf",
+                cid,
+                "2026-10-21",
+                "杭州公共事业费 | 公积金:2610201445752 (对方: 杭州住房公积金管理中心)",
+                "-2400.00",
+                "stmt-hz-hpf",
+                "2026-10-21T00:00:00+00:00",
+            ),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    sugs = {s["statementId"]: s for s in await ai_suggest_matches(cid, month="2026-10")}
+    hpf = sugs["stmt-hz-hpf"]
+    assert hpf["payrollSettlement"]["mode"] == "salary_module_required"
+
+    sal = sugs["stmt-hz-sal"]
+    assert sal["payrollSettlement"]["mode"] == "opening_balance"
+    assert sal["payrollSettlement"]["availableOpeningCredit"] == "11500.00"
+    assert sal["payrollSettlement"]["allocations"] == [
+        {"accountCode": "221101", "accountName": "应付职工薪酬-工资", "amount": "9250.00"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_salary_sheet_exposes_missing_employees_signal_when_opening_or_statement_has_payroll():
+    """无员工档案但期初含 2211* 余额或当月含薪酬/公积金流水时，工资表返回 missingEmployeesSignal，纯轻资产返回 None。"""
+    cid_with = "c-sal-missing-emp-sig"
+    cid_plain = "c-sal-plain-no-emp"
+    await _setup_company(cid_with)
+    await _setup_company(cid_plain)
+
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+    from services.accounting_core_service import issue_step_up_token
+    from services.bank_service import ensure_bank_schema
+    from services.database import get_conn
+    from services.opening_balance_service import save_opening_balances
+    from services.salary_service import get_or_create_salary_sheet
+
+    async with session_scope() as session:
+        company = (await session.execute(select(Company).where(Company.company_id == cid_with))).scalar_one()
+        company.payload = {**(company.payload or {}), "startDate": "2026-10-01"}
+        token = await issue_step_up_token(
+            session, company_id=cid_with, user_id="owner-1", action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid_with,
+            2026,
+            [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "50000.00", "credit_balance": "0.00"},
+                {"account_code": "221101", "account_name": "应付职工薪酬-工资", "debit_balance": "0.00", "credit_balance": "11500.00"},
+                {"account_code": "221102", "account_name": "应付职工薪酬-单位社保", "debit_balance": "0.00", "credit_balance": "2620.00"},
+                {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "35880.00"},
+            ],
+            user_id="owner-1",
+            step_up_token=token,
+            request_id="req-open-sig",
+            start_period="2026-10",
+            session=session,
+        )
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            ("stmt-sig-hpf", cid_with, "2026-10-21", "公积金:261020", "-2400.00", "stmt-sig-hpf", "2026-10-21T00:00:00+00:00"),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    sheet_with = await get_or_create_salary_sheet(cid_with, "2026-10")
+    sig = sheet_with["missingEmployeesSignal"]
+    assert sig is not None
+    assert sig["hasOpeningPayroll"] is True
+    assert sig["hasStatementPayroll"] is True
+    assert "工资" in sig["openingLabels"]
+    assert "单位社保" in sig["openingLabels"]
+    assert "公积金" in sig["statementLabels"]
+    assert "尚未录入员工档案" in sig["summary"]
+
+    sheet_plain = await get_or_create_salary_sheet(cid_plain, "2026-10")
+    assert sheet_plain["missingEmployeesSignal"] is None
 
 
 
 
 
+
+
+
+
+
+
+
+
+@pytest.mark.asyncio
+async def test_salary_sheet_month_before_book_start_rejected():
+    """账套启用月之前没有工资业务：不能建/改工资表，历史工资表只能只读查看。
+
+    回归的是「账号 2026-10-01 启用，却能录 2026-09 工资单」：启用前工资应走期初设置，
+    否则工资页存在的业务在银行页/结账里完全不可见（跨层漂移）。
+    """
+    import json
+    from services.database import get_conn
+    from services.salary_service import (
+        accrue_salary_sheet,
+        create_employee,
+        get_or_create_salary_sheet,
+        sync_draft_sheet_from_previous,
+        update_salary_records,
+    )
+
+    company_id = "c-book-start-salary"
+    await _setup_company(company_id)
+
+    # 1. 启用日期设置前已经存在的 9 月工资表（历史数据），要能继续查看
+    legacy_sheet = await get_or_create_salary_sheet(company_id, "2026-09")
+    assert legacy_sheet["month"] == "2026-09"
+
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "UPDATE auth_companies SET payload = ? WHERE company_id = ?",
+            (json.dumps({"taxId": "91330100MA2TEST001", "startDate": "2026-10-01"}), company_id),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    # 2. 启用前的月份不能新建工资表
+    with pytest.raises(ValueError, match="不在本账套记账范围内"):
+        await get_or_create_salary_sheet(company_id, "2026-08")
+
+    # 3. 历史工资表仍可只读读取，但读取时不得把新员工静默补进启用前的月份
+    await create_employee(company_id, "王五", "技术部", 8000, 4000, hire_date="2026-08-01")
+    viewed = await get_or_create_salary_sheet(company_id, "2026-09")
+    assert viewed["month"] == "2026-09"
+    assert viewed["records"] == []
+
+    # 4. 启用前的工资表不能改、不能计提、不能从上月延续
+    with pytest.raises(ValueError, match="不在本账套记账范围内"):
+        await update_salary_records(company_id, "2026-09", [])
+    with pytest.raises(ValueError, match="不在本账套记账范围内"):
+        await accrue_salary_sheet(company_id, "owner-1", "2026-09")
+    with pytest.raises(ValueError, match="不在本账套记账范围内"):
+        await sync_draft_sheet_from_previous(company_id, "2026-09")
+
+    # 5. 启用月本身不受影响
+    current = await get_or_create_salary_sheet(company_id, "2026-10")
+    assert current["month"] == "2026-10"
+    assert [r["employee_name"] for r in current["records"]] == ["王五"]

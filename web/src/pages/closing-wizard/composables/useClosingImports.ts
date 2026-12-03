@@ -10,10 +10,11 @@
  * loadAllData 统一重建；本模块只管「解析 → 预览 → 确认导入 → 提示」，
  * 写成功后统一 reloadAll。
  */
-import { ref, type Ref } from 'vue'
+import { computed, ref, type Ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import * as XLSX from 'xlsx'
 import apiClient from '@/api/client'
+import { fetchBankAccounts, type BankAccountItem } from '@/api/bankAccounts'
 import { importInvoices } from '@/api/invoice'
 import {
   fetchPlatformBillRecords,
@@ -21,7 +22,15 @@ import {
   parsePlatformBill,
   type PlatformBillPlatform,
 } from '@/api/platform-bill'
-import { buildBankRows, detectBankColumnMapping, parseBankWorkbookData } from '@/utils/bankImport'
+import {
+  bankFileRejection,
+  buildBankRows,
+  detectBankColumnMapping,
+  detectOwnBankAccountFromRows,
+  matchBankAccountOption,
+  parseBankWorkbookData,
+} from '@/utils/bankImport'
+import { readFileAsArrayBuffer } from '@/utils/workbookFile'
 import { invoiceFileRejection } from '@/utils/invoiceImport'
 import { emptyBillWarning } from '@/utils/platformBill'
 import { summarizeWechatImportFailures, type WechatImportFailureGroup } from '@/utils/wechatImport'
@@ -42,6 +51,34 @@ export function useClosingImports(options: {
   // 平台账单（微信 / 支付宝）
   const platformBillPlatform = ref<PlatformBillPlatform | ''>('')
   const wechatBillRows = ref<any[]>([])
+
+  // 多对公银行账户支持（仅活跃账户 >= 2 时在 Step 1 展示选卡下拉）
+  const closingBankAccounts = ref<BankAccountItem[]>([])
+  const selectedClosingBankAccountId = ref<string>('')
+  const isMultiBankAccount = computed(() =>
+    closingBankAccounts.value.filter(a => a.isActive).length >= 2,
+  )
+  const closingBankAccountOptions = computed(() =>
+    closingBankAccounts.value
+      .filter(a => a.isActive)
+      .map(a => ({
+        label: a.accountNoLast4 ? `${a.name}（尾号 ${a.accountNoLast4}）` : a.name,
+        value: a.id,
+      })),
+  )
+
+  async function loadClosingBankAccounts() {
+    try {
+      const res = await fetchBankAccounts(false)
+      closingBankAccounts.value = res.items || []
+      const active = closingBankAccounts.value.filter(a => a.isActive)
+      if (!selectedClosingBankAccountId.value || !active.some(a => a.id === selectedClosingBankAccountId.value)) {
+        selectedClosingBankAccountId.value = res.defaultAccountId || active[0]?.id || ''
+      }
+    } catch {
+      // 账户列表读取失败不影响单户上传
+    }
+  }
   const wechatBillSummary = ref<Record<string, any>>({})
   const wechatBillImported = ref(false)
   const wechatBillImporting = ref(false)
@@ -158,18 +195,6 @@ export function useClosingImports(options: {
       wechatBillRecords.value = []
       wechatBillRecordsSummary.value = {}
     }
-  }
-
-  async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
-    if (typeof file.arrayBuffer === 'function') {
-      return await file.arrayBuffer()
-    }
-    return await new Promise<ArrayBuffer>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = (ev) => resolve(ev.target?.result as ArrayBuffer)
-      reader.onerror = () => reject(reader.error || new Error('文件读取失败'))
-      reader.readAsArrayBuffer(file)
-    })
   }
 
   async function importSingleInvoiceFile(file: File): Promise<{
@@ -353,44 +378,59 @@ export function useClosingImports(options: {
   // Parse and upload bank statements CSV/Excel
   async function processBankFile(file: File) {
     loading.value = true
-
-    const reader = new FileReader()
-    reader.onload = async (ev) => {
-      try {
-        const data = new Uint8Array(ev.target?.result as ArrayBuffer)
-        const json = parseBankWorkbookData(data)
-        if (json.length === 0) {
-          message.warning('流水文件为空')
-          return
-        }
-
-        const { rows: importable, skippedInvalidDate } = buildBankRows(json, detectBankColumnMapping(Object.keys(json[0] as any)))
-        if (importable.length === 0) {
-          message.error('未在文件中解析到带有效交易日期的流水行')
-          return
-        }
-
-        const importRes: any = await apiClient.post('/api/bank/import-json', {
-          rows: importable,
-          statement_id: `bs-upload-${Date.now()}`,
-        })
-
-        bankUploadResult.value = {
-          imported: importRes.imported,
-          errors: importRes.errors,
-          skipped: skippedInvalidDate,
-          rows: importable,
-        }
-
-        message.success(`成功导入 ${importRes.imported} 条银行流水！请在对账步骤手动确认匹配或分类。`)
-        await reloadAll()
-      } catch (err) {
-        message.error(accountingErrorText(err, '银行流水文件解析导入失败'))
-      } finally {
-        loading.value = false
+    try {
+      const data = new Uint8Array(await readFileAsArrayBuffer(file))
+      const json = parseBankWorkbookData(data)
+      if (json.length === 0) {
+        message.warning('流水文件为空')
+        return
       }
+
+      const columns = Object.keys(json[0] as any)
+      const rejection = bankFileRejection(columns)
+      if (rejection) {
+        message.error(rejection)
+        return
+      }
+
+      const { rows: importable, skippedInvalidDate } = buildBankRows(json, detectBankColumnMapping(columns))
+      if (importable.length === 0) {
+        message.error('未在文件中解析到带有效交易日期的流水行')
+        return
+      }
+
+      if (closingBankAccounts.value.length === 0) {
+        await loadClosingBankAccounts()
+      }
+      const ownInfo = detectOwnBankAccountFromRows(json as Record<string, unknown>[])
+      const autoMatched = matchBankAccountOption(closingBankAccounts.value, ownInfo)
+      const targetAccountId = autoMatched?.id || selectedClosingBankAccountId.value || ''
+      const targetAccountName =
+        autoMatched?.name
+        || closingBankAccounts.value.find(a => a.id === targetAccountId)?.name
+        || ''
+
+      const importRes: any = await apiClient.post('/api/bank/import-json', {
+        rows: importable,
+        statement_id: `bs-upload-${Date.now()}`,
+        bank_account_id: targetAccountId,
+      })
+
+      bankUploadResult.value = {
+        imported: importRes.imported,
+        errors: importRes.errors,
+        skipped: skippedInvalidDate,
+        rows: importable,
+      }
+
+      const acctHint = isMultiBankAccount.value && targetAccountName ? `（已归入「${targetAccountName}」）` : ''
+      message.success(`成功导入 ${importRes.imported} 条银行流水${acctHint}！请在对账步骤手动确认匹配或分类。`)
+      await reloadAll()
+    } catch (err) {
+      message.error(accountingErrorText(err, '银行流水文件解析导入失败'))
+    } finally {
+      loading.value = false
     }
-    reader.readAsArrayBuffer(file)
   }
 
   async function handleDeleteInvoice(id: string) {
@@ -447,5 +487,10 @@ export function useClosingImports(options: {
     // 银行
     bankUploadResult,
     processBankFile,
+    closingBankAccounts,
+    selectedClosingBankAccountId,
+    isMultiBankAccount,
+    closingBankAccountOptions,
+    loadClosingBankAccounts,
   }
 }

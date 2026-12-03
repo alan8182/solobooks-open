@@ -7,6 +7,7 @@ import { iitGuide } from './iit'
 import { invoiceListGuide } from './invoice-list'
 import { socialEnrollmentGuide } from './social-enrollment'
 import { socialInsuranceGuide } from './social-insurance'
+import { socialRatesScreenshotGuide } from './social-rates-screenshot'
 import { taxRegistrationGuide } from './tax-registration'
 import { wechatBillGuide } from './wechat-bill'
 
@@ -24,6 +25,7 @@ const GUIDES: Record<GuideId, Guide> = {
   iit: iitGuide,
   'social-insurance': socialInsuranceGuide,
   'social-enrollment': socialEnrollmentGuide,
+  'social-rates-screenshot': socialRatesScreenshotGuide,
 }
 
 /** 需要独立页面（而不是抽屉）的指引：内容长、图多，用户是「专门来看」的 */

@@ -77,3 +77,47 @@ def test_standard_entries_keep_signed_net():
     }
     values = _income_statement_entry_values(entry)
     assert values["operating_revenue"] == -100
+
+
+def test_ytd_opening_contra_expense_interest_income_reduces_finance_expense():
+    """月结对称或单边贷方的 5603005 利息收入在 YTD 方向毛额中均应扣减财务费用，而非当费用加计。"""
+    from decimal import Decimal
+
+    symmetric_ytd = {
+        "id": "opening-c1-2026-ytd",
+        "entryType": "opening",
+        "voucherStatus": "posted",
+        "occurDate": "2026-09-30",
+        "voucherLines": {
+            "debit": [
+                {"accountCode": "5603002", "accountName": "手续费", "amount": 299},
+                {"accountCode": "5603005", "accountName": "财务费用-利息收入", "amount": "13.78"},
+            ],
+            "credit": [
+                {"accountCode": "5603002", "accountName": "手续费", "amount": 299},
+                {"accountCode": "5603005", "accountName": "财务费用-利息收入", "amount": "13.78"},
+            ],
+        },
+    }
+    values = _income_statement_entry_values(symmetric_ytd)
+    assert values["finance_expenses"] == Decimal("285.22")
+    assert values["interest_expense"] == Decimal("-13.78")
+
+    unclosed_ytd = {
+        "id": "opening-c1-2026-g2-ytd",
+        "entryType": "opening",
+        "voucherStatus": "posted",
+        "occurDate": "2026-09-30",
+        "voucherLines": {
+            "debit": [
+                {"accountCode": "5603002", "accountName": "手续费", "amount": 299},
+            ],
+            "credit": [
+                {"accountCode": "5603005", "accountName": "财务费用-利息收入", "amount": "13.78"},
+                {"accountCode": "3103", "accountName": "本年利润", "amount": "285.22"},
+            ],
+        },
+    }
+    unclosed_values = _income_statement_entry_values(unclosed_ytd)
+    assert unclosed_values["finance_expenses"] == Decimal("285.22")
+    assert unclosed_values["interest_expense"] == Decimal("-13.78")

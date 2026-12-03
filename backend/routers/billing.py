@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from config import APP_PUBLIC_URL
 from core.plans import TOKEN_TOPUP_MAX_YUAN, TOKEN_TOPUP_MIN_YUAN
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_owner_role
 from services import billing_service
 
 logger = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ async def billing_pricing(ctx: AuthContext = Depends(require_auth)):
 @owner_router.post("/orders")
 async def billing_create_order(
     req: CreateOrderRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_owner_role),
 ):
     """创建待支付订单，返回支付凭据：支付宝 payUrl（location.href 跳收银台）/
     微信 codeUrl（前端渲染二维码）。"""
@@ -99,7 +99,7 @@ async def billing_create_order(
 @owner_router.post("/token-topup")
 async def billing_create_topup(
     req: CreateTopupRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_owner_role),
 ):
     """创建 AI 点数充值订单（1 元 = 10,000 点，余额永久有效）。"""
     return await billing_service.create_topup_order(ctx.user_id, req.amountYuan, req.channel)
@@ -108,7 +108,7 @@ async def billing_create_topup(
 @owner_router.post("/first-month-promo")
 async def billing_create_first_month_promo(
     req: CreateFirstMonthPromoRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_owner_role),
 ):
     """创建「新人首月 AI 体验包」订单（¥1 买 80 万 Token，30 天有效，限购 1 次）。"""
     return await billing_service.create_first_month_promo_order(ctx.user_id, req.channel)

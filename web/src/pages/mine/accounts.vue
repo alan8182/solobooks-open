@@ -8,6 +8,7 @@ import {
 } from 'naive-ui'
 import type { TreeOption } from 'naive-ui'
 import apiClient from '@/api/client'
+import { getSubAccountCodeRule, validateNewAccountCode } from '@/utils/accounting'
 import { AUXILIARY_KIND_META, isAuxiliaryKind } from '@/utils/auxiliary'
 
 interface AccountNode {
@@ -52,6 +53,12 @@ const addForm = ref({
   level: 1,
   category: '资产类',
   type: '流动资产',
+})
+
+const subAccountCodeRule = computed(() => {
+  if (addForm.value.level !== 2 || !parentNodeRef.value) return null
+  const siblingCodes = (parentNodeRef.value.children || []).map(c => c.code)
+  return getSubAccountCodeRule(parentNodeRef.value.code, siblingCodes)
 })
 
 const showDeleteConfirm = ref(false)
@@ -383,8 +390,12 @@ function openAddModal(parent?: AccountNode) {
         type: getDefaultTypeForCategory(parent.code),
       }
     } else {
+      const rule = getSubAccountCodeRule(
+        parent.code,
+        (parent.children || []).map(c => c.code),
+      )
       addForm.value = {
-        code: '',
+        code: rule.suggestedCode,
         name: '',
         parent_code: parent.code,
         level: 2,
@@ -429,30 +440,22 @@ async function addAccount() {
     return
   }
 
-  if (!/^\d+$/.test(code)) {
-    message.warning('科目代码必须为纯数字')
+  const siblingCodes = (parentNodeRef.value?.children || []).map(c => c.code)
+  const validationError = validateNewAccountCode({
+    code,
+    level: addForm.value.level,
+    parentCode: parentNodeRef.value?.code,
+    siblingCodes,
+  })
+  if (validationError) {
+    message.warning(validationError)
     return
   }
 
   if (addForm.value.level === 1) {
-    if (code.length !== 4) {
-      message.warning('一级科目代码必须为 4 位数字（如 1003）')
-      return
-    }
     addForm.value.parent_code = addForm.value.category
-  }
-
-  if (addForm.value.level === 2 && parentNodeRef.value) {
-    const parentCode = parentNodeRef.value.code
-    if (code.length !== 6) {
-      message.warning(`二级科目代码必须为 6 位数字（如 ${parentCode}01）`)
-      return
-    }
-    if (!code.startsWith(parentCode)) {
-      message.warning(`二级科目代码必须以级科目代码 ${parentCode} 开头`)
-      return
-    }
-    addForm.value.parent_code = parentCode
+  } else if (addForm.value.level === 2 && parentNodeRef.value) {
+    addForm.value.parent_code = parentNodeRef.value.code
     addForm.value.category = parentNodeRef.value.category || ''
     addForm.value.type = parentNodeRef.value.type || ''
   }
@@ -470,8 +473,9 @@ async function addAccount() {
     message.success('科目添加成功')
     showAddModal.value = false
     await loadTree()
-  } catch {
-    message.error('添加失败，科目代码可能已存在')
+  } catch (err: any) {
+    const detail = typeof err?.response?.data?.detail === 'string' ? err.response.data.detail.trim() : ''
+    message.error(detail || '添加失败，科目代码可能已存在')
   }
 }
 
@@ -677,13 +681,13 @@ onMounted(loadTree)
           <NSpace vertical :size="4" style="width: 100%">
             <NInput
               v-model:value="addForm.code"
-              :placeholder="addForm.level === 1 ? '如 1003' : `以 ${parentNodeRef?.code} 开头，如 ${parentNodeRef?.code}01`"
+              :placeholder="addForm.level === 1 ? '如 1003' : (subAccountCodeRule?.placeholder || `以 ${parentNodeRef?.code} 开头`)"
               clearable
             />
             <div class="input-tip">
               {{ addForm.level === 1 
                   ? '提示：一级科目代码必须为 4 位数字（如 1003）' 
-                  : `提示：二级代码应为 6 位数字，且以父科目代码 ${parentNodeRef?.code} 开头（如 ${parentNodeRef?.code}01）` 
+                  : (subAccountCodeRule?.tip || '')
               }}
             </div>
           </NSpace>

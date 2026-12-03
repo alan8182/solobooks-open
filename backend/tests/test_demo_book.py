@@ -13,7 +13,7 @@ from decimal import Decimal
 
 import pytest
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_user_auth
 from main import app
 from services.demo_book_service import (
     DEMO_NAME,
@@ -28,13 +28,14 @@ def _clear_auth_override():
     """每个用例后必须摘掉依赖覆盖：它会泄漏到后续测试文件，让别的用例用错身份。"""
     yield
     app.dependency_overrides.pop(require_auth, None)
+    app.dependency_overrides.pop(require_user_auth, None)
 
 
 def run_as(user_id: str):
     """每个用例用独立用户：演示账套的「当前账套」与 60 秒冷却都是按用户隔离的。"""
-    app.dependency_overrides[require_auth] = lambda: AuthContext(
-        user_id=user_id, company_id="c-none"
-    )
+    override = lambda: AuthContext(user_id=user_id, company_id="c-none")
+    app.dependency_overrides[require_auth] = override
+    app.dependency_overrides[require_user_auth] = override
 
 
 def test_dates_follow_today_not_hardcoded_year():
@@ -403,6 +404,7 @@ def test_deleting_the_only_demo_book_creates_empty_replacement(client, auth_head
 
     # 切走后必须能拿返回的新令牌继续调接口，不能因旧令牌仍指着已删除的演示账套而 403
     app.dependency_overrides.pop(require_auth, None)
+    app.dependency_overrides.pop(require_user_auth, None)
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {body['accessToken']}"})
     assert me.status_code == 200, me.text
     assert me.json()["current_company_id"] == body["nextCompanyId"]

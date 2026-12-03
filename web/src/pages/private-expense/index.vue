@@ -2,19 +2,21 @@
 <script setup lang="ts">
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import { h, ref, computed, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   NCard, NButton, NTag, NSpace, NDataTable, NModal, useMessage,
-  NSpin, NPagination, NSelect,
+  NSpin, NPagination, NSelect, NDropdown,
 } from 'naive-ui'
 import { SoloMonthPicker, SoloEmpty } from '@/components/ui'
 import BossTrackNav from '@/components/business/BossTrackNav.vue'
 import PrivateExpenseDrawer from './components/PrivateExpenseDrawer.vue'
+import PrivateExpenseActionModal from './components/PrivateExpenseActionModal.vue'
 import {
-  getExpenses, deleteExpense, getExpenseSummary, getAllExpenses,
+  getExpenses, deleteExpense, getExpenseSummary, getAllExpenses, settleExpense,
 } from '@/api/private-expense'
 import type {
   PrivateExpense, PrivateExpenseSummary, PrivateExpenseFilter,
+  PrivateRecordType, PrivateSettlementStatus,
 } from '@/api/private-expense'
 import { formatMoney } from '@/utils/format'
 import apiClient from '@/api/client'
@@ -22,10 +24,15 @@ import * as XLSX from 'xlsx'
 import { saveWorkbook } from '@/utils/export'
 
 const route = useRoute()
+const router = useRouter()
 const message = useMessage()
 
 const drawerVisible = ref(false)
 const editingExpenseId = ref<string | null>(null)
+
+const actionModalVisible = ref(false)
+const actionTarget = ref<PrivateExpense | null>(null)
+const actionInitialTab = ref<'transfer' | 'link' | 'settle'>('transfer')
 
 function openCreate() {
   editingExpenseId.value = null
@@ -37,8 +44,15 @@ function openEdit(id: string) {
   drawerVisible.value = true
 }
 
-function handleDrawerSuccess() {
+function openActionModal(row: PrivateExpense, tab: 'transfer' | 'link' | 'settle' = 'transfer') {
+  actionTarget.value = row
+  actionInitialTab.value = tab
+  actionModalVisible.value = true
+}
+
+function handleMutationSuccess() {
   loadData()
+  loadOfficialEntries()
 }
 
 watch(
@@ -62,12 +76,29 @@ const pageSize = ref(20)
 
 // Filters
 const ownerName = ref('')
-const direction = ref<string>('')
-const invoiceStatus = ref<string>('')
+const recordType = ref('')
+const platform = ref('')
+const settlementStatus = ref('')
 const selectedMonth = ref<string | null>(null)
 
 const summary = ref<PrivateExpenseSummary>({
   count: 0,
+  open_count: 0,
+  open_expense_amount: 0,
+  pending_invoice_expense_amount: 0,
+  permanent_no_invoice_expense_amount: 0,
+  open_income_gross_amount: 0,
+  open_platform_deduction_amount: 0,
+  open_net_income_amount: 0,
+  open_available_income_amount: 0,
+  open_restricted_income_amount: 0,
+  open_deposit_amount: 0,
+  returned_deposit_amount: 0,
+  transferred_count: 0,
+  transferred_amount: 0,
+  platforms: [],
+  available_owners: [],
+  available_platforms: [],
   total_amount: 0,
   income_amount: 0,
   expense_amount: 0,
@@ -79,58 +110,77 @@ const summary = ref<PrivateExpenseSummary>({
 })
 
 function normalizeSummary(data: Partial<PrivateExpenseSummary>): PrivateExpenseSummary {
-  const incomeAmount = Number(data.income_amount ?? 0)
-  const expenseAmount = Number(data.expense_amount ?? data.total_amount ?? 0)
-  const depositAmount = Number(data.deposit_amount ?? 0)
-  const availableIncomeAmount = Number(data.available_income_amount ?? Math.max(incomeAmount - depositAmount, 0))
-  const offsetAmount = Number(data.offset_amount ?? Math.min(availableIncomeAmount, expenseAmount))
-  const balanceAmount = Number(data.balance_amount ?? availableIncomeAmount - expenseAmount)
+  const openExpense = Number(data.open_expense_amount ?? data.expense_amount ?? data.total_amount ?? 0)
+  const openIncomeGross = Number(data.open_income_gross_amount ?? data.income_amount ?? 0)
+  const openDeduction = Number(data.open_platform_deduction_amount ?? 0)
+  const openNetIncome = Number(data.open_net_income_amount ?? (openIncomeGross - openDeduction))
+  const openDeposit = Number(data.open_deposit_amount ?? data.deposit_amount ?? 0)
   return {
     count: Number(data.count ?? 0),
-    total_amount: Number(data.total_amount ?? expenseAmount),
-    income_amount: incomeAmount,
-    expense_amount: expenseAmount,
-    deposit_amount: depositAmount,
-    available_income_amount: availableIncomeAmount,
-    offset_amount: offsetAmount,
-    balance_amount: balanceAmount,
+    open_count: Number(data.open_count ?? 0),
+    open_expense_amount: openExpense,
+    pending_invoice_expense_amount: Number(data.pending_invoice_expense_amount ?? 0),
+    permanent_no_invoice_expense_amount: Number(data.permanent_no_invoice_expense_amount ?? 0),
+    open_income_gross_amount: openIncomeGross,
+    open_platform_deduction_amount: openDeduction,
+    open_net_income_amount: openNetIncome,
+    open_available_income_amount: Number(data.open_available_income_amount ?? data.available_income_amount ?? 0),
+    open_restricted_income_amount: Number(data.open_restricted_income_amount ?? 0),
+    open_deposit_amount: openDeposit,
+    returned_deposit_amount: Number(data.returned_deposit_amount ?? 0),
+    transferred_count: Number(data.transferred_count ?? 0),
+    transferred_amount: Number(data.transferred_amount ?? 0),
+    platforms: data.platforms || [],
+    available_owners: data.available_owners || [],
+    available_platforms: data.available_platforms || [],
+    total_amount: Number(data.total_amount ?? openExpense),
+    income_amount: Number(data.income_amount ?? openIncomeGross),
+    expense_amount: Number(data.expense_amount ?? openExpense),
+    deposit_amount: openDeposit,
+    available_income_amount: Number(data.available_income_amount ?? 0),
+    offset_amount: Number(data.offset_amount ?? 0),
+    balance_amount: Number(data.balance_amount ?? 0),
     owners: data.owners || [],
   }
 }
 
 const ownerOptions = ref<Array<{ label: string; value: string }>>([])
+const platformOptions = ref<Array<{ label: string; value: string }>>([])
 const deleteTarget = ref<string | null>(null)
 const showDeleteModal = ref(false)
 
-const payerLabels: Record<string, string> = {
-  cash: '现金',
-  wechat: '微信',
-  alipay: '支付宝',
-  card: '银行卡',
-  other: '其他',
+const recordTypeOptions = [
+  { label: '全部业务类型', value: '' },
+  { label: '无票/待补票支出', value: 'expense' },
+  { label: '私下/平台收款', value: 'income' },
+  { label: '平台退货/佣金', value: 'platform_deduction' },
+  { label: '押金保证金', value: 'deposit' },
+]
+
+const settlementStatusOptions = [
+  { label: '全部处理状态', value: '' },
+  { label: '体外待处理', value: 'open' },
+  { label: '已转入公账', value: 'transferred' },
+  { label: '已退回/结清', value: 'returned' },
+  { label: '确认仅留体外', value: 'archived_offbook' },
+]
+
+const RECORD_TYPE_TAG: Record<PrivateRecordType, { label: string; type: 'error' | 'success' | 'warning' | 'info' }> = {
+  expense: { label: '无票支出', type: 'error' },
+  income: { label: '平台/私收', type: 'success' },
+  platform_deduction: { label: '退货/佣金', type: 'warning' },
+  deposit: { label: '押金保证金', type: 'info' },
 }
 
-const directionOptions = [
-  { label: '全部收支', value: '' },
-  { label: '支出 (老板垫付)', value: 'expense' },
-  { label: '收入 (私户代收)', value: 'income' },
-]
-
-const invoiceStatusOptions = [
-  { label: '全部发票状态', value: '' },
-  { label: '有发票', value: 'has_invoice' },
-  { label: '无发票', value: 'no_invoice' },
-  { label: '后续补票/冲抵', value: 'substitute' },
-]
-
 const hasActiveFilter = computed(() => {
-  return !!(ownerName.value || direction.value || invoiceStatus.value || selectedMonth.value)
+  return !!(ownerName.value || recordType.value || platform.value || settlementStatus.value || selectedMonth.value)
 })
 
 function resetFilters() {
   ownerName.value = ''
-  direction.value = ''
-  invoiceStatus.value = ''
+  recordType.value = ''
+  platform.value = ''
+  settlementStatus.value = ''
   selectedMonth.value = null
   page.value = 1
   loadData()
@@ -151,34 +201,50 @@ function getMonthDateRange(monthStr: string | null): { startDate: string; endDat
   }
 }
 
-function isRecoverableDeposit(row: PrivateExpense) {
-  return row.direction !== 'income' && row.category === '押金保证金'
+function buildCurrentFilter(): PrivateExpenseFilter {
+  const { startDate, endDate } = getMonthDateRange(selectedMonth.value)
+  return {
+    recordType: recordType.value || undefined,
+    platform: platform.value || undefined,
+    settlementStatus: settlementStatus.value || undefined,
+    startDate: startDate || undefined,
+    endDate: endDate || undefined,
+  }
+}
+
+function resolveRecordType(row: PrivateExpense): PrivateRecordType {
+  if (row.record_type) return row.record_type
+  if (row.category === '押金保证金') return 'deposit'
+  if (row.direction === 'income') return 'income'
+  return 'expense'
+}
+
+function resolveSettlementStatus(row: PrivateExpense): PrivateSettlementStatus {
+  if (row.settlement_status) return row.settlement_status
+  if (row.linked_entry_id || row.substitute_entry_id) return 'transferred'
+  return 'open'
 }
 
 async function loadData() {
   loading.value = true
   try {
-    const { startDate, endDate } = getMonthDateRange(selectedMonth.value)
-    const filter: PrivateExpenseFilter = {
-      direction: direction.value || undefined,
-      invoiceStatus: invoiceStatus.value || undefined,
-      startDate: startDate || undefined,
-      endDate: endDate || undefined,
-    }
-
+    const filter = buildCurrentFilter()
     const [listRes, summaryRes] = await Promise.all([
       getExpenses(page.value, pageSize.value, ownerName.value, filter),
-      getExpenseSummary(ownerName.value),
+      getExpenseSummary(ownerName.value, filter),
     ])
     expenses.value = listRes.items
     total.value = listRes.total
     summary.value = normalizeSummary(summaryRes)
-    if (!ownerName.value) {
-      ownerOptions.value = (summaryRes.owners || []).map(item => ({
-        label: item.owner_name,
-        value: item.owner_name,
-      }))
+
+    const owners = summaryRes.available_owners?.length
+      ? summaryRes.available_owners
+      : (summaryRes.owners || []).map(item => item.owner_name)
+    if (owners.length) {
+      ownerOptions.value = owners.map(name => ({ label: name, value: name }))
     }
+    const plats = summaryRes.available_platforms || []
+    platformOptions.value = plats.map(p => ({ label: p, value: p }))
   } catch {
     message.error('加载失败')
   } finally {
@@ -191,9 +257,14 @@ function handleFilterChange() {
   loadData()
 }
 
-watch([ownerName, direction, invoiceStatus, selectedMonth], () => {
+watch([ownerName, recordType, platform, settlementStatus, selectedMonth], () => {
   handleFilterChange()
 })
+
+function togglePlatformFilter(platName: string) {
+  if (platName === '未分平台') return
+  platform.value = platform.value === platName ? '' : platName
+}
 
 function confirmDelete(id: string) {
   deleteTarget.value = id
@@ -213,6 +284,16 @@ async function handleDelete() {
   }
 }
 
+async function handleReopen(row: PrivateExpense) {
+  try {
+    await settleExpense(row.id, 'open')
+    message.success('已恢复为待处理')
+    await loadData()
+  } catch {
+    message.error('操作失败')
+  }
+}
+
 function handlePageChange(p: number) {
   page.value = p
   loadData()
@@ -220,87 +301,65 @@ function handlePageChange(p: number) {
 
 const officialEntries = ref<any[]>([])
 
-function getOfficialEntryName(id: string): string {
-  const found = officialEntries.value.find(e => e.id === id)
-  return found ? `${found.title} (¥${found.amount?.toFixed(2)})` : `正式账目 #${id}`
-}
-
-onMounted(async () => {
+async function loadOfficialEntries() {
   try {
     const resp: any = await apiClient.get('/api/record/entries')
     officialEntries.value = resp.entries || []
   } catch {
     // silent
   }
+}
+
+function goVoucher(entryId: string) {
+  if (!entryId) return
+  router.push({ path: `/vouchers/${entryId}` })
+}
+
+onMounted(async () => {
+  await loadOfficialEntries()
   loadData()
 })
 
-// Summary cards presentation
-const balanceAmount = computed(() => summary.value.balance_amount)
-const isCompanyOwesOwner = computed(() => balanceAmount.value < 0)
-const isOwnerOwesCompany = computed(() => balanceAmount.value > 0)
-
-const balanceTitle = computed(() => {
-  if (isCompanyOwesOwner.value) return '公司应偿付老板'
-  if (isOwnerOwesCompany.value) return '老板应归还公司'
-  return '收支完全对齐'
-})
-
-const balanceBadgeText = computed(() => {
-  if (isCompanyOwesOwner.value) return '待报销冲抵'
-  if (isOwnerOwesCompany.value) return '代收沉淀'
-  return '已结平'
-})
-
-const balanceBadgeClass = computed(() => {
-  if (isCompanyOwesOwner.value) return 'badge-warn'
-  if (isOwnerOwesCompany.value) return 'badge-info'
-  return 'badge-success'
-})
-
-const balanceCardClass = computed(() => {
-  if (isCompanyOwesOwner.value) return 'is-warn'
-  if (isOwnerOwesCompany.value) return 'is-info'
-  return 'is-success'
-})
-
-const balanceFormatted = computed(() => formatMoney(Math.abs(balanceAmount.value)))
-
-const balanceHintText = computed(() => {
-  if (isCompanyOwesOwner.value) {
-    return `冲抵可用代收后，公司应走公账偿还老板垫款`
-  }
-  if (isOwnerOwesCompany.value) {
-    return `代收款超出垫付，沉淀资金建议转入公司公账`
-  }
-  return `私户代收与垫付开支刚好完全冲抵平衡`
-})
+const visiblePlatforms = computed(() => (
+  (summary.value.platforms || []).filter(p => p.platform && p.platform !== '未分平台')
+))
 
 // Columns
 const columns = [
   { title: '日期', key: 'occur_date', width: 96 },
   {
-    title: '类型', key: 'direction', width: 75,
+    title: '类型', key: 'record_type', width: 88,
     render: (row: PrivateExpense) => {
-      const isIncome = row.direction === 'income'
-      return h(NTag, { size: 'small', type: isIncome ? 'success' : 'error', bordered: false }, { default: () => isIncome ? '代收' : '垫付' })
+      const rt = resolveRecordType(row)
+      const meta = RECORD_TYPE_TAG[rt]
+      return h(NTag, { size: 'small', type: meta.type, bordered: false }, { default: () => meta.label })
     },
   },
-  { title: '事由', key: 'title', width: 180, ellipsis: { tooltip: true } },
   {
-    title: '归属 / 渠道', key: 'owner_name', width: 130,
-    render: (row: PrivateExpense) => h('div', { class: 'owner-cell' }, [
-      h('span', { class: 'owner-name' }, row.owner_name || '本人'),
-      h('span', { class: 'account-name' }, row.private_account || payerLabels[row.payer] || '其他'),
+    title: '事由 / 平台', key: 'title', minWidth: 180,
+    render: (row: PrivateExpense) => h('div', { class: 'title-cell' }, [
+      h('span', { class: 'row-title', title: row.title }, row.title),
+      h('div', { class: 'row-sub' }, [
+        row.platform ? h(NTag, { size: 'tiny', bordered: false, type: 'default' }, { default: () => row.platform }) : null,
+        row.category ? h('span', { class: 'row-cat' }, row.category) : null,
+      ]),
     ]),
   },
   {
-    title: '金额', key: 'amount', width: 120,
+    title: '归属 / 账户', key: 'owner_name', width: 126,
+    render: (row: PrivateExpense) => h('div', { class: 'owner-cell' }, [
+      h('span', { class: 'owner-name' }, row.owner_name || '本人'),
+      h('span', { class: 'account-name' }, row.private_account || '其他'),
+    ]),
+  },
+  {
+    title: '金额', key: 'amount', width: 118, align: 'right' as const,
     render: (row: PrivateExpense) => {
-      const isIncome = row.direction === 'income'
+      const rt = resolveRecordType(row)
+      const isIncome = rt === 'income'
       return h('span', {
         style: {
-          color: isIncome ? 'var(--solo-income)' : 'var(--solo-expense)',
+          color: rt === 'deposit' ? 'var(--solo-primary)' : isIncome ? 'var(--solo-income)' : 'var(--solo-expense)',
           fontWeight: 600,
           fontVariantNumeric: 'tabular-nums',
         },
@@ -308,44 +367,101 @@ const columns = [
     },
   },
   {
-    title: '分类', key: 'category', width: 110,
-    render: (row: PrivateExpense) => row.category ? h(NTag, { size: 'small', bordered: false }, { default: () => row.category }) : '-',
-  },
-  {
-    title: '状态', key: 'invoice_status', width: 120,
+    title: '状态与公账衔接', key: 'settlement_status', width: 165,
     render: (row: PrivateExpense) => {
-      if (isRecoverableDeposit(row)) {
-        return h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => '可收回押金' })
-      }
-      if (row.direction === 'income') {
-        const available = row.is_available === undefined ? true : Boolean(row.is_available)
-        return h(NTag, { size: 'small', type: available ? 'success' : 'warning', bordered: false }, {
-          default: () => available ? '可用代收' : '受限资金',
-        })
-      }
-      if (row.invoice_status === 'has_invoice') {
-        return h(NTag, { size: 'small', type: 'success', bordered: false }, { default: () => '有发票' })
-      } else if (row.invoice_status === 'substitute') {
-        const entryName = getOfficialEntryName(row.substitute_entry_id || '')
+      const st = resolveSettlementStatus(row)
+      const rt = resolveRecordType(row)
+      if (st === 'transferred') {
+        const entryId = row.linked_entry_id || row.substitute_entry_id || ''
+        const vLabel = row.linked_voucher_no || (entryId ? '查看凭证' : '已入公账')
         return h(NSpace, { vertical: true, size: 2 }, {
           default: () => [
-            h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '后续冲抵' }),
-            row.substitute_entry_id ? h('span', { style: { fontSize: '11px', color: 'var(--solo-text-muted)', display: 'block', maxWidth: '140px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `关联: ${entryName}`) : null,
+            h(NTag, { size: 'small', type: 'success', bordered: false }, { default: () => '已转入公账' }),
+            entryId
+              ? h('a', {
+                class: 'voucher-link',
+                onClick: (e: MouseEvent) => { e.preventDefault(); goVoucher(entryId) },
+              }, vLabel)
+              : null,
           ],
         })
-      } else {
-        return h(NTag, { size: 'small', type: 'error', bordered: false }, { default: () => '无发票' })
       }
+      if (st === 'returned') {
+        return h(NTag, { size: 'small', type: 'info', bordered: false }, {
+          default: () => rt === 'deposit' ? '押金已退回' : '已结清',
+        })
+      }
+      if (st === 'archived_offbook') {
+        return h(NTag, { size: 'small', type: 'default', bordered: false }, { default: () => '仅留体外' })
+      }
+      // open 状态：显示细粒度提示
+      if (rt === 'deposit') {
+        return h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => '在途押金' })
+      }
+      if (rt === 'income') {
+        const avail = row.is_available === undefined ? true : Boolean(row.is_available)
+        return h(NTag, { size: 'small', type: avail ? 'warning' : 'default', bordered: false }, {
+          default: () => avail ? '待转公账/开票' : '平台待结算',
+        })
+      }
+      if (row.tax_deduct_expectation === 'permanent_no_invoice') {
+        return h(NTag, { size: 'small', type: 'default', bordered: false }, { default: () => '永久无票' })
+      }
+      return h(NTag, { size: 'small', type: 'warning', bordered: false }, {
+        default: () => row.invoice_status === 'has_invoice' ? '已有票待入账' : '待补发票',
+      })
     },
   },
   {
-    title: '操作', key: 'actions', width: 88,
-    render: (row: PrivateExpense) => h(NSpace, { size: 4, wrap: false }, {
-      default: () => [
-        h(NButton, { size: 'tiny', quaternary: true, onClick: () => openEdit(row.id) }, { default: () => '编辑' }),
-        h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: () => confirmDelete(row.id) }, { default: () => '删除' }),
-      ],
-    }),
+    title: '操作', key: 'actions', width: 136,
+    render: (row: PrivateExpense) => {
+      const st = resolveSettlementStatus(row)
+      const rt = resolveRecordType(row)
+
+      const moreOptions = [
+        ...(st === 'open' ? [
+          { label: '关联已有公账凭证', key: 'link' },
+          { label: rt === 'deposit' ? '标记押金已退回' : '确认仅留体外', key: 'settle' },
+        ] : []),
+        ...(st === 'returned' || st === 'archived_offbook' ? [
+          { label: '恢复为待处理', key: 'reopen' },
+        ] : []),
+        { label: '编辑', key: 'edit' },
+        { label: '删除', key: 'delete' },
+      ]
+
+      const handleMore = (key: string) => {
+        if (key === 'link') openActionModal(row, 'link')
+        else if (key === 'settle') openActionModal(row, 'settle')
+        else if (key === 'reopen') handleReopen(row)
+        else if (key === 'edit') openEdit(row.id)
+        else if (key === 'delete') confirmDelete(row.id)
+      }
+
+      return h(NSpace, { size: 4, wrap: false }, {
+        default: () => [
+          st === 'open'
+            ? h(NButton, {
+              size: 'tiny',
+              type: 'primary',
+              secondary: true,
+              onClick: () => openActionModal(row, rt === 'deposit' ? 'settle' : 'transfer'),
+            }, { default: () => rt === 'deposit' ? '退回' : '转公账' })
+            : h(NButton, {
+              size: 'tiny',
+              quaternary: true,
+              onClick: () => openEdit(row.id),
+            }, { default: () => '详情' }),
+          h(NDropdown, {
+            trigger: 'click',
+            options: moreOptions,
+            onSelect: handleMore,
+          }, {
+            default: () => h(NButton, { size: 'tiny', quaternary: true }, { default: () => '更多' }),
+          }),
+        ],
+      })
+    },
   },
 ]
 
@@ -353,65 +469,63 @@ const columns = [
 async function handleExport() {
   exporting.value = true
   try {
-    const { startDate, endDate } = getMonthDateRange(selectedMonth.value)
-    const filter: PrivateExpenseFilter = {
-      direction: direction.value || undefined,
-      invoiceStatus: invoiceStatus.value || undefined,
-      startDate: startDate || undefined,
-      endDate: endDate || undefined,
-    }
+    const filter = buildCurrentFilter()
     const allItems = await getAllExpenses(ownerName.value, filter)
     if (allItems.length === 0) {
       message.warning('当前筛选条件下没有可导出的私账记录')
       return
     }
 
+    const statusTextMap: Record<PrivateSettlementStatus, string> = {
+      open: '体外待处理',
+      transferred: '已转入公账',
+      returned: '已退回/结清',
+      archived_offbook: '确认仅留体外',
+    }
+
     const detailRows = allItems.map(item => {
-      const isIncome = item.direction === 'income'
-      const invoiceStatusText = item.invoice_status === 'has_invoice'
-        ? '有发票'
-        : item.invoice_status === 'substitute'
-        ? '后续补票/冲抵'
-        : '无发票'
-      const entryName = item.substitute_entry_id ? getOfficialEntryName(item.substitute_entry_id) : ''
+      const rt = resolveRecordType(item)
+      const st = resolveSettlementStatus(item)
+      const isIncome = rt === 'income'
       return {
         '发生日期': item.occur_date || '',
-        '收支类型': isIncome ? '私户代收' : '老板垫付',
+        '业务类型': RECORD_TYPE_TAG[rt].label,
+        '所属平台': item.platform || '',
         '事由': item.title,
         '归属人': item.owner_name || '本人',
-        '收付渠道/账户': item.private_account || payerLabels[item.payer] || '其他',
+        '收付账户': item.private_account || '其他',
         '金额': (isIncome ? 1 : -1) * Number(item.amount),
-        '收支分类': item.category || '',
-        '发票与冲销状态': invoiceStatusText,
-        '关联公账凭证/说明': entryName || item.substitute_memo || '',
-        '备注': item.memo || '',
+        '分类': item.category || '',
+        '处理状态': statusTextMap[st],
+        '关联公账凭证号': item.linked_voucher_no || item.linked_entry_id || '',
+        '备注': item.settled_note || item.memo || '',
       }
     })
 
     const summaryRows = [
-      { '项目': '统计归属人', '数值/说明': ownerName.value ? `归属人：${ownerName.value}` : '全部归属人' },
+      { '项目': '统计范围', '数值/说明': ownerName.value ? `归属人：${ownerName.value}` : '全部归属人' },
       { '项目': '总记录数', '数值/说明': `${summary.value.count} 笔` },
-      { '项目': '私账垫付总额（支出）', '数值/说明': summary.value.expense_amount },
-      { '项目': '私户代收总额（收入）', '数值/说明': summary.value.income_amount },
-      { '项目': '可收回押金保证金', '数值/说明': summary.value.deposit_amount || 0 },
-      { '项目': '可用代收金额', '数值/说明': summary.value.available_income_amount || 0 },
-      { '项目': '可冲销金额', '数值/说明': summary.value.offset_amount },
-      { '项目': '对账清偿净额', '数值/说明': summary.value.balance_amount },
-      { '项目': '清偿对账结论', '数值/说明': balanceTitle.value },
-      { '项目': '建议操作', '数值/说明': balanceHintText.value },
+      { '项目': '待处理体外支出', '数值/说明': summary.value.open_expense_amount || 0 },
+      { '项目': '其中：待补发票支出', '数值/说明': summary.value.pending_invoice_expense_amount || 0 },
+      { '项目': '其中：永久无票支出', '数值/说明': summary.value.permanent_no_invoice_expense_amount || 0 },
+      { '项目': '体外/平台净收款', '数值/说明': summary.value.open_net_income_amount || 0 },
+      { '项目': '其中：平台/私户收款总额', '数值/说明': summary.value.open_income_gross_amount || 0 },
+      { '项目': '其中：平台退货与佣金扣减', '数值/说明': summary.value.open_platform_deduction_amount || 0 },
+      { '项目': '在途押金保证金', '数值/说明': summary.value.open_deposit_amount || 0 },
+      { '项目': '已转入公账', '数值/说明': `${summary.value.transferred_count || 0} 笔（¥${Number(summary.value.transferred_amount || 0).toFixed(2)}）` },
     ]
 
     const wb = XLSX.utils.book_new()
     const wsDetail = XLSX.utils.json_to_sheet(detailRows)
     wsDetail['!cols'] = [
-      { wch: 12 }, { wch: 10 }, { wch: 24 }, { wch: 10 }, { wch: 16 },
-      { wch: 12 }, { wch: 14 }, { wch: 16 }, { wch: 24 }, { wch: 20 },
+      { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 24 }, { wch: 10 },
+      { wch: 14 }, { wch: 12 }, { wch: 14 }, { wch: 14 }, { wch: 20 }, { wch: 22 },
     ]
     XLSX.utils.book_append_sheet(wb, wsDetail, '私账收支明细')
 
     const wsSummary = XLSX.utils.json_to_sheet(summaryRows)
     wsSummary['!cols'] = [{ wch: 24 }, { wch: 36 }]
-    XLSX.utils.book_append_sheet(wb, wsSummary, '对账清偿汇总')
+    XLSX.utils.book_append_sheet(wb, wsSummary, '体外账与转公账汇总')
 
     const dateStr = new Date().toISOString().slice(0, 10)
     const fileName = `老板私账对账单_${ownerName.value || '全部'}_${dateStr}.xlsx`
@@ -424,7 +538,6 @@ async function handleExport() {
   }
 }
 
-// 静默重拉，保证切页时数据最新
 usePageRefresh(loadData)
 </script>
 
@@ -434,10 +547,12 @@ usePageRefresh(loadData)
     <div class="page-header">
       <div class="header-left">
         <div class="title-row">
-          <h2>小私账</h2>
-          <NTag size="small" :bordered="false" round type="info">老板个人对账</NTag>
+          <h2>老板私账</h2>
+          <NTag size="small" :bordered="false" round type="info">体外账与平台中转</NTag>
         </div>
-        <p class="subtitle">把个人垫付与公司公账算清楚，不仅是税务合规底线，更是银行授信与投资人尽调时评估公司治理规范度的第一道门槛</p>
+        <p class="subtitle">
+          集中记录暂未入公账的无票支出、非对公平台收支与在途押金；补票或确认申报时一键转入公司公账，自动进入凭证与垫付台账
+        </p>
       </div>
       <div class="header-actions">
         <NButton size="small" secondary :loading="exporting" @click="handleExport">
@@ -451,45 +566,73 @@ usePageRefresh(loadData)
       </div>
     </div>
 
-    <!-- 4-Stat Conclusion Cards -->
+    <!-- 4-Stat Synced Cards -->
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-header">
-          <span class="stat-label">私账垫付</span>
-          <span class="stat-badge expense">{{ summary.count }} 笔记录</span>
+          <span class="stat-label">待处理体外支出</span>
+          <span class="stat-badge expense">未入公账</span>
         </div>
-        <div class="stat-value expense-text">{{ formatMoney(summary.expense_amount) }}</div>
-        <div class="stat-desc">老板个人垫付的公司经营支出</div>
+        <div class="stat-value expense-text">{{ formatMoney(summary.open_expense_amount || 0) }}</div>
+        <div class="stat-desc">
+          待补票 {{ formatMoney(summary.pending_invoice_expense_amount || 0) }} · 永久无票 {{ formatMoney(summary.permanent_no_invoice_expense_amount || 0) }}
+        </div>
       </div>
 
       <div class="stat-card">
         <div class="stat-header">
-          <span class="stat-label">私户代收</span>
-          <span class="stat-badge income">可用 {{ formatMoney(summary.available_income_amount || 0) }}</span>
+          <span class="stat-label">体外/平台净收款</span>
+          <span class="stat-badge income">扣退货佣金</span>
         </div>
-        <div class="stat-value income-text">{{ formatMoney(summary.income_amount) }}</div>
-        <div class="stat-desc">个人账户代收公司业务款项</div>
+        <div class="stat-value income-text">{{ formatMoney(summary.open_net_income_amount || 0) }}</div>
+        <div class="stat-desc">
+          代收 {{ formatMoney(summary.open_income_gross_amount || 0) }} − 退货/佣金 {{ formatMoney(summary.open_platform_deduction_amount || 0) }}
+        </div>
       </div>
 
       <div class="stat-card">
         <div class="stat-header">
-          <span class="stat-label">可收回押金</span>
-          <span class="stat-badge muted">受限资金</span>
+          <span class="stat-label">在途押金保证金</span>
+          <span class="stat-badge muted">可收回资产</span>
         </div>
-        <div class="stat-value">{{ formatMoney(summary.deposit_amount || 0) }}</div>
-        <div class="stat-desc">平台或合同保证金，不参与日常冲抵</div>
+        <div class="stat-value">{{ formatMoney(summary.open_deposit_amount || 0) }}</div>
+        <div class="stat-desc">
+          不计入损益<template v-if="(summary.returned_deposit_amount || 0) > 0"> · 已退回 {{ formatMoney(summary.returned_deposit_amount || 0) }}</template>
+        </div>
       </div>
 
-      <div class="stat-card highlight-card" :class="balanceCardClass">
+      <div class="stat-card highlight-card is-success">
         <div class="stat-header">
-          <span class="stat-label">{{ balanceTitle }}</span>
-          <span class="stat-badge" :class="balanceBadgeClass">{{ balanceBadgeText }}</span>
+          <span class="stat-label">已转入公账</span>
+          <span class="stat-badge badge-success">{{ summary.transferred_count || 0 }} 笔闭环</span>
         </div>
-        <div class="stat-value" :class="isCompanyOwesOwner ? 'warn-text' : isOwnerOwesCompany ? 'info-text' : ''">
-          {{ balanceFormatted }}
-        </div>
-        <div class="stat-desc">{{ balanceHintText }}</div>
+        <div class="stat-value income-text">{{ formatMoney(summary.transferred_amount || 0) }}</div>
+        <div class="stat-desc">已生成或关联正式凭证，首页含私账自动去重</div>
       </div>
+    </div>
+
+    <!-- Platform Quick Summary Pills -->
+    <div v-if="visiblePlatforms.length > 0" class="platform-strip">
+      <span class="strip-label">按平台速览：</span>
+      <button
+        v-for="p in visiblePlatforms"
+        :key="p.platform"
+        type="button"
+        class="platform-pill"
+        :class="{ active: platform === p.platform }"
+        @click="togglePlatformFilter(p.platform)"
+      >
+        <strong>{{ p.platform }}</strong>
+        <span v-if="Number(p.income_amount) > 0 || Number(p.deduction_amount) > 0" class="pill-income">
+          净收 {{ formatMoney(p.net_income_amount) }}
+        </span>
+        <span v-if="Number(p.expense_amount) > 0" class="pill-expense">
+          支出 {{ formatMoney(p.expense_amount) }}
+        </span>
+        <span v-if="Number(p.deposit_amount) > 0" class="pill-deposit">
+          押金 {{ formatMoney(p.deposit_amount) }}
+        </span>
+      </button>
     </div>
 
     <!-- Unified Filter Bar -->
@@ -498,23 +641,30 @@ usePageRefresh(loadData)
         <NSelect
           v-model:value="ownerName"
           :options="[{ label: '全部归属人', value: '' }, ...ownerOptions]"
-          placeholder="资金归属人"
+          placeholder="归属人"
+          size="small"
+          style="width: 120px"
+        />
+        <NSelect
+          v-model:value="recordType"
+          :options="recordTypeOptions"
+          placeholder="业务类型"
+          size="small"
+          style="width: 145px"
+        />
+        <NSelect
+          v-model:value="platform"
+          :options="[{ label: '全部平台/渠道', value: '' }, ...platformOptions]"
+          placeholder="所属平台"
+          size="small"
+          style="width: 135px"
+        />
+        <NSelect
+          v-model:value="settlementStatus"
+          :options="settlementStatusOptions"
+          placeholder="处理状态"
           size="small"
           style="width: 130px"
-        />
-        <NSelect
-          v-model:value="direction"
-          :options="directionOptions"
-          placeholder="收支方向"
-          size="small"
-          style="width: 140px"
-        />
-        <NSelect
-          v-model:value="invoiceStatus"
-          :options="invoiceStatusOptions"
-          placeholder="发票状态"
-          size="small"
-          style="width: 140px"
         />
         <SoloMonthPicker
           v-model:value="selectedMonth"
@@ -562,7 +712,7 @@ usePageRefresh(loadData)
     </NSpin>
 
     <p class="pe-disclaimer">
-      提示：私账垫资冲销与余额测算基于您录入的记录及一般财务规则生成，仅供内部对账参考，不构成法定税务筹划或合规担保；实际资金往来与税前扣除请确保原始凭据真实合法，并以主管税务机关口径为准。
+      提示：体外私账仅供经营跟踪与转入公账前的中转管理；正式入账后的老板/员工垫付请前往「垫付未报销汇总」核销还款，永久无票支出入账时请按税法口径在企业所得税汇算清缴时作纳税调增。
     </p>
 
     <!-- Delete confirm -->
@@ -570,18 +720,27 @@ usePageRefresh(loadData)
       v-model:show="showDeleteModal"
       preset="dialog"
       title="确认删除"
-      content="确定要删除这条私账记录吗？"
+      content="确定要删除这条私账记录吗？（如已转入公账，不会自动删除对应公账凭证）"
       positive-text="删除"
       negative-text="取消"
       @positive-click="handleDelete"
       @negative-click="showDeleteModal = false"
     />
 
-    <!-- Private expense drawer -->
+    <!-- Private expense create/edit drawer -->
     <PrivateExpenseDrawer
       v-model:show="drawerVisible"
       :expense-id="editingExpenseId"
-      @success="handleDrawerSuccess"
+      @success="handleMutationSuccess"
+    />
+
+    <!-- Transfer / Link / Settle action modal -->
+    <PrivateExpenseActionModal
+      v-model:show="actionModalVisible"
+      :expense="actionTarget"
+      :initial-tab="actionInitialTab"
+      :official-entries="officialEntries"
+      @success="handleMutationSuccess"
     />
   </div>
 </template>
@@ -600,7 +759,7 @@ usePageRefresh(loadData)
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 
 .header-left {
@@ -625,9 +784,6 @@ usePageRefresh(loadData)
   margin: 4px 0 0;
   font-size: 13px;
   color: var(--solo-text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .header-actions {
@@ -642,7 +798,7 @@ usePageRefresh(loadData)
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
   width: 100%;
   box-sizing: border-box;
 }
@@ -659,22 +815,11 @@ usePageRefresh(loadData)
   min-width: 0;
   box-sizing: border-box;
   overflow: hidden;
-  transition: all 0.2s ease;
 }
 
-.stat-card.highlight-card {
-  background: color-mix(in oklch, var(--solo-bg-card) 92%, var(--solo-primary) 8%);
-  border-color: color-mix(in oklch, var(--solo-border-light) 70%, var(--solo-primary) 30%);
-}
-
-.stat-card.highlight-card.is-warn {
-  background: color-mix(in oklch, var(--solo-bg-card) 94%, #f59e0b 6%);
-  border-color: color-mix(in oklch, var(--solo-border-light) 60%, #f59e0b 40%);
-}
-
-.stat-card.highlight-card.is-info {
-  background: color-mix(in oklch, var(--solo-bg-card) 94%, #3b82f6 6%);
-  border-color: color-mix(in oklch, var(--solo-border-light) 60%, #3b82f6 40%);
+.stat-card.highlight-card.is-success {
+  background: color-mix(in oklch, var(--solo-bg-card) 94%, var(--solo-income) 6%);
+  border-color: color-mix(in oklch, var(--solo-border-light) 65%, var(--solo-income) 35%);
 }
 
 .stat-header {
@@ -683,7 +828,6 @@ usePageRefresh(loadData)
   justify-content: space-between;
   gap: 6px;
   margin-bottom: 4px;
-  min-width: 0;
 }
 
 .stat-label {
@@ -691,9 +835,6 @@ usePageRefresh(loadData)
   color: var(--solo-text-secondary);
   font-weight: 500;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
 }
 
 .stat-badge {
@@ -702,7 +843,6 @@ usePageRefresh(loadData)
   border-radius: 999px;
   font-weight: 500;
   white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .stat-badge.expense {
@@ -720,16 +860,6 @@ usePageRefresh(loadData)
   color: var(--solo-text-muted);
 }
 
-.stat-badge.badge-warn {
-  background: rgba(245, 158, 11, 0.15);
-  color: #d97706;
-}
-
-.stat-badge.badge-info {
-  background: rgba(59, 130, 246, 0.15);
-  color: #2563eb;
-}
-
 .stat-badge.badge-success {
   background: color-mix(in oklch, var(--solo-income) 15%, transparent);
   color: var(--solo-income);
@@ -742,9 +872,6 @@ usePageRefresh(loadData)
   line-height: 1.2;
   margin-bottom: 3px;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .stat-value.expense-text {
@@ -755,14 +882,6 @@ usePageRefresh(loadData)
   color: var(--solo-income);
 }
 
-.stat-value.warn-text {
-  color: #d97706;
-}
-
-.stat-value.info-text {
-  color: #2563eb;
-}
-
 .stat-desc {
   font-size: 11.5px;
   color: var(--solo-text-muted);
@@ -770,7 +889,54 @@ usePageRefresh(loadData)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
+}
+
+.platform-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.strip-label {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+}
+
+.platform-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-card);
+  color: var(--solo-text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.platform-pill:hover,
+.platform-pill.active {
+  border-color: var(--solo-primary);
+  background: var(--solo-bg-blue-soft, #edf3ff);
+}
+
+.pill-income {
+  color: var(--solo-income);
+  font-variant-numeric: tabular-nums;
+}
+
+.pill-expense {
+  color: var(--solo-expense);
+  font-variant-numeric: tabular-nums;
+}
+
+.pill-deposit {
+  color: var(--solo-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .filter-bar {
@@ -784,20 +950,39 @@ usePageRefresh(loadData)
   background: var(--solo-bg-card);
   border: 1px solid var(--solo-border-light);
   border-radius: var(--solo-radius-lg);
-  box-sizing: border-box;
 }
 
 .filter-left {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
-.filter-right {
+.title-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.row-title {
+  color: var(--solo-text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-sub {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.row-cat {
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
 }
 
 .owner-cell {
@@ -818,6 +1003,17 @@ usePageRefresh(loadData)
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.voucher-link {
+  font-size: 11.5px;
+  color: var(--solo-primary);
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.voucher-link:hover {
+  text-decoration: underline;
 }
 
 .table-card {
@@ -850,9 +1046,6 @@ usePageRefresh(loadData)
   .page-header {
     flex-direction: column;
     align-items: stretch;
-  }
-  .header-actions {
-    justify-content: flex-end;
   }
 }
 </style>

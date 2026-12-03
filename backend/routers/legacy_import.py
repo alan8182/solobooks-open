@@ -13,7 +13,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Body, Depends, Header
 
 from db.session import session_scope
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from services.accounting_core_service import ensure_tenant
 from services.audit_service import log_action
 from services.legacy_import_service import (
@@ -48,7 +48,7 @@ async def _ensure_ready(company_id: str, user_id: str) -> None:
 async def parse_balance(
     rows: list[dict[str, Any]] = Body(..., embed=True),
     mapping: Optional[dict[str, str]] = Body(None),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """科目余额表解析：科目存在性校验 + 按名称匹配建议 + 借贷合计。"""
     await _ensure_ready(ctx.company_id, ctx.user_id)
@@ -62,7 +62,7 @@ async def confirm_balance(
     start_period: Optional[str] = Body(None),
     mapping: Optional[dict[str, str]] = Body(None),
     step_up_token: Optional[str] = Header(None, alias="Step-Up-Token"),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """确认导入期初：包装 save_opening_balances（借贷平衡/YTD/幂等沿用既有保障）。"""
     result = await confirm_balance_import(
@@ -85,7 +85,7 @@ async def confirm_balance(
 async def parse_vouchers(
     rows: list[dict[str, Any]] = Body(..., embed=True),
     mapping: Optional[dict[str, str]] = Body(None),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """凭证分录解析：逐凭证借贷平衡 + 科目存在性 + 启用日期校验。"""
     await _ensure_ready(ctx.company_id, ctx.user_id)
@@ -103,7 +103,7 @@ async def confirm_vouchers(
     batch_id: str = Body(""),
     post: bool = Body(False),
     mapping: Optional[dict[str, str]] = Body(None),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """确认导入历史凭证：默认 draft 待审，post=true 才批量过账。"""
     result = await confirm_voucher_import(
@@ -127,7 +127,7 @@ async def confirm_vouchers(
 
 @router.post("/link-opening-partners")
 async def link_partners(
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """期初旧格式 partner_name 文本 → partners 主数据（幂等）。"""
     result = await link_opening_partners(ctx.company_id, ctx.user_id)

@@ -7,7 +7,8 @@
  * - 命中模糊组恒展示候选 chips（资本公积等备选不得因 LLM 高置信度而时有时无）；
  * - 高置信度（≥0.95）视为 AI 已决断，不拦截批量确认；低置信度模糊行必须逐笔决断。
  */
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { nextTick, ref } from 'vue'
 
 vi.mock('naive-ui', () => ({
@@ -56,6 +57,12 @@ vi.mock('@/api/rd', () => ({
 import apiClient from '@/api/client'
 import { loadAccountMapping } from '@/utils/accounting'
 import { useReconciliationWorkspace } from '@/pages/closing-wizard/composables/useReconciliationWorkspace'
+// 9a477a4e 起 useReconciliationWorkspace 组装时读 workspace 视图 store：
+// 直接在用例外调用 composable 需要 active pinia（仓库惯例同 adminFramework）
+beforeEach(() => {
+  setActivePinia(createPinia())
+})
+
 
 function buildWorkspace() {
   return useReconciliationWorkspace({

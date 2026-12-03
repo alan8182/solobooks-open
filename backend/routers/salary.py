@@ -11,8 +11,9 @@ import base64
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 import services.salary_service as service
+from services.audit_service import log_action
 from services.zhipu_ocr import resolve_receipt_image_mime, validate_receipt_image_bytes
 
 router = APIRouter(prefix="/api/salary", tags=["salary"], dependencies=[Depends(require_auth)])
@@ -31,6 +32,9 @@ class EmployeeCreate(BaseModel):
     hire_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     # 月度专项附加扣除合计（子女教育/房贷/赡养老人等），个税累计预扣试算用
     special_additional_deduction: Decimal = Field(default=Decimal("0"), ge=0)
+    # 选填 PII：列表接口不回显，仅编辑详情返回
+    id_card_no: Optional[str] = None
+    bank_account_no: Optional[str] = None
 
 class EmployeeUpdate(BaseModel):
     name: Optional[str] = None
@@ -42,6 +46,25 @@ class EmployeeUpdate(BaseModel):
     is_owner: Optional[bool] = None
     hire_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     special_additional_deduction: Optional[Decimal] = Field(default=None, ge=0)
+    id_card_no: Optional[str] = None
+    bank_account_no: Optional[str] = None
+
+class EmployeeImportRow(BaseModel):
+    """批量导入行：金额/日期用宽松类型，逐行校验并把错误按行返回，避免整批 422。"""
+    row: int = 0
+    name: str = ""
+    department: str = ""
+    hire_date: Any = None
+    base_salary: Any = None
+    social_security_base: Any = None
+    housing_fund_base: Any = None
+    special_additional_deduction: Any = None
+    is_owner: Any = None
+    id_card_no: Any = None
+    bank_account_no: Any = None
+
+class EmployeeImportRequest(BaseModel):
+    rows: List[EmployeeImportRow]
 
 class RecordUpdateItem(BaseModel):
     id: str
@@ -56,6 +79,8 @@ class RecordUpdateItem(BaseModel):
     personal_housing_fund: Optional[Decimal] = Field(default=None, ge=0)
     company_social_insurance: Optional[Decimal] = Field(default=None, ge=0)
     company_housing_fund: Optional[Decimal] = Field(default=None, ge=0)
+    # 补助/扣款说明：可打印工资表与工资条的备注列
+    remark: Optional[str] = Field(default=None, max_length=200)
 
 class SheetRecordsUpdate(BaseModel):
     records: List[RecordUpdateItem]
@@ -77,19 +102,88 @@ async def get_employees(ctx: AuthContext = Depends(require_auth)):
     return await service.list_employees(ctx.company_id)
 
 @router.post("/employees")
-async def add_employee(req: EmployeeCreate, ctx: AuthContext = Depends(require_auth)):
+async def add_employee(req: EmployeeCreate, ctx: AuthContext = Depends(require_posting_role)):
     """Create a new employee."""
-    return await service.create_employee(
-        company_id=ctx.company_id,
-        name=req.name,
-        department=req.department,
-        base_salary=req.base_salary,
-        social_security_base=req.social_security_base,
-        is_owner=req.is_owner,
-        hire_date=req.hire_date,
-        special_additional_deduction=req.special_additional_deduction,
-        housing_fund_base=req.housing_fund_base,
+    try:
+        created = await service.create_employee(
+            company_id=ctx.company_id,
+            name=req.name,
+            department=req.department,
+            base_salary=req.base_salary,
+            social_security_base=req.social_security_base,
+            is_owner=req.is_owner,
+            hire_date=req.hire_date,
+            special_additional_deduction=req.special_additional_deduction,
+            housing_fund_base=req.housing_fund_base,
+            id_card_no=req.id_card_no,
+            bank_account_no=req.bank_account_no,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if req.is_owner:
+        await _ensure_shareholder_for_owner(ctx, req.name)
+    return created
+
+
+@router.get("/employees/{employee_id}")
+async def get_employee(employee_id: str, ctx: AuthContext = Depends(require_posting_role)):
+    """编辑弹窗专用详情：返回完整身份证号/银行卡号，仅记账角色可见。"""
+    employee = await service.get_employee(ctx.company_id, employee_id)
+    if not employee:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    return employee
+
+
+@router.post("/employees/import/parse")
+async def parse_employee_import(req: EmployeeImportRequest, ctx: AuthContext = Depends(require_posting_role)):
+    """批量导入预览：只读校验，返回逐行 新增/重复/错误 状态。"""
+    try:
+        return await service.parse_employee_import(
+            ctx.company_id, [row.model_dump() for row in req.rows]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/employees/import")
+async def import_employees(req: EmployeeImportRequest, ctx: AuthContext = Depends(require_posting_role)):
+    """确认批量导入：只新增，重复行跳过并在结果中说明。"""
+    try:
+        result = await service.import_employees(
+            ctx.company_id, [row.model_dump() for row in req.rows]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    for item in result.get("created", []):
+        if item.get("is_owner"):
+            await _ensure_shareholder_for_owner(ctx, str(item.get("name") or ""))
+    await log_action(
+        ctx.company_id, ctx.user_id, "import", "employee", None,
+        {
+            "imported": result.get("imported", 0),
+            "duplicate": result.get("duplicate_count", 0),
+            "errors": result.get("error_count", 0),
+        },
     )
+    return result
+
+
+async def _ensure_shareholder_for_owner(ctx: AuthContext, name: str) -> None:
+    """员工勾了「是否是老板」→ 股东页缺失时补同名档案（反向便捷联动）。
+
+    两域仍分设：税务标记与垫付往来识别各管一摊，这里只保证股东页能看到人。
+    联动失败不阻断工资保存（股东页仍可手工/导入补录）。
+    """
+    try:
+        from services.shareholder_service import ensure_shareholder_from_owner
+
+        await ensure_shareholder_from_owner(ctx.company_id, name, user_id=ctx.user_id)
+    except Exception:  # noqa: BLE001
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "员工业主标记联动股东档案失败 company=%s name=%s", ctx.company_id, name, exc_info=True
+        )
 
 @router.put("/employees/{employee_id}")
 async def update_employee(
@@ -97,16 +191,21 @@ async def update_employee(
     req: EmployeeUpdate,
     month: Optional[str] = None,
     recalculate: bool = False,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """Update employee details; optionally recalculate that employee's draft salary row."""
-    updated = await service.update_employee(
-        company_id=ctx.company_id,
-        employee_id=employee_id,
-        updates=req.model_dump(exclude_unset=True)
-    )
+    try:
+        updated = await service.update_employee(
+            company_id=ctx.company_id,
+            employee_id=employee_id,
+            updates=req.model_dump(exclude_unset=True)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not updated:
         raise HTTPException(status_code=404, detail="Employee not found")
+    if updated.get("is_owner"):
+        await _ensure_shareholder_for_owner(ctx, str(updated.get("name") or req.name or ""))
     if recalculate and month:
         await service.recalculate_draft_withholdings(
             ctx.company_id,
@@ -117,7 +216,7 @@ async def update_employee(
     return updated
 
 @router.delete("/employees/{employee_id}")
-async def delete_employee(employee_id: str, ctx: AuthContext = Depends(require_auth)):
+async def delete_employee(employee_id: str, ctx: AuthContext = Depends(require_posting_role)):
     """Archive/delete employee."""
     archived = await service.archive_employee(ctx.company_id, employee_id)
     if not archived:
@@ -129,11 +228,14 @@ async def get_sheet(month: str, ctx: AuthContext = Depends(require_auth)):
     """Get or auto-create the salary sheet for a month."""
     if not len(month) == 7 or month[4] != "-":
         raise HTTPException(status_code=400, detail="Invalid month format, use YYYY-MM")
-    return await service.get_or_create_salary_sheet(ctx.company_id, month)
+    try:
+        return await service.get_or_create_salary_sheet(ctx.company_id, month)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/sheets/{month}/sync-previous")
-async def sync_sheet_from_previous(month: str, ctx: AuthContext = Depends(require_auth)):
+async def sync_sheet_from_previous(month: str, ctx: AuthContext = Depends(require_posting_role)):
     """将草稿状态工资表重新同步为上月固定工资、社保公积金与最新花名册/个税。"""
     if not len(month) == 7 or month[4] != "-":
         raise HTTPException(status_code=400, detail="Invalid month format, use YYYY-MM")
@@ -174,7 +276,7 @@ async def get_departments(ctx: AuthContext = Depends(require_auth)):
 @router.put("/departments")
 async def put_departments(
     req: DepartmentsUpdate,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """保存部门字典；仍有在职员工的部门不允许移除。"""
     try:
@@ -255,7 +357,7 @@ async def put_rates(
     req: PayrollRatesUpdate,
     month: Optional[str] = None,
     recalculate: bool = False,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """保存账套级比例；recalculate=true 时顺带按新比例重算指定月份的草稿工资表。"""
     try:
@@ -275,7 +377,7 @@ async def put_rates(
 @router.post("/rates/parse-screenshot")
 async def parse_rates_screenshot(
     file: UploadFile = File(...),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """上传或粘贴税务局社保核定表/明细截图 → 多模态视觉大模型提取费率。"""
     content = await file.read()
@@ -301,7 +403,7 @@ async def parse_rates_screenshot(
 
 
 @router.put("/sheets/{month}/records")
-async def update_records(month: str, req: SheetRecordsUpdate, ctx: AuthContext = Depends(require_auth)):
+async def update_records(month: str, req: SheetRecordsUpdate, ctx: AuthContext = Depends(require_posting_role)):
     """Update all record amounts in the salary sheet."""
     try:
         records_data = [item.dict() for item in req.records]
@@ -318,7 +420,7 @@ async def get_rd_allocations(month: str, ctx: AuthContext = Depends(require_auth
 async def put_rd_allocations(
     month: str,
     req: RdSalaryAllocationsUpdate,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     from services.rd_allocation_service import replace_salary_allocations
     allocations = await replace_salary_allocations(
@@ -330,7 +432,7 @@ async def put_rd_allocations(
     return {"allocations": allocations}
 
 @router.post("/sheets/{month}/accrue")
-async def accrue_sheet(month: str, ctx: AuthContext = Depends(require_auth)):
+async def accrue_sheet(month: str, ctx: AuthContext = Depends(require_posting_role)):
     """Accrue salary sheet and generate double-entry voucher."""
     try:
         return await service.accrue_salary_sheet(ctx.company_id, ctx.user_id, month)
@@ -348,7 +450,7 @@ async def unaccrue_sheet(
     month: str,
     request: Request,
     req: Optional[SheetUnaccrueRequest] = None,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """撤销工资表确认：冲销/删除计提凭证并退回草稿；可选连带冲销付款与解绑银行流水。"""
     from uuid import uuid4
@@ -388,7 +490,7 @@ async def payment_suggestions(ctx: AuthContext = Depends(require_auth)):
 @router.post("/payments/apply")
 async def apply_payment(
     req: SalaryPaymentApplyRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """确认流水为工资发放：生成发放凭证并按流水日期核销。"""
     from uuid import uuid4
@@ -406,7 +508,7 @@ async def apply_payment(
 
 
 @router.post("/sheets/{month}/pay")
-async def pay_sheet(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_auth)):
+async def pay_sheet(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_posting_role)):
     """Pay salary sheet and generate cash outflow voucher."""
     try:
         return await service.pay_salary_sheet(
@@ -418,7 +520,7 @@ async def pay_sheet(month: str, req: Optional[SheetPayRequest] = None, ctx: Auth
 
 
 @router.post("/sheets/{month}/pay-social")
-async def pay_social(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_auth)):
+async def pay_social(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_posting_role)):
     """缴纳本月社会保险（单位+个人部分），不含公积金。
 
     借 221102（单位社保）+ 221104（代扣个人社保），贷 1002。
@@ -433,7 +535,7 @@ async def pay_social(month: str, req: Optional[SheetPayRequest] = None, ctx: Aut
 
 
 @router.post("/sheets/{month}/pay-housing-fund")
-async def pay_housing_fund(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_auth)):
+async def pay_housing_fund(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_posting_role)):
     """缴纳本月住房公积金（单位+个人部分），与社保可分开核销。"""
     try:
         return await service.pay_payroll_liability(
@@ -445,7 +547,7 @@ async def pay_housing_fund(month: str, req: Optional[SheetPayRequest] = None, ct
 
 
 @router.post("/sheets/{month}/pay-tax")
-async def pay_tax(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_auth)):
+async def pay_tax(month: str, req: Optional[SheetPayRequest] = None, ctx: AuthContext = Depends(require_posting_role)):
     """缴纳本月个税。
 
     借 2221012（应交个人所得税），贷 1002。个税为 0 时直接返回
@@ -475,7 +577,7 @@ async def liability_suggestions(ctx: AuthContext = Depends(require_auth)):
 @router.post("/liabilities/apply")
 async def apply_liability(
     req: PayrollLiabilityApplyRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """确认流水为社保/公积金/个税缴纳：生成缴纳凭证并按流水日期核销。"""
     from uuid import uuid4
@@ -493,31 +595,29 @@ async def apply_liability(
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _csv_response(body: str, filename: str) -> Response:
-    from services.backfill_service import csv_response_body
-
+def _xlsx_response(body: bytes, filename: str) -> Response:
     return Response(
-        content=csv_response_body(body),
-        media_type="text/csv; charset=utf-8",
+        content=body,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
     )
 
 
 @router.get("/sheets/{month}/export")
 async def export_sheet(month: str, ctx: AuthContext = Depends(require_auth)):
-    """导出整月工资表 CSV（含合计行与费率口径）。"""
+    """导出整月工资表 XLSX（可打印签字：合计、大写金额、签字栏）。"""
     try:
-        body, filename = await service.export_salary_sheet_csv(ctx.company_id, month)
+        body, filename = await service.export_salary_sheet_xlsx(ctx.company_id, month)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return _csv_response(body, filename)
+    return _xlsx_response(body, filename)
 
 
 @router.get("/sheets/{month}/payslip/{record_id}")
 async def export_payslip(month: str, record_id: str, ctx: AuthContext = Depends(require_auth)):
-    """导出单人工资条 CSV，用于发给员工。"""
+    """导出单人工资条 XLSX，可直接发给员工签字。"""
     try:
-        body, filename = await service.export_payslip_csv(ctx.company_id, month, record_id)
+        body, filename = await service.export_payslip_xlsx(ctx.company_id, month, record_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return _csv_response(body, filename)
+    return _xlsx_response(body, filename)

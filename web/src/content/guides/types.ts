@@ -22,6 +22,7 @@ export type GuideId =
   | 'iit'
   | 'social-insurance'
   | 'social-enrollment'
+  | 'social-rates-screenshot'
 
 export interface GuideImage {
   /** public 下的绝对路径，例如 /guides/wechat-bill/01.webp */
@@ -48,8 +49,8 @@ export interface Guide {
   summary: string
   /** 截图核对月份，如 '2026-11' */
   updatedAt: string
-  /** 腾讯文档最新版。内容仍在文档里维护，这里只是兜底入口 */
-  sourceUrl: string
+  /** 腾讯文档最新版；内容由产品内整理、没有对应文档时留空，抽屉不显示来源链接 */
+  sourceUrl?: string
   /** 顶部提醒，放合规要点或「什么时候可以跳过」 */
   notice?: string
   /**

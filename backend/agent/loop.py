@@ -35,6 +35,19 @@ from services.tax_policy_card import POLICY_CARD_MD
 
 logger = logging.getLogger(__name__)
 
+VIEWER_BLOCKED_TOOLS = frozenset({
+    "record_cash_forecast_event",
+    "record_private_expense",
+    "propose_match",
+    "propose_accrual",
+    "propose_asset_closure",
+    "update_company_profile",
+    "propose_voucher",
+    "propose_vouchers",
+    "propose_statement_vouchers",
+    "propose_company_setup",
+})
+
 
 @dataclass
 class LoopContext:
@@ -42,6 +55,7 @@ class LoopContext:
     company_id: str
     conversation_id: Optional[str] = None
     workspace_view: Optional[str] = None
+    role: str = "owner"
 
     def tool_ctx(self) -> ToolContext:
         return ToolContext(
@@ -102,13 +116,20 @@ async def _build_system_prompt(ctx: LoopContext) -> str:
         )
     else:
         view_block = ""
+    role_block = (
+        "\n\n## 当前成员角色\n"
+        "当前用户为「只读查看（viewer）」角色，仅可查询账务、报表与合规政策，"
+        "严禁执行或起草任何记账、修改公司档案、生成待确认草稿或派发申报等写操作。"
+        if ctx.role == "viewer"
+        else ""
+    )
     return AGENT_SYSTEM_PROMPT.format(
         today=now.strftime("%Y-%m-%d"),
         weekday=WEEKDAYS[now.weekday()],
         month=now.strftime("%Y-%m"),
         card=POLICY_CARD_MD,
         opening_url=f"{APP_PUBLIC_URL}/mine/opening",
-    ) + view_block + profile_block
+    ) + view_block + role_block + profile_block
 
 
 def _summarize_result(result: object) -> str:
@@ -213,9 +234,18 @@ async def run_agent_stream(
     ctx: LoopContext, messages: List[dict], enable_thinking: bool = False
 ) -> AsyncIterator[dict]:
     """运行 agent 循环，逐个产出 SSE 事件。"""
+    active_schemas = (
+        [
+            s
+            for s in PRODUCT_AGENT_TOOL_SCHEMAS
+            if s["function"]["name"] not in VIEWER_BLOCKED_TOOLS
+        ]
+        if ctx.role == "viewer"
+        else PRODUCT_AGENT_TOOL_SCHEMAS
+    )
     yield {
         "type": "meta",
-        "tools": [t["function"]["name"] for t in PRODUCT_AGENT_TOOL_SCHEMAS],
+        "tools": [t["function"]["name"] for t in active_schemas],
         "maxSteps": MAX_STEPS,
         "companyId": ctx.company_id,
         "enableThinking": enable_thinking,
@@ -235,7 +265,7 @@ async def run_agent_stream(
             async for chunk in chat_tools_stream_async(
                 system_prompt,
                 convo,
-                tools=PRODUCT_AGENT_TOOL_SCHEMAS,
+                tools=active_schemas,
                 scene="agent_chat",
                 user_id=ctx.user_id,
                 company_id=ctx.company_id,
@@ -277,7 +307,10 @@ async def run_agent_stream(
                 yield {"type": "tool_call", "step": step, "name": name, "arguments": arguments}
 
                 try:
-                    if name in PRODUCT_AGENT_DISABLED_TOOLS:
+                    if ctx.role == "viewer" and name in VIEWER_BLOCKED_TOOLS:
+                        result = {"error": "当前为只读查看角色，无权执行写操作或创建待确认动作。"}
+                        ok = False
+                    elif name in PRODUCT_AGENT_DISABLED_TOOLS:
                         result = {
                             "error": (
                                 "月度结账只能在「月度结账」向导中按系统规则执行。"

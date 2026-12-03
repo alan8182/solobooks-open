@@ -79,7 +79,7 @@ function handleBack() {
     router.back()
     return
   }
-  router.push('/ledger')
+  router.push('/vouchers')
 }
 async function confirmPost() {
   if (!entry.value || posting.value) return
@@ -690,6 +690,46 @@ async function confirmReverse() {
   }
 }
 
+// 冲销凭证默认落在原凭证期间（后端 reverse_journal 口径：留空→原凭证日，
+// 原期间已关账→回落当期）。可选月份限制为「原凭证月份 ∪ 当前月份」，
+// 防止误选无关月份造成跨期红冲；原月份=当前月份时预填原凭证日，
+// 原期间可能已关账时保持留空由后端按口径落入正确期间（显式选已关账月份会 409）。
+const reversalEntryMonth = computed(() => {
+  const occur = String(entry.value?.occurDate || entry.value?.created_at || '')
+  return /^\d{4}-\d{2}/.test(occur) ? occur.slice(0, 7) : ''
+})
+
+const reversalCurrentMonth = () => {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+}
+
+const reversalDateDisabled = (current: number) => {
+  const allow = new Set([reversalEntryMonth.value, reversalCurrentMonth()].filter(Boolean))
+  const d = new Date(current)
+  const month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+  return !allow.has(month)
+}
+
+const reversalDateHint = computed(() => {
+  const entryMonth = reversalEntryMonth.value
+  if (!entryMonth) return ''
+  if (entryMonth === reversalCurrentMonth()) {
+    return `冲销凭证将记回原凭证期间（${entryMonth}），与原凭证红字相消。`
+  }
+  return `原凭证期间为 ${entryMonth}：留空则系统按口径落入正确期间（原期间可写则记原期间，否则记当期）。`
+})
+
+function openReverseConfirm() {
+  if (!entry.value) return
+  const occur = String(entry.value.occurDate || entry.value.created_at || '')
+  const defaultDate = reversalEntryMonth.value === reversalCurrentMonth() && occur
+    ? new Date(occur).getTime()
+    : null
+  reverseForm.value = { reason: '', reversalDate: defaultDate }
+  showReverseConfirm.value = true
+}
+
 function openCorrectCategory() {
   if (!entry.value) return
   correctCategoryValue.value = entry.value.category || ''
@@ -759,7 +799,7 @@ async function deleteEntry() {
             <template v-else-if="isPosted">
               <NTag size="small" type="info" :bordered="false" round>已过账</NTag>
               <NTag v-if="isReversalEntry" size="small" type="warning" :bordered="false" round>冲销凭证</NTag>
-              <NButton v-else size="small" type="warning" ghost @click="showReverseConfirm = true">冲销</NButton>
+              <NButton v-else size="small" type="warning" ghost @click="openReverseConfirm">冲销</NButton>
             </template>
             <template v-else>
               <NTag size="small" type="warning">{{ isPendingReview ? '待复核' : '待关账封存' }}</NTag>
@@ -1297,9 +1337,11 @@ async function deleteEntry() {
             v-model:value="reverseForm.reversalDate"
             type="date"
             clearable
+            :is-date-disabled="reversalDateDisabled"
             style="width: 100%;"
           />
         </NFormItem>
+        <p v-if="reversalDateHint" class="reverse-date-hint">{{ reversalDateHint }}</p>
       </NForm>
       <template #footer>
         <NSpace justify="end">
@@ -1372,6 +1414,12 @@ async function deleteEntry() {
 .detail-page {
   max-width: var(--page-width-narrow);
   margin: 0 auto;
+}
+.reverse-date-hint {
+  margin: -8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--solo-text-secondary);
 }
 .page-header {
   display: flex;

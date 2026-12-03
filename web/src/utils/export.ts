@@ -8,30 +8,87 @@ import type { Entry } from '@/api/types'
 import type { LedgerBook } from '@/api/ledger'
 import { formatDate } from './format'
 import { directionLabel } from './ledgerFormat'
-import { getEntryNaturePresentation } from './entryNature'
+import { formatAuxiliaryLineText } from './auxiliary'
+import {
+  entryPeriodMonth,
+  resolveEntryVoucherLines,
+  voucherDocumentStatusLabel,
+} from './voucherList'
 
-export function exportLedgerToExcel(entries: Entry[], filename?: string) {
-  const data = entries.map(e => ({
-    '日期': e.occurDate ? formatDate(e.occurDate) : '',
-    '标题': e.title,
-    '分类': e.category,
-    '方向': getEntryNaturePresentation(e.direction, e.category).label,
-    '金额': e.amount,
-    '支付方式': e.payer === 'company_account' ? '公司账户' : e.payer === 'boss_personal' ? '股东个人' : '',
-    '发票类型': e.invoiceType || '',
-    '发票号码': e.invoiceNumber || '',
-    '商家': e.merchant || '',
-    '状态': e.voucherStatus === 'draft' ? '草稿' : e.voucherStatus === 'posted' ? '已过账' : '',
-  }))
+const VOUCHER_STATUS_LABELS: Record<string, string> = {
+  draft: '待关账封存',
+  pending_review: '待复核',
+  posted: '已过账',
+  reversed: '已冲销',
+}
 
-  const ws = XLSX.utils.json_to_sheet(data)
+export function exportVouchersToExcel(entries: Entry[], filename?: string) {
+  const rows = entries.flatMap((entry) => {
+    const period = entryPeriodMonth(entry)
+    const occurDate = entry.occurDate ? formatDate(entry.occurDate) : ''
+    const voucherRef = entry.voucherRef || ''
+    const docStatus = voucherDocumentStatusLabel(entry)
+    const postingStatus = VOUCHER_STATUS_LABELS[entry.voucherStatus || ''] || '待关账封存'
+    const { lines } = resolveEntryVoucherLines(entry)
+
+    if (lines.length === 0) {
+      return [
+        {
+          期间: period,
+          业务日期: occurDate,
+          凭证号: voucherRef,
+          摘要: entry.title || '',
+          交易方: entry.merchant || '',
+          科目编码: entry.accountCode || '',
+          科目名称: entry.accountName || '',
+          辅助核算: '',
+          借方金额: '',
+          贷方金额: '',
+          单据状态: docStatus,
+          过账状态: postingStatus,
+          发票号: entry.invoiceNumber || '',
+        },
+      ]
+    }
+
+    return lines.map((line) => ({
+      期间: period,
+      业务日期: occurDate,
+      凭证号: voucherRef,
+      摘要: entry.title || '',
+      交易方: entry.merchant || '',
+      科目编码: line.code || '',
+      科目名称: line.name || '',
+      辅助核算: formatAuxiliaryLineText(line.auxiliary),
+      借方金额: line.side === 'debit' ? Number(line.amount) || 0 : '',
+      贷方金额: line.side === 'credit' ? Number(line.amount) || 0 : '',
+      单据状态: docStatus,
+      过账状态: postingStatus,
+      发票号: entry.invoiceNumber || '',
+    }))
+  })
+
+  const ws = XLSX.utils.json_to_sheet(rows)
   const wb = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(wb, ws, '账本')
+  XLSX.utils.book_append_sheet(wb, ws, '记账凭证')
 
-  const colWidths = Object.keys(data[0] || {}).map(k => ({ wch: Math.max(k.length * 2, 14) }))
-  ws['!cols'] = colWidths
+  ws['!cols'] = [
+    { wch: 10 },
+    { wch: 12 },
+    { wch: 18 },
+    { wch: 28 },
+    { wch: 18 },
+    { wch: 12 },
+    { wch: 24 },
+    { wch: 20 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 18 },
+  ]
 
-  XLSX.writeFile(wb, filename || `账本_${formatDate(new Date())}.xlsx`)
+  XLSX.writeFile(wb, filename || `记账凭证_${formatDate(new Date())}.xlsx`)
 }
 
 /**

@@ -515,6 +515,54 @@ async def test_same_second_rows_follow_file_order_and_balance_chain(accounting_s
 
 
 @pytest.mark.asyncio
+async def test_reverse_same_second_boc_csv_normalizes_row_index_on_import(accounting_sessions):
+    """中国银行 202604 .csv 同秒倒序：手续费行序更前、流水号更小，导入时按余额链纠偏行序。"""
+    rows = [
+        ("2026-04-21 22:47:36", "收费 | 对公跨行转账汇款手续费", "-4.50", "3595.50", "288763107995"),
+        ("2026-04-21 22:47:36", "网上支付 | 附言: 报销 (对方: 吴玉姬)", "-1400.00", "3600.00", "288763107997"),
+        ("2026-04-21 12:34:40", "网上支付 | 附言: 股东投资款 (对方: 谭杰)", "5000.00", "5000.00", "186910710999"),
+    ]
+    async with accounting_sessions() as session:
+        async with session.begin():
+            result = await import_statements_core(
+                session,
+                company_id="c-boc-csv-order",
+                user_id="owner-boc-csv",
+                rows=[
+                    {
+                        "transaction_date": txn_date,
+                        "description": desc,
+                        "amount": amount,
+                        "balance": balance,
+                        "transaction_reference": reference,
+                        "source_row_index": index,
+                    }
+                    for index, (txn_date, desc, amount, balance, reference) in enumerate(rows)
+                ],
+                statement_id="202604中行流水.csv",
+                request_id="req-boc-csv-order",
+            )
+            assert result["imported"] == 3 and result["skipped"] == 0
+            ordered = (await session.execute(text(
+                "SELECT * FROM bank_statements WHERE company_id = :c ORDER BY " + _STATEMENT_ORDER
+            ), {"c": "c-boc-csv-order"})).mappings().all()
+
+    assert [(row["transaction_date"], money_text(row["balance"])) for row in ordered] == [
+        ("2026-04-21 12:34:40", "5000.00"),
+        ("2026-04-21 22:47:36", "3600.00"),
+        ("2026-04-21 22:47:36", "3595.50"),
+    ]
+    by_ref = {row["transaction_reference"]: row["source_row_index"] for row in ordered}
+    assert by_ref["288763107997"] < by_ref["288763107995"]
+
+    reconciliation = build_balance_reconciliation([dict(row) for row in ordered], Decimal("3595.50"))
+    assert money_text(reconciliation["opening_balance"]) == "0.00"
+    assert money_text(reconciliation["bank_closing_balance"]) == "3595.50"
+    assert money_text(reconciliation["flow_difference"]) == "0.00"
+    assert reconciliation["flow_balanced"] is True
+
+
+@pytest.mark.asyncio
 async def test_bank_close_validation_passes_row_order_to_balance_reconciliation(accounting_sessions):
     """结账校验必须把 source_row_index 带给余额核对（2026-11 生产发现）。
 
@@ -567,6 +615,162 @@ async def test_bank_close_validation_passes_row_order_to_balance_reconciliation(
     assert "bank_balance_mismatch" not in types, result["issues"]
     assert result["balanceReconciliation"]["flow_balanced"] is True
     assert money_text(result["balanceReconciliation"]["opening_balance"]) == "100000.00"
+
+
+@pytest.mark.asyncio
+async def test_bank_close_validation_ignores_entry_source_row_duplicate(accounting_sessions):
+    """同一笔流水有 bank 锚点 + AI 入账出处行两行时，结账只核对一次、不误报未入账。
+
+    2026-11-27 真实数据：Agent 按 sourceType=bank_statement 入账，create_entry 又建了
+    一条同流水号的来源行；结账校验逐行统计，把银行页已匹配的流水再报一次
+    「有 1 笔银行流水还没核对入账」，出处行摘要只有分类名，用户找不到是哪笔。
+    """
+    company = "c-close-dup-source"
+    user = "owner-close-dup-source"
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await import_statements_core(
+                session,
+                company_id=company,
+                user_id=user,
+                rows=[{
+                    "transaction_date": "2026-07-04",
+                    "description": "移动支付 | 和客户吃饭 (对方: 张三)",
+                    "amount": "-100.10",
+                    "balance": "900.00",
+                }],
+                statement_id="batch-close-dup",
+                request_id="req-close-dup-import",
+            )
+            anchor = (
+                await session.execute(
+                    select(SourceTransaction).where(SourceTransaction.source_type == "bank")
+                )
+            ).scalar_one()
+            entry = await create_entry(
+                session,
+                {
+                    **sample_payload("dup-source-entry", "2026-07-04"),
+                    "direction": "expense",
+                    "title": "和客户吃饭",
+                    "sourceType": "bank_statement",
+                    "dedupFingerprint": anchor.external_key,
+                    "linkedStatementId": anchor.external_key,
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602", "accountName": "管理费用", "amount": "100.10"}],
+                        "credit": [{"accountCode": "1002", "accountName": "银行存款", "amount": "100.10"}],
+                    },
+                },
+                company_id=company,
+                user_id=user,
+                request_id="req-close-dup-entry",
+                confirm=True,
+            )
+            await confirm_statement_match(
+                session,
+                company_id=company,
+                user_id=user,
+                statement_id=anchor.external_key,
+                entry_ids=[entry.id],
+                request_id="req-close-dup-match",
+            )
+            source_types = [
+                source.source_type
+                for source in (
+                    await session.execute(
+                        select(SourceTransaction).where(
+                            SourceTransaction.external_key == anchor.external_key
+                        )
+                    )
+                ).scalars()
+            ]
+            assert sorted(source_types) == ["bank", "bank_statement"]
+
+        validation = await bank_close_validation(session, company, date(2026, 7, 1))
+        types = [issue["type"] for issue in validation["issues"]]
+        assert "unreconciled" not in types, validation["issues"]
+        assert validation["balanceReconciliation"]["flow_balanced"] is True
+
+        checks = await period_close_checks(session, company, "2026-07")
+        bank_check = next(c for c in checks["checks"] if c["code"] == "BOOK_TO_ACTUAL")
+        assert bank_check["unreconciledBankCount"] == 0
+        assert [i for i in bank_check["issues"] if i.get("type") == "unreconciled"] == []
+
+
+@pytest.mark.asyncio
+async def test_bank_close_validation_reports_unmatched_statement_once(accounting_sessions):
+    """同一笔未核对流水即使有多条来源行，也只报一条，且用银行锚点的摘要。"""
+    company = "c-close-dup-unmatched"
+    user = "owner-close-dup-unmatched"
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await import_statements_core(
+                session,
+                company_id=company,
+                user_id=user,
+                rows=[{
+                    "transaction_date": "2026-07-06",
+                    "description": "移动支付 | 差旅报销 (对方: 李四)",
+                    "amount": "-50.00",
+                    "balance": "850.00",
+                }],
+                statement_id="batch-close-dup-unmatched",
+                request_id="req-close-dup-unmatched-import",
+            )
+            anchor = (
+                await session.execute(
+                    select(SourceTransaction).where(SourceTransaction.source_type == "bank")
+                )
+            ).scalar_one()
+            session.add(SourceTransaction(
+                company_id=company,
+                source_type="bank_statement",
+                external_key=anchor.external_key,
+                occurred_on=date(2026, 7, 6),
+                description="差旅报销",
+                amount=anchor.amount,
+                currency="CNY",
+                raw_payload={"source": "agent", "sourceType": "bank_statement"},
+                status="confirmed",
+                created_by=user,
+            ))
+            await session.flush()
+
+        validation = await bank_close_validation(session, company, date(2026, 7, 1))
+
+    unreconciled = [issue for issue in validation["issues"] if issue["type"] == "unreconciled"]
+    assert len(unreconciled) == 1, validation["issues"]
+    assert unreconciled[0]["statementId"] == anchor.external_key
+    assert unreconciled[0]["description"] == "移动支付 | 差旅报销 (对方: 李四)"
+
+
+@pytest.mark.asyncio
+async def test_period_close_checks_marks_pending_post_only_checks(accounting_sessions):
+    """只因待过账草稿而挂起的检查要带 pendingPostOnly，前端据此区分「待过账后核验」。
+
+    真正需要复核的检查（如减值迹象）也会带 blockedByPendingCount，但没有这个标记，
+    不能被当成「关账自动过账即可解决」而显示已完成。
+    """
+    company = "c-close-pending-only"
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await create_entry(
+                session,
+                sample_payload("pending-only-draft", "2026-07-10"),
+                company_id=company,
+                user_id="owner-close-pending-only",
+                request_id="req-close-pending-only",
+                confirm=False,
+            )
+        checks = await period_close_checks(session, company, "2026-07")
+
+    by_code = {check["code"]: check for check in checks["checks"]}
+    assert by_code["VOUCHER_TO_SOURCE"]["draftCount"] == 1
+    for code in ("LEDGER_TO_LEDGER", "LEDGER_TO_REPORT", "REPORT_TO_TAX"):
+        assert by_code[code]["status"] == "needs_review"
+        assert by_code[code]["blockedByPendingCount"] == 1
+        assert by_code[code]["pendingPostOnly"] is True
+    assert "pendingPostOnly" not in by_code["PERIOD_ORDER"]
 
 
 def test_normalize_bank_reference_rejects_unusable_values():
@@ -4112,6 +4316,126 @@ async def test_period_close_checks_allows_cross_month_refund_without_bank_withdr
 
         checks = await period_close_checks(session, "c-clearing-refund-only", "2026-09")
         assert all(c["code"] != "PLATFORM_CLEARING_BALANCE" for c in checks["checks"])
+
+
+@pytest.mark.asyncio
+async def test_reverse_journal_rejects_reversal_chain(accounting_sessions):
+    """冲销凭证不能再被冲销（A1 冲销链不叠加）。
+
+    防的根因：UI 隐藏了冲销凭证的冲销按钮，但服务层未拦——直接调 API 会产出
+    「冲销：冲销：…」链式摘要（2026-11 生产事故同类形态）。
+    """
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-reverse-chain", "owner")
+            await create_entry(
+                session,
+                {
+                    "id": "chain-orig",
+                    "direction": "expense",
+                    "amount": "88.00",
+                    "title": "测试原始凭证",
+                    "category": "办公费",
+                    "occurDate": "2026-10-08",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602999", "accountName": "管理费用-其他", "amount": "88.00"}],
+                        "credit": [{"accountCode": "1002", "accountName": "银行存款", "amount": "88.00"}],
+                    },
+                },
+                company_id="c-reverse-chain",
+                user_id="owner",
+                request_id="req-chain-create",
+                confirm=True,
+            )
+            first_reversal = await reverse_journal(
+                session,
+                "chain-orig",
+                company_id="c-reverse-chain",
+                user_id="owner",
+                request_id="req-chain-1",
+                reason="第一次冲销",
+            )
+            with pytest.raises(AccountingError) as exc_info:
+                await reverse_journal(
+                    session,
+                    first_reversal.id,
+                    company_id="c-reverse-chain",
+                    user_id="owner",
+                    request_id="req-chain-2",
+                    reason="第二次冲销",
+                )
+            assert exc_info.value.code == "REVERSAL_CHAIN_FORBIDDEN"
+
+
+@pytest.mark.asyncio
+async def test_reverse_journal_keeps_invoice_rows_by_default(accounting_sessions):
+    """reverse_journal 默认不释放发票台账行——auto-repost 红冲后仍按旧指针迁移（守护测试）。
+
+    防的根因：release_invoice_binding 只能由手动冲销路由开启；若默认开启，
+    autoReverseRepost / correct_category 的内部红冲会先删掉发票行，导致
+    _rebind_invoice_after_repost 找不到可迁移的行、发票主数据悬空（A3）。
+    """
+    from datetime import date
+
+    from db.models import Invoice, SourceTransaction
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-reverse-keep-inv", "owner")
+            await create_entry(
+                session,
+                {
+                    "id": "inv-entry-keep",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "direction": "expense",
+                    "amount": "106.00",
+                    "title": "发票-杭州甲科技有限公司",
+                    "merchant": "杭州甲科技有限公司",
+                    "category": "办公费",
+                    "payer": "company_account",
+                    "occurDate": "2026-10-08",
+                    "invoiceNumber": "INV-KEEP-1",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602999", "accountName": "管理费用-其他", "amount": "106.00"}],
+                        "credit": [{"accountCode": "2241", "accountName": "其他应付款", "amount": "106.00"}],
+                    },
+                },
+                company_id="c-reverse-keep-inv",
+                user_id="owner",
+                request_id="req-keep-create",
+                confirm=True,
+            )
+            session.add(Invoice(
+                company_id="c-reverse-keep-inv",
+                entry_id="inv-entry-keep",
+                direction="expense",
+                invoice_number="INV-KEEP-1",
+                invoice_date=date.fromisoformat("2026-10-08"),
+                seller_name="杭州甲科技有限公司",
+            ))
+            await session.flush()
+
+            await reverse_journal(
+                session,
+                "inv-entry-keep",
+                company_id="c-reverse-keep-inv",
+                user_id="owner",
+                request_id="req-keep-reverse",
+                reason="默认路径不释放发票行",
+            )
+
+            row = (await session.execute(select(Invoice).where(
+                Invoice.company_id == "c-reverse-keep-inv",
+            ))).scalar_one()
+            assert row.invoice_number == "INV-KEEP-1"
+            assert row.entry_id == "inv-entry-keep"
+            source = (await session.execute(select(SourceTransaction).where(
+                SourceTransaction.company_id == "c-reverse-keep-inv",
+                SourceTransaction.source_type == "invoice_import",
+                SourceTransaction.external_key == "INV-KEEP-1",
+            ))).scalar_one()
+            assert source.status != "void"
 
 
 @pytest.mark.asyncio

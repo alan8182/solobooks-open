@@ -803,6 +803,7 @@ async def test_statement_vouchers_use_database_fields(monkeypatch):
     draft = await agent_actions.get_action(result["actionId"], company_id=ctx.company_id)
     assert draft["payload"]["items"][0]["statementId"] == "stmt-in"
     assert draft["payload"]["items"][0]["sourceType"] == "bank_statement"
+    assert draft["payload"]["items"][0]["statementDescription"] == "入账 | 附言: 实缴出资款 (对方: 张三)"
 
 
 @pytest.mark.asyncio

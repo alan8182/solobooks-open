@@ -54,31 +54,8 @@ export async function getIndustryTemplates(params?: {
   })) as IndustryTemplateListResponse
 }
 
-export async function getAdminIndustryTemplates(params?: {
-  q?: string
-}): Promise<IndustryTemplateListResponse> {
-  return (await apiClient.get('/api/admin/industry-templates', {
-    params,
-  })) as IndustryTemplateListResponse
-}
-
 export type IndustryTemplateUpsertPayload = Omit<
   IndustryTemplateItem,
   'id' | 'version' | 'isSystem' | 'createdBy' | 'createdAt' | 'updatedAt'
 >
 
-export async function createAdminIndustryTemplate(
-  payload: IndustryTemplateUpsertPayload,
-): Promise<IndustryTemplateItem> {
-  return (await apiClient.post('/api/admin/industry-templates', payload)) as IndustryTemplateItem
-}
-
-export async function updateAdminIndustryTemplate(
-  id: string,
-  payload: IndustryTemplateUpsertPayload,
-): Promise<IndustryTemplateItem> {
-  return (await apiClient.put(
-    `/api/admin/industry-templates/${encodeURIComponent(id)}`,
-    payload,
-  )) as IndustryTemplateItem
-}

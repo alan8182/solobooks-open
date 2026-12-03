@@ -228,9 +228,22 @@ async def backfill_invoices(company_id: str, *, force: bool = False) -> dict[str
                 select(LegacyEntryProjection).where(LegacyEntryProjection.company_id == company_id)
             )
         ).scalars().all()
+        # 已冲销凭证是死凭证：不为其重建台账行，否则手动红冲的善后删除会被
+        # 回填"复活"（红冲后重新导入回绑的路径就永远进不去）。无 journal 行的
+        # 存量投影保持原行为继续回填。
+        entry_statuses: dict[str, str] = {}
+        if projections:
+            entry_statuses = dict((await session.execute(
+                select(JournalEntry.id, JournalEntry.status).where(
+                    JournalEntry.company_id == company_id,
+                    JournalEntry.id.in_([projection.id for projection in projections]),
+                )
+            )).all())
 
     candidates: list[tuple[str, dict[str, Any], None]] = []
     for projection in projections:
+        if entry_statuses.get(projection.id) == "reversed":
+            continue
         try:
             payload = json.loads(projection.payload) if isinstance(projection.payload, str) else (projection.payload or {})
         except (json.JSONDecodeError, TypeError):
@@ -404,7 +417,7 @@ async def list_invoices(
         ).scalar_one()
         rows = (
             await session.execute(
-                select(Invoice, JournalEntry.voucher_no)
+                select(Invoice, JournalEntry.voucher_no, JournalEntry.status)
                 .outerjoin(JournalEntry, JournalEntry.id == Invoice.entry_id)
                 .where(*conditions)
                 .order_by(
@@ -417,7 +430,10 @@ async def list_invoices(
             )
         ).all()
     return {
-        "items": [{**_serialize(invoice), "voucherRef": voucher_no or ""} for invoice, voucher_no in rows],
+        "items": [
+            {**_serialize(invoice), "voucherRef": voucher_no or "", "voucherStatus": voucher_status or ""}
+            for invoice, voucher_no, voucher_status in rows
+        ],
         "total": int(total or 0),
         "page": page,
         "pageSize": page_size,

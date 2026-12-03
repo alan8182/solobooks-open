@@ -391,29 +391,38 @@ async def _list_private_expenses(
     ctx: ToolContext,
     owner_name: Optional[str] = None,
     direction: Optional[str] = None,
+    record_type: Optional[str] = None,
+    platform: Optional[str] = None,
+    settlement_status: Optional[str] = None,
     invoice_status: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     page: int = 1,
     page_size: int = 50,
 ) -> Any:
-    """查询老板小私账台账与收支汇总（老板个人垫付与代收备忘）。"""
+    """查询老板私账台账与收支汇总（体外无票支出、非对公平台收支与在途押金）。"""
     from services.private_expense_service import get_expense_summary, list_expenses
 
     safe_page = max(1, min(int(page or 1), 1000))
     safe_size = max(1, min(int(page_size or 50), 100))
     resolved_owner = str(owner_name or "").strip()
+    filter_kwargs = {
+        "owner_name": resolved_owner,
+        "direction": str(direction or "").strip(),
+        "record_type": str(record_type or "").strip(),
+        "platform": str(platform or "").strip(),
+        "settlement_status": str(settlement_status or "").strip(),
+        "invoice_status": str(invoice_status or "").strip(),
+        "start_date": str(start_date or "").strip(),
+        "end_date": str(end_date or "").strip(),
+    }
     result = await list_expenses(
         company_id=ctx.company_id,
         page=safe_page,
         page_size=safe_size,
-        owner_name=resolved_owner,
-        direction=str(direction or "").strip(),
-        invoice_status=str(invoice_status or "").strip(),
-        start_date=str(start_date or "").strip(),
-        end_date=str(end_date or "").strip(),
+        **filter_kwargs,
     )
-    summary = await get_expense_summary(company_id=ctx.company_id, owner_name=resolved_owner)
+    summary = await get_expense_summary(company_id=ctx.company_id, **filter_kwargs)
 
     # 投影：保留私账核心字段，控制上下文体积
     items = [
@@ -424,14 +433,17 @@ async def _list_private_expenses(
                 "title",
                 "amount",
                 "direction",
+                "record_type",
+                "platform",
                 "category",
                 "occur_date",
-                "payer",
                 "owner_name",
                 "private_account",
                 "invoice_status",
-                "substitute_entry_id",
-                "substitute_memo",
+                "tax_deduct_expectation",
+                "settlement_status",
+                "linked_entry_id",
+                "linked_voucher_no",
                 "memo",
             ),
         )
@@ -445,6 +457,11 @@ async def _list_private_expenses(
         "items": items,
         "summary": {
             "totalCount": summary.get("count", 0),
+            "openExpenseAmount": summary.get("open_expense_amount", "0.00"),
+            "openNetIncomeAmount": summary.get("open_net_income_amount", "0.00"),
+            "openDepositAmount": summary.get("open_deposit_amount", "0.00"),
+            "transferredCount": summary.get("transferred_count", 0),
+            "transferredAmount": summary.get("transferred_amount", "0.00"),
             "expenseAmount": summary.get("expense_amount", "0.00"),
             "incomeAmount": summary.get("income_amount", "0.00"),
             "availableIncomeAmount": summary.get("available_income_amount", "0.00"),
@@ -459,14 +476,17 @@ async def _record_private_expense(
     title: str,
     amount: float,
     direction: str = "expense",
+    record_type: Optional[str] = None,
+    platform: Optional[str] = None,
     category: Optional[str] = None,
     occur_date: Optional[str] = None,
     owner_name: Optional[str] = None,
     private_account: Optional[str] = None,
     invoice_status: str = "no_invoice",
+    tax_deduct_expectation: Optional[str] = None,
     memo: Optional[str] = None,
 ) -> Any:
-    """直接记入老板小私账（老板个人垫付或代收备忘台账）。"""
+    """直接记入老板私账（体外无票支出、非对公平台收支/退货佣金或平台押金）。"""
     from datetime import date
     from services.private_expense_service import create_expense
 
@@ -475,6 +495,8 @@ async def _record_private_expense(
         "title": str(title).strip(),
         "amount": amount,
         "direction": str(direction or "expense").strip(),
+        "record_type": str(record_type or "").strip() or None,
+        "platform": str(platform or "").strip(),
         "category": str(category or "").strip(),
         "occur_date": target_date,
         "payer": "boss_personal",
@@ -483,12 +505,13 @@ async def _record_private_expense(
         "is_available": True,
         "memo": str(memo or "").strip(),
         "invoice_status": str(invoice_status or "no_invoice").strip(),
+        "tax_deduct_expectation": str(tax_deduct_expectation or "").strip() or None,
     }
     created = await create_expense(company_id=ctx.company_id, user_id=ctx.user_id, data=data)
     return {
         "success": True,
         "expense": created,
-        "message": f"已记入小私账：{created['title']} {created['amount']} 元（{target_date}）",
+        "message": f"已记入老板私账：{created['title']} {created['amount']} 元（{target_date}）",
     }
 
 
@@ -1472,8 +1495,9 @@ _PAYER_SCHEMA = {
     "type": "string",
     "description": (
         "付款方/资金渠道：company_account=公司对公账户（默认）；"
-        "boss_personal=老板/股东个人垫付（贷「其他应付款-股东」）；"
+        "boss_personal=老板/经营者个人垫付（贷「其他应付款-股东」）；"
         "employee_personal:<姓名>=员工个人垫付（贷「其他应付款-员工往来(姓名)」）；"
+        "shareholder_personal:<姓名>=其他股东个人垫付/代收（贷 2241 或借 122102，按姓名挂辅助核算）；"
         "receivable=待到账/挂应收账款（收入类款项尚未到账、跨期到账或待银行流水核销时使用，借「应收账款」）。"
         "员工垫付但用户没说是谁时只传 employee_personal，让用户在确认卡里选人。"
         "用户说“我垫的/我自己付的/老板付的”用 boss_personal；"
@@ -1715,6 +1739,9 @@ async def _propose_statement_vouchers(
         }
         if merchant:
             item["merchant"] = merchant
+        raw_desc = str(statement.get("description") or "").strip()
+        if raw_desc:
+            item["statementDescription"] = raw_desc[:240]
         if cleaned.get("note"):
             item["note"] = cleaned["note"]
         items.append(item)
@@ -2307,17 +2334,28 @@ TOOLS: List[Tool] = [
     Tool(
         name="list_private_expenses",
         description=(
-            "查询老板小私账台账（老板个人垫付与代收明细及汇总统计）。"
-            "支持按收支方向(expense垫付/income代收)、发票状态(no_invoice/has_invoice/substitute)、日期范围及垫付人过滤。"
+            "查询老板私账台账（体外无票支出、非对公平台收支/退货佣金、在途押金及已转公账状态汇总）。"
+            "支持按业务类型(expense/income/platform_deduction/deposit)、平台、结清状态(open/transferred/returned/archived_offbook)、日期及归属人过滤。"
         ),
         parameters=_obj(
             {
-                "owner_name": {"type": "string", "description": "可选，记账人/垫付人姓名，默认本人"},
-                "direction": {"type": "string", "enum": ["expense", "income"], "description": "可选，expense=个人垫付，income=代收款"},
+                "owner_name": {"type": "string", "description": "可选，归属人姓名"},
+                "direction": {"type": "string", "enum": ["expense", "income"], "description": "可选，expense=支出，income=收入"},
+                "record_type": {
+                    "type": "string",
+                    "enum": ["expense", "income", "platform_deduction", "deposit"],
+                    "description": "可选，业务类型：expense=无票/待补票支出，income=私下/平台收款，platform_deduction=平台退货/佣金，deposit=押金保证金",
+                },
+                "platform": {"type": "string", "description": "可选，平台/渠道名，如 视频号小店、小红书、海外订阅"},
+                "settlement_status": {
+                    "type": "string",
+                    "enum": ["open", "transferred", "returned", "archived_offbook"],
+                    "description": "可选，处理状态：open=体外待处理，transferred=已转公账，returned=已退回/结清，archived_offbook=确认留体外",
+                },
                 "invoice_status": {
                     "type": "string",
                     "enum": ["no_invoice", "has_invoice", "substitute"],
-                    "description": "可选，发票状态：no_invoice=无发票，has_invoice=有发票，substitute=需冲抵",
+                    "description": "可选，发票状态：no_invoice=无发票，has_invoice=有发票，substitute=后续补票/冲抵",
                 },
                 "start_date": {"type": "string", "description": "起始日期 YYYY-MM-DD，可选", "pattern": DATE_PATTERN},
                 "end_date": {"type": "string", "description": "截止日期 YYYY-MM-DD，可选", "pattern": DATE_PATTERN},
@@ -2330,22 +2368,33 @@ TOOLS: List[Tool] = [
     Tool(
         name="record_private_expense",
         description=(
-            "记入老板小私账台账（老板个人垫付或代收备忘，非正式凭证）。"
-            "当老板明确说'记私账'、'记小私账'、'个人垫付备忘'或无发票暂不报销时调用此工具。"
+            "记入老板私账台账（体外无票支出、非对公平台收款/退货佣金或平台押金，非正式凭证）。"
+            "当老板明确说'记私账'、'记小私账'、'无票先记私账'或记录视频号/小红书等非对公平台收支时调用此工具。"
         ),
         parameters=_obj(
             {
-                "title": {"type": "string", "description": "事项摘要，如'个人微信付打车费'"},
+                "title": {"type": "string", "description": "事项摘要，如'claude max 12月'、'视频号小店退货'"},
                 "amount": {"type": "number", "description": "金额（元），正数", "exclusiveMinimum": 0},
-                "direction": {"type": "string", "enum": ["expense", "income"], "description": "方向：expense=个人垫付（默认），income=代收款"},
-                "category": {"type": "string", "description": "费用分类，如 交通费、餐饮费、办公费，可选"},
+                "direction": {"type": "string", "enum": ["expense", "income"], "description": "方向：expense=支出（默认），income=收入"},
+                "record_type": {
+                    "type": "string",
+                    "enum": ["expense", "income", "platform_deduction", "deposit"],
+                    "description": "业务类型：expense=无票/待补票支出，income=私下/平台收款，platform_deduction=平台退货/佣金，deposit=押金保证金",
+                },
+                "platform": {"type": "string", "description": "所属平台/渠道，如 视频号小店、小红书、海外订阅，可选"},
+                "category": {"type": "string", "description": "分类，如 AI/软件订阅、平台服务费、客户回款、押金保证金，可选"},
                 "occur_date": {"type": "string", "description": "业务发生日期 YYYY-MM-DD，可选，默认当天", "pattern": DATE_PATTERN},
-                "owner_name": {"type": "string", "description": "垫付人/记账人，默认'本人'，可选"},
-                "private_account": {"type": "string", "description": "个人支付账户/工具，如'个人微信'、'个人支付宝'、'招行私卡'，可选"},
+                "owner_name": {"type": "string", "description": "归属人，默认'本人'，可选"},
+                "private_account": {"type": "string", "description": "私账账户/渠道，如'个人微信'、'个人支付宝'、'个人银行卡'、'平台待结算'，可选"},
                 "invoice_status": {
                     "type": "string",
                     "enum": ["no_invoice", "has_invoice", "substitute"],
                     "description": "发票状态，默认 no_invoice（无发票），可选",
+                },
+                "tax_deduct_expectation": {
+                    "type": "string",
+                    "enum": ["pending_invoice", "permanent_no_invoice", "invoiced", "not_applicable"],
+                    "description": "票据预期：pending_invoice=待补发票，permanent_no_invoice=永久无票，invoiced=已有发票",
                 },
                 "memo": {"type": "string", "description": "补充备注，可选"},
             },

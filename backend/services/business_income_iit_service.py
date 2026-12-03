@@ -257,7 +257,7 @@ async def _annual_expense_scan(
         if amount <= ZERO:
             continue
         source_type = _entry_text(entry, "sourceType")
-        if source_type == "salary_pay":
+        if source_type in ("salary_pay", "annual_bonus_pay"):
             salary_paid += amount
         elif source_type in ("", "manual") and _entry_text(entry, "category") == "人力成本":
             salary_paid += amount

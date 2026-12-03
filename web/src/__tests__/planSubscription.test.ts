@@ -33,6 +33,12 @@ vi.mock('@/api/billing', () => ({
   createFirstMonthPromoOrder: vi.fn(),
 }))
 
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({
+    canManageBilling: true,
+  }),
+}))
+
 vi.mock('@/stores/usage', () => ({
   useUsageStore: () => ({
     summary: ref({

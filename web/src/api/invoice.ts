@@ -20,7 +20,7 @@ export function importInvoices(rows: Record<string, any>[], classify = true): Pr
   errors: { row: number; reason: string }[]
   entries: { id: string; title: string; success: boolean }[]
 }> {
-  return apiClient.post('/api/invoice/import', { rows, classify })
+  return apiClient.post('/api/invoice/import', { rows, classify }, { timeout: 90000 })
 }
 
 export function parseInvoiceColumns(columns: string[]): Promise<{

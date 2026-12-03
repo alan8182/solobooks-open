@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from services.audit_service import log_action
 from services.setup_readiness_service import require_migration_opening_ready
 from services.platform_bill_registry import (
@@ -37,7 +37,7 @@ class ImportRequest(BaseModel):
 
 
 @router.post("/parse")
-async def parse_bill(file: UploadFile = File(...), ctx: AuthContext = Depends(require_auth)):
+async def parse_bill(file: UploadFile = File(...), ctx: AuthContext = Depends(require_write_role)):
     """上传平台账单 CSV，自动识别微信/支付宝并返回解析预览（不入账）。"""
     await require_migration_opening_ready(ctx.company_id)
     content = await file.read()
@@ -54,7 +54,7 @@ async def parse_bill(file: UploadFile = File(...), ctx: AuthContext = Depends(re
 
 
 @router.post("/import")
-async def import_bill(req: ImportRequest, ctx: AuthContext = Depends(require_auth)):
+async def import_bill(req: ImportRequest, ctx: AuthContext = Depends(require_write_role)):
     """将预览通过的行导入为记账条目（汇总或逐笔）。"""
     await require_migration_opening_ready(ctx.company_id)
     if req.platform not in PLATFORM_LABELS:

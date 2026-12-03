@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import Response
 from pydantic import ConfigDict, Field
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import StrictRequestModel
 from services.attachment_storage_service import (
     AttachmentError,
@@ -96,7 +96,7 @@ async def _read_upload_files(files: list[UploadFile]) -> list[dict[str, Any]]:
 async def upload_bank_receipt_files(
     files: list[UploadFile] = File(...),
     use_vision: bool = Query(True, description="是否启用视觉模型识别无文本层回单"),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     await require_migration_opening_ready(ctx.company_id)
     file_items = await _read_upload_files(files)
@@ -122,7 +122,7 @@ async def get_bank_receipts(
 
 
 @router.post("/api/bank/receipts/relink")
-async def relink_company_bank_receipts(ctx: AuthContext = Depends(require_auth)):
+async def relink_company_bank_receipts(ctx: AuthContext = Depends(require_write_role)):
     await require_migration_opening_ready(ctx.company_id)
     return await relink_bank_receipts(ctx.company_id, ctx.user_id)
 
@@ -131,7 +131,7 @@ async def relink_company_bank_receipts(ctx: AuthContext = Depends(require_auth))
 async def bind_bank_receipt_to_statement(
     attachment_id: str,
     payload: BindReceiptRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     await require_migration_opening_ready(ctx.company_id)
     try:
@@ -163,7 +163,7 @@ async def post_voucher_attachments(
     files: list[UploadFile] = File(...),
     document_type: str = Query("other", description="附件单据类型"),
     document_type_form: Optional[str] = Form(None, alias="documentType"),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     await require_migration_opening_ready(ctx.company_id)
     resolved_type = (document_type_form or document_type or "other").strip()
@@ -215,7 +215,7 @@ async def download_any_attachment(
 async def void_any_attachment(
     attachment_id: str,
     payload: VoidAttachmentRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     await require_migration_opening_ready(ctx.company_id)
     try:

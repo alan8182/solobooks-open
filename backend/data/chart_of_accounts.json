@@ -32,6 +32,12 @@
         "direction": "debit",
         "parentCode": "1012"
       },
+      "1012003": {
+        "name": "银行互转在途",
+        "type": "流动资产",
+        "direction": "debit",
+        "parentCode": "1012"
+      },
       "1012099": {
         "name": "其他平台待结算",
         "type": "流动资产",

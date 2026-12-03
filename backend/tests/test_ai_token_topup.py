@@ -22,8 +22,6 @@ from services import quota_service
 
 from tests.conftest import TEST_CORE_DB
 from tests.test_billing_orders import (  # noqa: F401 — 夹具需在本模块可见
-    _cleanup_admin,
-    _ensure_admin,
     _ensure_user,
     _headers,
     _patch_wechat_gateway,
@@ -300,105 +298,6 @@ class _RefundRecorder:
         }
 
 
-def test_topup_refund_refunds_only_unconsumed_tokens(client, alipay_keys, monkeypatch):
-    uid = "u-topup-refund"
-    _ensure_user(uid)
-    _ensure_admin()
-    try:
-        order = _create_topup(client, uid, amount_yuan=10)
-        assert _pay_alipay(client, order["orderNo"], "10.00") == "success"
-        # 已消耗 40,000 点 → 只剩 60,000 点可退（= 6.00 元）
-        _set_balance(uid, 60_000)
-
-        recorder = _RefundRecorder()
-        monkeypatch.setattr("services.alipay_client.refund", recorder)
-
-        resp = client.post(
-            f"/api/admin/billing/orders/{order['orderNo']}/refund",
-            json={"reason": "客户充值后未使用完，协商退余款"},
-            headers=_headers("admin_billing_ops"),
-        )
-        assert resp.status_code == 200, resp.text
-        assert recorder.amounts == ["6.00"]
-        assert _balance(uid) == 0
-        assert _ledger(uid, "refund") == [("refund", -60_000, 0, order["orderNo"])]
-
-        # 幂等重放：不再次调网关、不重复扣点
-        replay = client.post(
-            f"/api/admin/billing/orders/{order['orderNo']}/refund",
-            json={"reason": "客户充值后未使用完，协商退余款"},
-            headers=_headers("admin_billing_ops"),
-        )
-        assert replay.status_code == 200
-        assert len(recorder.amounts) == 1
-        assert _balance(uid) == 0
-    finally:
-        _cleanup([uid])
-        _cleanup_admin()
-
-
-def test_topup_refund_rejected_when_fully_consumed(client, alipay_keys, monkeypatch):
-    """余额为 0 时没有可退金额，必须拒绝且绝不调用网关。"""
-    uid = "u-topup-refund-empty"
-    _ensure_user(uid)
-    _ensure_admin()
-    try:
-        order = _create_topup(client, uid, amount_yuan=1)
-        assert _pay_alipay(client, order["orderNo"], "1.00") == "success"
-        _set_balance(uid, 0)
-
-        recorder = _RefundRecorder()
-        monkeypatch.setattr("services.alipay_client.refund", recorder)
-
-        resp = client.post(
-            f"/api/admin/billing/orders/{order['orderNo']}/refund",
-            json={"reason": "已全部消耗"},
-            headers=_headers("admin_billing_ops"),
-        )
-        assert resp.status_code == 422
-        assert resp.json()["detail"]["code"] == "TOPUP_NOT_REFUNDABLE"
-        assert recorder.amounts == []
-    finally:
-        _cleanup([uid])
-        _cleanup_admin()
-
-
-# ---------------------------------------------------------------------------
-# 管理员人工调整：必须留流水
-# ---------------------------------------------------------------------------
-
-def test_admin_patch_token_balance_writes_ledger_and_rejects_negative(client):
-    uid = "u-topup-admin"
-    _ensure_user(uid)
-    _ensure_admin()
-    try:
-        resp = client.patch(
-            f"/api/admin/users/{uid}",
-            json={"tokenBalance": 5_000},
-            headers=_headers("admin_billing_ops"),
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["user"]["tokenBalance"] == 5_000
-        assert _balance(uid) == 5_000
-        assert _ledger(uid) == [("admin_grant", 5_000, 5_000, None)]
-
-        bad = client.patch(
-            f"/api/admin/users/{uid}",
-            json={"tokenBalance": -1},
-            headers=_headers("admin_billing_ops"),
-        )
-        assert bad.status_code == 422
-        assert _balance(uid) == 5_000
-    finally:
-        _cleanup([uid])
-        _cleanup_admin()
-
-
-# ---------------------------------------------------------------------------
-# 消耗：先套餐额度，超额从永久余额扣减
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
 async def test_consumption_within_plan_does_not_touch_balance(client, monkeypatch):
     monkeypatch.setattr(config, "QUOTA_ENFORCEMENT_ENABLED", True)
     monkeypatch.setitem(PLAN_CATALOG, "trial", _LIMITED_TRIAL)

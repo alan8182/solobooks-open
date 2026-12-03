@@ -65,6 +65,61 @@ def test_balance_reconciliation_orders_same_day_rows_by_file_row_index():
     assert result["flow_balanced"] is True
 
 
+def test_balance_reconciliation_reorders_reverse_same_second_boc_fee_and_payment():
+    """中行 .csv 同秒倒序（手续费流水号更小、行序更靠前且在后发生）按余额链纠偏。"""
+    result = build_balance_reconciliation([
+        {"id": "s-fee", "transaction_date": "2026-04-21 22:47:36", "amount": -4.5, "balance": 3595.5, "source_row_index": 0},
+        {"id": "s-pay", "transaction_date": "2026-04-21 22:47:36", "amount": -1400.0, "balance": 3600.0, "source_row_index": 1},
+        {"id": "s-in", "transaction_date": "2026-04-21 12:34:40", "amount": 5000.0, "balance": 5000.0, "source_row_index": 2},
+    ], book_bank_balance=Decimal("3595.50"))
+
+    assert result["opening_balance"] == Decimal("0.00")
+    assert result["bank_closing_balance"] == Decimal("3595.50")
+    assert result["flow_difference"] == Decimal("0.00")
+    assert result["flow_balanced"] is True
+    assert result["book_difference"] == Decimal("0.00")
+
+
+def test_balance_reconciliation_reorders_scrambled_same_second_multi_pairs():
+    """同秒两笔支出+两笔手续费完全乱序时，欧拉轨迹仍能还原唯一余额链。"""
+    result = build_balance_reconciliation([
+        {"id": "1", "transaction_date": "2026-05-17 14:02:48", "amount": -4.5, "balance": 2736.5, "source_row_index": 0},
+        {"id": "2", "transaction_date": "2026-05-17 14:02:48", "amount": -350.0, "balance": 3245.5, "source_row_index": 1},
+        {"id": "3", "transaction_date": "2026-05-17 14:02:48", "amount": -500.0, "balance": 2741.0, "source_row_index": 2},
+        {"id": "4", "transaction_date": "2026-05-17 14:02:48", "amount": -4.5, "balance": 3241.0, "source_row_index": 3},
+    ], book_bank_balance=Decimal("2736.50"))
+
+    assert result["opening_balance"] == Decimal("3595.50")
+    assert result["bank_closing_balance"] == Decimal("2736.50")
+    assert result["flow_difference"] == Decimal("0.00")
+    assert result["flow_balanced"] is True
+
+
+def test_balance_reconciliation_disambiguates_reversed_same_day_cycle_with_next_anchor():
+    """同日闭环（-0.74 / +0.74）被倒序时，借助下一笔起息前余额锚点还原起点。"""
+    result = build_balance_reconciliation([
+        {"id": "b", "transaction_date": "2026-06-04", "amount": 0.74, "balance": 100.0, "source_row_index": 0},
+        {"id": "a", "transaction_date": "2026-06-04", "amount": -0.74, "balance": 99.26, "source_row_index": 1},
+        {"id": "c", "transaction_date": "2026-06-06", "amount": 1.0, "balance": 101.0, "source_row_index": 2},
+    ], book_bank_balance=101)
+
+    assert result["opening_balance"] == Decimal("100.00")
+    assert result["bank_closing_balance"] == Decimal("101.00")
+    assert result["flow_difference"] == Decimal("0.00")
+    assert result["flow_balanced"] is True
+
+
+def test_balance_reconciliation_preserves_order_when_balances_missing():
+    """无余额列（balance 全为 0）时保持基准顺序不报错。"""
+    result = build_balance_reconciliation([
+        {"id": "1", "transaction_date": "2026-04-21 22:47:36", "amount": -4.5, "balance": 0, "source_row_index": 0},
+        {"id": "2", "transaction_date": "2026-04-21 22:47:36", "amount": -1400.0, "balance": 0, "source_row_index": 1},
+    ], book_bank_balance=0)
+
+    assert result["has_data"] is True
+    assert result["bank_closing_balance"] == 0.0
+
+
 def test_group_reconciliation_bank_effect_wins_over_clearing_fallthrough():
     """结算链整组对账按银行影响，清算户净额不得与结算凭证重复计入（2026-11 生产）。
 

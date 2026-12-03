@@ -129,6 +129,85 @@ async def test_reimport_without_invoice_number_uses_fingerprint():
 
 
 @pytest.mark.asyncio
+async def test_manual_reversal_releases_invoice_ledger_and_reimport_rebinds():
+    """手动红冲发票凭证：台账行消亡 + 来源 void + 审计；重导按新口径入账并回绑（2026-11 生产智谱票回归）。
+
+    防的根因：reverse_journal 曾是纯凭证动作——invoices.entry_id 悬空指向已冲销
+    凭证、重导被台账去重拦截、来源键撞 DUPLICATE_SOURCE，红冲后重新入账无路可走。
+    """
+    from sqlalchemy import select
+
+    from db.models import AuditEvent, Invoice, SourceTransaction
+    from db.session import session_scope
+    from services.accounting_core_service import post_journal, reverse_journal
+
+    company_id = "c-inv-reversal-release"
+    await _setup_company(company_id)
+
+    first = await import_invoices(company_id, "owner-1", [_expense_row()], classify=False)
+    assert first["imported"] == 1
+    old_entry_id = first["entries"][0]["id"]
+
+    async with session_scope() as session:
+        await post_journal(
+            session, old_entry_id, company_id=company_id, user_id="owner-1", request_id="req-post"
+        )
+        reversal = await reverse_journal(
+            session,
+            old_entry_id,
+            company_id=company_id,
+            user_id="owner-1",
+            request_id="req-reverse",
+            reason="记账口径有误，改按老板垫付重记",
+            release_invoice_binding=True,
+        )
+        assert reversal.status == "posted"
+        # 台账行随凭证消亡；发票号来源置 void（重导可复活），并留下审计留痕
+        remaining = (
+            await session.execute(select(Invoice).where(Invoice.company_id == company_id))
+        ).scalars().all()
+        assert remaining == []
+        source = (
+            await session.execute(
+                select(SourceTransaction).where(
+                    SourceTransaction.company_id == company_id,
+                    SourceTransaction.source_type == "invoice_import",
+                    SourceTransaction.external_key == "INV-0001",
+                )
+            )
+        ).scalar_one()
+        assert source.status == "void"
+        audit = (
+            await session.execute(
+                select(AuditEvent).where(
+                    AuditEvent.company_id == company_id,
+                    AuditEvent.action == "reverse_release_invoice_binding",
+                )
+            )
+        ).scalars().all()
+        assert audit and audit[0].before["invoices"][0]["invoiceNumber"] == "INV-0001"
+
+    # 回填（台账页「回填历史发票」按钮/首次访问自动触发）不得为已冲销凭证复活台账行
+    from services.invoice_ledger_service import backfill_invoices
+
+    backfill = await backfill_invoices(company_id, force=True)
+    assert backfill["created"] == 0
+    assert (await list_invoices(company_id))["total"] == 0
+
+    # 去重不再拦截（台账行已消亡），重导入账成功且指针绑到新凭证
+    second = await import_invoices(company_id, "owner-1", [_expense_row()], classify=False)
+    assert second["imported"] == 1
+    assert second["ignored_duplicates"] == 0
+    listing = await list_invoices(company_id)
+    assert listing["total"] == 1
+    new_item = listing["items"][0]
+    assert new_item["entryId"] and new_item["entryId"] != old_entry_id
+    # 新凭证的行重跑回填不会被误删（回填只跳过 reversed）
+    await backfill_invoices(company_id, force=True)
+    assert (await list_invoices(company_id))["total"] == 1
+
+
+@pytest.mark.asyncio
 async def test_list_filters_and_summary():
     company_id = "c-inv-query"
     await _setup_company(company_id)
@@ -805,3 +884,73 @@ async def test_list_invoices_with_attachments_exposes_verify_and_aggregates():
     assert item["verifiedAt"] == ""
     assert item["attachmentCount"] == 0
     assert item["hasOriginalXml"] is False
+
+
+async def test_list_invoices_exposes_voucher_status_and_delete_draft_unparks_attachment():
+    """台账列表同源透出 voucherStatus；删草稿同时删台账行并把原件退回暂存，已过账凭证不可删（A1/A3）。"""
+    from core.errors import ENTRY_POSTED_IMMUTABLE, AccountingError
+    from db.models import Attachment, Invoice
+    from db.session import session_scope
+    from services.accounting_core_service import delete_draft, post_journal
+
+    company_id = "c-ledger-delete"
+    await _setup_company(company_id)
+
+    draft_res = await import_invoices(
+        company_id, "owner-1", [_expense_row(invoice_number="INV-DEL-DRAFT")], classify=False
+    )
+    posted_res = await import_invoices(
+        company_id, "owner-1", [_expense_row(invoice_number="INV-DEL-POSTED")], classify=False
+    )
+    draft_entry_id = draft_res["entries"][0]["id"]
+    posted_entry_id = posted_res["entries"][0]["id"]
+
+    async with session_scope() as session:
+        await post_journal(
+            session, posted_entry_id, company_id=company_id, user_id="owner-1", request_id="post-1"
+        )
+
+    listing = await list_invoices(company_id)
+    by_number = {item["invoiceNumber"]: item for item in listing["items"]}
+    assert by_number["INV-DEL-DRAFT"]["voucherStatus"] == "draft"
+    assert by_number["INV-DEL-POSTED"]["voucherStatus"] == "posted"
+
+    draft_invoice_id = by_number["INV-DEL-DRAFT"]["id"]
+    async with session_scope() as session:
+        session.add(
+            Attachment(
+                id="att-draft-1",
+                company_id=company_id,
+                invoice_id=draft_invoice_id,
+                document_type="einvoice_xml",
+                file_name="inv.xml",
+                file_ext=".xml",
+                size_bytes=128,
+                content_sha256="a" * 64,
+                stored_name="att-draft-1.xml",
+                status="active",
+                source="upload",
+                created_by="owner-1",
+            )
+        )
+
+    async with session_scope() as session:
+        await delete_draft(
+            session, draft_entry_id, company_id=company_id, user_id="owner-1", request_id="del-1"
+        )
+
+    async with session_scope() as session:
+        assert await session.get(Invoice, draft_invoice_id) is None
+        att = await session.get(Attachment, "att-draft-1")
+        assert att is not None
+        assert att.invoice_id is None
+
+        with pytest.raises(AccountingError) as exc_info:
+            await delete_draft(
+                session, posted_entry_id, company_id=company_id, user_id="owner-1", request_id="del-2"
+            )
+        assert exc_info.value.code == ENTRY_POSTED_IMMUTABLE
+        assert exc_info.value.status_code == 409
+
+    after_listing = await list_invoices(company_id)
+    assert [item["invoiceNumber"] for item in after_listing["items"]] == ["INV-DEL-POSTED"]

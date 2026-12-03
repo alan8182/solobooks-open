@@ -78,3 +78,31 @@ def chart_is_leaf(code: str, info: Mapping[str, Any]) -> bool:
         # 4 位总账一律保持末级：历史上它们被当作可直接记账的科目使用。
         return True
     return bool(info.get("isLeaf", info.get("is_leaf", True)))
+
+
+NON_SELECTABLE_ENTRY_ACCOUNT_CODES = frozenset({"1002", "3103"})
+NON_SELECTABLE_ENTRY_ACCOUNT_PREFIXES = ("3104", "4301001")
+
+
+def is_account_selectable_for_entry(code: str) -> bool:
+    """判断科目是否允许在收支分类弹窗中被用户直接选中。"""
+    value = str(code or "").strip()
+    if not value:
+        return False
+    if value in CONTAINER_CODES or value in NON_SELECTABLE_ENTRY_ACCOUNT_CODES:
+        return False
+    return not value.startswith(NON_SELECTABLE_ENTRY_ACCOUNT_PREFIXES)
+
+
+def account_allowed_for_direction(code: str, direction: str) -> bool:
+    """校验科目与当前收支方向是否兼容（避免收款记入费用或付款记入收入）。"""
+    value = str(code or "").strip()
+    if not value:
+        return False
+    if direction == "income":
+        if value == "5603005":
+            return True
+        return not value.startswith(("54", "56", "57", "58", "40", "41", "43", "44"))
+    if direction == "expense":
+        return not value.startswith(("50", "51", "53", "30", "31"))
+    return True

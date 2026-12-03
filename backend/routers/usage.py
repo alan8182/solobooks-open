@@ -21,5 +21,7 @@ async def my_usage(
     days: int = Query(30, ge=7, le=90),
     ctx: AuthContext = Depends(require_auth),
 ):
-    """本人 AI 用量汇总：本月/上月、分场景、近 N 天日序列。"""
-    return await svc.my_usage_summary(user_id=ctx.user_id, days=days)
+    """本人 AI 用量汇总：本月/上月、分场景、近 N 天日序列；配额按当前企业所有者统计。"""
+    return await svc.my_usage_summary(
+        user_id=ctx.user_id, days=days, company_id=ctx.company_id
+    )

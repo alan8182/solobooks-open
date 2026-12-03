@@ -10,6 +10,7 @@ import { SoloDrawer } from '@/components/ui'
 import {
   getExpense, createExpense, updateExpense, getExpenseSummary,
 } from '@/api/private-expense'
+import type { PrivateRecordType, PrivateTaxExpectation } from '@/api/private-expense'
 import apiClient from '@/api/client'
 import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
@@ -35,12 +36,51 @@ const loading = ref(false)
 const saving = ref(false)
 const showAdvanced = ref(false)
 
-const PAYER_OPTIONS = [
-  { value: 'cash', label: '现金' },
-  { value: 'wechat', label: '微信' },
-  { value: 'alipay', label: '支付宝' },
-  { value: 'card', label: '银行卡' },
-  { value: 'other', label: '其他' },
+const RECORD_TYPE_META: Array<{
+  value: PrivateRecordType
+  label: string
+  shortLabel: string
+  icon: string
+  tone: 'expense' | 'income' | 'deduction' | 'deposit'
+  amountTip: string
+  titlePlaceholder: string
+}> = [
+  {
+    value: 'expense',
+    label: '无票/待补票支出',
+    shortLabel: '无票支出',
+    icon: 'ri-arrow-right-up-line',
+    tone: 'expense',
+    amountTip: '海外订阅、暂未开票的个人垫付经营开支',
+    titlePlaceholder: '如：claude max 12月、云主机费用、打车',
+  },
+  {
+    value: 'income',
+    label: '私下/平台收款',
+    shortLabel: '平台/私收',
+    icon: 'ri-arrow-left-down-line',
+    tone: 'income',
+    amountTip: '视频号/小红书货款或私户零星收款',
+    titlePlaceholder: '如：视频号小店11月货款、小红书货款',
+  },
+  {
+    value: 'platform_deduction',
+    label: '平台退货/佣金',
+    shortLabel: '退货/佣金',
+    icon: 'ri-refund-2-line',
+    tone: 'deduction',
+    amountTip: '平台直接扣除的退货退款、技术服务费或佣金',
+    titlePlaceholder: '如：视频号小店退货、平台11月佣金',
+  },
+  {
+    value: 'deposit',
+    label: '押金保证金',
+    shortLabel: '押金保证金',
+    icon: 'ri-safe-2-line',
+    tone: 'deposit',
+    amountTip: '平台店铺保证金或可收回押金（不计入损益）',
+    titlePlaceholder: '如：小红书保证金、微信小店保证金',
+  },
 ]
 
 const PRIVATE_ACCOUNT_OPTIONS = [
@@ -54,73 +94,97 @@ const PRIVATE_ACCOUNT_OPTIONS = [
   { value: '其他', label: '其他' },
 ]
 
+const PLATFORM_OPTIONS = [
+  { value: '视频号小店', label: '视频号小店' },
+  { value: '小红书', label: '小红书' },
+  { value: '微信小店', label: '微信小店' },
+  { value: '海外订阅', label: '海外订阅' },
+  { value: '个人日常', label: '个人日常' },
+]
+
 const EXPENSE_CATEGORY_OPTIONS = [
-  'AI/软件订阅', '打印复印', '办公用品', '快递物流',
+  'AI/软件订阅', '云主机/算力', '打印复印', '办公用品', '快递物流',
   '交通差旅', '业务招待', '通讯网络', '资料/培训',
-  '设计/技术服务', '小额采购', '平台服务费', '押金保证金', '其他经营支出',
+  '设计/技术服务', '小额采购', '其他经营支出',
 ].map(c => ({ value: c, label: c }))
 
 const INCOME_CATEGORY_OPTIONS = [
-  '私下收款', '客户回款', '平台提现', '现金收入',
-  '微信/支付宝收款', '项目尾款', '代收款项', '其他经营收入',
+  '平台货款', '私下收款', '客户回款', '平台提现',
+  '微信/支付宝收款', '项目尾款', '现金收入', '其他经营收入',
 ].map(c => ({ value: c, label: c }))
 
-const QUICK_EXPENSE_PRESETS = [
-  { label: 'GPT 订阅', category: 'AI/软件订阅' },
-  { label: '打车差旅', category: '交通差旅' },
-  { label: '打印资料', category: '打印复印' },
-  { label: '办公用品', category: '办公用品' },
-  { label: '客户招待', category: '业务招待' },
-  { label: '快递跑腿', category: '快递物流' },
-]
+const DEDUCTION_CATEGORY_OPTIONS = [
+  '平台退货退款', '平台服务费', '达人/分销佣金', '运费险/赔付', '其他平台扣费',
+].map(c => ({ value: c, label: c }))
 
-const QUICK_INCOME_PRESETS = [
-  { label: '客户私下收款', category: '私下收款' },
-  { label: '客户回款', category: '客户回款' },
-  { label: '平台提现', category: '平台提现' },
-  { label: '现金收入', category: '现金收入' },
-]
+const DEPOSIT_CATEGORY_OPTIONS = [
+  '押金保证金', '店铺保证金', '房租押金', '其他可收回押金',
+].map(c => ({ value: c, label: c }))
+
+const QUICK_PRESETS_BY_TYPE: Record<
+  PrivateRecordType,
+  Array<{ label: string; category: string; platform?: string; taxExp?: PrivateTaxExpectation }>
+> = {
+  expense: [
+    { label: 'Claude 订阅', category: 'AI/软件订阅', platform: '海外订阅', taxExp: 'permanent_no_invoice' },
+    { label: 'GPT 订阅', category: 'AI/软件订阅', platform: '海外订阅', taxExp: 'permanent_no_invoice' },
+    { label: '云主机/云电脑', category: 'AI/软件订阅', platform: '个人日常', taxExp: 'pending_invoice' },
+    { label: '打车差旅', category: '交通差旅', platform: '个人日常', taxExp: 'pending_invoice' },
+    { label: '客户招待', category: '业务招待', platform: '个人日常', taxExp: 'pending_invoice' },
+  ],
+  income: [
+    { label: '视频号小店货款', category: '平台货款', platform: '视频号小店' },
+    { label: '小红书货款', category: '平台货款', platform: '小红书' },
+    { label: '客户私下收款', category: '私下收款', platform: '个人日常' },
+    { label: '项目尾款', category: '项目尾款', platform: '个人日常' },
+  ],
+  platform_deduction: [
+    { label: '视频号小店退货', category: '平台退货退款', platform: '视频号小店' },
+    { label: '视频号小店佣金', category: '平台服务费', platform: '视频号小店' },
+    { label: '小红书退货退款', category: '平台退货退款', platform: '小红书' },
+    { label: '平台技术服务费', category: '平台服务费', platform: '小红书' },
+  ],
+  deposit: [
+    { label: '小红书保证金', category: '押金保证金', platform: '小红书' },
+    { label: '微信小店保证金', category: '押金保证金', platform: '微信小店' },
+    { label: '视频号小店保证金', category: '押金保证金', platform: '视频号小店' },
+  ],
+}
 
 const form = ref({
   title: '',
   amount: null as number | null,
-  direction: 'expense' as 'income' | 'expense',
+  record_type: 'expense' as PrivateRecordType,
+  platform: '',
   category: '',
   occur_date: dayjs().format('YYYY-MM-DD'),
-  payer: '',
   owner_name: '本人',
   private_account: '个人微信',
   is_available: true,
   memo: '',
   invoice_status: 'no_invoice' as 'no_invoice' | 'has_invoice' | 'substitute',
-  substitute_entry_id: '',
-  substitute_memo: '',
+  tax_deduct_expectation: 'pending_invoice' as PrivateTaxExpectation,
 })
 
-const officialEntries = ref<any[]>([])
 const ownerOptions = ref<Array<{ label: string; value: string }>>([])
+const platformOptions = ref<Array<{ label: string; value: string }>>([...PLATFORM_OPTIONS])
 
 const isEdit = computed(() => !!props.expenseId)
-const categoryOptions = computed(() => (
-  form.value.direction === 'income' ? INCOME_CATEGORY_OPTIONS : EXPENSE_CATEGORY_OPTIONS
+const activeTypeMeta = computed(() => (
+  RECORD_TYPE_META.find(item => item.value === form.value.record_type) || RECORD_TYPE_META[0]
 ))
-const quickPresets = computed(() => (
-  form.value.direction === 'income' ? QUICK_INCOME_PRESETS : QUICK_EXPENSE_PRESETS
-))
+const categoryOptions = computed(() => {
+  if (form.value.record_type === 'income') return INCOME_CATEGORY_OPTIONS
+  if (form.value.record_type === 'platform_deduction') return DEDUCTION_CATEGORY_OPTIONS
+  if (form.value.record_type === 'deposit') return DEPOSIT_CATEGORY_OPTIONS
+  return EXPENSE_CATEGORY_OPTIONS
+})
+const quickPresets = computed(() => QUICK_PRESETS_BY_TYPE[form.value.record_type] || [])
 
 function normalizeAmount(amount: number | null) {
   if (amount === null || !Number.isFinite(amount)) return null
   return Math.round(amount * 100) / 100
 }
-
-const officialEntryOptions = computed(() => {
-  return officialEntries.value
-    .filter(e => e.direction === 'expense')
-    .map(e => ({
-      value: e.id,
-      label: `[${e.occurDate?.slice(0, 10) || ''}] ${e.title} - ¥${Number(e.amount || 0).toFixed(2)}`,
-    }))
-})
 
 function getStorageKeys() {
   let companyKey = 'default'
@@ -143,43 +207,62 @@ async function initForm() {
   const lastOwner = localStorage.getItem(keys.owner) || ''
   const lastAccount = localStorage.getItem(keys.account) || ''
 
-  try {
-    const ownerSummary = await getExpenseSummary()
-    const names = new Set((ownerSummary.owners || []).map(item => item.owner_name))
-    if (lastOwner) names.add(lastOwner)
-    if (!names.has('本人')) names.add('本人')
-    ownerOptions.value = [...names].map(name => ({ label: name, value: name }))
-  } catch {
-    ownerOptions.value = [{ label: '本人', value: '本人' }]
-  }
+  const names = new Set<string>()
+  const plats = new Set<string>(PLATFORM_OPTIONS.map(p => p.value))
 
   try {
-    const resp: any = await apiClient.get('/api/record/entries')
-    officialEntries.value = resp.entries || []
+    const [ownerSummary, shareholdersResp] = await Promise.all([
+      getExpenseSummary().catch(() => null),
+      apiClient.get('/api/shareholders/options').catch(() => []),
+    ])
+    if (Array.isArray(shareholdersResp)) {
+      for (const sh of shareholdersResp as Array<{ name?: string }>) {
+        if (sh?.name) names.add(String(sh.name).trim())
+      }
+    }
+    if (ownerSummary) {
+      for (const name of ownerSummary.available_owners || []) {
+        if (name) names.add(name)
+      }
+      for (const item of ownerSummary.owners || []) {
+        if (item.owner_name) names.add(item.owner_name)
+      }
+      for (const p of ownerSummary.available_platforms || []) {
+        if (p) plats.add(p)
+      }
+    }
   } catch {
-    officialEntries.value = []
+    // ignore
   }
+  if (lastOwner) names.add(lastOwner)
+  if (!names.size) names.add('本人')
+  ownerOptions.value = [...names].map(name => ({ label: name, value: name }))
+  platformOptions.value = [...plats].map(p => ({ label: p, value: p }))
 
   if (props.expenseId) {
     loading.value = true
     try {
       const data = await getExpense(props.expenseId)
+      const resolvedType: PrivateRecordType =
+        data.record_type
+        || (data.category === '押金保证金' ? 'deposit' : data.direction === 'income' ? 'income' : 'expense')
       form.value = {
         title: data.title,
-        amount: normalizeAmount(data.amount),
-        direction: data.direction || 'expense',
-        category: data.category,
+        amount: normalizeAmount(Number(data.amount)),
+        record_type: resolvedType,
+        platform: data.platform || '',
+        category: data.category || '',
         occur_date: data.occur_date || dayjs().format('YYYY-MM-DD'),
-        payer: data.payer,
         owner_name: data.owner_name || '本人',
         private_account: data.private_account || '个人微信',
         is_available: data.is_available === undefined ? true : Boolean(data.is_available),
-        memo: data.memo,
+        memo: data.memo || '',
         invoice_status: data.invoice_status || 'no_invoice',
-        substitute_entry_id: data.substitute_entry_id || '',
-        substitute_memo: data.substitute_memo || '',
+        tax_deduct_expectation:
+          data.tax_deduct_expectation
+          || (resolvedType === 'expense' ? 'pending_invoice' : 'not_applicable'),
       }
-      if (data.invoice_status === 'substitute' || data.memo || data.payer || !data.is_available) {
+      if (data.memo || !form.value.is_available || data.invoice_status === 'has_invoice') {
         showAdvanced.value = true
       }
     } catch {
@@ -193,17 +276,16 @@ async function initForm() {
     form.value = {
       title: '',
       amount: null,
-      direction: 'expense',
+      record_type: 'expense',
+      platform: '',
       category: '',
       occur_date: dayjs().format('YYYY-MM-DD'),
-      payer: '',
       owner_name: lastOwner || ownerOptions.value[0]?.value || '本人',
       private_account: lastAccount || '个人微信',
       is_available: true,
       memo: '',
       invoice_status: 'no_invoice',
-      substitute_entry_id: '',
-      substitute_memo: '',
+      tax_deduct_expectation: 'pending_invoice',
     }
   }
 }
@@ -218,13 +300,19 @@ watch(
   { immediate: true },
 )
 
-function handleDirectionChange(val: 'income' | 'expense') {
-  form.value.direction = val
-  form.value.category = ''
-  if (val === 'income') {
-    form.value.invoice_status = 'no_invoice'
-    form.value.substitute_entry_id = ''
-    form.value.substitute_memo = ''
+function handleRecordTypeChange(val: PrivateRecordType) {
+  form.value.record_type = val
+  form.value.category = val === 'deposit' ? '押金保证金' : ''
+  if (val === 'expense') {
+    form.value.tax_deduct_expectation = 'pending_invoice'
+  } else if (val === 'platform_deduction') {
+    form.value.tax_deduct_expectation = 'pending_invoice'
+  } else {
+    form.value.tax_deduct_expectation = 'not_applicable'
+  }
+  if (val === 'deposit') {
+    form.value.private_account = '平台保证金'
+    form.value.is_available = false
   }
 }
 
@@ -236,11 +324,16 @@ function setDate(offsetDays: number) {
   form.value.occur_date = dayjs().subtract(offsetDays, 'day').format('YYYY-MM-DD')
 }
 
-function applyPreset(preset: { label: string; category: string }) {
+function applyPreset(preset: {
+  label: string
+  category: string
+  platform?: string
+  taxExp?: PrivateTaxExpectation
+}) {
   form.value.title = preset.label
-  if (!form.value.category) {
-    form.value.category = preset.category
-  }
+  form.value.category = preset.category
+  if (preset.platform) form.value.platform = preset.platform
+  if (preset.taxExp) form.value.tax_deduct_expectation = preset.taxExp
 }
 
 async function handleSave() {
@@ -264,20 +357,24 @@ async function handleSave() {
 
   saving.value = true
   try {
+    const direction = form.value.record_type === 'income' ? 'income' : 'expense'
     const payload = {
       title: form.value.title.trim(),
       amount,
-      direction: form.value.direction,
+      direction: direction as 'income' | 'expense',
+      record_type: form.value.record_type,
+      platform: form.value.platform.trim(),
       category: form.value.category,
       occur_date: form.value.occur_date || dayjs().format('YYYY-MM-DD'),
-      payer: form.value.payer,
       owner_name: form.value.owner_name.trim() || '本人',
       private_account: form.value.private_account,
-      is_available: form.value.direction === 'income' ? form.value.is_available : true,
+      is_available: form.value.record_type === 'income' ? form.value.is_available : form.value.record_type !== 'deposit',
       memo: form.value.memo.trim(),
       invoice_status: form.value.invoice_status,
-      substitute_entry_id: form.value.direction === 'expense' && form.value.invoice_status === 'substitute' ? form.value.substitute_entry_id : '',
-      substitute_memo: form.value.direction === 'expense' && form.value.invoice_status === 'substitute' ? form.value.substitute_memo.trim() : '',
+      tax_deduct_expectation:
+        form.value.invoice_status === 'has_invoice'
+          ? 'invoiced'
+          : form.value.tax_deduct_expectation,
     }
 
     if (props.expenseId) {
@@ -285,7 +382,7 @@ async function handleSave() {
       message.success('已更新私账记录')
     } else {
       await createExpense(payload)
-      message.success('已记一笔私账')
+      message.success('已记入老板私账')
     }
 
     const keys = getStorageKeys()
@@ -306,37 +403,31 @@ async function handleSave() {
 <template>
   <SoloDrawer
     :show="show"
-    :title="isEdit ? '编辑私账记录' : '新增私账记录'"
-    :width="540"
+    :title="isEdit ? '编辑私账记录' : '记一笔私账'"
+    :width="560"
     @update:show="emit('update:show', $event)"
   >
     <div class="drawer-inner">
-      <div class="direction-segment">
+      <!-- 顶部 4 类业务切换 -->
+      <div class="type-segment">
         <button
+          v-for="item in RECORD_TYPE_META"
+          :key="item.value"
           type="button"
-          class="segment-item segment-expense"
-          :class="{ active: form.direction === 'expense' }"
-          @click="handleDirectionChange('expense')"
+          class="segment-item"
+          :class="[`tone-${item.tone}`, { active: form.record_type === item.value }]"
+          @click="handleRecordTypeChange(item.value)"
         >
-          <i class="ri-arrow-right-up-line" />
-          <span>支出（个人垫付）</span>
-        </button>
-        <button
-          type="button"
-          class="segment-item segment-income"
-          :class="{ active: form.direction === 'income' }"
-          @click="handleDirectionChange('income')"
-        >
-          <i class="ri-arrow-left-down-line" />
-          <span>收入（私户代收）</span>
+          <i :class="item.icon" />
+          <span>{{ item.shortLabel }}</span>
         </button>
       </div>
 
       <!-- 金额 Hero 输入区域 -->
-      <div class="amount-hero" :class="form.direction">
+      <div class="amount-hero" :class="`tone-${activeTypeMeta.tone}`">
         <div class="amount-label">
-          <span>金额</span>
-          <span class="amount-tip">{{ form.direction === 'expense' ? '老板或员工垫付的金额' : '私户代收的经营资金' }}</span>
+          <span>{{ activeTypeMeta.label }}</span>
+          <span class="amount-tip">{{ activeTypeMeta.amountTip }}</span>
         </div>
         <div class="amount-input-box">
           <span class="currency-symbol">¥</span>
@@ -358,7 +449,7 @@ async function handleSave() {
           <NInput
             v-model:value="form.title"
             clearable
-            :placeholder="form.direction === 'income' ? '如：客户私下转账、平台提现' : '如：GPT 订阅、打车、打印资料'"
+            :placeholder="activeTypeMeta.titlePlaceholder"
             maxlength="120"
           />
         </NFormItem>
@@ -376,8 +467,18 @@ async function handleSave() {
           </button>
         </div>
 
-        <!-- 分类与日期 -->
+        <!-- 所属平台 与 分类 -->
         <div class="form-row">
+          <NFormItem label="所属平台 / 渠道" class="col-item">
+            <NSelect
+              v-model:value="form.platform"
+              :options="platformOptions"
+              clearable
+              filterable
+              tag
+              placeholder="如：视频号小店、小红书、海外订阅"
+            />
+          </NFormItem>
           <NFormItem label="分类" class="col-item">
             <NSelect
               v-model:value="form.category"
@@ -385,10 +486,14 @@ async function handleSave() {
               clearable
               filterable
               tag
-              placeholder="选择分类"
+              placeholder="选择或输入分类"
             />
           </NFormItem>
-          <NFormItem label="日期" class="col-item">
+        </div>
+
+        <!-- 日期、归属人、私账账户 -->
+        <div class="form-row">
+          <NFormItem label="发生日期" class="col-item">
             <NDatePicker
               v-model:formatted-value="form.occur_date"
               value-format="yyyy-MM-dd"
@@ -401,30 +506,56 @@ async function handleSave() {
               <span class="date-link" @click="setDate(1)">昨天</span>
             </div>
           </NFormItem>
-        </div>
-
-        <!-- 归属人与私账账户 -->
-        <div class="form-row">
-          <NFormItem label="资金归属人" required class="col-item">
+          <NFormItem label="归属人（股东/员工）" required class="col-item">
             <NSelect
               v-model:value="form.owner_name"
               :options="ownerOptions"
               tag
               filterable
-              placeholder="如：本人、股东A"
-            />
-          </NFormItem>
-          <NFormItem label="私账账户" required class="col-item">
-            <NSelect
-              v-model:value="form.private_account"
-              :options="PRIVATE_ACCOUNT_OPTIONS"
-              tag
-              filterable
-              placeholder="选择或输入账户"
-              @update:value="handleAccountChange"
+              placeholder="选择股东/老板或输入"
             />
           </NFormItem>
         </div>
+
+        <NFormItem label="收付账户" required>
+          <NSelect
+            v-model:value="form.private_account"
+            :options="PRIVATE_ACCOUNT_OPTIONS"
+            tag
+            filterable
+            placeholder="选择或输入个人账户/平台余额"
+            @update:value="handleAccountChange"
+          />
+        </NFormItem>
+
+        <!-- 支出侧：票据预期 -->
+        <NFormItem v-if="form.record_type === 'expense'" label="票据预期">
+          <NRadioGroup v-model:value="form.tax_deduct_expectation">
+            <NRadioButton value="pending_invoice">待补发票（后续可转公账）</NRadioButton>
+            <NRadioButton value="permanent_no_invoice">永久无票（如海外订阅）</NRadioButton>
+          </NRadioGroup>
+        </NFormItem>
+
+        <!-- 收入侧：资金状态与开票状态 -->
+        <template v-if="form.record_type === 'income'">
+          <div class="form-row">
+            <NFormItem label="资金状态" class="col-item">
+              <NRadioGroup v-model:value="form.is_available">
+                <NRadioButton :value="true">已到账可用</NRadioButton>
+                <NRadioButton :value="false">平台待结算</NRadioButton>
+              </NRadioGroup>
+            </NFormItem>
+            <NFormItem label="开票状态" class="col-item">
+              <NSelect
+                v-model:value="form.invoice_status"
+                :options="[
+                  { value: 'no_invoice', label: '暂未开票' },
+                  { value: 'has_invoice', label: '已补开发票' },
+                ]"
+              />
+            </NFormItem>
+          </div>
+        </template>
 
         <!-- 高级折叠面板 -->
         <div class="advanced-divider">
@@ -433,71 +564,28 @@ async function handleSave() {
             class="advanced-toggle-btn"
             @click="showAdvanced = !showAdvanced"
           >
-            <span>高级选项（支付方式、发票凭证、备注）</span>
+            <span>更多选项（票据状态、备注）</span>
             <i :class="showAdvanced ? 'ri-arrow-up-s-line' : 'ri-arrow-down-s-line'" />
           </button>
         </div>
 
         <div v-show="showAdvanced" class="advanced-body">
-          <NFormItem :label="form.direction === 'income' ? '收款方式' : '支付方式'">
+          <NFormItem v-if="form.record_type === 'expense' || form.record_type === 'platform_deduction'" label="当前票据状态">
             <NSelect
-              v-model:value="form.payer"
-              :options="PAYER_OPTIONS"
-              clearable
-              :placeholder="form.direction === 'income' ? '选择收款方式' : '选择支付方式'"
+              v-model:value="form.invoice_status"
+              :options="[
+                { value: 'no_invoice', label: '暂未取得发票' },
+                { value: 'has_invoice', label: '已取得发票（可随时一键转公账）' },
+              ]"
             />
           </NFormItem>
-
-          <template v-if="form.direction === 'expense'">
-            <NFormItem label="票据状态">
-              <NSelect
-                v-model:value="form.invoice_status"
-                :options="[
-                  { value: 'no_invoice', label: '无发票 (经营支出但暂未取得发票，先做私账追踪)' },
-                  { value: 'has_invoice', label: '有发票 (有合规发票，可正常报销/入账)' },
-                  { value: 'substitute', label: '后续补票/冲抵 (先记录，后续关联正式支出凭证)' },
-                ]"
-                placeholder="选择票据状态"
-              />
-            </NFormItem>
-
-            <div v-if="form.invoice_status === 'substitute'" class="substitute-box">
-              <NFormItem label="关联正式支出账目（选填）">
-                <NSelect
-                  v-model:value="form.substitute_entry_id"
-                  :options="officialEntryOptions"
-                  filterable
-                  clearable
-                  placeholder="选择后续用于补票/冲抵的正式支出"
-                />
-              </NFormItem>
-              <NFormItem label="关联说明">
-                <NInput
-                  v-model:value="form.substitute_memo"
-                  type="textarea"
-                  :rows="2"
-                  placeholder="如：GPT 订阅未取得国内发票，后续关联软件服务费凭证处理"
-                />
-              </NFormItem>
-            </div>
-          </template>
-
-          <template v-else>
-            <NFormItem label="资金状态">
-              <NRadioGroup v-model:value="form.is_available" class="status-toggle">
-                <NRadioButton :value="true">可用资金</NRadioButton>
-                <NRadioButton :value="false">受限资金</NRadioButton>
-              </NRadioGroup>
-              <p class="field-tip">平台保证金、待结算款项选“受限资金”，暂不参与冲销结算。</p>
-            </NFormItem>
-          </template>
 
           <NFormItem label="备注">
             <NInput
               v-model:value="form.memo"
               type="textarea"
               :rows="2"
-              placeholder="可选备忘信息"
+              placeholder="可选备忘信息（如订单号、外币金额或后续处理说明）"
               maxlength="200"
             />
           </NFormItem>
@@ -520,41 +608,42 @@ async function handleSave() {
 .drawer-inner {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   padding-bottom: 24px;
 }
 
-/* 顶部收支切换 Segmented Control */
-.direction-segment {
-  display: flex;
-  gap: 8px;
+.type-segment {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
   background: var(--solo-bg-soft, #f1f4f8);
   padding: 4px;
   border-radius: var(--solo-radius, 8px);
 }
 
 .segment-item {
-  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  height: 38px;
+  gap: 4px;
+  height: 36px;
+  padding: 0 6px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--solo-text-secondary, #586474);
-  font-size: 14px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.2s ease;
+  white-space: nowrap;
+  transition: all 0.18s ease;
 }
 
 .segment-item i {
-  font-size: 16px;
+  font-size: 14px;
 }
 
-.segment-expense.active {
+.segment-item.tone-expense.active {
   background: #ffffff;
   color: var(--solo-expense, #bd3d3d);
   border-color: rgba(189, 61, 61, 0.25);
@@ -562,7 +651,7 @@ async function handleSave() {
   font-weight: 600;
 }
 
-.segment-income.active {
+.segment-item.tone-income.active {
   background: #ffffff;
   color: var(--solo-income, #0f7354);
   border-color: rgba(15, 115, 84, 0.25);
@@ -570,7 +659,22 @@ async function handleSave() {
   font-weight: 600;
 }
 
-/* 金额 Hero 输入区域 */
+.segment-item.tone-deduction.active {
+  background: #ffffff;
+  color: var(--solo-warning);
+  border-color: rgba(217, 119, 6, 0.28);
+  box-shadow: 0 1px 3px rgba(217, 119, 6, 0.08);
+  font-weight: 600;
+}
+
+.segment-item.tone-deposit.active {
+  background: #ffffff;
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.25);
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.08);
+  font-weight: 600;
+}
+
 .amount-hero {
   border-radius: var(--solo-radius, 8px);
   padding: 12px 16px;
@@ -579,18 +683,27 @@ async function handleSave() {
   transition: border-color 0.2s ease;
 }
 
-.amount-hero.expense {
+.amount-hero.tone-expense {
   border-left: 4px solid var(--solo-expense, #bd3d3d);
 }
 
-.amount-hero.income {
+.amount-hero.tone-income {
   border-left: 4px solid var(--solo-income, #0f7354);
+}
+
+.amount-hero.tone-deduction {
+  border-left: 4px solid #d97706;
+}
+
+.amount-hero.tone-deposit {
+  border-left: 4px solid #2563eb;
 }
 
 .amount-label {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   font-size: 12px;
   color: var(--solo-text-secondary, #586474);
   margin-bottom: 4px;
@@ -634,9 +747,8 @@ async function handleSave() {
   color: var(--solo-text-primary, #182230);
 }
 
-/* 表单主体 */
 .pe-form :deep(.n-form-item) {
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .pe-form :deep(.n-form-item-label) {
@@ -646,13 +758,12 @@ async function handleSave() {
   padding-bottom: 4px;
 }
 
-/* 快捷预设胶囊 */
 .quick-presets {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: -6px;
-  margin-bottom: 14px;
+  margin-top: -4px;
+  margin-bottom: 12px;
 }
 
 .preset-chip {
@@ -672,7 +783,6 @@ async function handleSave() {
   border-color: var(--solo-primary-light, #2b66e2);
 }
 
-/* 表单两列排列 */
 .form-row {
   display: flex;
   gap: 12px;
@@ -700,9 +810,8 @@ async function handleSave() {
   text-decoration: underline;
 }
 
-/* 高级选项折叠 */
 .advanced-divider {
-  margin: 8px 0 12px;
+  margin: 4px 0 10px;
   border-top: 1px dashed var(--solo-border, #dde3ea);
   padding-top: 10px;
 }
@@ -718,15 +827,10 @@ async function handleSave() {
   color: var(--solo-text-secondary, #586474);
   cursor: pointer;
   font-weight: 500;
-  transition: color 0.15s;
 }
 
 .advanced-toggle-btn:hover {
   color: var(--solo-primary, #1747b0);
-}
-
-.advanced-toggle-btn i {
-  font-size: 16px;
 }
 
 .advanced-body {
@@ -734,20 +838,5 @@ async function handleSave() {
   background: var(--solo-bg-page, #f6f7f9);
   border-radius: var(--solo-radius, 8px);
   border: 1px solid var(--solo-border, #dde3ea);
-  margin-bottom: 8px;
-}
-
-.substitute-box {
-  background: rgba(245, 158, 11, 0.04);
-  border: 1px dashed rgba(160, 92, 16, 0.3);
-  border-radius: var(--solo-radius, 8px);
-  padding: 10px 12px;
-  margin-bottom: 12px;
-}
-
-.field-tip {
-  margin: 4px 0 0;
-  font-size: 11px;
-  color: var(--solo-text-muted, #636e7c);
 }
 </style>

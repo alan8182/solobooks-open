@@ -4,7 +4,7 @@
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import TodoStateUpdate
 from services.todo_service import (
     list_todos,
@@ -30,7 +30,7 @@ async def get_todos(ctx: AuthContext = Depends(require_auth)):
 
 
 @router.post("/ai-advise")
-async def get_todo_ai_advice(ctx: AuthContext = Depends(require_auth)):
+async def get_todo_ai_advice(ctx: AuthContext = Depends(require_write_role)):
     """Enrich pending todos with deep LLM advice and structured recommendations."""
     todos = await advise_todos_with_llm(ctx.user_id, ctx.company_id)
     return {"todos": todos}
@@ -39,7 +39,7 @@ async def get_todo_ai_advice(ctx: AuthContext = Depends(require_auth)):
 @router.post("/link-invoice")
 async def post_link_invoice_expense(
     req: LinkInvoiceExpenseRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     """Link an imported invoice entry to an existing expense entry and eliminate duplicate booking."""
     result = await link_invoice_to_expense(
@@ -52,7 +52,7 @@ async def post_link_invoice_expense(
 
 
 @router.patch("/{todo_key:path}")
-async def patch_todo(todo_key: str, req: TodoStateUpdate, ctx: AuthContext = Depends(require_auth)):
+async def patch_todo(todo_key: str, req: TodoStateUpdate, ctx: AuthContext = Depends(require_write_role)):
     """Persist done/dismissed state for a stable todo key."""
     state = await update_todo_state(
         todo_key,

@@ -88,7 +88,7 @@ async def close_fiscal_year(
     request_id: str,
 ) -> dict[str, Any]:
     """结转并锁定一个会计年度。要求本年度各月全部已关账。"""
-    await require_role(session, company_id, user_id, {"owner"})
+    await require_role(session, company_id, user_id, POSTING_ROLES)
     existing = await get_year_close(session, company_id, fiscal_year)
     if existing and existing.status == "closed":
         raise AccountingError("FISCAL_YEAR_ALREADY_CLOSED", f"{fiscal_year} 年度已结账", 409)
@@ -172,7 +172,7 @@ async def reopen_fiscal_year(
     reason: str,
     step_up_token: str | None,
 ) -> dict[str, Any]:
-    await require_role(session, company_id, user_id, {"owner"})
+    await require_role(session, company_id, user_id, POSTING_ROLES)
     if not reason or not reason.strip():
         raise AccountingError("REOPEN_REASON_REQUIRED", "反结账年度必须填写原因")
     await consume_step_up_token(

@@ -416,7 +416,7 @@ async def confirm_statement_match(
                     continue
                 meta = bank_entry.metadata_json or {}
                 src = str(meta.get("source") or meta.get("sourceType") or "")
-                if src != "bank_import":
+                if src not in {"bank_import", "opening_payroll_settlement"}:
                     continue
                 if bank_entry.status in {"draft", "pending_review"}:
                     await _delete_draft_entry(
@@ -472,7 +472,11 @@ async def confirm_statement_match(
                     409,
                 )
         payer = str(payload.get("payer") or "")
-        if (payer in {"boss_personal", "employee_personal"} or payer.startswith("employee_personal:")) and \
+        if (
+            payer in {"boss_personal", "employee_personal", "shareholder_personal"}
+            or payer.startswith("employee_personal:")
+            or payer.startswith("shareholder_personal:")
+        ) and \
                 _entry_bank_effect_from_payload(payload) == ZERO:
             raise AccountingError("PERSONAL_REIMBURSEMENT", "垫付报销请在银行流水页手动确认")
         prepared.append((entry, payload, _pending_payment_kind(payload)))

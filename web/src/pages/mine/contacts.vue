@@ -211,7 +211,8 @@ onMounted(load)
           <thead>
             <tr>
               <th style="width: 110px;">编码</th>
-              <th>名称</th>
+              <!-- 名称列吃剩余空间：其余列固定宽后容器一窄就被挤成竖排，min-width 防挤压 -->
+              <th style="min-width: 200px;">名称</th>
               <th v-if="kind === 'partner'" style="width: 130px;">类型</th>
               <th v-if="kind === 'partner'" style="width: 200px;">税号</th>
               <th v-if="kind === 'partner'" style="width: 130px;">联系人</th>

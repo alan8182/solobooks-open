@@ -115,40 +115,87 @@ describe('voucher posting workflow', () => {
     wrapper.unmount()
   })
 
-  it('filters the table by status and keyword', async () => {
+  it('filters the table by status, account and keyword, and renders debit/credit subjects directly', async () => {
     const entries = [
-      { id: 'd-1', title: '草稿凭证', amount: 10, occurDate: '2026-07-01', voucherStatus: 'draft' },
-      { id: 'p-1', title: '已过账凭证', amount: 20, occurDate: '2026-07-02', voucherStatus: 'posted', voucherRef: 'VOU-202607-000001' },
-      { id: 'r-1', title: '已冲销凭证', amount: 30, occurDate: '2026-07-03', voucherStatus: 'reversed', voucherRef: 'VOU-202607-000002' },
+      {
+        id: 'd-1',
+        title: '草稿凭证',
+        amount: 10,
+        occurDate: '2026-07-01',
+        voucherStatus: 'draft',
+        voucherLines: {
+          debit: [{ accountCode: '5602004', accountName: '管理费用-办公费', amount: '10.00' }],
+          credit: [{ accountCode: '1002', accountName: '银行存款', amount: '10.00' }],
+        },
+      },
+      {
+        id: 'p-1',
+        title: '已过账凭证',
+        amount: 20,
+        occurDate: '2026-07-02',
+        voucherStatus: 'posted',
+        voucherRef: 'VOU-202607-000001',
+        voucherLines: {
+          debit: [{ accountCode: '5602006', accountName: '管理费用-差旅费', amount: '20.00' }],
+          credit: [{ accountCode: '1002', accountName: '银行存款', amount: '20.00' }],
+        },
+      },
+      {
+        id: 'r-1',
+        title: '已冲销凭证',
+        amount: 30,
+        occurDate: '2026-07-03',
+        voucherStatus: 'reversed',
+        voucherRef: 'VOU-202607-000002',
+        voucherLines: {
+          debit: [{ accountCode: '5602002', accountName: '管理费用-业务招待费', amount: '30.00' }],
+          credit: [{ accountCode: '1002', accountName: '银行存款', amount: '30.00' }],
+        },
+      },
     ]
     h.store = { activeEntries: entries, fetchEntries: vi.fn(async () => {}) }
     h.checks.mockResolvedValue({ checks: [] })
 
     const wrapper = mount(VoucherList)
     await flushPromises()
-    const visibleRows = () => wrapper.findAll('tbody .n-data-table-tr').length
-    expect(visibleRows()).toBe(3)
+    const visibleVouchers = () => wrapper.findAll('tbody.voucher-group').length
+    expect(visibleVouchers()).toBe(3)
+    expect(wrapper.text()).toContain('5602004')
+    expect(wrapper.text()).toContain('管理费用-办公费')
+    expect(wrapper.text()).toContain('5602006')
+    expect(wrapper.text()).toContain('管理费用-差旅费')
 
-    // 状态筛选：已过账只剩一行
-    const statusSelect = wrapper.findComponent(NSelect)
-    await statusSelect.vm.$emit('update:value', 'posted')
+    const statusSelect = wrapper.findAllComponents(NSelect).find((c) => c.props('placeholder') === '全部状态')
+    expect(statusSelect).toBeDefined()
+    await statusSelect!.vm.$emit('update:value', 'posted')
     await flushPromises()
-    expect(visibleRows()).toBe(1)
+    expect(visibleVouchers()).toBe(1)
     expect(wrapper.text()).toContain('已过账凭证')
     expect(wrapper.text()).not.toContain('草稿凭证')
 
-    // 关键词搜索：按凭证号命中（页面里有多个 NInput，须按 placeholder 定位搜索框）
+    // 关键词搜索：按凭证号命中
     const searchInput = wrapper.findAllComponents(NInput)
-      .find(c => c.props('placeholder') === '搜摘要 / 分类 / 凭证号')
+      .find((c) => c.props('placeholder') === '搜摘要 / 科目 / 凭证号 / 交易方 / 发票号')
     expect(searchInput).toBeDefined()
     await searchInput!.vm.$emit('update:value', 'VOU-202607-000002')
     await flushPromises()
-    expect(visibleRows()).toBe(0)
+    expect(visibleVouchers()).toBe(0)
 
-    await statusSelect.vm.$emit('update:value', '')
+    await statusSelect!.vm.$emit('update:value', '')
     await flushPromises()
-    expect(visibleRows()).toBe(1)
+    expect(visibleVouchers()).toBe(1)
     expect(wrapper.text()).toContain('已冲销凭证')
+
+    // 清空关键词后，按会计科目筛选
+    await searchInput!.vm.$emit('update:value', '')
+    await flushPromises()
+    const accountSelect = wrapper.findAllComponents(NSelect).find((c) => c.props('placeholder') === '全部科目')
+    expect(accountSelect).toBeDefined()
+    await accountSelect!.vm.$emit('update:value', '5602004')
+    await flushPromises()
+    expect(visibleVouchers()).toBe(1)
+    expect(wrapper.text()).toContain('草稿凭证')
+    expect(wrapper.text()).not.toContain('已过账凭证')
 
     wrapper.unmount()
   })

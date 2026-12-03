@@ -867,9 +867,6 @@ def render_voucher_book_pdf(
     voided_at: str | None = None,
 ) -> PdfRenderResult:
     """渲染凭证册 PDF。参数缺省回落 book.meta 同名字段（与账簿渲染同约定）。"""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
     meta = dict(book.get("meta") or {})
     vouchers = book.get("vouchers", [])
     if "voucherRange" not in meta:
@@ -879,10 +876,13 @@ def render_voucher_book_pdf(
     resolved_book_no = str(book_no if book_no is not None else (meta.get("bookNo") or ""))
     resolved_hash = str(content_hash if content_hash is not None else (meta.get("contentHash") or ""))
     resolved_by = str(generated_by if generated_by is not None else (meta.get("generatedBy") or "制表人"))
+    # 归档件逐字节可复现是硬约定（重渲染不变量测试）：兜底不能取墙钟，
+    # 两次渲染跨秒即字节不同。未签发的册子编制时间如实显示「—」，
+    # 签发时由签发流程写入 meta.generatedAt（meta 已带则原样复现）。
     resolved_at = str(
         generated_at
         if generated_at is not None
-        else (meta.get("generatedAt") or datetime.now(ZoneInfo("Asia/Shanghai")).isoformat())
+        else (meta.get("generatedAt") or "")
     )
     book = {**book, "meta": meta}
 

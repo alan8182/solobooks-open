@@ -20,6 +20,8 @@ const props = defineProps<{
   period: [number, number]
   applicationRegion: string
   applicationBatch: string
+  exportingOfficial?: boolean
+  exportingPapers?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -29,6 +31,8 @@ const emit = defineEmits<{
   (e: 'update:applicationBatch', val: string): void
   (e: 'search'): void
   (e: 'export'): void
+  (e: 'exportOfficial'): void
+  (e: 'exportPapers'): void
 }>()
 
 const router = useRouter()
@@ -126,6 +130,22 @@ function navigateToVoucher(entryId: string) {
             <NButton secondary @click="emit('export')">
               <template #icon><i class="ri-download-2-line" /></template>
               导出 Excel
+            </NButton>
+            <NButton
+              secondary
+              :loading="exportingOfficial"
+              @click="emit('exportOfficial')"
+            >
+              <template #icon><i class="ri-file-excel-2-line" /></template>
+              导出官方辅助账
+            </NButton>
+            <NButton
+              secondary
+              :loading="exportingPapers"
+              @click="emit('exportPapers')"
+            >
+              <template #icon><i class="ri-file-shield-2-line" /></template>
+              导出审计底稿
             </NButton>
           </NSpace>
         </div>

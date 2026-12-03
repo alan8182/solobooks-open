@@ -296,6 +296,7 @@ async def rd_ledger(
             "allocationMethod": detail.allocation_method,
             "allocationBasis": detail.allocation_basis,
             "notes": detail.notes,
+            "isOverseas": bool(detail.is_overseas),
         })
     return {"items": items, "total": money_text(total), "startDate": start_date, "endDate": end_date}
 
@@ -393,6 +394,8 @@ async def correct_unallocated_entry(
             "allocationMethod": method,
             "allocationBasis": basis,
             "notes": str(raw.get("notes") or "").strip() or None,
+            # 委托境内/境外拆分（申报口径）；落库时非 outsourced 会被强制归一为 False
+            "isOverseas": bool(raw.get("isOverseas")),
         })
     if allocation_total != target_total:
         raise AccountingError(
@@ -423,6 +426,7 @@ async def correct_unallocated_entry(
                         "allocationMethod": allocation["allocationMethod"],
                         "allocationBasis": allocation["allocationBasis"],
                         "notes": allocation["notes"],
+                        "isOverseas": allocation["isOverseas"],
                     },
                 })
             allocations_inserted = True
@@ -598,6 +602,21 @@ async def rd_reconciliation_summary(
             JournalLine.account_code.startswith("4301"),
         )
     )).scalar_one()
+    # 资本化研发支出（4301002，资产性质）：不参与费用化归集与当期加计，只在勾稽处亮边界。
+    # GL 净额含 4301002，账上有资本化时它会表现为勾稽差异的一部分——这里单独给出解释口径。
+    capitalized_total = money((await session.execute(
+        select(func.coalesce(func.sum(
+            JournalLine.amount * case((JournalLine.direction == "debit", 1), else_=-1)
+        ), 0))
+        .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+        .where(
+            JournalEntry.company_id == company_id,
+            JournalEntry.status.in_(("posted", "reversed")),
+            JournalEntry.occurred_on >= start_date,
+            JournalEntry.occurred_on <= end_date,
+            JournalLine.account_code == "4301002",
+        )
+    )).scalar_one())
     ledger_total = money(ledger["total"])
     gl_total = money(gl_total)
     difference = gl_total - ledger_total
@@ -629,6 +648,12 @@ async def rd_reconciliation_summary(
         "expenseTypeSummary": [{**item, "amount": money_text(item["amount"])} for item in type_totals.values()],
         "evidenceIssues": evidence_issues,
         "unallocatedCount": unallocated["count"],
+        "capitalizedExpenseAmount": money_text(capitalized_total),
+        "capitalizedExpenseNote": (
+            f"存在资本化研发支出 {money_text(capitalized_total)} 元（研发支出-资本化支出 4301002，资产性质），"
+            "未纳入研发费用归集与加计扣除申报范围；如有高新技术企业申报需求需另行归集。"
+            if capitalized_total != ZERO else ""
+        ),
         "policyStatus": policy_status,
         "policyReviewItems": policy_review_items,
         "evidenceDocuments": [serialize_evidence(document) for document in evidence_rows],

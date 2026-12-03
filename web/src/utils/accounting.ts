@@ -31,6 +31,7 @@ export interface VoucherLine {
     allocationMethod: string
     allocationBasis?: string
     notes?: string
+    isOverseas?: boolean
   }
 }
 
@@ -436,4 +437,108 @@ export function isCreditIncreasing(accountCode: string): boolean {
  *  传入其他符号约定的余额会算错（贷方科目会偏差 2×|首行净额|）。 */
 export function deriveOpeningBalance(first: { debit: number; credit: number; balance: number }): number {
   return first.balance - first.debit + first.credit
+}
+
+export interface SubAccountCodeRule {
+  expectedLength: 6 | 7 | null
+  suggestedCode: string
+  exampleCode: string
+  placeholder: string
+  tip: string
+}
+
+/**
+ * 推导二级科目编码规则与推荐编码。
+ *
+ * 科目表采用 4 位一级 + 7 位明细（如 5601001）与少数 4+2 位明细（122101/221101），
+ * 按同级已有子科目位数保持一致；无子科目或历史混合时默认推荐 7 位，并跳过 99/999 哨兵。
+ */
+export function getSubAccountCodeRule(parentCode: string, siblingCodes: string[] = []): SubAccountCodeRule {
+  const normalizedParent = parentCode.trim()
+  const normalizedSiblings = siblingCodes.map(c => c.trim()).filter(Boolean)
+  const validSiblings = normalizedSiblings.filter(
+    c => c.startsWith(normalizedParent) && (c.length === 6 || c.length === 7),
+  )
+  const uniqueLengths = Array.from(new Set(validSiblings.map(c => c.length)))
+  const expectedLength: 6 | 7 | null = uniqueLengths.length === 1 ? (uniqueLengths[0] as 6 | 7) : null
+  const detailWidth = expectedLength ? expectedLength - normalizedParent.length : 3
+
+  const used = new Set<number>()
+  for (const sibling of normalizedSiblings) {
+    if (
+      sibling.startsWith(normalizedParent) &&
+      sibling.length === normalizedParent.length + detailWidth
+    ) {
+      const suffix = sibling.slice(normalizedParent.length)
+      if (/^\d+$/.test(suffix)) {
+        used.add(Number(suffix))
+      }
+    }
+  }
+
+  const maxSeq = 10 ** detailWidth
+  let seq = 1
+  while (used.has(seq) && seq < maxSeq) {
+    seq++
+  }
+
+  const suggestedCode = seq < maxSeq ? `${normalizedParent}${String(seq).padStart(detailWidth, '0')}` : ''
+  const exampleCode = suggestedCode || `${normalizedParent}${'1'.padStart(detailWidth, '0')}`
+  const placeholder = `以 ${normalizedParent} 开头，如 ${exampleCode}`
+  const tip =
+    expectedLength !== null
+      ? `提示：二级代码应为 ${expectedLength} 位数字（与同级科目一致），且以父科目代码 ${normalizedParent} 开头（如 ${exampleCode}）`
+      : `提示：二级代码应为 6 或 7 位数字（推荐 7 位），且以父科目代码 ${normalizedParent} 开头（如 ${exampleCode}）`
+
+  return {
+    expectedLength,
+    suggestedCode,
+    exampleCode,
+    placeholder,
+    tip,
+  }
+}
+
+/** 校验新增科目编码的位数、前缀与同级前缀冲突。 */
+export function validateNewAccountCode(params: {
+  code: string
+  level: number
+  parentCode?: string | null
+  siblingCodes?: string[]
+}): string | null {
+  const code = params.code.trim()
+  if (!/^\d+$/.test(code)) {
+    return '科目代码必须为纯数字'
+  }
+
+  if (params.level === 1) {
+    if (code.length !== 4) {
+      return '一级科目代码必须为 4 位数字（如 1003）'
+    }
+    return null
+  }
+
+  if (params.level === 2 && params.parentCode) {
+    const parentCode = params.parentCode.trim()
+    const siblings = (params.siblingCodes || []).map(c => c.trim()).filter(Boolean)
+    const rule = getSubAccountCodeRule(parentCode, siblings)
+
+    if (!code.startsWith(parentCode)) {
+      return `二级科目代码必须以父科目代码 ${parentCode} 开头`
+    }
+    if (rule.expectedLength !== null && code.length !== rule.expectedLength) {
+      return `二级科目代码必须为 ${rule.expectedLength} 位数字（与同级科目一致，如 ${rule.exampleCode}）`
+    }
+    if (rule.expectedLength === null && code.length !== 6 && code.length !== 7) {
+      return `二级科目代码必须为 6 或 7 位数字（推荐 7 位，如 ${rule.exampleCode}）`
+    }
+
+    const conflict = siblings.find(s => s !== code && (s.startsWith(code) || code.startsWith(s)))
+    if (conflict) {
+      return `科目代码 ${code} 与已有同级科目 ${conflict} 存在前缀冲突，请调整编码位数`
+    }
+    return null
+  }
+
+  return null
 }

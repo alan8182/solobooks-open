@@ -21,6 +21,13 @@ export interface VerificationCodeOutcome {
   bizId: string
 }
 
+/** 手机号脱敏展示（如 138****0000），用于二次验证弹窗只读展示当前账号绑定号码 */
+export function maskPhone(phone: string | null | undefined): string {
+  const value = String(phone || '').trim()
+  if (value.length < 7) return value
+  return `${value.slice(0, 3)}****${value.slice(-4)}`
+}
+
 /**
  * 发送验证码并处理提示。
  *

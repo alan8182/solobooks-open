@@ -54,11 +54,19 @@ import {
   classifyMultiMatchCandidate,
   collectSuggestedMatchedEntryIds,
   isFallbackInvoiceCategory,
+  batchDispositionBlockReason,
+  pendingEntryCategoryBuckets,
+  summarizeBatchDisposition,
+  isChartAccountAllowedForDirection,
+  mergeSearchableCategoryOptions,
+  formatChartAccountFullName,
+  type ChartAccountOptionInput,
 } from '@/utils/closingWizard'
 import { getEntryNaturePresentation } from '@/utils/entryNature'
 import { accountForCategory, getAccountMappingItems, getAmbiguityGroup } from '@/utils/accounting'
 import { useBackfillConfirm, isBackfillCancelled } from '@/composables/backfillConfirm'
 import type { useEntryStore } from '@/stores/entry'
+import { useWorkspaceViewStore } from '@/stores/workspaceView'
 
 /** 平台净额结算凭证类型：微信 / 支付宝 / 历史其他货币资金。 */
 const SETTLEMENT_RECONCILIATION_TYPES = new Set([
@@ -85,6 +93,7 @@ export function useReconciliationWorkspace(options: {
   const router = useRouter()
   const message = useMessage()
   const dialog = useDialog()
+  const viewStore = useWorkspaceViewStore()
 
 const rawStatements = ref<any[]>([])
 const bankStatements = ref<any[]>([])
@@ -233,6 +242,18 @@ async function loadReconciliationHealth() {
 }
 
 const advanceBalances = ref<AdvanceBalancesSnapshot | null>(null)
+// 录账下拉用的股东名单（非老板股东走 shareholder_personal:<姓名>，与员工垫付对称）
+const shareholderOptions = ref<Array<{ id: string; name: string; isController: boolean }>>([])
+
+async function loadShareholderOptions() {
+  try {
+    const res: any = await apiClient.get('/api/shareholders/options')
+    shareholderOptions.value = Array.isArray(res) ? res : []
+  } catch (err) {
+    console.warn('[loadShareholderOptions] failed:', err)
+    shareholderOptions.value = []
+  }
+}
 
 async function loadAdvanceBalances() {
   const reqMonth = targetMonth.value
@@ -247,7 +268,9 @@ async function loadAdvanceBalances() {
     if (targetMonth.value === reqMonth) advanceBalances.value = null
   }
 }
-// 撤销认可入账创建的凭证（source=bank_import）：草稿删除、已过账红冲。
+const BANK_CREATED_SOURCES = new Set(['bank_import', 'opening_payroll_settlement'])
+
+// 撤销认可入账创建的凭证（source=bank_import / opening_payroll_settlement）：草稿删除、已过账红冲。
 // 发票/工资等其他来源的凭证不动。返回失败的凭证标题列表。
 async function removeBankCreatedEntries(bankCreated: any[]): Promise<string[]> {
   const failed: string[] = []
@@ -285,7 +308,7 @@ function matchUndoableEntries(stmt: any): any[] {
   const byId = new Map(entryStore.activeEntries.map((e: any) => [String(e.id), e]))
   return ids
     .map((entryId: string) => byId.get(entryId))
-    .filter((e: any) => e && String(e.source || '') === 'bank_import')
+    .filter((e: any) => e && BANK_CREATED_SOURCES.has(String(e.source || '')))
 }
 
 async function undoMatchEntry(stmt: any) {
@@ -338,7 +361,7 @@ async function deletePair(id: string) {
   const settlementEntry: any = resolvedEntries.find((e: any) => String(e.id || '').startsWith('bank-settlement-'))
   const bankRelatedEntries: any[] = resolvedEntries.filter((e: any) => {
     const eid = String(e.id || '')
-    return String(e.source || '') === 'bank_import'
+    return BANK_CREATED_SOURCES.has(String(e.source || ''))
       || eid.startsWith('bank-settlement-')
       || eid.startsWith('reim-')
   })
@@ -737,18 +760,19 @@ const CATEGORY_OPTIONS_RAW = [
   // 1221 已容器化：往来类落末级子科目——员工报销走 122103 员工往来，
   // 往来款暂付（平台验证款/供应商往来等非员工对手方）走 122199 待收款项
   { label: '其他应收款', value: 'expense|其他应收款|122103|其他应收款-员工往来' },
-  { label: '其他应付款', value: 'expense|其他应付款|2241|其他应付款-其他' },
-  { label: '往来款-支（暂付款）', value: 'expense|往来款|122199|其他应收款-待收款项' },
-  { label: '往来款-收（暂收款）', value: 'income|往来款|2241|其他应付款-其他' },
-  { label: '往来退款（冲暂付款）', value: 'income|往来退款|122199|其他应收款-待收款项' },
+  { label: '其他应付款', value: 'expense|其他应付款|2241|其他应付款-其他', hint: '还往来款：借 其他应付款，贷 银行存款' },
+  { label: '往来款-支（暂付款）', value: 'expense|往来款|122199|其他应收款-待收款项', hint: '付款替人垫付/暂借出去：借 待收款项' },
+  { label: '往来款-收（暂收款）', value: 'income|往来款|2241|其他应付款-其他', hint: '仅收款：他人暂存在公司的钱' },
+  { label: '往来退款（冲暂付款）', value: 'income|往来退款|122199|其他应收款-待收款项', hint: '仅收款：前期暂付款被退回' },
   // 2221 是容器：税费缴纳落应交增值税末级（小规模纳税人专用）
   { label: '税费缴纳', value: 'expense|税费缴纳|2221026|应交增值税（小规模纳税人专用）' },
   { label: '── 资本 ──', value: '__header_capital__', disabled: true },
-  { label: '股东投入', value: 'owner_transfer|股东投入|3001|实收资本' },
-  { label: '资本公积', value: 'owner_transfer|资本公积|3002|资本公积' },
+  { label: '股东投入', value: 'owner_transfer|股东投入|3001|实收资本', hint: '仅收款：股东投资款进公户' },
+  { label: '资本公积', value: 'owner_transfer|资本公积|3002|资本公积', hint: '仅收款：溢价增资/超认缴注入' },
   { label: '── 往来 ──', value: '__header_owner__', disabled: true },
-  { label: '股东垫付', value: 'owner_transfer|股东垫付|2241|其他应付款-股东' },
-  { label: '员工垫付报销', value: 'owner_transfer|员工垫付报销|2241|其他应付款-员工' },
+  { label: '股东垫付', value: 'owner_transfer|股东垫付|2241|其他应付款-股东', hint: '股东往来：收款=股东暂借款进公司；付款=公司还股东（借贷按流水方向自动判定）' },
+  { label: '还老板垫付款', value: 'owner_transfer|股东垫付报销|2241|其他应付款-股东', hint: '付款：公户归还老板垫付的款项，免税往来不进费用' },
+  { label: '员工垫付报销', value: 'owner_transfer|员工垫付报销|2241|其他应付款-员工', hint: '付款：归还员工垫付的报销款' },
   { label: '── 销售与财务费用 ──', value: '__header_sales_finance__', disabled: true },
   { label: '广告费', value: 'expense|广告费|5601015|销售费用-广告费' },
   { label: '展览费', value: 'expense|展览费|5601009|销售费用-展览费' },
@@ -794,8 +818,9 @@ function refreshCategoryOptions() {
   const updated = CATEGORY_OPTIONS_RAW.map((opt: any) => {
     if (opt.disabled || !opt.value || opt.value.startsWith('__')) return opt
     const [direction, category] = opt.value.split('|')
-    // 往来款收/支是前端特化，后端映射只给单一 code，跳过以免覆盖收=2241 的语义
-    if (category === '往来款') return opt
+    // 往来款收/支与股东/员工往来是前端特化，后端映射只给单一 code，
+    // 跳过以免覆盖「收=2241 / -股东 / -员工」的区分语义
+    if (category === '往来款' || category === '股东垫付' || category === '股东垫付报销' || category === '员工垫付报销') return opt
     const acct = accountForCategory(category)
     if (!acct) return opt
     return { ...opt, value: `${direction}|${category}|${acct.code}|${acct.name}` }
@@ -841,6 +866,130 @@ function categoryValueNatureLabel(value: string) {
   return getEntryNaturePresentation(direction, category).detailLabel
 }
 
+// owner_transfer 里只可能出现在收款侧的资本类：付款流水选它们会配出
+// 借实收资本/资本公积的怪凭证，方向过滤时按「仅收款」处理
+const OWNER_TRANSFER_INFLOW_ONLY = new Set(['股东投入', '资本公积', '股东取现'])
+
+/**
+ * 手动改分类弹窗的下拉选项：按流水方向过滤掉不可能成立的选项。
+ * 收款隐藏 expense 专属项，付款隐藏 income 专属项与「仅收款」资本类；
+ * 往来/结算类（owner_transfer 其余）双向保留——后端会按流水符号重新定号。
+ * 全量 CATEGORY_OPTIONS 保持不动：预填查找与既有断言依赖完整清单。
+ */
+function filterCategoryOptionsByDirection(options: any[], isPayment: boolean): any[] {
+  const out: any[] = []
+  let header: any = null
+  let groupHasItem = false
+  const flushHeader = () => {
+    if (header && groupHasItem) out.push(header)
+    header = null
+    groupHasItem = false
+  }
+  for (const opt of options) {
+    if (opt.disabled && String(opt.value || '').startsWith('__header')) {
+      flushHeader()
+      header = opt
+      groupHasItem = false
+      continue
+    }
+    if (opt.disabled) {
+      flushHeader()
+      out.push(opt)
+      continue
+    }
+    const [dir = '', category = ''] = String(opt.value || '').split('|')
+    const allowed = isPayment
+      ? dir !== 'income' && !OWNER_TRANSFER_INFLOW_ONLY.has(category)
+      : dir !== 'expense'
+    if (!allowed) continue
+    groupHasItem = true
+    out.push(opt)
+  }
+  flushHeader()
+  return out
+}
+
+const companyAccounts = ref<ChartAccountOptionInput[]>([])
+const manualCategoryQuery = ref('')
+const pairCategoryQuery = ref('')
+const editVoucherCategoryQuery = ref('')
+
+async function loadCompanyAccounts() {
+  try {
+    const res: any = await apiClient.get('/api/ledger/accounts')
+    companyAccounts.value = Array.isArray(res?.accounts) ? res.accounts : []
+  } catch {
+    // 科目表拉取失败不阻断常见分类下拉
+  }
+}
+
+const manualCategoryOptions = computed(() => {
+  const stmt = manualTarget.value
+  const all = CATEGORY_OPTIONS.value as any[]
+  const isPayment = stmt ? Number(stmt.amount || 0) < 0 : null
+  const baseOptions = isPayment === null ? all : filterCategoryOptionsByDirection(all, isPayment)
+  return mergeSearchableCategoryOptions({
+    baseOptions,
+    coaAccounts: companyAccounts.value,
+    isPayment,
+    searchQuery: manualCategoryQuery.value,
+    selectedValue: manualForm.value.categoryValue,
+  })
+})
+
+const pairCategoryOptions = computed(() => {
+  const pair = pairCategoryTarget.value
+  const entry = pair ? (findEntryById(pair.matchedEntryId) || pair.invoice) : null
+  const all = CATEGORY_OPTIONS.value as any[]
+  const rawAmount = entry?.amount ?? pair?.bank?.amount ?? 0
+  const isPayment = entry || pair?.bank
+    ? (entry?.direction === 'expense' || (entry?.direction !== 'income' && Number(rawAmount) < 0))
+    : null
+  const baseOptions = isPayment === null ? all : filterCategoryOptionsByDirection(all, isPayment)
+  return mergeSearchableCategoryOptions({
+    baseOptions,
+    coaAccounts: companyAccounts.value,
+    isPayment,
+    searchQuery: pairCategoryQuery.value,
+    selectedValue: pairCategoryForm.value.categoryValue,
+  })
+})
+
+const editVoucherCategoryOptions = computed(() => {
+  const entry = editVoucherTargetEntry.value
+  const all = CATEGORY_OPTIONS.value as any[]
+  const selected = String(editVoucherForm.value.categoryValue || '').trim()
+  if (!entry) {
+    return mergeSearchableCategoryOptions({
+      baseOptions: all,
+      coaAccounts: companyAccounts.value,
+      isPayment: null,
+      searchQuery: editVoucherCategoryQuery.value,
+      selectedValue: selected,
+    })
+  }
+  const isPayment = entry.direction === 'expense' || (entry.direction !== 'income' && Number(entry.amount || 0) < 0)
+  const filtered = filterCategoryOptionsByDirection(all, isPayment)
+  const selectedCode = selected.split('|')[2] || ''
+  const selectedAllowedInCoa = Boolean(
+    selectedCode
+    && isChartAccountAllowedForDirection(selectedCode, isPayment)
+    && companyAccounts.value.some((acct) => acct.code === selectedCode),
+  )
+  const baseOptions = selected && !selected.startsWith('__')
+    && !filtered.some((opt) => !opt.disabled && opt.value === selected)
+    && !selectedAllowedInCoa
+    ? all
+    : filtered
+  return mergeSearchableCategoryOptions({
+    baseOptions,
+    coaAccounts: companyAccounts.value,
+    isPayment,
+    searchQuery: editVoucherCategoryQuery.value,
+    selectedValue: selected,
+  })
+})
+
 // 账目分类可搜索：同时匹配分类名 + 科目名称 + 科目代码（value 形如
 // `expense|租金物业|5602013|管理费用-租赁费`），输入更随意
 function filterCategory(pattern: string, option: any): boolean {
@@ -866,12 +1015,41 @@ function renderCategoryLabel(opt: any) {
   const code = parts[2]
   const name = parts[3]
   if (code && name) {
+    const labelSpan = h('span', { style: 'font-size: 13px; line-height: 1.5; color: var(--solo-text-primary, #182230); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;' }, opt.label)
+    const codeSpan = h('span', { style: 'font-size: 11px; line-height: 1.5; color: var(--solo-text-muted, #8a94a3); flex-shrink: 0; white-space: nowrap;' }, `${code} · ${name}`)
+    // 往来/结算类附白话去向 hint（如「还老板垫付款」），单行双栏放不下时换两行；
+    // 仍挂在 render-label 上，保持 naive-ui 选项点击事件（见下方回归注释）
+    if (opt.hint) {
+      return h('div', { style: 'display: flex; flex-direction: column; gap: 1px; width: 100%; padding: 2px 8px; box-sizing: border-box;' }, [
+        h('div', { style: 'display: flex; align-items: baseline; justify-content: space-between; gap: 14px; width: 100%;' }, [labelSpan, codeSpan]),
+        h('span', { style: 'font-size: 11px; line-height: 1.4; color: var(--solo-text-muted, #8a94a3);' }, opt.hint),
+      ])
+    }
     return h('div', { style: 'display: flex; align-items: center; justify-content: space-between; gap: 14px; width: 100%; padding: 2px 8px; box-sizing: border-box;' }, [
-      h('span', { style: 'font-size: 13px; line-height: 1.5; color: var(--solo-text-primary, #182230); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;' }, opt.label),
-      h('span', { style: 'font-size: 11px; line-height: 1.5; color: var(--solo-text-muted, #8a94a3); flex-shrink: 0; white-space: nowrap;' }, `${code} · ${name}`),
+      labelSpan,
+      codeSpan,
     ])
   }
   return opt.label
+}
+
+// 选中态单行渲染：关闭态展示「分类名 + 科目代码 · 名称」；点开搜索未输入时（Naive UI 放入 .n-base-selection-placeholder）
+// 自动切换为轻提示占位文案，避免原选中内容实色占满输入框、看不出可直接输入搜索
+function renderCategoryTag({ option }: { option: any }) {
+  if (!option || option.disabled) return option?.label ?? ''
+  const parts = String(option.value || '').split('|')
+  const code = parts[2]
+  const name = parts[3]
+  if (code && name) {
+    return h('div', { class: 'cat-select-tag' }, [
+      h('div', { class: 'cat-select-tag-value' }, [
+        h('span', { class: 'cat-select-tag-label' }, option.label),
+        h('span', { class: 'cat-select-tag-code' }, `${code} · ${name}`),
+      ]),
+      h('span', { class: 'cat-select-tag-search' }, `搜索分类 / 科目名 / 代码（当前：${option.label}）`),
+    ])
+  }
+  return option.label ?? ''
 }
 
 const rdProjects = ref<RdProject[]>([])
@@ -925,6 +1103,8 @@ const manualForm = ref({
   rdProjectId: '',
   rdExpenseType: '',
   rdAllocationBasis: '',
+  // 委托研发境内/境外拆分（申报口径），仅 rdExpenseType=outsourced 时有意义
+  rdIsOverseas: false,
   suggestedSubAccount: null as null | { parentCode: string; name: string },
   useSuggestedSubAccount: true,
 })
@@ -941,6 +1121,7 @@ const pairCategoryForm = ref({
   rdProjectId: '',
   rdExpenseType: '',
   rdAllocationBasis: '',
+  rdIsOverseas: false,
 })
 const pairCategorySubmitting = ref(false)
 const showEditVoucherDialog = ref(false)
@@ -950,6 +1131,7 @@ const editVoucherForm = ref({
   rdProjectId: '',
   rdExpenseType: '',
   rdAllocationBasis: '',
+  rdIsOverseas: false,
   // 付款来源：未过账草稿在配对前就能改（老板/员工垫付、公司账户、还没付款），
   // 保存时与分类一并提交；已过账凭证不展示这组选项。
   payer: 'company_account',
@@ -1221,8 +1403,46 @@ function categoryValueFromEntry(entry: any, stmt: any) {
   if (!entry) return defaultCategoryValue(stmt)
   const exact = `${entry.direction}|${entry.category}|${entry.accountCode}|${entry.accountName}`
   if (CATEGORY_OPTIONS.value.some((opt: any) => !opt.disabled && opt.value === exact)) return exact
+
+  let entryCode = String(entry.accountCode || '').trim()
+  let entryAccountName = String(entry.accountName || '').trim()
+  if (!entryCode && entry.voucherLines) {
+    const side = String(entry.direction || '') === 'income'
+      ? (entry.voucherLines.credit || [])
+      : (entry.voucherLines.debit || [])
+    const mainLine = side.find((line: any) => !String(line?.accountCode || '').startsWith('2221')) || side[0]
+    if (mainLine) {
+      entryCode = String(mainLine.accountCode || '').trim()
+      entryAccountName = String(mainLine.accountName || entryAccountName).trim()
+    }
+  }
+  if (entryCode) {
+    const byCategoryAndCode = CATEGORY_OPTIONS.value.find(
+      (opt: any) => !opt.disabled && String(opt.value).includes(`|${entry.category}|${entryCode}|`),
+    )
+    if (byCategoryAndCode) return byCategoryAndCode.value
+    const byCodeOnly = CATEGORY_OPTIONS.value.find(
+      (opt: any) => !opt.disabled && String(opt.value).split('|')[2] === entryCode && entry.category === String(opt.value).split('|')[1],
+    )
+    if (byCodeOnly) return byCodeOnly.value
+    const matchedCoa = companyAccounts.value.find((acct) => acct.code === entryCode)
+    if (matchedCoa) {
+      const byCode = new Map(companyAccounts.value.map((acct) => [acct.code, acct]))
+      const fullName = formatChartAccountFullName(matchedCoa, byCode)
+      const dir = String(entry.direction || (stmt && Number(stmt.amount || 0) >= 0 ? 'income' : 'expense'))
+      return `${dir}|${fullName}|${entryCode}|${fullName}`
+    }
+  }
+
   const byCategory = CATEGORY_OPTIONS.value.find((opt: any) => !opt.disabled && String(opt.value).includes(`|${entry.category}|`))
-  return byCategory?.value || defaultCategoryValue(stmt)
+  if (byCategory) return byCategory.value
+
+  if (entryCode && (entryAccountName || entry.category)) {
+    const dir = String(entry.direction || (stmt && Number(stmt.amount || 0) >= 0 ? 'income' : 'expense'))
+    const label = entry.category || entryAccountName
+    return `${dir}|${label}|${entryCode}|${entryAccountName || label}`
+  }
+  return defaultCategoryValue(stmt)
 }
 
 async function openManualClassify(stmt: any, suggestedEntry: any = null, options?: { bypassMatch?: boolean }) {
@@ -1248,6 +1468,7 @@ async function openManualClassify(stmt: any, suggestedEntry: any = null, options
     if (!confirmed) return
   }
   manualTarget.value = stmt
+  manualCategoryQuery.value = ''
   manualAdvancedOpen.value = false
   manualSuggestionMeta.value = {}
   const sub = suggestedEntry?.suggestedSubAccount
@@ -1263,6 +1484,7 @@ async function openManualClassify(stmt: any, suggestedEntry: any = null, options
     rdProjectId: '',
     rdExpenseType: '',
     rdAllocationBasis: '',
+    rdIsOverseas: false,
     suggestedSubAccount: (sub?.parentCode && sub?.name)
       ? { parentCode: String(sub.parentCode), name: String(sub.name) }
       : null,
@@ -1285,12 +1507,14 @@ function openPairCategoryDialog(pair: any) {
   const entry = findEntryById(pair.matchedEntryId) || pair.invoice
   const rdDetail = rdDetailFromEntry(entry)
   pairCategoryTarget.value = pair
+  pairCategoryQuery.value = ''
   pairCategoryForm.value = {
     title: entry?.title || pair.invoice?.title || '',
     categoryValue: categoryValueFromEntry(entry, pair.bank),
     rdProjectId: rdDetail?.projectId || '',
     rdExpenseType: rdDetail?.expenseType || '',
     rdAllocationBasis: rdDetail?.allocationBasis || '',
+    rdIsOverseas: rdDetail?.isOverseas === true,
   }
   showPairCategoryDialog.value = true
 }
@@ -1339,6 +1563,7 @@ async function handlePairCategorySave() {
       ...(category === '研发支出-费用化支出' ? {
         rdProjectId: pairCategoryForm.value.rdProjectId,
         rdExpenseType: pairCategoryForm.value.rdExpenseType,
+        rdIsOverseas: pairCategoryForm.value.rdIsOverseas,
         rdOriginalAmount: Math.abs(Number(pair.bank?.amount || pair.invoice?.amount || 0)),
         rdAllocationMethod: 'direct',
         rdAllocationBasis: pairCategoryForm.value.rdAllocationBasis || undefined,
@@ -1415,6 +1640,7 @@ function setEditVoucherSettlement(choice: { payer?: string; paymentStatus?: 'unp
 function openPendingEntryEdit(entry: any, siblings: any[] = []) {
   if (!entry) return
   editVoucherTargetEntry.value = entry
+  editVoucherCategoryQuery.value = ''
   const targetId = String(entry.id || '')
   const validSiblings = (Array.isArray(siblings) ? siblings : []).filter((item: any) => {
     if (!item?.id) return false
@@ -1434,6 +1660,7 @@ function openPendingEntryEdit(entry: any, siblings: any[] = []) {
     rdProjectId: rdDetail?.projectId || '',
     rdExpenseType: rdDetail?.expenseType || '',
     rdAllocationBasis: rdDetail?.allocationBasis || '',
+    rdIsOverseas: rdDetail?.isOverseas === true,
     payer: settlement.payer,
     paymentStatus: settlement.paymentStatus,
   }
@@ -1447,6 +1674,7 @@ function openPendingEntryEdit(entry: any, siblings: any[] = []) {
 /** 弹窗内的科目预览：分类一改就重算，保存前先让人看见将落哪个科目 */
 async function loadEditVoucherPreview(entry: any) {
   const category = dispositionCategoryOf(editVoucherForm.value.categoryValue)
+  const [, , previewAccountCode = '', previewAccountName = ''] = String(editVoucherForm.value.categoryValue || '').split('|')
   editVoucherPreview.value = { loading: true }
   // 研发分类的预览必须带上弹窗里刚填的项目/类别，否则后端按
   // RD_DETAIL_REQUIRED 拒绝，用户会误以为这个分类不可用。
@@ -1454,6 +1682,7 @@ async function loadEditVoucherPreview(entry: any) {
     ? {
         rdProjectId: editVoucherForm.value.rdProjectId,
         rdExpenseType: editVoucherForm.value.rdExpenseType,
+        rdIsOverseas: editVoucherForm.value.rdIsOverseas,
         rdOriginalAmount: String(Math.abs(Number(entry?.amount) || 0)),
         rdAllocationMethod: 'direct',
         ...(editVoucherForm.value.rdAllocationBasis
@@ -1462,7 +1691,10 @@ async function loadEditVoucherPreview(entry: any) {
       }
     : {}
   try {
-    const base = dispositionPayload(dispositionChoice.value[String(entry.id)], category, rdFields)
+    const base = {
+      ...dispositionPayload(dispositionChoice.value[String(entry.id)], category, rdFields),
+      ...(previewAccountCode ? { accountCode: previewAccountCode, accountName: previewAccountName || undefined } : {}),
+    }
     const preview = await previewEntryVoucher(
       String(entry.id),
       // 未过账草稿以弹窗里当前选的付款来源为准（已过账不吃这组字段，避免预览与保存口径打架）
@@ -1560,12 +1792,15 @@ async function saveEditVoucher() {
       ...(category === '研发支出-费用化支出' ? {
         rdProjectId: f.rdProjectId,
         rdExpenseType: f.rdExpenseType,
+        rdIsOverseas: f.rdIsOverseas,
         rdAllocationBasis: f.rdAllocationBasis || undefined,
       } : {}),
     }
     if (isPosted) {
-      // 已过账凭证只能红冲重记：标题/方向/自定义科目属于权威层，发过去只会 409
+      // 已过账凭证只能红冲重记；传入所选科目供后端按新科目重记
       payload.autoReverseRepost = true
+      if (accountCode) payload.accountCode = accountCode
+      if (accountName) payload.accountName = accountName
     } else {
       payload.title = f.title.trim()
       payload.direction = direction
@@ -1591,6 +1826,8 @@ async function saveEditVoucher() {
       }
       if (sibPosted) {
         sibPayload.autoReverseRepost = true
+        if (accountCode) sibPayload.accountCode = accountCode
+        if (accountName) sibPayload.accountName = accountName
       } else {
         sibPayload.direction = direction
         sibPayload.accountCode = accountCode
@@ -1744,6 +1981,7 @@ async function handleManualClassify() {
         ...(category === '研发支出-费用化支出' ? {
           rdProjectId: manualForm.value.rdProjectId,
           rdExpenseType: manualForm.value.rdExpenseType,
+          rdIsOverseas: manualForm.value.rdIsOverseas,
           rdOriginalAmount: Math.abs(stmt.amount),
           rdAllocationMethod: 'direct',
           rdAllocationBasis: manualForm.value.rdAllocationBasis || undefined,
@@ -1977,7 +2215,7 @@ function isNeedsAttentionStatement(stmt: any): boolean {
 function suggestionBadgeLabel(stmt: any): string {
   const payroll = getPayrollSettlement(stmt)
   if (payroll?.mode === 'salary_sheet') return '匹配工资表'
-  if (payroll?.mode === 'opening_balance') return '冲销期初应付'
+  if (payroll?.mode === 'opening_balance') return viewStore.isBoss ? '建账前应付结清' : '冲销期初应付'
   if (payroll?.mode === 'opening_balance_missing') return `期初 ${payroll.accountCode || '221101'} 余额不足`
   if (payroll?.mode === 'salary_module_required') return '需工资模块核销'
   if (isFallbackSuggestion(stmt)) return '待人工指定'
@@ -2336,18 +2574,26 @@ function promptPayrollSettlementIntercept(
   if (opening?.canSettle && retryOpening) {
     const label = formatOpeningPayrollLabel(opening)
     dialog.info({
-      title: '可冲销开账前期初应付',
-      content: `该笔流水属于建账日（${opening.bookStartDate}）前遗留应付，将冲销期初「${label}」（可用贷方余额合计 ¥${opening.availableOpeningCredit}），是否直接冲销期初负债并完成对账？`,
-      positiveText: '立即冲销期初应付',
+      title: viewStore.isBoss ? '可结清建账前应付' : '可冲销开账前期初应付',
+      content: viewStore.isBoss
+        ? `该笔支出属于建账日（${opening.bookStartDate}）前就已计提的「${label}」（期初可用余额 ¥${opening.availableOpeningCredit}），直接从期初余额扣减结清，不会重复计入本月费用。是否确认结清并完成对账？`
+        : `该笔流水属于建账日（${opening.bookStartDate}）前遗留应付，将冲销期初「${label}」（可用贷方余额合计 ¥${opening.availableOpeningCredit}），是否直接冲销期初负债并完成对账？`,
+      positiveText: viewStore.isBoss ? '确认结清' : '立即冲销期初应付',
       negativeText: '取消',
       onPositiveClick: async () => {
         try {
           await retryOpening()
-          message.success(`已冲销期初「${label}」余额并完成对账`)
+          message.success(
+            viewStore.isBoss
+              ? '已结清建账前应付并完成对账'
+              : `已冲销期初「${label}」余额并完成对账`,
+          )
           await reloadAll()
         } catch (retryErr: any) {
           if (!isBackfillCancelled(retryErr)) {
-            message.error(apiErrorMessage(retryErr, '冲销期初应付失败'))
+            message.error(
+              apiErrorMessage(retryErr, viewStore.isBoss ? '结清建账前应付失败' : '冲销期初应付失败'),
+            )
           }
         }
       },
@@ -3053,6 +3299,16 @@ const employeePayerOptions = computed(() => {
   return options
 })
 
+// 非老板股东个人垫付：老板本人走「老板垫付」单值胶囊，这里只列其他股东（按人拆桶）
+const shareholderPayerOptions = computed(() => {
+  return (shareholderOptions.value || [])
+    .filter((row) => !row.isController)
+    .map((row) => ({
+      label: `股东垫付：${row.name}`,
+      key: `shareholder_personal:${row.name}`,
+    }))
+})
+
 const SYSTEM_MANUAL_CATEGORIES = new Set([
   '人力成本',
   '工资发放',
@@ -3187,6 +3443,183 @@ function linkToPriorPayment(entry: any, candidate: PriorPaymentCandidate) {
     positiveText: '确认挂接',
     negativeText: '先不挂',
     onPositiveClick: () => executeLinkToPriorPayment(entry, candidate),
+  })
+}
+
+// ── 待确认单据：分类筛选 + 多选批量去向确认 ─────────────────────────────────
+
+const pendingCategoryFilter = ref<string>('__all__')
+const selectedPendingIds = ref<string[]>([])
+const batchDispositionSubmitting = ref(false)
+
+const pendingCategoryBuckets = computed(() =>
+  pendingEntryCategoryBuckets(pendingEntryList.value),
+)
+
+const filteredPendingEntryList = computed(() => {
+  if (pendingCategoryFilter.value === '__all__') return pendingEntryList.value
+  return pendingEntryList.value.filter(
+    (entry: any) => (String(entry.category || '').trim() || '未分类') === pendingCategoryFilter.value,
+  )
+})
+
+function pendingBatchBlockReason(entry: any): string | null {
+  return batchDispositionBlockReason(entry, {
+    hasStatementCandidate: Boolean(findStatementCandidateForEntry(entry)),
+    hasPriorPaidSuggestion: Boolean(priorPaidSuggestionOf(entry)),
+  })
+}
+
+const selectablePendingEntries = computed(() =>
+  filteredPendingEntryList.value.filter((entry: any) => !pendingBatchBlockReason(entry)),
+)
+
+const selectedPendingEntries = computed(() =>
+  pendingEntryList.value.filter(
+    (entry: any) =>
+      selectedPendingIds.value.includes(String(entry.id)) && !pendingBatchBlockReason(entry),
+  ),
+)
+
+const selectedPendingDirection = computed<'income' | 'expense' | null>(() => {
+  if (selectedPendingEntries.value.length === 0) return null
+  return selectedPendingEntries.value[0].direction === 'income' ? 'income' : 'expense'
+})
+
+const selectedPendingSummary = computed(() =>
+  summarizeBatchDisposition(selectedPendingEntries.value),
+)
+
+function pendingCheckboxDisabledReason(entry: any): string | null {
+  const blocked = pendingBatchBlockReason(entry)
+  if (blocked) return blocked
+  if (selectedPendingDirection.value) {
+    const dir = entry.direction === 'income' ? 'income' : 'expense'
+    if (dir !== selectedPendingDirection.value) return '批量确认需保持同收支方向'
+  }
+  return null
+}
+
+const visibleBatchTargetDirection = computed<'income' | 'expense' | null>(() => {
+  if (selectedPendingDirection.value) return selectedPendingDirection.value
+  const first = selectablePendingEntries.value[0]
+  if (!first) return null
+  return first.direction === 'income' ? 'income' : 'expense'
+})
+
+const visibleCompatibleSelectableEntries = computed(() => {
+  if (!visibleBatchTargetDirection.value) return []
+  return selectablePendingEntries.value.filter(
+    (entry: any) =>
+      (entry.direction === 'income' ? 'income' : 'expense') === visibleBatchTargetDirection.value,
+  )
+})
+
+const allVisiblePendingSelected = computed(
+  () =>
+    visibleCompatibleSelectableEntries.value.length > 0 &&
+    visibleCompatibleSelectableEntries.value.every((entry: any) =>
+      selectedPendingIds.value.includes(String(entry.id)),
+    ),
+)
+
+const someVisiblePendingSelected = computed(
+  () =>
+    !allVisiblePendingSelected.value &&
+    visibleCompatibleSelectableEntries.value.some((entry: any) =>
+      selectedPendingIds.value.includes(String(entry.id)),
+    ),
+)
+
+watch(pendingEntryList, (list) => {
+  const validIds = new Set(
+    list.filter((entry: any) => !pendingBatchBlockReason(entry)).map((entry: any) => String(entry.id)),
+  )
+  selectedPendingIds.value = selectedPendingIds.value.filter((id) => validIds.has(id))
+  if (
+    pendingCategoryFilter.value !== '__all__' &&
+    !pendingCategoryBuckets.value.some((bucket) => bucket.key === pendingCategoryFilter.value)
+  ) {
+    pendingCategoryFilter.value = '__all__'
+  }
+})
+
+function togglePendingEntrySelected(entry: any, checked: boolean) {
+  const id = String(entry.id)
+  if (checked) {
+    const reason = pendingCheckboxDisabledReason(entry)
+    if (reason) {
+      message.warning(reason)
+      return
+    }
+    if (!selectedPendingIds.value.includes(id)) {
+      selectedPendingIds.value = [...selectedPendingIds.value, id]
+    }
+  } else {
+    selectedPendingIds.value = selectedPendingIds.value.filter((item) => item !== id)
+  }
+}
+
+function toggleSelectAllPending() {
+  const compatibleIds = visibleCompatibleSelectableEntries.value.map((entry: any) => String(entry.id))
+  if (compatibleIds.length === 0) return
+  if (allVisiblePendingSelected.value) {
+    const removeSet = new Set(compatibleIds)
+    selectedPendingIds.value = selectedPendingIds.value.filter((id) => !removeSet.has(id))
+  } else {
+    const merged = new Set([...selectedPendingIds.value, ...compatibleIds])
+    selectedPendingIds.value = Array.from(merged)
+    if (selectablePendingEntries.value.length > compatibleIds.length) {
+      message.info('已勾选同收支方向的单据，另一方向请分批确认')
+    }
+  }
+}
+
+function clearPendingSelection() {
+  selectedPendingIds.value = []
+}
+
+function batchAcceptPendingDisposition(choice: DispositionChoice) {
+  const targets = selectedPendingEntries.value
+  if (targets.length === 0 || batchDispositionSubmitting.value) return
+  const summary = summarizeBatchDisposition(targets)
+  dialog.warning({
+    title: '确认批量入账',
+    content: `将把选中的 ${summary.count} 笔单据（合计 ${formatMoney(summary.totalAmount)}）统一确认为「${choice.label}」。涉及分类：${summary.categorySummary}。确认后将按各单据既有分类生成分录，如需调整仍可撤销。`,
+    positiveText: '确认批量入账',
+    negativeText: '取消',
+    maskClosable: false,
+    onPositiveClick: async () => {
+      batchDispositionSubmitting.value = true
+      let succeeded = 0
+      let failed = 0
+      let firstError = ''
+      try {
+        for (const entry of targets) {
+          const category = String(entry.category || '').trim()
+          try {
+            await updateEntry(entry.id, {
+              ...dispositionPayload(choice, category),
+              autoReverseRepost: true,
+            })
+            clearDispositionState(String(entry.id))
+            succeeded++
+          } catch (err: any) {
+            failed++
+            if (!firstError) firstError = apiErrorMessage(err, '确认失败')
+          }
+        }
+        selectedPendingIds.value = []
+        await reloadAll()
+        if (failed === 0) {
+          message.success(`已批量确认 ${succeeded} 笔：${choice.label}`)
+        } else {
+          message.warning(`已批量确认 ${succeeded} 笔，${failed} 笔未能确认（${firstError}）`)
+        }
+      } finally {
+        batchDispositionSubmitting.value = false
+      }
+    },
   })
 }
 
@@ -3446,10 +3879,18 @@ const bossIncomeOptions = [
   pairCategoryPreview,
   CATEGORY_OPTIONS_RAW,
   CATEGORY_OPTIONS,
+  loadCompanyAccounts,
+  manualCategoryQuery,
+  pairCategoryQuery,
+  editVoucherCategoryQuery,
+  manualCategoryOptions,
+  pairCategoryOptions,
+  editVoucherCategoryOptions,
   refreshCategoryOptions,
   categoryValueNatureLabel,
   filterCategory,
   renderCategoryLabel,
+  renderCategoryTag,
   rdProjects,
   rdExpenseTypes,
   rdProjectOptions,
@@ -3580,6 +4021,8 @@ const bossIncomeOptions = [
   canResetEntryDisposition,
   dispositionResettingId,
   employeePayerOptions,
+  shareholderPayerOptions,
+  loadShareholderOptions,
   SYSTEM_MANUAL_CATEGORIES,
   pendingEntryList,
   bankMatchedPendingEntriesCount,
@@ -3605,5 +4048,21 @@ const bossIncomeOptions = [
   priorPaidListFor,
   priorPaidCandidateTitle,
   linkToPriorPayment,
+  pendingCategoryFilter,
+  pendingCategoryBuckets,
+  filteredPendingEntryList,
+  selectedPendingIds,
+  selectedPendingEntries,
+  selectedPendingDirection,
+  selectedPendingSummary,
+  visibleCompatibleSelectableEntries,
+  allVisiblePendingSelected,
+  someVisiblePendingSelected,
+  batchDispositionSubmitting,
+  pendingCheckboxDisabledReason,
+  togglePendingEntrySelected,
+  toggleSelectAllPending,
+  clearPendingSelection,
+  batchAcceptPendingDisposition,
   }
 }

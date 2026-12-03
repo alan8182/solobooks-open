@@ -31,7 +31,7 @@ export interface AdvanceEntryItem {
 
 export interface AdvanceRow {
   payer: string
-  kind: 'boss' | 'employee'
+  kind: 'boss' | 'employee' | 'shareholder'
   name: string
   opening: number
   advance: number
@@ -61,7 +61,7 @@ const totals = ref<AdvanceTotals>({ opening: 0, advance: 0, reimbursed: 0, closi
 const other = ref({ count: 0, advance: 0, reimbursed: 0 })
 
 // 过滤控制
-const kindFilter = ref<'all' | 'boss' | 'employee'>('all')
+const kindFilter = ref<'all' | 'boss' | 'employee' | 'shareholder'>('all')
 const onlyUnsettled = ref<boolean>(false)
 const keyword = ref<string>('')
 
@@ -72,6 +72,7 @@ const selectedPerson = ref<AdvanceRow | null>(null)
 const kindFilterOptions = [
   { label: '全部人员', value: 'all' },
   { label: '仅老板', value: 'boss' },
+  { label: '仅股东', value: 'shareholder' },
   { label: '仅员工', value: 'employee' },
 ]
 
@@ -164,8 +165,15 @@ function setThisMonth() {
 }
 
 // 统计衍生指标
-const bossRow = computed(() => items.value.find((r) => r.kind === 'boss'))
-const bossClosing = computed(() => (bossRow.value ? bossRow.value.closing : 0))
+// 多个 kind='boss' 桶时逐个求和——历史单值口径下等价，但不能再只取第一个
+const bossClosing = computed(() =>
+  items.value.filter((r) => r.kind === 'boss').reduce((sum, r) => sum + r.closing, 0),
+)
+const shareholderRows = computed(() => items.value.filter((r) => r.kind === 'shareholder'))
+const shareholderClosing = computed(() =>
+  shareholderRows.value.reduce((sum, r) => sum + r.closing, 0),
+)
+const shareholderCount = computed(() => shareholderRows.value.length)
 const employeeRows = computed(() => items.value.filter((r) => r.kind === 'employee'))
 const employeeClosing = computed(() =>
   employeeRows.value.reduce((sum, r) => sum + r.closing, 0),
@@ -468,6 +476,12 @@ onMounted(load)
         <span class="summary-label">老板个人垫付待还</span>
         <span class="summary-value income">{{ formatMoney(Math.abs(bossClosing)) }}</span>
         <span class="summary-sub">凭真实合规垫资凭据核销后，可按往来还款归还</span>
+      </NCard>
+
+      <NCard v-if="shareholderCount > 0" :bordered="false" class="summary-card">
+        <span class="summary-label">其他股东垫付待还</span>
+        <span class="summary-value">{{ formatMoney(Math.abs(shareholderClosing)) }}</span>
+        <span class="summary-sub">{{ shareholderCount }} 位股东垫付挂账尚未核销</span>
       </NCard>
 
       <NCard :bordered="false" class="summary-card">

@@ -43,6 +43,12 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: false },
   },
   {
+    path: '/invite/:token',
+    name: 'AcceptInvite',
+    component: () => import('@/pages/auth/invite.vue'),
+    meta: { requiresAuth: false },
+  },
+  {
     // 微信开放平台网站应用回调中转页：后端 callback 校验 state 后 302 到这里
     //（URL 只有 status=ready，ticket 在 HttpOnly cookie 里）。
     // 路径必须与后端 config.WECHAT_WEB_FRONTEND_CALLBACK_PATH 保持一致；
@@ -96,61 +102,6 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: false },
   },
   {
-    // 平台管理后台：独立于业务布局；管理员身份由 AdminLayout 调 /api/admin/overview 探测（403 拒绝），不落 localStorage
-    // 路径刻意不用 /admin：公开后台路径是爆破工具的高频字典目标，改用非通用词降低被扫到的概率；
-    // 后端 require_admin 仍是真正的门（每次请求查库校验 is_platform_admin）
-    path: '/console',
-    component: () => import('@/pages/admin/AdminLayout.vue'),
-    meta: { requiresAuth: true },
-    children: [
-      {
-        path: '',
-        name: 'AdminOverview',
-        component: () => import('@/pages/admin/AdminOverview.vue'),
-      },
-      {
-        path: 'usage',
-        name: 'AdminUsage',
-        component: () => import('@/pages/admin/AdminUsage.vue'),
-      },
-      {
-        path: 'users',
-        name: 'AdminUsers',
-        component: () => import('@/pages/admin/AdminUsers.vue'),
-      },
-      {
-        path: 'orders',
-        name: 'AdminOrders',
-        component: () => import('@/pages/admin/AdminOrders.vue'),
-      },
-      {
-        path: 'companies',
-        name: 'AdminCompanies',
-        component: () => import('@/pages/admin/AdminCompanies.vue'),
-      },
-      {
-        path: 'industry-templates',
-        name: 'AdminIndustryTemplates',
-        component: () => import('@/pages/admin/AdminIndustryTemplates.vue'),
-      },
-      {
-        path: 'audit-logs',
-        name: 'AdminAuditLogs',
-        component: () => import('@/pages/admin/AdminAuditLogs.vue'),
-      },
-      {
-        path: 'agent-audit',
-        name: 'AdminAgentAudit',
-        component: () => import('@/pages/admin/AdminAgentAudit.vue'),
-      },
-      {
-        path: 'data-ops',
-        name: 'AdminDataOps',
-        component: () => import('@/pages/admin/AdminDataOps.vue'),
-      },
-    ],
-  },
-  {
     // 根路径按登录态分流：未登录在 / 直接呈现官网落地页（对外官网地址即根域名），
     // 已登录透传给 AppLayout 工作台。/landing 保留为兼容旧链接的公开路由。
     // 注意：AppLayout 下沉一级后所有业务子路径不变（仍是 /reports 等绝对路径）。
@@ -185,10 +136,11 @@ export const routes: RouteRecordRaw[] = [
         name: 'GuideDetail',
         component: () => import('@/pages/guides/detail.vue'),
       },
+      // ponytail: 经营账本已与记账凭证合并至 /vouchers（按科目分录展平展示），旧路径保留重定向
       {
         path: 'ledger',
         name: 'Ledger',
-        component: () => import('@/pages/ledger/index.vue'),
+        redirect: (to) => ({ path: '/vouchers', query: to.query }),
       },
       {
         path: 'ledger/:id',
@@ -456,6 +408,11 @@ export const routes: RouteRecordRaw[] = [
         path: 'mine/companies',
         name: 'Companies',
         component: () => import('@/pages/mine/companies.vue'),
+      },
+      {
+        path: 'mine/members',
+        name: 'CompanyMembers',
+        component: () => import('@/pages/mine/members.vue'),
       },
       {
         path: 'mine/categories',

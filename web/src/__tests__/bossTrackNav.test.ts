@@ -52,7 +52,7 @@ describe('BossTrackNav business component', () => {
     expect(tabs).toHaveLength(5)
 
     expect(tabs[0].text()).toContain('公司公户 · 查流水')
-    expect(tabs[1].text()).toContain('老板私账 · 记垫付')
+    expect(tabs[1].text()).toContain('老板私账 · 体外账')
     expect(tabs[2].text()).toContain('垫付未报销汇总')
     expect(tabs[3].text()).toContain('客户欠款 (应收)')
     expect(tabs[4].text()).toContain('待付账款 (应付)')

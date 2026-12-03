@@ -258,3 +258,68 @@ async def test_review_required_context_names_the_maker(session: AsyncSession):
     assert context["entryId"] == entry_id
     assert context["createdBy"] == UID
     assert context["status"] in {"pending_review", "draft"}
+
+
+async def test_opening_negative_ytd_debit_returns_actionable_context(session: AsyncSession):
+    """年中建账损益本年累计含红字负数：返回 422 OPENING_NEGATIVE_AMOUNT 并点名科目与对向金额，且不落库主期初凭证。"""
+    from sqlalchemy import select
+    from db.models import JournalEntry
+
+    items = [
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "1000.00", "credit_balance": "0"},
+        {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0", "credit_balance": "1000.00"},
+    ]
+    ytd_items = [
+        {"account_code": "5603005", "account_name": "财务费用-利息收入", "debit_balance": "-21.05", "credit_balance": "0"},
+    ]
+    async with session.begin():
+        token = await issue_step_up_token(
+            session, company_id=CID, user_id=UID, action="adjust_opening_balance"
+        )
+
+    with pytest.raises(AccountingError) as excinfo:
+        await save_opening_balances(
+            CID,
+            2026,
+            items,
+            user_id=UID,
+            step_up_token=token,
+            request_id="req-neg-ytd",
+            start_period="2026-10",
+            ytd_items=ytd_items,
+            session=session,
+        )
+
+    err = excinfo.value
+    assert err.code == "OPENING_NEGATIVE_AMOUNT"
+    assert err.status_code == 422
+    assert "5603005" in err.message
+    assert "贷方" in err.message
+    assert "21.05" in err.message
+    context = err.context or {}
+    assert context["section"] == "ytd"
+    assert context["accountCode"] == "5603005"
+    assert context["side"] == "debit"
+    assert context["oppositeSide"] == "credit"
+    assert context["amount"] == "-21.05"
+    assert context["absAmount"] == "21.05"
+
+    created = (
+        await session.execute(select(JournalEntry).where(JournalEntry.company_id == CID))
+    ).scalars().all()
+    assert created == []
+
+
+async def test_money_error_handler_returns_422_json():
+    """全局 MoneyError 处理器返回 422 INVALID_MONEY，不再漏成 500。"""
+    import json
+    from starlette.requests import Request
+    from core.money import MoneyError
+    from main import money_error_handler
+
+    req = Request({"type": "http", "method": "PUT", "path": "/api/opening/balances", "headers": []})
+    resp = await money_error_handler(req, MoneyError("金额不能为负数"))
+    assert resp.status_code == 422
+    payload = json.loads(resp.body)
+    assert payload["detail"]["code"] == "INVALID_MONEY"
+    assert "金额不能为负数" in payload["detail"]["message"]

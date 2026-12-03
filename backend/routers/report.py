@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from core.money import ZERO, money, money_text
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from models.schemas import (
     d2,
     MonthlyReportRequest, MonthlyReportResponse,
@@ -436,12 +436,20 @@ def _income_statement_entry_values(entry: dict) -> dict[str, Decimal]:
                     continue
                 bucket, nature = classified
                 natural_side = "credit" if nature == "income" else "debit"
+                # 5603005 财务费用-利息收入属费用备抵（贷方自然方向冲减财务费用）
+                is_contra_expense = code.startswith("5603005")
                 if is_ytd_opening:
-                    # 方向毛额：只取天然方向一侧（收入贷方/费用借方），对侧是原账本
-                    # 的结转毛额不是真实发生额；净额口径会把月结型老账读成全 0
-                    if side != natural_side:
-                        continue
-                    signed = amount
+                    if is_contra_expense:
+                        # YTD 方向毛额：利息收入只取贷方冲减额（借方是月末结转损益的对称数）
+                        if side != "credit":
+                            continue
+                        signed = -amount
+                    else:
+                        # 方向毛额：只取天然方向一侧（收入贷方/费用借方），对侧是原账本
+                        # 的结转毛额不是真实发生额；净额口径会把月结型老账读成全 0
+                        if side != natural_side:
+                            continue
+                        signed = amount
                 else:
                     signed = amount if side == natural_side else -amount
                 values[bucket] += signed
@@ -1814,7 +1822,7 @@ async def get_forecast_config(
 @router.put("/report/cash-forecast-config")
 async def update_forecast_config(
     payload: CashForecastConfigPayload,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """更新公司的现金流预测与周期性收支配置。"""
     saved = await save_cash_forecast_config(ctx.company_id, payload.model_dump())

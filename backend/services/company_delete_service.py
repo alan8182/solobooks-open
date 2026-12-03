@@ -43,6 +43,10 @@ _SALARY_RECORDS_SQL = (
     "DELETE FROM salary_records WHERE sheet_id IN "
     "(SELECT id FROM salary_sheets WHERE company_id = :cid)"
 )
+_ANNUAL_BONUS_RECORDS_SQL = (
+    "DELETE FROM annual_bonus_records WHERE sheet_id IN "
+    "(SELECT id FROM annual_bonus_sheets WHERE company_id = :cid)"
+)
 _JOURNAL_LINES_SQL = (
     "DELETE FROM journal_lines WHERE journal_entry_id IN "
     "(SELECT id FROM journal_entries WHERE company_id = :cid)"
@@ -182,6 +186,8 @@ async def purge_company(
         # 1) 无 company_id 的子表，先于父表清理
         if {"salary_records", "salary_sheets"} <= all_tables:
             await _delete(_SALARY_RECORDS_SQL, "salary_records")
+        if {"annual_bonus_records", "annual_bonus_sheets"} <= all_tables:
+            await _delete(_ANNUAL_BONUS_RECORDS_SQL, "annual_bonus_records")
         if {"journal_lines", "journal_entries"} <= all_tables:
             await _delete(_JOURNAL_LINES_SQL, "journal_lines")
 

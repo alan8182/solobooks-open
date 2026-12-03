@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from pydantic import BaseModel
 from typing import Any, Dict, List, Optional
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from services.vat_service import UnsupportedTaxpayerType
 from services.wechat_bill_service import (
     parse_wechat_bill,
@@ -31,7 +31,7 @@ class ImportRowsRequest(BaseModel):
 
 
 @router.post("/parse")
-async def parse_bill(file: UploadFile = File(...), ctx: AuthContext = Depends(require_auth)):
+async def parse_bill(file: UploadFile = File(...), ctx: AuthContext = Depends(require_write_role)):
     """上传微信支付账单 CSV，返回解析预览（不入账）。"""
     await require_migration_opening_ready(ctx.company_id)
     content = await file.read()
@@ -39,7 +39,7 @@ async def parse_bill(file: UploadFile = File(...), ctx: AuthContext = Depends(re
 
 
 @router.post("/import")
-async def import_bill(req: ImportRowsRequest, ctx: AuthContext = Depends(require_auth)):
+async def import_bill(req: ImportRowsRequest, ctx: AuthContext = Depends(require_write_role)):
     """将预览通过的行批量导入为记账条目（支持汇总记账与逐笔明细）。"""
     await require_migration_opening_ready(ctx.company_id)
     try:

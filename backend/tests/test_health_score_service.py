@@ -104,11 +104,12 @@ def test_empty_and_boundaries():
 
 
 def test_reconciled_invoice_number_and_salary_depreciation_exemptions():
-    """已对账但携带 invoiceNumber 的支出应计为有票；工资折旧与手续费不触发无票扣分。"""
+    """已对账但携带 invoiceNumber 的支出应计为有票；工资折旧与利息费用不触发无票扣分。"""
     entries = [
         {"id": "inc-1", "direction": "income", "amount": 20000, "category": "主营业务收入", "billingStatus": "reconciled", "invoiceNumber": "265100000001"},
         {"id": "exp-rent", "direction": "expense", "amount": 2000, "category": "房租物业", "billingStatus": "reconciled", "invoiceNumber": "265100000002"},
-        {"id": "exp-fee", "direction": "expense", "amount": 20, "category": "银行及金融手续费", "billingStatus": "reconciled"},
+        # 银行手续费（5603002）自 9a477a4e 起不再豁免无票（增值税应税服务），改用仍豁免的利息费用
+        {"id": "exp-fee", "direction": "expense", "amount": 20, "category": "利息费用", "billingStatus": "reconciled"},
         {"id": "sal-accrual", "direction": "expense", "amount": 8350, "category": "人力成本", "title": "计提工资", "sourceType": "salary_accrual", "billingStatus": "no_invoice"},
         {"id": "sal-pay", "direction": "expense", "amount": 5375, "category": "人力成本", "sourceType": "salary_pay", "billingStatus": "reconciled"},
         {"id": "sal-ss", "direction": "expense", "amount": 1775, "category": "人力成本", "sourceType": "salary_social", "billingStatus": "reconciled"},

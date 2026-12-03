@@ -10,7 +10,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MessageApi } from 'naive-ui'
 import { sendPhoneCode } from '@/api/auth'
-import { sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
 
 vi.mock('@/api/auth', () => ({ sendPhoneCode: vi.fn() }))
 
@@ -75,5 +75,12 @@ describe('sendVerificationCode', () => {
     await sendVerificationCode(message, '13800000000', '请输入手机号')
 
     expect(message.error).toHaveBeenCalledWith('短信服务错误: isv.BUSINESS_LIMIT_CONTROL')
+  })
+
+  it('maskPhone 对标准 11 位手机号脱敏，空值或短号原样返回', () => {
+    expect(maskPhone('13800000000')).toBe('138****0000')
+    expect(maskPhone(' 13912345678 ')).toBe('139****5678')
+    expect(maskPhone('')).toBe('')
+    expect(maskPhone(null)).toBe('')
   })
 })

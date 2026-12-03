@@ -13,7 +13,10 @@ from typing import Any, Dict, List, Optional
 from services.todo_service import _has_invoice, _silent_non_invoice_expense_reason
 
 _SALARY_SETTLEMENT_SOURCES = frozenset(
-    {"salary_pay", "salary_social", "salary_housing_fund", "salary_iit"}
+    {
+        "salary_pay", "salary_social", "salary_housing_fund", "salary_iit",
+        "annual_bonus_pay", "annual_bonus_iit",
+    }
 )
 _INTERNAL_ASSET_SOURCES = frozenset(
     {"fixed_asset_depreciation", "intangible_amortization"}
@@ -91,7 +94,7 @@ def calculate_health_score(
             category = str(e.get("category") or "").strip()
             is_non_invoice_exempt = (
                 bool(_silent_non_invoice_expense_reason(e))
-                or source_type.startswith("salary_")
+                or source_type.startswith(("salary_", "annual_bonus_"))
                 or source_type in _INTERNAL_ASSET_SOURCES
                 or category in ("折旧", "摊销")
             )

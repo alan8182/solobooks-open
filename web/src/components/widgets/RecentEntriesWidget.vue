@@ -47,7 +47,7 @@ function moneyDisplay(dir: string, category: string, amount: number | string) {
         v-if="recentEntries.length > 0"
         type="button"
         class="view-all"
-        @click="router.push('/ledger')"
+        @click="router.push('/vouchers')"
       >
         查看全部
         <i class="ri-arrow-right-line" aria-hidden="true" />

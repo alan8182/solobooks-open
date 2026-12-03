@@ -24,6 +24,8 @@ import {
 
 const props = defineProps<{
   selectedMonth: string
+  /** 账套启用月（YYYY-MM）：更早的月份没有工资业务，选择器禁用 */
+  minMonth?: string
   sheet: SalarySheet | null
   records: SalaryRecord[]
   employees: Employee[]
@@ -45,6 +47,7 @@ const emit = defineEmits<{
   (e: 'open-tax', row: SalaryRecord): void
   (e: 'goto-roster'): void
   (e: 'add-employee'): void
+  (e: 'open-rates'): void
   (e: 'totals', totals: { count: number; net: number; cost: number; withheld: number }): void
 }>()
 
@@ -62,6 +65,14 @@ const showDrawer = ref(false)
 const drawerRecordId = ref<string | null>(null)
 const saveState = ref<'idle' | 'saving' | 'saved'>('idle')
 const payDate = ref(dayjs().format('YYYY-MM-DD'))
+
+// 启用月之前的月份没有工资业务（期初带入），月份选择器直接禁用
+function isBeforeBookStart(ts: number): boolean {
+  if (!props.minMonth) return false
+  const date = new Date(ts)
+  const value = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+  return value < props.minMonth
+}
 
 // 本地可编辑副本：父级数据来自接口，编辑只动副本，保存/计提后由接口结果回写
 const rows = ref<SalaryRecord[]>([])
@@ -478,30 +489,6 @@ const payLiability = (kind: 'social' | 'housing' | 'tax') => run(async () => {
   message.success(`${liabilityLabel[kind]}缴纳记账成功`)
 }, '操作失败')
 
-// 一键登记：按所选日期依次完成未结清的发薪与社保/公积金/个税（复用同一批后端接口，凭证逻辑不变）
-const payAll = () => run(async () => {
-  const s = props.sheet
-  if (!s) return
-  let data: any = s
-  const steps: Array<[boolean, () => Promise<any>]> = [
-    [s.status === 'accrued' && !s.payment_voucher_id, () => paySalarySheet(props.selectedMonth, payDate.value)],
-    [s.ssPaymentStatus === 'unpaid', () => paySalarySocial(props.selectedMonth, payDate.value)],
-    [s.hfPaymentStatus === 'unpaid', () => paySalaryHousingFund(props.selectedMonth, payDate.value)],
-    [s.taxPaymentStatus === 'unpaid', () => paySalaryTax(props.selectedMonth, payDate.value)],
-  ]
-  for (const [need, call] of steps) {
-    if (need) data = await call()
-  }
-  await afterPosting(data)
-  message.success('已登记本月发薪与扣缴')
-}, '一键登记失败，已完成的步骤不会回滚，请刷新后继续')
-const hasUnsettled = computed(() => {
-  const s = props.sheet
-  if (!s || s.status === 'draft' || s.status === 'pending_review') return false
-  return (s.status === 'accrued' && !s.payment_voucher_id)
-    || s.ssPaymentStatus === 'unpaid' || s.hfPaymentStatus === 'unpaid' || s.taxPaymentStatus === 'unpaid'
-})
-
 async function applyLiability(item: PayrollLiabilitySuggestion) {
   applyingKey.value = `${item.kind}-${item.statement.id}`
   try {
@@ -546,7 +533,7 @@ async function exportSheet() {
   try {
     // 导出读的是后端已存数据，草稿先静默保存，避免导出旧数
     if (isDraft.value) emit('sheet-updated', await updateSalaryRecords(props.selectedMonth, rows.value) as any)
-    download(await exportSalarySheet(props.selectedMonth), `工资表-${props.selectedMonth}.csv`)
+    download(await exportSalarySheet(props.selectedMonth), `工资表-${props.selectedMonth}.xlsx`)
   } catch (error: any) {
     message.error(errMsg(error, '导出工资表失败'))
   } finally { exporting.value = false }
@@ -555,7 +542,7 @@ async function exportSheet() {
 async function exportPayslip(row: SalaryRecord) {
   exportingRecordId.value = row.id
   try {
-    download(await exportSalaryPayslip(props.selectedMonth, row.id), `工资条-${props.selectedMonth}-${row.employee_name}.csv`)
+    download(await exportSalaryPayslip(props.selectedMonth, row.id), `工资条-${props.selectedMonth}-${row.employee_name}.xlsx`)
   } catch (error: any) {
     message.error(errMsg(error, '导出工资条失败'))
   } finally { exportingRecordId.value = '' }
@@ -578,6 +565,7 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
             <SoloMonthPicker
               :value="selectedMonth"
               :clearable="false"
+              :is-date-disabled="isBeforeBookStart"
               class="month-picker"
               @update:value="(v) => v && emit('update:selected-month', v)"
             />
@@ -631,6 +619,24 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
             <div class="bar-seg bar-net" :style="{ width: `${barSegments.net}%` }" />
             <div class="bar-seg bar-benefit" :style="{ width: `${barSegments.benefit}%` }" />
             <div class="bar-seg bar-tax" :style="{ width: `${barSegments.tax}%` }" />
+          </div>
+
+          <div
+            v-if="isDraft && rows.length > 0 && payrollRates && !payrollRates.isCustomized && (ssTotal > 0 || hfTotal > 0)"
+            class="rates-reconcile-banner"
+          >
+            <div class="rates-reconcile-copy">
+              <i class="ri-scales-3-line" aria-hidden="true" />
+              <span>
+                当前使用系统默认比例：本月全员
+                <strong>社保应缴合计 {{ formatMoney(ssTotal) }}</strong> ·
+                <strong>公积金应缴合计 {{ formatMoney(hfTotal) }}</strong>。
+                请对照历史社保/公积金申报表或银行扣款回单核对，有差异可调整比例并重算草稿。
+              </span>
+            </div>
+            <NButton size="small" type="primary" secondary @click="emit('open-rates')">
+              调整比例并重算
+            </NButton>
           </div>
         </template>
       </section>
@@ -738,9 +744,6 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
               </NButton>
               <NButton v-if="!viewStore.isBoss && sheet.accrual_voucher_id" size="small" secondary @click="viewVoucher(sheet.accrual_voucher_id!)">
                 查看计提凭证
-              </NButton>
-              <NButton v-if="viewStore.isBoss && hasUnsettled" size="small" type="primary" @click="payAll">
-                一键登记已发已缴
               </NButton>
             </NSpace>
           </div>
@@ -1511,6 +1514,35 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
   font-size: 12px;
   font-weight: 500;
   color: var(--solo-text-secondary);
+}
+.rates-reconcile-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--solo-radius);
+  border: 1px solid var(--solo-border);
+  border-left: 3px solid var(--solo-warning);
+  background: var(--solo-warning-bg);
+}
+.rates-reconcile-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1;
+  min-width: 240px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--solo-text-primary);
+}
+.rates-reconcile-copy i {
+  color: var(--solo-warning);
+  font-size: 16px;
+  margin-top: 1px;
+  flex-shrink: 0;
 }
 
 @media (max-width: 1024px) {

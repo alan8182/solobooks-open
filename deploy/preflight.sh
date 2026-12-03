@@ -73,7 +73,7 @@ web_failed=0
 for s in "${STEPS[@]}"; do
     IFS='|' read -r name key cmd <<< "$s"
     if [ "$web_failed" = 1 ]; then
-        RESULTS+=("· 前端 $name：未执行（前一步失败）")
+        RESULTS+=("· 前端 ${name}：未执行（前一步失败）")
         continue
     fi
     log="$LOG_DIR/web-$key.log"
@@ -102,7 +102,7 @@ if [ -n "$BACKEND_PID" ]; then
         RESULTS+=("✓ 后端 pytest（$(summary)）")
     else
         FAILED+=("后端 pytest")
-        RESULTS+=("✗ 后端 pytest（$(summary)；日志：$BACKEND_LOG）")
+        RESULTS+=("✗ 后端 pytest（$(summary)；日志：${BACKEND_LOG}）")
         echo "------ pytest 日志末尾 ------"
         tail -n 40 "$BACKEND_LOG"
     fi

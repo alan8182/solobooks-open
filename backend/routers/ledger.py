@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.chart_policy import auxiliary_kinds_for_account
 from db.models import AuthUser, ChartAccount
 from db.session import get_db_session
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from models.schemas import AccountCreate, AccountUpdate, AccountNode
 from services.accounts_service import (
     create_account, update_account, delete_account, ensure_sub_account,
@@ -199,13 +199,16 @@ async def get_accounts_tree(
 
 
 @router.post("/accounts", response_model=AccountNode)
-async def add_account(req: AccountCreate, ctx: AuthContext = Depends(require_auth)):
+async def add_account(req: AccountCreate, ctx: AuthContext = Depends(require_posting_role)):
     """创建自定义科目"""
-    acct = await create_account(
-        ctx.company_id, req.code, req.name,
-        parent_code=req.parent_code, level=req.level,
-        category=req.category, type_=req.type,
-    )
+    try:
+        acct = await create_account(
+            ctx.company_id, req.code, req.name,
+            parent_code=req.parent_code, level=req.level,
+            category=req.category, type_=req.type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not acct:
         raise HTTPException(status_code=409, detail="科目代码已存在")
     return AccountNode(**acct)
@@ -217,7 +220,7 @@ class EnsureSubAccountRequest(BaseModel):
 
 
 @router.post("/accounts/ensure-sub", response_model=AccountNode)
-async def ensure_sub_account_route(req: EnsureSubAccountRequest, ctx: AuthContext = Depends(require_auth)):
+async def ensure_sub_account_route(req: EnsureSubAccountRequest, ctx: AuthContext = Depends(require_posting_role)):
     """确保一级科目下存在二级科目（LLM 建议新明细时一键落地，自动生成末位 code）。"""
     acct = await ensure_sub_account(ctx.company_id, req.parent_code, req.name)
     if not acct:
@@ -226,7 +229,7 @@ async def ensure_sub_account_route(req: EnsureSubAccountRequest, ctx: AuthContex
 
 
 @router.put("/accounts/{code}", response_model=AccountNode)
-async def edit_account(code: str, req: AccountUpdate, ctx: AuthContext = Depends(require_auth)):
+async def edit_account(code: str, req: AccountUpdate, ctx: AuthContext = Depends(require_posting_role)):
     """更新科目"""
     updates = req.model_dump(exclude_unset=True, exclude_none=True)
     if not updates:
@@ -238,7 +241,7 @@ async def edit_account(code: str, req: AccountUpdate, ctx: AuthContext = Depends
 
 
 @router.delete("/accounts/{code}")
-async def remove_account(code: str, ctx: AuthContext = Depends(require_auth)):
+async def remove_account(code: str, ctx: AuthContext = Depends(require_posting_role)):
     """删除自定义科目（系统科目不可删除）"""
     ok = await delete_account(ctx.company_id, code)
     if not ok:
@@ -394,7 +397,7 @@ def _raise_snapshot_error(exc: SnapshotError) -> None:
 async def issue_book_snapshot(
     req: IssueBookSnapshotRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """签发正式账簿：期间必须已结账，签发后内容定版（sha256 存证）。"""
     try:
@@ -480,7 +483,7 @@ async def void_book_snapshot(
     snapshot_id: str,
     req: VoidBookSnapshotRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """作废账簿：只标状态并留原因，content 保留可查。"""
     try:

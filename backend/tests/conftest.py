@@ -15,6 +15,14 @@ os.environ.setdefault("ACCOUNTING_TEST_MODE", "1")
 # 测试用 test-token 兜底身份，与本地开发行为保持一致（生产 compose 显式关闭）
 os.environ.setdefault("AUTH_DEV_FALLBACK", "1")
 os.environ.setdefault("DATABASE_URL", f"sqlite+aiosqlite:///{TEST_CORE_DB.as_posix()}")
+# 企业微信推送在测试进程强制静默（硬置空而非 setdefault）：config 的 load_dotenv
+# 不覆盖已有环境变量，即使本地 backend/.env 配了真实 webhook，测试也绝不外发。
+# 需要测推送的用例用 monkeypatch.setattr(config, "WECOM_WEBHOOK_URL", ...) 注入。
+os.environ["WECOM_WEBHOOK_URL"] = ""
+# 同样硬置空短信/商业化限额开关，防止本地 backend/.env 泄漏到单测导致走真实短信或配额拦截
+os.environ["ALIYUN_ACCESS_KEY_ID"] = ""
+os.environ["ALIYUN_ACCESS_KEY_SECRET"] = ""
+os.environ["QUOTA_ENFORCEMENT_ENABLED"] = "0"
 sqlite3.register_adapter(Decimal, lambda value: format(value, "f"))
 
 # Ensure backend/ is on sys.path so imports like `from main import app` work

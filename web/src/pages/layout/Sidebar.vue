@@ -4,7 +4,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NAV_ITEMS, type BossGroup, type NavChildItem, type NavGroup, type NavItem } from '@/utils/constants'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
+import { useAuthStore } from '@/stores/auth'
 import { itemVisible } from '@/utils/workspace'
+import { canAuditShare, canManageMcpTokens } from '@/utils/permissions'
 import { useClosingStatus } from '@/composables/useClosingStatus'
 
 const props = withDefaults(defineProps<{ collapsed: boolean; mobile?: boolean }>(), {
@@ -15,8 +17,15 @@ const emit = defineEmits<{ toggle: []; navigate: [] }>()
 const route = useRoute()
 const router = useRouter()
 const viewStore = useWorkspaceViewStore()
+const authStore = useAuthStore()
 const closingStatus = useClosingStatus()
 const expandedMenu = ref<string | null>(null)
+
+function childAllowedByRole(path: string): boolean {
+  if (path === '/mine/audit-share') return canAuditShare(authStore.currentRole)
+  if (path === '/mine/mcp') return canManageMcpTokens(authStore.currentRole)
+  return true
+}
 
 const BOSS_GROUPS: BossGroup[] = ['每月', '每天', '复盘']
 const WORKSPACE_GROUPS: NavGroup[] = ['日常', '账务', '周期', '工具']
@@ -24,12 +33,19 @@ const WORKSPACE_GROUPS: NavGroup[] = ['日常', '账务', '周期', '工具']
 // 老板视图不做 workspace 过滤：能力一个不少，只是主航只留 bossGroup 项（7 项），
 // 其余入口全部折进左下角「更多」。会计视图仍按 workspace 过滤、设置留在导航里。
 const visibleItems = computed<NavItem[]>(() => {
-  if (viewStore.isBoss) return NAV_ITEMS
+  if (viewStore.isBoss) {
+    return NAV_ITEMS.map((item) => ({
+      ...item,
+      children: item.children?.filter((child) => childAllowedByRole(child.path)),
+    })).filter((item) => Boolean(item.path) || Boolean(item.children?.length))
+  }
   return NAV_ITEMS
     .filter((item) => itemVisible(item.workspace, viewStore.mode))
     .map((item) => ({
       ...item,
-      children: item.children?.filter((child) => itemVisible(child.workspace, viewStore.mode)),
+      children: item.children?.filter(
+        (child) => itemVisible(child.workspace, viewStore.mode) && childAllowedByRole(child.path),
+      ),
     }))
     .filter((item) => Boolean(item.path) || Boolean(item.children?.length))
 })
@@ -52,8 +68,8 @@ interface MoreSection {
   items: MoreLink[]
 }
 
-// 「更多」收录所有非主航入口：顶层项按 group 合并（经营账本 + 发票台账 → 账务），
-// 父组用自己的名字（凭证与账簿 / 专项核算 / 设置）。桌面 flyout 与移动端抽屉共用。
+// 「更多」收录所有非主航入口：顶层项按 group 合并（记账凭证 + 发票台账 → 账务），
+// 父组用自己的名字（账簿与归档 / 专项核算 / 设置）。桌面 flyout 与移动端抽屉共用。
 const moreSections = computed<MoreSection[]>(() => {
   const sections: MoreSection[] = []
   for (const item of NAV_ITEMS) {
@@ -61,11 +77,13 @@ const moreSections = computed<MoreSection[]>(() => {
     if (item.bossGroup && BOSS_GROUPS.includes(item.bossGroup as BossGroup)) continue
     const links: MoreLink[] = item.path
       ? [{ path: item.path, label: item.label, icon: item.icon }]
-      : (item.children ?? []).map((child) => ({
-          path: child.path,
-          label: childDisplayLabel(child),
-          icon: child.icon,
-        }))
+      : (item.children ?? [])
+          .filter((child) => childAllowedByRole(child.path))
+          .map((child) => ({
+            path: child.path,
+            label: childDisplayLabel(child),
+            icon: child.icon,
+          }))
     if (!links.length) continue
     const label = item.path ? item.group : item.label
     const last = sections[sections.length - 1]

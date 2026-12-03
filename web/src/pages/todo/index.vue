@@ -919,7 +919,7 @@ usePageRefresh(load)
                   <!-- 💡 单行轻量 AI 建议提示条（取消嵌套外框） -->
                   <div v-if="todo.meta?.aiSuggestion?.reason" class="todo-ai-inline">
                     <span class="ai-inline-label">
-                      <i class="ri-sparkling-2-line" />
+                      <i class="ri-lightbulb-line" />
                       <span>{{ todo.meta.aiSuggestion.source === 'llm' ? 'AI 建议' : '智能建议' }}：</span>
                     </span>
                     <span class="ai-inline-text">{{ todo.meta.aiSuggestion.reason }}</span>

@@ -166,6 +166,9 @@ class ConfirmRequest(BaseModel):
     rdAllocationMethod: Optional[Literal["direct", "timesheet", "usage", "area", "quantity", "other"]] = None
     rdAllocationBasis: Optional[str] = None
     rdNotes: Optional[str] = None
+    # 委托研发境内/境外拆分（申报口径）；仅 rdExpenseType=outsourced 时有意义，
+    # 落库时非委外类别会被强制归一为 False。
+    rdIsOverseas: bool = False
 
 class AccrualCreateRequest(BaseModel):
     """月末暂估：票未到但业务已发生。借方必须是成本费用或存货类科目。"""
@@ -237,6 +240,7 @@ class EntryUpdateRequest(BaseModel):
     rdAllocationMethod: Optional[Literal["direct", "timesheet", "usage", "area", "quantity", "other"]] = None
     rdAllocationBasis: Optional[str] = None
     rdNotes: Optional[str] = None
+    rdIsOverseas: Optional[bool] = None
     # 已人工调整过分录时，改方向/分类/付款方式/金额会按规则重算分录（冲掉手改）。
     # 前端弹窗确认后置 True 才允许覆盖；默认 None 由后端拦下，避免静默丢失。
     confirmRegenerateVoucher: Optional[bool] = None
@@ -249,6 +253,8 @@ class VoucherPreviewRequest(BaseModel):
     payer: Optional[str] = None
     paymentStatus: Optional[Literal["paid", "unpaid"]] = None
     category: Optional[str] = None
+    accountCode: Optional[str] = None
+    accountName: Optional[str] = None
     # 研发归集：卡片内选「研发支出-费用化支出」时一并带上，
     # 否则预览会按 RD_DETAIL_REQUIRED 拒绝，而落账却能通过。
     rdProjectId: Optional[str] = None
@@ -258,6 +264,7 @@ class VoucherPreviewRequest(BaseModel):
     rdOriginalAmount: Optional[Decimal] = None
     rdAllocationMethod: Optional[Literal["direct", "timesheet", "usage", "area", "quantity", "other"]] = None
     rdAllocationBasis: Optional[str] = None
+    rdIsOverseas: Optional[bool] = None
 
 
 class VoucherLineAdjustItem(BaseModel):
@@ -344,6 +351,13 @@ class CompanyMemberUpdate(BaseModel):
     status: Optional[Literal["active", "disabled"]] = None
 
 
+class CompanyInvitationCreate(BaseModel):
+    role: Literal["accountant", "preparer", "viewer"]
+    inviteePhone: Optional[str] = None
+    note: Optional[str] = None
+    expiresInDays: int = Field(default=7, ge=1, le=30)
+
+
 class TodoStateUpdate(BaseModel):
     done: Optional[bool] = None
     dismissed: Optional[bool] = None
@@ -356,6 +370,8 @@ class WechatLoginRequest(BaseModel):
     privacy_accepted_at: str
     tos_version: Optional[str] = "v1.0"
     privacy_version: Optional[str] = "v1.0"
+    invite_token: Optional[str] = None
+    inviteToken: Optional[str] = None
 
 
 class WechatLoginResponse(BaseModel):
@@ -394,6 +410,8 @@ class PhoneLoginRequest(BaseModel):
     code: str
     biz_id: Optional[str] = None
     bizId: Optional[str] = None
+    invite_token: Optional[str] = None
+    inviteToken: Optional[str] = None
 
 
 class PhoneBindRequest(BaseModel):
@@ -425,6 +443,8 @@ class WechatWebBindPhoneRequest(BaseModel):
     code: str
     biz_id: Optional[str] = None
     bizId: Optional[str] = None
+    invite_token: Optional[str] = None
+    inviteToken: Optional[str] = None
 
 
 class WechatWebExchangeResponse(BaseModel):
@@ -444,6 +464,8 @@ class PasswordLoginRequest(BaseModel):
 
     phone: str
     password: str
+    invite_token: Optional[str] = None
+    inviteToken: Optional[str] = None
 
 
 class SetPasswordRequest(BaseModel):

@@ -8,14 +8,16 @@ from decimal import Decimal
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db_session
 from deps.auth import AuthContext, require_auth
 from models.schemas import RdProjectCreate, RdProjectResponse, RdProjectUpdate
+from services.account_service import get_user_profile
 from services.accounting_core_service import get_idempotent_response, save_idempotent_response
+from services.rd_export_service import build_audit_papers_workbook, build_official_auxiliary_workbook
 from services.rd_service import (
     RD_EXPENSE_TYPES,
     RD_EVIDENCE_TYPES,
@@ -42,6 +44,8 @@ class RdCorrectionAllocation(BaseModel):
     allocationMethod: Literal["direct", "timesheet", "usage", "area", "quantity", "other"] = "direct"
     allocationBasis: str | None = None
     notes: str | None = None
+    # 委托研发境内/境外拆分（申报口径）；仅 expenseType=outsourced 时有意义，落库时强制归一
+    isOverseas: bool = False
 
 
 class RdCorrectionRequest(BaseModel):
@@ -221,3 +225,70 @@ async def reconciliation_summary(
         start_date=start_date, end_date=end_date, policy_version=policy_version,
         region=region, program_batch=program_batch,
     )
+
+
+async def _company_display_name(user_id: str) -> str:
+    profile = await get_user_profile(user_id)
+    return str(((profile or {}).get("current_company") or {}).get("name") or "")
+
+
+def _xlsx_response(workbook, filename: str):
+    from io import BytesIO
+
+    from fastapi.responses import StreamingResponse
+    from urllib.parse import quote
+
+    buffer = BytesIO()
+    workbook.save(buffer)
+    buffer.seek(0)
+    quoted = quote(filename)
+    return StreamingResponse(
+        buffer,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quoted}"},
+    )
+
+
+@router.get("/export/auxiliary")
+async def export_auxiliary_ledger(
+    start_date: date = Query(alias="startDate"),
+    end_date: date = Query(alias="endDate"),
+    project_id: str | None = Query(default=None, alias="projectId"),
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """官方 12 列研发支出辅助账（一项目×年度一 sheet）。只读，不落盘。"""
+    company_name = await _company_display_name(ctx.user_id)
+    try:
+        workbook, filename = await build_official_auxiliary_workbook(
+            session,
+            company_id=ctx.company_id,
+            user_id=ctx.user_id,
+            start_date=start_date,
+            end_date=end_date,
+            project_id=project_id,
+            company_name=company_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _xlsx_response(workbook, filename)
+
+
+@router.get("/export/audit-papers")
+async def export_audit_papers(
+    start_date: date = Query(alias="startDate"),
+    end_date: date = Query(alias="endDate"),
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """研发费用审计底稿（汇总审定表 + 按类别审定表/检查表）。只读，不落盘。"""
+    company_name = await _company_display_name(ctx.user_id)
+    workbook, filename = await build_audit_papers_workbook(
+        session,
+        company_id=ctx.company_id,
+        user_id=ctx.user_id,
+        start_date=start_date,
+        end_date=end_date,
+        company_name=company_name,
+    )
+    return _xlsx_response(workbook, filename)

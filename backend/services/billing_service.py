@@ -340,6 +340,54 @@ def _dispatch_gateway_order(
     return {**snapshot, "channel": "alipay", "payUrl": pay_url}
 
 
+async def _notify_wecom_order_created(
+    *, user_id: str, snapshot: dict[str, Any], subject: str, channel: str
+) -> None:
+    """企业微信「新订单（待支付）」推送：网关凭据建成之后调用，失败不影响下单。"""
+    from services import wecom_webhook_service
+
+    await wecom_webhook_service.notify_order_created(
+        user_id=user_id,
+        order_no=str(snapshot.get("orderNo") or ""),
+        subject=subject,
+        amount=snapshot.get("amount"),
+        channel=channel,
+    )
+
+
+async def _notify_wecom_order_paid(session: Any, order: Any) -> None:
+    """企业微信「收款到账」推送：支付宝/微信回调与查单兜底的唯一汇聚点。
+
+    推送失败不影响结算主流程（wecom 服务内部同样全捕获，这里只兜用户标签查询）。
+    """
+    from db.models import AuthUser
+    from services import wecom_webhook_service
+
+    user_label = str(order.user_id or "")
+    try:
+        user = (
+            await session.execute(
+                select(AuthUser).where(AuthUser.user_id == order.user_id)
+            )
+        ).scalars().first()
+        user_label = wecom_webhook_service.user_display_label(
+            phone=str(getattr(user, "phone", "") or ""),
+            nickname=str(getattr(user, "nickname", "") or ""),
+            fallback=user_label,
+        )
+    except Exception:  # noqa: BLE001 — 标签查不到就退回 user_id，不影响推送
+        logger.exception("收款推送取用户标签失败 order=%s", getattr(order, "out_trade_no", ""))
+    await wecom_webhook_service.notify_order_paid(
+        order_no=str(order.out_trade_no or ""),
+        amount=order.amount,
+        subject=str(getattr(order, "subject", "") or ""),
+        plan_code=str(getattr(order, "plan_code", "") or ""),
+        order_type=str(getattr(order, "order_type", "plan") or "plan"),
+        channel=str(getattr(order, "payment_channel", "") or ""),
+        user_label=user_label,
+    )
+
+
 async def create_order(user_id: str, plan_code: str, channel: str = "alipay") -> dict[str, Any]:
     """创建待支付订单并返回支付凭据（支付宝 payUrl / 微信 codeUrl）。
 
@@ -383,13 +431,15 @@ async def create_order(user_id: str, plan_code: str, channel: str = "alipay") ->
             "expiresAt": expires_at_dt.isoformat(),
         }
 
-    return _dispatch_gateway_order(
+    result = _dispatch_gateway_order(
         channel,
         snapshot=snapshot,
         subject=subject,
         amount=plan.price_annual,
         expires_at_dt=expires_at_dt,
     )
+    await _notify_wecom_order_created(user_id=user_id, snapshot=snapshot, subject=subject, channel=channel)
+    return result
 
 
 async def create_topup_order(
@@ -456,13 +506,15 @@ async def create_topup_order(
             "expiresAt": expires_at_dt.isoformat(),
         }
 
-    return _dispatch_gateway_order(
+    result = _dispatch_gateway_order(
         channel,
         snapshot=snapshot,
         subject=subject,
         amount=amount_yuan,
         expires_at_dt=expires_at_dt,
     )
+    await _notify_wecom_order_created(user_id=user_id, snapshot=snapshot, subject=subject, channel=channel)
+    return result
 
 
 async def create_first_month_promo_order(
@@ -532,13 +584,15 @@ async def create_first_month_promo_order(
             "expiresAt": expires_at_dt.isoformat(),
         }
 
-    return _dispatch_gateway_order(
+    result = _dispatch_gateway_order(
         channel,
         snapshot=snapshot,
         subject=subject,
         amount=FIRST_MONTH_PROMO_PRICE_YUAN,
         expires_at_dt=expires_at_dt,
     )
+    await _notify_wecom_order_created(user_id=user_id, snapshot=snapshot, subject=subject, channel=channel)
+    return result
 
 
 def _order_summary(order: Any) -> dict[str, Any]:
@@ -1176,7 +1230,11 @@ async def _activate_first_month_promo(session: Any, order: Any) -> None:
 
 
 async def _fulfill_paid_order(session: Any, order: Any) -> None:
-    """按 order_type 分发履约动作（支付宝/微信回调与查单兜底共用）。"""
+    """按 order_type 分发履约动作（支付宝/微信回调与查单兜底共用）。
+
+    履约成功后推一条企业微信「收款到账」；CAS 幂等保证本函数每单只执行一次，
+    推送因此也每单恰好一条。
+    """
     order_type = getattr(order, "order_type", "plan")
     if order_type == "token_topup":
         await _credit_topup_order(session, order)
@@ -1184,6 +1242,7 @@ async def _fulfill_paid_order(session: Any, order: Any) -> None:
         await _activate_first_month_promo(session, order)
     else:
         await _activate_plan(session, order.user_id, get_plan(order.plan_code))
+    await _notify_wecom_order_paid(session, order)
 
 
 async def _activate_plan(session: Any, user_id: str, plan: PlanDef) -> None:
@@ -1395,13 +1454,14 @@ async def admin_list_orders(
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
-    """管理端订单列表：订单号/用户ID/支付宝流水号模糊 + 状态筛选 + 分页。
+    """管理端订单列表：订单号/用户ID/手机号/昵称/支付宝流水号模糊 + 状态筛选 + 分页。
 
     退款信息由 billing_refunds 派生（最新一条），orders.status 不存 refunded。
     """
     from core.money import money_text
-    from db.models import BillingOrder, BillingRefund
+    from db.models import AuthUser, BillingOrder, BillingRefund
     from db.session import session_scope
+    from services.admin_identity import resolve_users
 
     async with session_scope() as session:
         await _close_expired_orders(session)
@@ -1409,10 +1469,14 @@ async def admin_list_orders(
         q = (query or "").strip()
         if q:
             like = f"%{q}%"
+            matched_user_ids = select(AuthUser.user_id).where(
+                AuthUser.phone.ilike(like) | AuthUser.nickname.ilike(like)
+            )
             stmt = stmt.where(
                 BillingOrder.out_trade_no.ilike(like)
                 | BillingOrder.user_id.ilike(like)
                 | BillingOrder.trade_no.ilike(like)
+                | BillingOrder.user_id.in_(matched_user_ids)
             )
         status_clean = (status or "").strip()
         if status_clean:
@@ -1450,12 +1514,28 @@ async def admin_list_orders(
             for refund_row in refund_rows:
                 latest_refunds.setdefault(refund_row.out_trade_no, refund_row)
 
+        user_map = await resolve_users(
+            session,
+            [row.user_id for row in rows]
+            + [r.operator_user_id for r in latest_refunds.values()],
+        )
+
         items: list[dict[str, Any]] = []
         for row in rows:
             item = _order_summary(row)
             item["userId"] = row.user_id
+            item["user"] = user_map.get(row.user_id) if row.user_id else None
             latest = latest_refunds.get(row.out_trade_no)
-            item["refund"] = _refund_summary(latest) if latest is not None else None
+            if latest is not None:
+                refund_dict = _refund_summary(latest)
+                refund_dict["operator"] = (
+                    user_map.get(latest.operator_user_id)
+                    if latest.operator_user_id
+                    else None
+                )
+                item["refund"] = refund_dict
+            else:
+                item["refund"] = None
             items.append(item)
         return {"items": items, "total": int(total), "page": page, "pageSize": page_size}
 
@@ -1464,6 +1544,7 @@ async def admin_get_order(out_trade_no: str) -> dict[str, Any]:
     """管理端订单详情：订单 + 全部退款记录 + 通知日志最近 20 条（只增表只读展示）。"""
     from db.models import BillingNotifyLog, BillingOrder, BillingRefund
     from db.session import session_scope
+    from services.admin_identity import resolve_users
 
     async with session_scope() as session:
         await _close_expired_orders(session)
@@ -1497,10 +1578,22 @@ async def admin_get_order(out_trade_no: str) -> dict[str, Any]:
             .scalars()
             .all()
         )
+        user_map = await resolve_users(
+            session,
+            [order.user_id] + [r.operator_user_id for r in refund_rows],
+        )
         payload = _order_summary(order)
         payload["userId"] = order.user_id
+        payload["user"] = user_map.get(order.user_id) if order.user_id else None
         payload["buyerLogonId"] = order.buyer_logon_id or None
-        payload["refunds"] = [_refund_summary(r) for r in refund_rows]
+        refunds = []
+        for r in refund_rows:
+            refund_dict = _refund_summary(r)
+            refund_dict["operator"] = (
+                user_map.get(r.operator_user_id) if r.operator_user_id else None
+            )
+            refunds.append(refund_dict)
+        payload["refunds"] = refunds
         payload["notifyLogs"] = [
             {
                 "tradeStatus": n.trade_status,

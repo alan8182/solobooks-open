@@ -836,3 +836,56 @@ async def test_reset_reimport_keeps_report_cash_and_ledger_to_report_passes(midy
     assert Decimal(ledger_to_ledger["debit"]) == Decimal("1300.00")
     assert Decimal(ledger_to_ledger["credit"]) == Decimal("1300.00")
     assert ledger_to_ledger["status"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_midyear_monthly_closed_interest_income_ytd_matches_profit_and_keeps_balance_sheet_balanced(midyear_session):
+    """月结型老账中 5603005（利息收入红字翻向后借贷对称 13.78）：利润表扣减财务费用为 285.22，资产负债表仍平衡。"""
+    from services.tax_filing_export_service import (
+        build_statement_data_from_entries,
+        parse_period,
+    )
+    from services.accounting_core_service import period_close_checks
+    from services.opening_balance_service import get_opening_balances
+
+    session = midyear_session
+    asset_items = [
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "1000.00", "credit_balance": "0.00"},
+        {"account_code": "3103", "account_name": "本年利润", "debit_balance": "285.22", "credit_balance": "0.00"},
+        {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "1285.22"},
+    ]
+    ytd_items = [
+        {"account_code": "5603002", "account_name": "手续费", "debit_balance": "299.00", "credit_balance": "299.00"},
+        {"account_code": "5603005", "account_name": "财务费用-利息收入", "debit_balance": "13.78", "credit_balance": "13.78"},
+    ]
+    token = await issue_step_up_token(
+        session, company_id="c_test", user_id="owner_u1", action="adjust_opening_balance",
+    )
+    res = await save_opening_balances(
+        "c_test",
+        2026,
+        asset_items,
+        user_id="owner_u1",
+        step_up_token=token,
+        request_id="req-interest-ytd",
+        start_period="2026-10",
+        ytd_items=ytd_items,
+        session=session,
+    )
+    assert res["voucherStatus"] == "posted"
+
+    entries = await posted_entries_for_reports(session, "c_test")
+    opening_items = await get_opening_balances("c_test", 2026, session=session)
+    data = build_statement_data_from_entries(
+        entries, opening_items, parse_period("2026-10", "month"), {"name": "利息收入回归", "taxId": "T1"},
+    )
+
+    assert data.profit_ytd["finance_expense"] == Decimal("285.22")
+    assert data.profit_ytd["net_profit"] == Decimal("-285.22")
+    assert data.profit_ytd_net["net_profit"] == Decimal("0.00")
+    assert data.balance_current["asset_total"] == data.balance_current["liability_equity_total"]
+
+    checks = await period_close_checks(session, "c_test", "2026-10")
+    by_code = {c["code"]: c for c in checks["checks"]}
+    assert by_code["LEDGER_TO_REPORT"]["status"] == "passed"
+    assert by_code["LEDGER_TO_LEDGER"]["status"] == "passed"

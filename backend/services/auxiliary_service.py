@@ -23,7 +23,12 @@ from core.chart_policy import auxiliary_kinds_for_account
 from core.errors import AccountingError
 from db.models import Department, Employee, JournalEntry, JournalLine, Partner, Project, RdSalaryAllocation
 from db.session import session_scope
-from services.account_mapper import EMPLOYEE_PAYER_PREFIX, PAYER_BOSS, normalize_payer
+from services.account_mapper import (
+    EMPLOYEE_PAYER_PREFIX,
+    PAYER_BOSS,
+    SHAREHOLDER_PAYER_PREFIX,
+    normalize_payer,
+)
 
 KINDS = ("partner", "department", "project", "employee")
 MODELS = {"partner": Partner, "department": Department, "project": Project, "employee": Employee}
@@ -341,6 +346,22 @@ async def _employee_salary_references(session: AsyncSession, company_id: str, em
             )
         ).scalar_one()
         refs += int(sr_count or 0)
+    has_bonus_records = await session.run_sync(
+        lambda sync_session: inspect(sync_session.connection()).has_table("annual_bonus_records")
+    )
+    if has_bonus_records:
+        ab_count = (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM annual_bonus_records brec "
+                    "JOIN annual_bonus_sheets bsheet ON bsheet.id = brec.sheet_id "
+                    "WHERE brec.employee_id = :eid "
+                    "AND (brec.bonus_amount > 0 OR bsheet.status != 'draft')"
+                ),
+                {"eid": employee_id},
+            )
+        ).scalar_one()
+        refs += int(ab_count or 0)
     return refs
 
 
@@ -620,32 +641,51 @@ async def _boss_display_name(session: AsyncSession, company_id: str) -> str:
     员工表由工资模块用裸 SQL 建（salary_service._ensure_schema），测试库或
     尚未启用工资模块的账套里可能不存在。这里先探表再查，任何异常都退回
     「股东」——建账不能因为取不到老板姓名而失败。
+
+    注意 ``AsyncSession.run_sync`` 传给回调的是 **sync Session** 而不是
+    Connection：``inspect(Session)`` 会抛 NoInspectionAvailable，之前直接在
+    lambda 里 inspect 导致探表永远失败、老板姓名永远退回「股东」（2026-11
+    生产杨云飞案例里「识别不到谁是老板」的根因之一），必须先取 connection。
     """
+    def _read_boss_name(sync_session, target_company_id: str) -> str | None:
+        connection = sync_session.connection()
+        inspector = inspect(connection)
+        if not inspector.has_table("employees"):
+            return None
+        columns = {col["name"] for col in inspector.get_columns("employees")}
+        if not {"name", "is_owner", "is_active"} <= columns:
+            return None
+        row = sync_session.execute(
+            text(
+                "SELECT name FROM employees WHERE company_id = :company_id "
+                "AND is_owner = 1 AND is_active = 1 ORDER BY name LIMIT 1"
+            ),
+            {"company_id": target_company_id},
+        ).first()
+        if row and str(row[0] or "").strip():
+            return str(row[0]).strip()
+        return None
+
     try:
-        # 只探表不够：老库的 employees 可能缺 is_owner/is_active 列，查询报错会
-        # 毒化 PostgreSQL 事务（异常被吞掉也没用），所以连列一起确认。
-        columns = await session.run_sync(
-            lambda conn: (
-                {col["name"] for col in inspect(conn).get_columns("employees")}
-                if inspect(conn).has_table("employees")
-                else set()
-            )
-        )
-        if {"name", "is_owner", "is_active"} <= columns:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT name FROM employees WHERE company_id = :company_id "
-                        "AND is_owner = 1 AND is_active = 1 ORDER BY name LIMIT 1"
-                    ),
-                    {"company_id": company_id},
-                )
-            ).first()
-            if row and str(row[0] or "").strip():
-                return str(row[0]).strip()
+        name = await session.run_sync(_read_boss_name, company_id)
+        if name:
+            return name
     except Exception:
         pass
     return BOSS_PARTNER_FALLBACK_NAME
+
+
+async def get_boss_person_name(session: AsyncSession, company_id: str) -> str | None:
+    """只读判断「老板是谁」：员工档案 ``is_owner=1`` 的真实姓名。
+
+    与 ``_boss_display_name`` 的区别：拿不到真实姓名（无档案 / 表缺失）时返回
+    None 而不是兜底「股东」——建议层据此决定要不要提示「还老板垫付款」，
+    没有实据时绝不能把付款对手方硬认成老板。
+    """
+    name = await _boss_display_name(session, company_id)
+    if name and name != BOSS_PARTNER_FALLBACK_NAME:
+        return name
+    return None
 
 
 async def ensure_person_partner(
@@ -810,27 +850,40 @@ async def resolve_entry_person(
     """把一笔业务解析成个人往来单位；只有垫付类业务才有对手方。
 
     返回 None 的几种情况都是刻意的：
-    - 裸 ``employee_personal``（没带姓名）：不知道是谁的垫付，挂一个「员工」
-      大杂烩只会让往来余额表多出一个假分组。
+    - 裸 ``employee_personal`` / ``shareholder_personal``（没带姓名）：不知道
+      是谁的垫付，挂一个「员工/股东」大杂烩只会让往来余额表多出一个假分组。
     - ``unpaid``：挂账的对手方是供应商/客户，老板垫付是另一笔债权，不能抢
       走发票导入挂上的供应商。
 
     ``invoice_import`` 不再一刀切跳过：导入行若已按票面销售方挂好往来单位，
     调用方（``_add_lines``）不会覆盖；没挂上的（如老板垫付的腾讯云发票）
     正是要靠这里补出「欠老板的钱」。
+
+    老板姓名的权威来源是股东档案（``shareholder_service.get_boss_person_name``），
+    员工档案 ``is_owner`` 只是 fallback——两域分设后股东主数据说了算。
     """
     if str(payment_status or "").strip().lower() == "unpaid":
         return None
     normalized = normalize_payer(payer)
-    if normalized == PAYER_BOSS or str(category or "").strip() in SHAREHOLDER_CATEGORIES:
-        name = await _boss_display_name(session, company_id)
-        return await ensure_person_partner(
-            session, company_id, name, code=BOSS_PARTNER_CODE, user_id=user_id
-        )
+    # 显式带姓名的 payer 优先于分类旁路：非老板股东以 shareholder_personal:姓名
+    # 结算时，即便分类是「股东垫付报销」也要挂到本人档案，不能被抢进 P-BOSS 单桶
     if normalized.startswith(f"{EMPLOYEE_PAYER_PREFIX}:"):
         name = normalized.split(":", 1)[1].strip()
         if name:
             return await ensure_person_partner(session, company_id, name, user_id=user_id)
+    if normalized.startswith(f"{SHAREHOLDER_PAYER_PREFIX}:"):
+        name = normalized.split(":", 1)[1].strip()
+        if name:
+            return await ensure_person_partner(session, company_id, name, user_id=user_id)
+    if normalized == PAYER_BOSS or str(category or "").strip() in SHAREHOLDER_CATEGORIES:
+        from services.shareholder_service import get_boss_person_name as get_shareholder_boss_name
+
+        boss_name = await get_shareholder_boss_name(session, company_id)
+        if not boss_name:
+            boss_name = await _boss_display_name(session, company_id)
+        return await ensure_person_partner(
+            session, company_id, boss_name, code=BOSS_PARTNER_CODE, user_id=user_id
+        )
     return None
 
 

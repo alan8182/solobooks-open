@@ -4,18 +4,23 @@ import { usePageRefresh } from '@/composables/usePageRefresh'
 import { computed, h, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NCard, NFormItem, NInput, NSelect, NTag, useMessage } from 'naive-ui'
-import type { DataTableColumns } from 'naive-ui'
+import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 import { backfillInvoices, getInvoices, getInvoiceSummary, getParkedAttachmentCount } from '@/api/invoices'
 import type { InvoiceImportRow, InvoiceLedgerItem, InvoiceSummaryResponse } from '@/api/invoices'
+import { deleteEntry } from '@/api/record'
+import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
 import { SoloFieldHelp, SoloMonthPicker, SoloTable } from '@/components/ui'
 import { formatDate, formatMoney, getCurrentMonth } from '@/utils/format'
+import { accountingErrorText } from '@/utils/errors'
 import { originalDocumentCellText } from '@/utils/invoiceAttachments'
+import { canDeleteInvoiceLedgerRow } from '@/utils/invoiceImport'
 import InvoiceAttachmentDrawer from '@/components/business/InvoiceAttachmentDrawer.vue'
 import InvoiceImportDrawer from './InvoiceImportDrawer.vue'
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const { confirmDelete } = useDeleteConfirm()
 
 const initialMonth = typeof route.query.month === 'string' && route.query.month ? route.query.month : getCurrentMonth()
 const monthFrom = ref(initialMonth)
@@ -37,6 +42,12 @@ const showAttachments = ref(false)
 const activeInvoice = ref<InvoiceLedgerItem | null>(null)
 const showParked = ref(false)
 const importDrawerRef = ref<InstanceType<typeof InvoiceImportDrawer> | null>(null)
+const checkedRowKeys = ref<DataTableRowKey[]>([])
+const deletingId = ref<string | null>(null)
+const batchDeleting = ref(false)
+const selectedDeletableRows = computed(() =>
+  items.value.filter((row) => checkedRowKeys.value.includes(row.id) && canDeleteInvoiceLedgerRow(row)),
+)
 
 function openImport() {
   showImport.value = true
@@ -77,6 +88,7 @@ async function load() {
     items.value = list.items
     total.value = list.total
     summary.value = summaryData
+    checkedRowKeys.value = []
   } catch {
     message.error('加载发票台账失败')
   } finally {
@@ -112,12 +124,75 @@ function search() {
   load()
 }
 
-function openEntry(row: InvoiceLedgerItem) {
+function openEntry(row: InvoiceLedgerItem, event?: MouseEvent) {
+  const target = event?.target
+  if (
+    target instanceof Element &&
+    target.closest('.n-data-table-td--selection, .n-checkbox, button, a, .attachment-link')
+  ) {
+    return
+  }
   if (!row.entryId) {
     message.warning('该发票没有关联凭证（可能是历史回填数据）')
     return
   }
   router.push(`/vouchers/${row.entryId}`)
+}
+
+function confirmDeleteSingle(row: InvoiceLedgerItem) {
+  if (!row.entryId || !canDeleteInvoiceLedgerRow(row)) return
+  const label = row.invoiceNumber ? `发票 ${row.invoiceNumber}` : (row.itemName || '该发票')
+  confirmDelete({
+    content: `确定删除待过账的${label}吗？对应的未过账凭证将一并删除；如有电子原件将自动退回暂存区保留。`,
+    onConfirm: async () => {
+      deletingId.value = row.id
+      try {
+        await deleteEntry(row.entryId!)
+        message.success('已删除发票及对应待过账凭证')
+        await load()
+      } catch (err) {
+        message.error(accountingErrorText(err, '删除发票失败'))
+      } finally {
+        deletingId.value = null
+      }
+    },
+  })
+}
+
+function confirmBatchDelete() {
+  const targets = selectedDeletableRows.value
+  if (targets.length === 0 || batchDeleting.value) return
+  confirmDelete({
+    title: '确认批量删除',
+    content: `确定删除选中的 ${targets.length} 张待过账发票吗？对应的未过账凭证将一并删除；如有电子原件将自动退回暂存区保留。`,
+    onConfirm: async () => {
+      batchDeleting.value = true
+      let deleted = 0
+      let failed = 0
+      let firstError = ''
+      try {
+        for (const row of targets) {
+          if (!row.entryId) continue
+          try {
+            await deleteEntry(row.entryId)
+            deleted++
+          } catch (err) {
+            failed++
+            if (!firstError) firstError = accountingErrorText(err, '删除失败')
+          }
+        }
+        if (failed === 0) {
+          message.success(`已删除 ${deleted} 张待过账发票`)
+        } else {
+          message.warning(`已删除 ${deleted} 张，${failed} 张未能删除（${firstError}）`)
+        }
+        checkedRowKeys.value = []
+        await load()
+      } finally {
+        batchDeleting.value = false
+      }
+    },
+  })
 }
 
 async function runBackfill() {
@@ -134,6 +209,10 @@ async function runBackfill() {
 }
 
 const columns: DataTableColumns<InvoiceLedgerItem> = [
+  {
+    type: 'selection',
+    disabled: (row: InvoiceLedgerItem) => !canDeleteInvoiceLedgerRow(row),
+  },
   {
     title: '类型',
     key: 'direction',
@@ -250,6 +329,46 @@ const columns: DataTableColumns<InvoiceLedgerItem> = [
       return row.voucherRef || '待过账'
     },
   },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 100,
+    align: 'center',
+    render(row) {
+      if (canDeleteInvoiceLedgerRow(row)) {
+        return h(
+          NButton,
+          {
+            size: 'tiny',
+            type: 'error',
+            ghost: true,
+            loading: deletingId.value === row.id,
+            onClick: (event: MouseEvent) => {
+              event.stopPropagation()
+              confirmDeleteSingle(row)
+            },
+          },
+          { default: () => '删除' },
+        )
+      }
+      if (row.entryId) {
+        return h(
+          NButton,
+          {
+            size: 'tiny',
+            text: true,
+            type: 'primary',
+            onClick: (event: MouseEvent) => {
+              event.stopPropagation()
+              router.push(`/vouchers/${row.entryId}`)
+            },
+          },
+          { default: () => '查看凭证' },
+        )
+      }
+      return '—'
+    },
+  },
 ]
 
 const pagination = computed(() => ({
@@ -296,6 +415,15 @@ usePageRefresh(load)
         </div>
       </div>
       <div class="report-header-right">
+        <NButton
+          v-if="selectedDeletableRows.length > 0"
+          type="error"
+          secondary
+          :loading="batchDeleting"
+          @click="confirmBatchDelete"
+        >
+          批量删除（{{ selectedDeletableRows.length }}）
+        </NButton>
         <NButton secondary :loading="backfilling" @click="runBackfill">回填历史发票</NButton>
         <NButton type="primary" @click="openImport">导入发票</NButton>
       </div>
@@ -355,11 +483,13 @@ usePageRefresh(load)
         :columns="columns"
         :data="items"
         :loading="loading"
-        :scroll-x="1190"
+        :scroll-x="1330"
         :pagination="pagination"
+        :checked-row-keys="checkedRowKeys"
         clickable
         empty-title="本期没有发票"
         empty-description="该期间没有发票记录；可批量导入或回填历史发票。"
+        @update:checked-row-keys="(keys: DataTableRowKey[]) => { checkedRowKeys = keys }"
         @row-click="openEntry"
       >
         <template #empty-action>

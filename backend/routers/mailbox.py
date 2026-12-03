@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 
 from config import mail_inbound_enabled
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_owner_role, require_write_role
 from services.audit_service import log_action
 from services import mail_inbox_service as svc
 
@@ -36,7 +36,7 @@ async def get_mailbox(ctx: AuthContext = Depends(require_auth)):
 
 
 @router.post("/address/reset")
-async def reset_mailbox_address(ctx: AuthContext = Depends(require_auth)):
+async def reset_mailbox_address(ctx: AuthContext = Depends(require_owner_role)):
     """重置专属地址：旧地址随之失效。"""
     row = await svc.reset_address(ctx.company_id, phone=await svc.get_user_mobile(ctx.user_id))
     await log_action(ctx.company_id, ctx.user_id, "reset", "mailbox_address", row.id,
@@ -76,7 +76,7 @@ async def download_document(document_id: str, ctx: AuthContext = Depends(require
 
 
 @router.post("/documents/{document_id}/consumed")
-async def mark_document_consumed(document_id: str, ctx: AuthContext = Depends(require_auth)):
+async def mark_document_consumed(document_id: str, ctx: AuthContext = Depends(require_write_role)):
     row = await svc.mark_consumed(ctx.company_id, document_id)
     if row is None:
         raise HTTPException(status_code=404, detail="附件不存在或已删除")
@@ -86,7 +86,7 @@ async def mark_document_consumed(document_id: str, ctx: AuthContext = Depends(re
 
 
 @router.delete("/documents/{document_id}")
-async def delete_document(document_id: str, ctx: AuthContext = Depends(require_auth)):
+async def delete_document(document_id: str, ctx: AuthContext = Depends(require_write_role)):
     ok = await svc.delete_document(ctx.company_id, document_id)
     if not ok:
         raise HTTPException(status_code=404, detail="附件不存在或已删除")

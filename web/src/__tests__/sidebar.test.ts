@@ -53,28 +53,29 @@ describe('sidebar accordion behavior', () => {
   it('keeps only one secondary menu expanded at a time', async () => {
     const { wrapper } = await mountSidebar()
 
-    await navButton(wrapper, '凭证与账簿')!.trigger('click')
-    expect(wrapper.text()).toContain('记账凭证')
+    await navButton(wrapper, '账簿与归档')!.trigger('click')
+    expect(wrapper.text()).toContain('会计账簿')
     expect(wrapper.text()).toContain('电子账簿')
 
     await navButton(wrapper, '专项核算')!.trigger('click')
-    expect(wrapper.text()).not.toContain('记账凭证')
+    expect(wrapper.text()).not.toContain('电子账簿')
     expect(wrapper.text()).toContain('长期资产')
     expect(wrapper.text()).toContain('研发费用')
   })
 
   it('auto-expands the parent that owns the current route', async () => {
-    const { wrapper } = await mountSidebar({ path: '/vouchers' })
+    const { wrapper } = await mountSidebar({ path: '/ledger/book' })
 
-    expect(wrapper.text()).toContain('记账凭证')
+    expect(wrapper.text()).toContain('会计账簿')
     expect(wrapper.text()).toContain('电子账簿')
   })
 
-  it('renders invoice ledger as a direct top-level link', async () => {
+  it('renders vouchers and invoice ledger as direct top-level links in accounting view', async () => {
     const { wrapper } = await mountSidebar()
 
-    const invoiceBtn = navButton(wrapper, '发票台账')
-    expect(invoiceBtn?.exists()).toBe(true)
+    expect(navButton(wrapper, '记账凭证')?.exists()).toBe(true)
+    expect(navButton(wrapper, '发票台账')?.exists()).toBe(true)
+    expect(navButton(wrapper, '经营账本')).toBeUndefined()
   })
 
   it('opens the settings flyout on click and closes it when clicking elsewhere', async () => {
@@ -106,11 +107,11 @@ describe('sidebar accordion behavior', () => {
 
     const flyout = wrapper.find('.settings-flyout')
     const columns = flyout.findAll('.settings-column')
-    // 一组一列：竖排 20 项要滚动，四列后最高一列只有 8 项
+    // 一组一列：四列后最高一列有 9 项
     expect(columns.map((column) => column.find('.subnav-title').text())).toEqual([
-      '账务', '凭证与账簿', '专项核算', '设置',
+      '账务', '账簿与归档', '专项核算', '设置',
     ])
-    expect(columns.map((column) => column.findAll('button.subnav-item').length)).toEqual([2, 4, 6, 8])
+    expect(columns.map((column) => column.findAll('button.subnav-item').length)).toEqual([2, 3, 6, 9])
     // 换布局不丢入口
     expect(flyout.findAll('button.subnav-item')).toHaveLength(20)
     expect(wrapper.findAll('.settings-column + .settings-column')).toHaveLength(3)
@@ -168,9 +169,9 @@ describe('sidebar workspace filtering', () => {
     expect(navItems[0].find('.closing-badge').exists()).toBe(true)
 
     // 专业入口不占主航，全部收在左下角「更多」
-    expect(navLabels.some((label) => label.includes('经营账本'))).toBe(false)
+    expect(navLabels.some((label) => label.includes('记账凭证'))).toBe(false)
     expect(navLabels.some((label) => label.includes('发票台账'))).toBe(false)
-    expect(navLabels.some((label) => label.includes('凭证与账簿'))).toBe(false)
+    expect(navLabels.some((label) => label.includes('账簿与归档'))).toBe(false)
     expect(navLabels.some((label) => label.includes('专项核算'))).toBe(false)
   })
 
@@ -202,7 +203,7 @@ describe('sidebar workspace filtering', () => {
     expect(wrapper.text()).toContain('期初建账')
     expect(wrapper.text()).toContain('AI 连接（MCP）')
     expect(wrapper.text()).toContain('记账凭证')
-    expect(wrapper.text()).toContain('经营账本')
+    expect(wrapper.text()).not.toContain('经营账本')
 
     // 未合并的旧入口不应出现
     expect(wrapper.text()).not.toContain('旧账导入')
@@ -224,7 +225,8 @@ describe('sidebar workspace filtering', () => {
     await navButton(wrapper, '更多')!.trigger('click')
     expect(wrapper.text()).toContain('会计科目')
     expect(wrapper.text()).toContain('工资薪金')
-    expect(wrapper.text()).toContain('经营账本')
+    expect(wrapper.text()).toContain('记账凭证')
+    expect(wrapper.text()).not.toContain('经营账本')
   })
 
   it('shows professional bookkeeping menus in the accounting view', async () => {
@@ -232,7 +234,9 @@ describe('sidebar workspace filtering', () => {
 
     expect(wrapper.text()).toContain('日常')
     expect(wrapper.text()).toContain('周期')
-    expect(wrapper.text()).toContain('凭证与账簿')
+    expect(wrapper.text()).toContain('记账凭证')
+    expect(wrapper.text()).toContain('账簿与归档')
+    expect(wrapper.text()).not.toContain('经营账本')
 
     await navButton(wrapper, '专项核算')!.trigger('click')
     expect(wrapper.text()).toContain('研发费用')

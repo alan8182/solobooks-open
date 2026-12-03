@@ -9,7 +9,7 @@ import {
 import * as XLSX from 'xlsx'
 import apiClient from '@/api/client'
 import { requestStepUp } from '@/api/auth'
-import { sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
 import {
   confirmLegacyBalance, confirmLegacyVouchers, parseLegacyBalance, parseLegacyVouchers,
 } from '@/api/legacy'
@@ -73,7 +73,7 @@ const cutoffMonth = ref('')
 const periodChecked = ref(false)
 
 const stepUpVisible = ref(false)
-const phone = ref('')
+const boundPhone = computed(() => String(authStore.user?.phone || '').trim())
 const code = ref('')
 const bizId = ref('')
 const sendingCode = ref(false)
@@ -321,7 +321,11 @@ async function confirmVouchers() {
 async function sendCode() {
   sendingCode.value = true
   try {
-    const outcome = await sendVerificationCode(message, phone.value, '请输入账号绑定的手机号')
+    const outcome = await sendVerificationCode(
+      message,
+      boundPhone.value,
+      '当前账号尚未绑定手机号，请先前往个人设置绑定',
+    )
     if (outcome.ok) bizId.value = outcome.bizId
   } finally {
     sendingCode.value = false
@@ -330,16 +334,20 @@ async function sendCode() {
 
 async function confirmBalanceWithStepUp() {
   if (!balanceResult.value) return
-  if (!phone.value || !code.value) {
-    message.warning('请输入手机号和短信验证码')
+  if (!boundPhone.value) {
+    message.warning('当前账号尚未绑定手机号，请先前往个人设置绑定')
+    return
+  }
+  if (!code.value.trim()) {
+    message.warning('请输入短信验证码')
     return
   }
   confirming.value = true
   try {
     const auth = await requestStepUp({
       action: 'adjust_opening_balance',
-      phone: phone.value,
-      code: code.value,
+      phone: boundPhone.value,
+      code: code.value.trim(),
       bizId: bizId.value || undefined,
     })
     await confirmLegacyBalance(
@@ -616,19 +624,30 @@ onMounted(loadAccounts)
 
     <NModal v-model:show="stepUpVisible" preset="card" title="短信二次验证" style="max-width: 420px;">
       <p class="stepup-hint">期初凭证写入后不可直接修改，需要短信验证确认是本人操作。</p>
-      <NFormItem label="手机号">
-        <NInput v-model:value="phone" placeholder="账号绑定的手机号" />
+      <NFormItem label="已绑定手机号">
+        <div v-if="boundPhone" class="bound-phone-pill">
+          <i class="ri-smartphone-line" aria-hidden="true" />
+          <span class="bound-phone-num">{{ maskPhone(boundPhone) }}</span>
+          <span class="bound-phone-tag">当前账号自动带入</span>
+        </div>
+        <div v-else class="bound-phone-missing">
+          当前账号尚未绑定手机号，请先前往「我的」绑定手机号后再操作。
+        </div>
       </NFormItem>
       <NFormItem label="验证码">
         <div class="code-row">
-          <NInput v-model:value="code" placeholder="6 位验证码" />
-          <NButton :loading="sendingCode" @click="sendCode">获取验证码</NButton>
+          <NInput v-model:value="code" placeholder="6 位验证码" :disabled="!boundPhone" />
+          <NButton :loading="sendingCode" :disabled="!boundPhone || sendingCode" @click="sendCode">
+            获取验证码
+          </NButton>
         </div>
       </NFormItem>
       <template #footer>
         <div class="modal-footer">
           <NButton @click="stepUpVisible = false">取消</NButton>
-          <NButton type="primary" :loading="confirming" @click="confirmBalanceWithStepUp">验证并导入</NButton>
+          <NButton type="primary" :loading="confirming" :disabled="!boundPhone" @click="confirmBalanceWithStepUp">
+            验证并导入
+          </NButton>
         </div>
       </template>
     </NModal>
@@ -685,4 +704,20 @@ onMounted(loadAccounts)
 .stepup-hint { font-size: 12.5px; color: var(--solo-text-muted); margin: 0 0 12px; }
 .code-row { display: flex; gap: 8px; width: 100%; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; }
+.bound-phone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 12px;
+  border-radius: var(--solo-radius-control);
+  border: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-soft);
+  color: var(--solo-text-primary);
+  font-size: 13.5px;
+}
+.bound-phone-pill i { color: var(--solo-primary); font-size: 15px; }
+.bound-phone-num { font-weight: 600; font-variant-numeric: tabular-nums; }
+.bound-phone-tag { margin-left: auto; font-size: 11.5px; color: var(--solo-text-muted); }
+.bound-phone-missing { font-size: 12.5px; color: var(--solo-expense); line-height: 1.5; }
 </style>

@@ -27,6 +27,7 @@ export interface InvoiceLedgerItem {
   partnerId: string | null
   source: string
   voucherRef: string
+  voucherStatus?: string
   /** 电子税务局查验状态（用户人工标记，财会〔2020〕6号第三条） */
   verifyStatus?: 'verified' | 'unverified'
   verifiedAt?: string

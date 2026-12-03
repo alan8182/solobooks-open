@@ -109,8 +109,12 @@ export function createCompany(data: CreateCompanyRequest): Promise<CompanyInfo> 
   return apiClient.post('/api/auth/companies', data)
 }
 
+import type { PostingPolicy } from '@/utils/permissions'
+
 export type UpdateCompanyRequest = Partial<CreateCompanyRequest> & {
   onboardingChangeReason?: string
+  postingPolicy?: PostingPolicy
+  postingPolicyReason?: string
 }
 
 export function updateCompany(companyId: string, data: UpdateCompanyRequest): Promise<CompanyInfo> {

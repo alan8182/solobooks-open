@@ -233,6 +233,105 @@ async def test_advance_payable_consumes_balance_once_per_payload():
     assert "advancePayable" not in suggestions[1]
 
 
+@pytest.mark.asyncio
+async def test_boss_counterparty_payment_suggests_boss_reimbursement():
+    """付款对手方是业主（老板）且名下有余额：摘要没有报销字样也建议还垫付款。
+
+    生产原型（2026-10 杨云飞 ¥434）：期初挂「其他应付款-杨云飞」，公户还钱时
+    AI 按记忆规则建议「业务招待费」——费用已在建账前入过账，照建议确认会把
+    同一笔费用记两遍。老板身份（employees.is_owner）+ 名下 2241 余额是实据，
+    建议层据此把建议改写为「股东垫付报销」冲减应付，且逐笔确认不自动入账。
+    """
+    from services import salary_service
+    from services.database import get_conn
+    from services.bank_service import _enrich_advance_payable_suggestions
+
+    company_id = "c-adv-payable-boss"
+    await _setup_company(company_id)
+    await _post_personal_payable(company_id, "杨云飞", "434.00")
+    await salary_service._ensure_schema()
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "INSERT INTO employees (id, company_id, name, department, is_owner, is_active, created_at, updated_at) "
+            "VALUES ('emp-boss-1', ?, '杨云飞', '', 1, 1, '2026-09-01', '2026-09-01')",
+            (company_id,),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    # 与生产同形：摘要只有「吃饭」，分类是记忆规则的「业务招待费」，无报销关键词
+    suggestions = [{
+        "statementId": "stmt-boss-repay-1",
+        "statement": {
+            "date": "2026-10-12",
+            "description": "移动支付 | 和于晓雯吃饭的一次 (对方: 杨云飞)",
+            "amount": Decimal("-434.00"),
+            "balance": "9566.00",
+        },
+        "type": "new",
+        "suggestedEntry": {
+            "direction": "expense",
+            "category": "业务招待费",
+            "accountCode": "5602002",
+            "accountName": "管理费用-业务招待费",
+            "title": "杨云飞 · 业务招待费",
+        },
+        "confidence": 0.98,
+        "rule": "company_memory_rule",
+    }]
+    await _enrich_advance_payable_suggestions(company_id, suggestions)
+
+    entry = suggestions[0]["suggestedEntry"]
+    assert entry["direction"] == "owner_transfer"
+    # 对手方是业主 → 股东垫付报销（不是员工垫付报销），绝不落损益
+    assert entry["category"] == "股东垫付报销"
+    assert entry["accountCode"] == "2241"
+    assert entry["counterparty"] == "杨云飞"
+    assert suggestions[0]["rule"] == "advance_payable"
+    assert suggestions[0]["requiresReview"] is True
+    assert "业主" in suggestions[0]["reason"]
+    assert "434.00" in suggestions[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_boss_counterparty_without_boss_archive_keeps_original_suggestion():
+    """没有员工档案（识别不到谁是老板）时保持沉默：不把对手方硬认成老板。"""
+    from services import salary_service
+    from services.bank_service import _enrich_advance_payable_suggestions
+
+    company_id = "c-adv-payable-no-boss"
+    await _setup_company(company_id)
+    await _post_personal_payable(company_id, "杨云飞", "434.00")
+    await salary_service._ensure_schema()  # 建表但不插 is_owner 行
+
+    suggestions = [{
+        "statementId": "stmt-boss-repay-2",
+        "statement": {
+            "date": "2026-10-12",
+            "description": "移动支付 | 和于晓雯吃饭的一次 (对方: 杨云飞)",
+            "amount": Decimal("-434.00"),
+            "balance": "9566.00",
+        },
+        "type": "new",
+        "suggestedEntry": {
+            "direction": "expense",
+            "category": "业务招待费",
+            "accountCode": "5602002",
+            "accountName": "管理费用-业务招待费",
+            "title": "杨云飞 · 业务招待费",
+        },
+        "confidence": 0.98,
+    }]
+    await _enrich_advance_payable_suggestions(company_id, suggestions)
+
+    entry = suggestions[0]["suggestedEntry"]
+    assert entry["category"] == "业务招待费"
+    assert entry["direction"] == "expense"
+    assert "advancePayable" not in suggestions[0]
+
+
 def test_match_payable_person_handles_embedded_name():
     """摘要没有「对方:」前缀时，按姓名包含匹配；同为子串且等长则放弃。"""
     from services.bank_service import _match_payable_person
@@ -345,6 +444,40 @@ async def test_ai_suggest_flags_invoice_reimbursement_candidate_when_counterpart
     }
     assert "杨云飞" in hit["reason"]
     assert "两步" in hit["reason"]
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_flags_invoice_reimbursement_for_posted_entry_with_entry_posted_marker():
+    """已过账发票遇个人报销流水：仍给两步垫付建议并带 entryPosted 标记（2026-11 生产智谱票回归）。
+
+    防的根因：建议层曾对 posted 凭证直接跳过，向导只剩「公户核销」单步方案，
+    用户顺势确认后垫付叙事永久丢失；posted 建议必须带 entryPosted 让银行页
+    隐藏直确认按钮（原地改 payer 会 409），向导引导走去向确认红冲重记。
+    """
+    from services.bank_service import ai_suggest_matches
+
+    company_id = "c-inv-reim-posted"
+    entry_id = "inv-tencent-posted-300"
+    stmt_id = await _prepare_invoice_and_reimbursement_statement(
+        company_id, entry_id=entry_id, post_entry=True
+    )
+
+    suggestions = await ai_suggest_matches(company_id, month="2026-06", user_id="owner-1")
+    hit = next(s for s in suggestions if s["statementId"] == stmt_id)
+
+    assert hit["type"] == "match"
+    assert hit["matchedEntryId"] == entry_id
+    assert hit.get("counterpartyMismatch") is True
+    assert hit.get("requiresReview") is True
+    assert hit.get("invoiceReimbursement") == {
+        "counterparty": "杨云飞",
+        "sellerName": "深圳市腾讯计算机系统有限公司",
+        "suggestedPayer": "boss_personal",
+        "payerLabel": "老板垫付",
+        "entryId": entry_id,
+        "entryPosted": True,
+    }
+    assert "红冲重记" in hit["reason"]
 
 
 @pytest.mark.asyncio

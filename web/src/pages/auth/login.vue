@@ -48,6 +48,17 @@ const planIntent =
     ? route.query.plan
     : ''
 
+const inviteToken = computed(() => {
+  if (typeof route.query.invite_token === 'string' && route.query.invite_token.trim()) {
+    return route.query.invite_token.trim()
+  }
+  const redir = safeRedirectTarget(route.query.redirect)
+  if (redir && redir.startsWith('/invite/')) {
+    return decodeURIComponent(redir.slice('/invite/'.length).split('?')[0] || '').trim()
+  }
+  return ''
+})
+
 const activeTab = ref<'code' | 'password' | 'wechat'>('code')
 const errorMsg = ref('')
 
@@ -113,7 +124,13 @@ async function handleCodeLogin() {
   loading.value = true
   errorMsg.value = ''
   try {
-    await finishLogin(await loginByPhoneCode({ phone: phone.value, code: code.value }))
+    await finishLogin(
+      await loginByPhoneCode({
+        phone: phone.value,
+        code: code.value,
+        invite_token: inviteToken.value || undefined,
+      }),
+    )
   } catch (err: unknown) {
     errorMsg.value = apiDetail(err, '登录失败，请重试')
   } finally {
@@ -138,7 +155,13 @@ async function handlePasswordLogin() {
   pwLoading.value = true
   errorMsg.value = ''
   try {
-    await finishLogin(await loginByPassword({ phone: pwPhone.value, password: pwPassword.value }))
+    await finishLogin(
+      await loginByPassword({
+        phone: pwPhone.value,
+        password: pwPassword.value,
+        invite_token: inviteToken.value || undefined,
+      }),
+    )
   } catch (err: unknown) {
     errorMsg.value = apiDetail(err, '登录失败，请重试')
   } finally {
@@ -344,6 +367,7 @@ async function handleBindSubmit() {
       phone: bindPhone.value.trim(),
       code: bindCode.value,
       biz_id: bindBizId.value || undefined,
+      invite_token: inviteToken.value || undefined,
     })
     bindVisible.value = false
     await finishLogin(resp)

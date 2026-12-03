@@ -11,6 +11,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { useEntryStore } from '@/stores/entry'
 import SalarySheetTab from '@/pages/mine/salary/components/SalarySheetTab.vue'
+import SoloMonthPicker from '@/components/ui/SoloMonthPicker.vue'
 import PayrollRatesModal from '@/pages/mine/salary/components/PayrollRatesModal.vue'
 import EmployeeModal from '@/pages/mine/salary/components/EmployeeModal.vue'
 import TaxCalcModal from '@/pages/mine/salary/components/TaxCalcModal.vue'
@@ -84,6 +85,23 @@ function mountTab(sheetStatus: string, extra: Record<string, unknown> = {}, mode
 }
 
 describe('salary refactor', () => {
+  it('disables salary months before the book start month', () => {
+    // 账套启用月是记账下限：启用前的工资走期初设置，选择器不能选到更早月份。
+    const picker = mountTab('draft', { minMonth: '2026-10' }).findComponent(SoloMonthPicker)
+    expect(picker.exists()).toBe(true)
+    const disabled = picker.props('isDateDisabled') as (ts: number) => boolean
+    expect(disabled(new Date(2026, 8, 1).getTime())).toBe(true) // 2026-09
+    expect(disabled(new Date(2025, 11, 1).getTime())).toBe(true) // 2025-12
+    expect(disabled(new Date(2026, 9, 1).getTime())).toBe(false) // 2026-10
+    expect(disabled(new Date(2027, 0, 1).getTime())).toBe(false) // 2027-01
+  })
+
+  it('keeps every salary month selectable when the book has no start date', () => {
+    const picker = mountTab('draft').findComponent(SoloMonthPicker)
+    const disabled = picker.props('isDateDisabled') as (ts: number) => boolean
+    expect(disabled(new Date(2020, 0, 1).getTime())).toBe(false)
+  })
+
   it('emits totals (net / cost / withheld) for the KPI cards', () => {
     const wrapper = mountTab('draft')
     const [payload] = wrapper.emitted('totals')!.at(-1)! as any[]
@@ -138,7 +156,8 @@ describe('salary refactor', () => {
     const accrued = mountTab('accrued', {
       sheet: { id: 's1', status: 'accrued', records: [], paymentStatus: 'unpaid', ssPaymentStatus: 'unpaid', accrual_voucher_id: 'v1' },
     }, 'boss').text()
-    expect(accrued).toContain('一键登记已发已缴')
+    // 发薪与扣缴以银行流水核销为主路径；老板视图不再提供无流水的手工登记主按钮。
+    expect(accrued).not.toContain('一键登记已发已缴')
     expect(accrued).not.toContain('查看计提凭证')
     expect(accrued).not.toContain('缴纳社保')
   })
@@ -304,6 +323,8 @@ describe('salary refactor', () => {
     await nextTick()
 
     const vm = wrapper.vm as any
+    expect(document.body.textContent).toContain('专项附加扣除（元/月）')
+    expect(document.body.textContent).not.toContain('更多选填项')
     expect(vm.form.housing_fund_base).toBeNull()
     vm.setHfPreset(0)
     expect(vm.form.housing_fund_base).toBe(0)
@@ -435,9 +456,54 @@ describe('salary refactor', () => {
 
     const text = document.body.textContent || ''
     expect(text).toContain('按当前比例预估')
+    expect(text).toContain('社保合计（企+个）')
+    expect(text).toContain('¥1,800.00')
+    expect(text).toContain('公积金合计（企+个）')
+    expect(text).toContain('¥960.00')
     expect(text).toContain('¥1,080.00')
     expect(text).toContain('¥4,920.00')
     expect(text).toContain('¥7,680.00')
+    wrapper.unmount()
+  })
+
+  it('EmployeeModal guides default rates verification when isCustomized is false and emits open-rates', async () => {
+    document.body.innerHTML = ''
+    const wrapper = mount(EmployeeModal, {
+      attachTo: document.body,
+      props: {
+        show: false,
+        employee: null,
+        departmentOptions: [{ label: '行政部', value: '行政部' }],
+        payrollRates: {
+          rates: {
+            socialPersonal: '0.105',
+            socialCompany: '0.25',
+            housingPersonal: '0.08',
+            housingCompany: '0.08',
+          },
+          defaults: {
+            socialPersonal: '0.105',
+            socialCompany: '0.25',
+            housingPersonal: '0.08',
+            housingCompany: '0.08',
+          },
+          isCustomized: false,
+        },
+      },
+    })
+    await wrapper.setProps({ show: true })
+    await nextTick()
+
+    const text = document.body.textContent || ''
+    expect(text).toContain('当前使用系统默认社保/公积金比例')
+    expect(text).toContain('社保 单位 25% / 个人 10.5% · 公积金 单位 8% / 个人 8%')
+
+    const adjustBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('调整比例'),
+    )
+    expect(adjustBtn).toBeTruthy()
+    adjustBtn!.click()
+    expect(wrapper.emitted('open-rates')).toBeTruthy()
     wrapper.unmount()
   })
 

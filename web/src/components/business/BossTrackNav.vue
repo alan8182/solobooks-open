@@ -27,8 +27,8 @@ const tabs = [
   },
   {
     path: '/private-expenses',
-    label: '老板私账 · 记垫付',
-    desc: '个人垫付与私户代收',
+    label: '老板私账 · 体外账',
+    desc: '无票支出、平台收支与转公账',
     icon: 'ri-wallet-3-line',
     group: 'funds',
   },

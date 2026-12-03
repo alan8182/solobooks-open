@@ -68,9 +68,15 @@ export function payerDisplayLabel(
 // 其中 employee_personal 可无姓名（等用户在卡片里选人）。
 // ---------------------------------------------------------------------------
 
-export type PayerKind = 'company_account' | 'boss_personal' | 'employee_personal' | 'receivable'
+export type PayerKind =
+  | 'company_account'
+  | 'boss_personal'
+  | 'employee_personal'
+  | 'shareholder_personal'
+  | 'receivable'
 
 const EMPLOYEE_PAYER_PREFIX = 'employee_personal'
+const SHAREHOLDER_PAYER_PREFIX = 'shareholder_personal'
 
 /** 确认卡片里的付款方选项；老板固定一项，不绑员工档案。 */
 export const PAYER_OPTIONS: Array<{ label: string; value: PayerKind }> = [
@@ -97,18 +103,27 @@ export function splitPayer(payer?: unknown): { kind: PayerKind; employeeName: st
     const name = sep >= 0 ? raw.slice(sep + 1).trim() : ''
     return { kind: 'employee_personal', employeeName: name }
   }
+  if (raw === SHAREHOLDER_PAYER_PREFIX || raw.startsWith(`${SHAREHOLDER_PAYER_PREFIX}:`)) {
+    const sep = raw.indexOf(':')
+    const name = sep >= 0 ? raw.slice(sep + 1).trim() : ''
+    return { kind: 'shareholder_personal', employeeName: name }
+  }
   if (raw === 'boss_personal' || raw === 'personal') {
     return { kind: 'boss_personal', employeeName: '' }
   }
   return { kind: 'company_account', employeeName: '' }
 }
 
-/** 付款方类型 + 姓名 → 后端 payer。员工垫付选人前保持无姓名的 employee_personal。 */
+/** 付款方类型 + 姓名 → 后端 payer。员工/股东垫付选人前保持无姓名的裸前缀。 */
 export function joinPayer(kind: PayerKind, employeeName?: string): string {
   if (kind === 'receivable') return 'receivable'
   if (kind === 'employee_personal') {
     const name = String(employeeName || '').trim()
     return name ? `${EMPLOYEE_PAYER_PREFIX}:${name}` : EMPLOYEE_PAYER_PREFIX
+  }
+  if (kind === 'shareholder_personal') {
+    const name = String(employeeName || '').trim()
+    return name ? `${SHAREHOLDER_PAYER_PREFIX}:${name}` : SHAREHOLDER_PAYER_PREFIX
   }
   return kind === 'boss_personal' ? 'boss_personal' : 'company_account'
 }
@@ -119,5 +134,6 @@ export function payerCardLabel(payer?: unknown): string {
   if (kind === 'receivable') return '待到账（挂应收账款）'
   if (kind === 'boss_personal') return '老板个人垫付'
   if (kind === 'employee_personal') return employeeName ? `员工垫付 · ${employeeName}` : '员工垫付'
+  if (kind === 'shareholder_personal') return employeeName ? `股东垫付 · ${employeeName}` : '股东垫付'
   return '公司对公'
 }

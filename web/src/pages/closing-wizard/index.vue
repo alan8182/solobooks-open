@@ -16,6 +16,7 @@ import {
   NModal,
   NSelect,
   NSpin,
+  NSwitch,
   NStep,
   NSteps,
   NText,
@@ -41,6 +42,7 @@ import {
   formatMatchExplanation,
   categoryPlainHint,
   parseBankStatementDisplay,
+  openingPayrollActionLabel,
 } from '@/utils/closingWizard'
 import {
   deriveMissingClosingImports,
@@ -52,6 +54,7 @@ import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
 import apiClient from '@/api/client'
 import { useBackfillConfirm } from '@/composables/backfillConfirm'
 import { useAuthStore } from '@/stores/auth'
+import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import {
   getClosingReadiness,
   canBatchPostDrafts,
@@ -123,6 +126,7 @@ const goCreateRdProject = () => {
 }
 const entryStore = useEntryStore()
 const authStore = useAuthStore()
+const viewStore = useWorkspaceViewStore()
 const openingBlocked = computed(() => Boolean(authStore?.openingBalanceRequired))
 const { confirmDelete } = useDeleteConfirm()
 const currentCompany = computed(
@@ -307,6 +311,13 @@ const isZeroRecordMonth = computed(() =>
   monthStatements.value.length === 0 &&
   monthInvoices.value.length === 0
 )
+// 本月是否导入过资料：发票 / 银行流水 / 平台账单任一非空。平台账单记录是后台异步
+// 加载，首屏判定时可能还没到——此时按「未导入」保守处理（停在第一步，不自动跳）。
+const hasImportedMaterial = computed(() =>
+  monthInvoices.value.length > 0 ||
+  monthStatements.value.length > 0 ||
+  wechatBillRecords.value.length > 0
+)
 // 拖拽上传的校验失败提示（统一入口）
 function onFileError(msg: string) {
   message.error(msg)
@@ -336,6 +347,10 @@ const {
   payrollPendingReview,
   employees,
   showSalaryTable,
+  missingEmployeesSignal,
+  missingEmployeesWaived,
+  waiveMissingEmployees,
+  restoreMissingEmployees,
   hasBlockingPayroll,
   totalNetSalary,
   totalCompanyCost,
@@ -371,6 +386,10 @@ const {
   toggleArchiveMode,
   bankUploadResult,
   processBankFile,
+  selectedClosingBankAccountId,
+  isMultiBankAccount,
+  closingBankAccountOptions,
+  loadClosingBankAccounts,
 } = useClosingImports({
   month: targetMonth,
   loading,
@@ -466,10 +485,18 @@ const {
   isFallbackSuggestion,
   pairCategoryPreview,
   CATEGORY_OPTIONS,
+  loadCompanyAccounts,
+  manualCategoryQuery,
+  pairCategoryQuery,
+  editVoucherCategoryQuery,
+  manualCategoryOptions,
+  pairCategoryOptions,
+  editVoucherCategoryOptions,
   refreshCategoryOptions,
   categoryValueNatureLabel,
   filterCategory,
   renderCategoryLabel,
+  renderCategoryTag,
   rdProjectOptions,
   rdExpenseTypeOptions,
   loadRdOptions,
@@ -585,6 +612,8 @@ const {
   confirmedExceptionEntries,
   unreimbursedAdvanceEntries,
   loadAdvanceBalances,
+  shareholderPayerOptions,
+  loadShareholderOptions,
   bossLedgerSummary,
   pendingInvoiceList,
   unpaidInvoiceCount,
@@ -601,6 +630,22 @@ const {
   priorPaidListFor,
   priorPaidCandidateTitle,
   linkToPriorPayment,
+  pendingCategoryFilter,
+  pendingCategoryBuckets,
+  filteredPendingEntryList,
+  selectedPendingIds,
+  selectedPendingEntries,
+  selectedPendingDirection,
+  selectedPendingSummary,
+  visibleCompatibleSelectableEntries,
+  allVisiblePendingSelected,
+  someVisiblePendingSelected,
+  batchDispositionSubmitting,
+  pendingCheckboxDisabledReason,
+  togglePendingEntrySelected,
+  toggleSelectAllPending,
+  clearPendingSelection,
+  batchAcceptPendingDisposition,
 } = useReconciliationWorkspace({
   month: targetMonth,
   currentStep,
@@ -613,6 +658,24 @@ const {
   currentVoucherEntry,
   reloadAll: loadAllData,
   apiErrorMessage,
+})
+// 供单测断言全量常见分类清单
+void CATEGORY_OPTIONS
+
+const editVoucherAiOpen = ref(false)
+const editVoucherTitleOpen = ref(false)
+watch(showEditVoucherDialog, (open) => {
+  if (open) {
+    editVoucherAiOpen.value = false
+    editVoucherTitleOpen.value = false
+  }
+})
+
+const manualAiOpen = ref(false)
+watch(showManualDialog, (open) => {
+  if (open) {
+    manualAiOpen.value = false
+  }
 })
 
 function liveMatchedEntryOf(stmt: any): any | undefined {
@@ -709,19 +772,23 @@ const editVoucherPayerSummary = computed(() => {
   const form = editVoucherForm.value
   const outflow = editVoucherIsOutflowEntry.value
   if (form.paymentStatus === 'unpaid') {
-    return outflow ? '还没付款（计入应付供应商挂账）' : '客户未付款（计入客户应收欠款）'
+    return outflow ? '还没付款（挂应付）' : '客户未付款（挂应收）'
   }
   const payer = String(form.payer || '')
   if (!payer) return ''
   if (payer === 'boss_personal') {
-    return outflow ? '老板个人垫付（计入公司欠老板款，可免税转回私卡）' : '老板私户代收（计入老板暂存公款）'
+    return outflow ? '老板个人垫付（免税报销）' : '老板私户代收'
   }
   if (payer.startsWith('employee_personal')) {
     const name = payer.split(':')[1]
-    return name ? `员工垫付（计入公司欠${name}报销款）` : '员工垫付（计入员工待报销款）'
+    return name ? `员工垫付（${name}）` : '员工垫付'
   }
-  if (payer === 'platform_balance') return '在平台未提现（计入平台待提现余额）'
-  return outflow ? '公司账户付款（从公司账户直接支付）' : '公司账户收款'
+  if (payer.startsWith('shareholder_personal')) {
+    const name = payer.split(':')[1]
+    return name ? `股东垫付（${name}）` : '股东垫付'
+  }
+  if (payer === 'platform_balance') return '在平台未提现'
+  return outflow ? '公司账户付款' : '公司账户收款'
 })
 const editVoucherPayerNeedsReimbursement = computed(() => {
   const form = editVoucherForm.value
@@ -875,6 +942,7 @@ const currentBossLedgerDetail = computed(() => {
       count: bossLedgerSummary.value.customerCount,
       bossOnly: 0,
       empOnly: 0,
+      shareholderOnly: 0,
       advanceBreakdown: null,
       tip: '本月销项发票或应收业务中，客户尚未完成公户支付的款项。等公户收到回款流水时，系统将自动对账核销。',
       targetRoute: '/invoices',
@@ -895,6 +963,7 @@ const currentBossLedgerDetail = computed(() => {
       count: bossLedgerSummary.value.supplierCount,
       bossOnly: 0,
       empOnly: 0,
+      shareholderOnly: 0,
       advanceBreakdown: null,
       tip: '本月进项发票或应付业务中，公司尚未付款挂账的款项。后续从公司银行公户付款打款时，系统将自动核销。',
       targetRoute: '/invoices',
@@ -914,6 +983,7 @@ const currentBossLedgerDetail = computed(() => {
       count: list.length,
       bossOnly: summary.bossOnly,
       empOnly: summary.empOnly,
+      shareholderOnly: summary.shareholderOnly,
       advanceBreakdown: summary.fromAdvanceLedger
         ? {
             opening: summary.advanceOpening,
@@ -1134,10 +1204,29 @@ const closingReady = computed(() => {
   return true
 })
 
+// 顶部状态标签。空资料月即使核验全绿（canClose 空放通过）也不得宣称「已就绪可结账」
+// ——单据还没导，「就绪」只会误导用户直接去锁账。
+const readinessTag = computed<{ type: 'success' | 'info' | 'default' | 'warning'; label: string }>(() => {
+  if (closed.value) return { type: 'success', label: '已结账归档' }
+  if (isZeroRecordMonth.value) {
+    return confirmZeroActivity.value
+      ? { type: 'info', label: '已确认零申报' }
+      : { type: 'default', label: '本月无账目' }
+  }
+  if (!hasImportedMaterial.value) {
+    return closingReady.value
+      ? { type: 'default', label: '本期未导入单据' }
+      : { type: 'warning', label: '待处理结账' }
+  }
+  return closingReady.value
+    ? { type: 'info', label: '已就绪可结账' }
+    : { type: 'warning', label: '待处理结账' }
+})
+
 
 // Load all data on mount
 onMounted(async () => {
-  await Promise.all([loadAllData(), loadRdOptions(), loadAccountMapping()])
+  await Promise.all([loadAllData(), loadClosingBankAccounts(), loadRdOptions(), loadAccountMapping(), loadCompanyAccounts()])
   refreshCategoryOptions()
 })
 
@@ -1166,19 +1255,19 @@ async function loadAllData() {
       apiClient.get(`/api/periods/${targetMonth.value}/close-checks`),
       getFilingObligations(targetMonth.value).catch(() => null),
       loadAdvanceBalances(),
+      loadShareholderOptions(),
     ])
     filingInfo.value = (obligations as unknown as FilingObligations | null) ?? null
     periodCloseChecks.value = periodChecks as any
     
     // 2. 账期状态只以后端为准
     closed.value = (periodChecks as any).periodStatus === 'closed'
+    const queryStep = String(router.currentRoute?.value?.query?.step || '')
     if (closed.value) {
       currentStep.value = 3
-    } else if (router.currentRoute?.value?.query?.step) {
-      const s = parseInt(String(router.currentRoute.value.query.step), 10)
+    } else if (queryStep) {
+      const s = parseInt(queryStep, 10)
       if (!isNaN(s)) currentStep.value = normalizeStep(s)
-    } else if (closingReady.value && currentStep.value === 1) {
-      currentStep.value = 3
     }
 
     // 待办跳入：预选指定银行流水并滚动定位（清掉 query 避免刷新后重复触发）
@@ -1198,6 +1287,13 @@ async function loadAllData() {
     const selectableIds = new Set(allUnmatchedEntries.value.map((entry) => entry.id))
     selectedInvoiceIds.value = selectedInvoiceIds.value.filter((id) => selectableIds.has(id))
     if (!bankStatements.value.some((statement) => statement.id === selectedBank.value)) selectedBank.value = null
+
+    // 「就绪即自动跳锁账步」必须在发票/流水过滤之后判定，且以本月确有导入资料为前提：
+    // 关账核验只回答「有没有阻断项」，刚启用账套的空月（只有期初+计提工资）也会
+    // 核验全绿，不能据此跳过导入/确认步直接落在第三步。
+    if (!closed.value && !queryStep && closingReady.value && currentStep.value === 1 && hasImportedMaterial.value) {
+      currentStep.value = 3
+    }
   } catch (err: any) {
     console.error('[loadAllData] Core error occurred:', err)
     message.error(`加载核心账目数据失败: ${err.message || err}`)
@@ -1350,12 +1446,8 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               size="small"
               @update:value="loadAllData"
             />
-            <NTag
-              :type="closed ? 'success' : (isZeroRecordMonth ? (confirmZeroActivity ? 'info' : 'default') : (closingReady ? 'info' : 'warning'))"
-              size="small"
-              :bordered="false"
-            >
-              {{ closed ? '已结账归档' : (isZeroRecordMonth ? (confirmZeroActivity ? '已确认零申报' : '本月无账目') : (closingReady ? '已就绪可结账' : '待处理结账')) }}
+            <NTag :type="readinessTag.type" size="small" :bordered="false">
+              {{ readinessTag.label }}
             </NTag>
             <NTooltip trigger="hover" placement="bottom" :style="{ maxWidth: '320px' }">
               <template #trigger>
@@ -1829,6 +1921,15 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             <GuideTrigger guide="bank-statement" label="流水怎么下载？" />
           </p>
 
+          <div v-if="isMultiBankAccount && !openingBlocked" class="closing-bank-account-row">
+            <span class="closing-bank-account-label">归属账户</span>
+            <NSelect
+              v-model:value="selectedClosingBankAccountId"
+              :options="closingBankAccountOptions"
+              size="small"
+              placeholder="选择归属银行账户"
+            />
+          </div>
           <div v-if="openingBlocked" class="opening-locked-slot">
             <i class="ri-lock-line" aria-hidden="true" />
             <span>完成期初建账后开放上传</span>
@@ -2005,8 +2106,12 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         :total-company-cost="totalCompanyCost"
         :payroll-all-settled="payrollAllSettled"
         :carry-forward="payrollCarryForward"
+        :missing-employees-signal="missingEmployeesSignal"
+        :missing-employees-waived="missingEmployeesWaived"
         @go-edit="router.push({ path: '/mine/salary', query: targetMonth ? { month: targetMonth } : {} })"
         @accrue="handleAccruePayroll"
+        @waive-no-employees="waiveMissingEmployees"
+        @restore-no-employees="restoreMissingEmployees"
       />
 
       <!-- 2.2 智能流水认领与配平工作台 -->
@@ -2179,7 +2284,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </div>
             <div class="boss-ledger-card-meta">
               <template v-if="bossLedgerSummary.companyOwesBossAndEmp > 0">
-                老板垫付 {{ formatMoney(bossLedgerSummary.bossOnly) }} · 员工垫付 {{ formatMoney(bossLedgerSummary.empOnly) }}<template v-if="bossLedgerSummary.advanceMonthReimbursed > 0">（本月已报销 {{ formatMoney(bossLedgerSummary.advanceMonthReimbursed) }}，余款可随时转回私卡）</template><template v-else>（公户有钱可随时转回私卡）</template>
+                老板垫付 {{ formatMoney(bossLedgerSummary.bossOnly) }} · 员工垫付 {{ formatMoney(bossLedgerSummary.empOnly) }}<template v-if="bossLedgerSummary.shareholderOnly > 0"> · 其他股东垫付 {{ formatMoney(bossLedgerSummary.shareholderOnly) }}</template><template v-if="bossLedgerSummary.advanceMonthReimbursed > 0">（本月已报销 {{ formatMoney(bossLedgerSummary.advanceMonthReimbursed) }}，余款可随时转回私卡）</template><template v-else>（公户有钱可随时转回私卡）</template>
               </template>
               <template v-else-if="bossLedgerSummary.advanceMonthReimbursed > 0">
                 本月已报销 {{ formatMoney(bossLedgerSummary.advanceMonthReimbursed) }}，垫付款已结清
@@ -2720,7 +2825,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     核销 {{ getPayrollSettlement(stmt).month }} {{ getPayrollSettlement(stmt).label }}
                   </template>
                   <template v-else-if="getPayrollSettlement(stmt).mode === 'opening_balance'">
-                    冲销期初应付（{{ getPayrollSettlement(stmt).allocations?.length > 1 ? getPayrollSettlement(stmt).allocations.map((a: any) => a.accountCode).join('+') : getPayrollSettlement(stmt).accountCode }}）
+                    {{ openingPayrollActionLabel(getPayrollSettlement(stmt), viewStore.isBoss) }}
                   </template>
                   <template v-else-if="getPayrollSettlement(stmt).mode === 'opening_balance_missing'">
                     去期初设置补录
@@ -2771,9 +2876,141 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             本月还没有导入公户流水，请先确认是否漏导银行流水；若确定是通过个人垫付或尚未收付款，请直接点选下方胶囊按钮。
           </NAlert>
 
+          <div v-if="pendingEntryList.length >= 2" class="pending-batch-toolbar">
+            <div class="pending-batch-top">
+              <NCheckbox
+                :checked="allVisiblePendingSelected"
+                :indeterminate="someVisiblePendingSelected"
+                :disabled="visibleCompatibleSelectableEntries.length === 0 || batchDispositionSubmitting"
+                @update:checked="toggleSelectAllPending"
+              >
+                <span class="pending-batch-select-label">全选可批量 ({{ visibleCompatibleSelectableEntries.length }})</span>
+              </NCheckbox>
+              <div v-if="pendingCategoryBuckets.length >= 2" class="pending-batch-filters">
+                <NButton
+                  size="tiny"
+                  round
+                  :type="pendingCategoryFilter === '__all__' ? 'primary' : 'default'"
+                  :secondary="pendingCategoryFilter === '__all__'"
+                  :quaternary="pendingCategoryFilter !== '__all__'"
+                  @click="pendingCategoryFilter = '__all__'"
+                >全部 ({{ pendingEntryList.length }})</NButton>
+                <NButton
+                  v-for="bucket in pendingCategoryBuckets"
+                  :key="bucket.key"
+                  size="tiny"
+                  round
+                  :type="pendingCategoryFilter === bucket.key ? 'primary' : 'default'"
+                  :secondary="pendingCategoryFilter === bucket.key"
+                  :quaternary="pendingCategoryFilter !== bucket.key"
+                  @click="pendingCategoryFilter = bucket.key"
+                >{{ bucket.label }} ({{ bucket.count }})</NButton>
+              </div>
+            </div>
+            <div v-if="selectedPendingEntries.length > 0" class="pending-batch-actions">
+              <span class="pending-batch-summary">
+                已选 <strong>{{ selectedPendingEntries.length }}</strong> 笔（合计 {{ formatMoney(selectedPendingSummary.totalAmount) }}）→ 统一确认为：
+              </span>
+              <div class="pending-batch-chips">
+                <template v-if="selectedPendingDirection === 'expense'">
+                  <NButton
+                    size="tiny"
+                    round
+                    type="primary"
+                    secondary
+                    :loading="batchDispositionSubmitting"
+                    :disabled="batchDispositionSubmitting"
+                    @click="batchAcceptPendingDisposition({ payer: 'boss_personal', label: '老板垫付（计入公司欠老板款）' })"
+                  >老板垫付</NButton>
+                  <NDropdown
+                    trigger="click"
+                    :options="employeePayerOptions"
+                    :disabled="batchDispositionSubmitting"
+                    @select="(key: string) => batchAcceptPendingDisposition({ payer: key, label: key.includes(':') ? `员工垫付（${key.split(':')[1]}）` : '员工垫付' })"
+                  >
+                    <NButton size="tiny" round secondary :disabled="batchDispositionSubmitting">
+                      员工垫付 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                    </NButton>
+                  </NDropdown>
+                  <NDropdown
+                    v-if="shareholderPayerOptions.length"
+                    trigger="click"
+                    :options="shareholderPayerOptions"
+                    :disabled="batchDispositionSubmitting"
+                    @select="(key: string) => batchAcceptPendingDisposition({ payer: key, label: `股东垫付（${key.split(':')[1]}）` })"
+                  >
+                    <NButton size="tiny" round secondary :disabled="batchDispositionSubmitting">
+                      股东垫付 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                    </NButton>
+                  </NDropdown>
+                  <NButton
+                    size="tiny"
+                    round
+                    secondary
+                    :disabled="batchDispositionSubmitting"
+                    @click="batchAcceptPendingDisposition({ paymentStatus: 'unpaid', label: '还没付款（计入应付供应商挂账）' })"
+                  >还没付款</NButton>
+                  <NButton
+                    size="tiny"
+                    round
+                    secondary
+                    :disabled="batchDispositionSubmitting"
+                    @click="batchAcceptPendingDisposition({ payer: 'prepaid_deduct', label: '预存扣款（冲减前期预付余额）' })"
+                  >预存扣款</NButton>
+                </template>
+                <template v-else>
+                  <NButton
+                    size="tiny"
+                    round
+                    type="primary"
+                    secondary
+                    :loading="batchDispositionSubmitting"
+                    :disabled="batchDispositionSubmitting"
+                    @click="batchAcceptPendingDisposition({ paymentStatus: 'unpaid', label: '客户未付款（计入客户应收欠款）' })"
+                  >客户未付款</NButton>
+                  <NButton
+                    size="tiny"
+                    round
+                    secondary
+                    :disabled="batchDispositionSubmitting"
+                    @click="batchAcceptPendingDisposition({ payer: 'boss_personal', label: '老板私户代收（计入老板暂存公款）' })"
+                  >老板私户收</NButton>
+                  <NDropdown
+                    v-if="shareholderPayerOptions.length"
+                    trigger="click"
+                    :options="shareholderPayerOptions"
+                    :disabled="batchDispositionSubmitting"
+                    @select="(key: string) => batchAcceptPendingDisposition({ payer: key, label: `股东私户代收（${key.split(':')[1]}）` })"
+                  >
+                    <NButton size="tiny" round secondary :disabled="batchDispositionSubmitting">
+                      股东私户收 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                    </NButton>
+                  </NDropdown>
+                  <NButton
+                    size="tiny"
+                    round
+                    secondary
+                    :disabled="batchDispositionSubmitting"
+                    @click="batchAcceptPendingDisposition({ payer: 'platform_balance', label: '在平台未提现（计入平台待提现余额）' })"
+                  >在平台未提现</NButton>
+                  <NButton
+                    size="tiny"
+                    round
+                    secondary
+                    :disabled="batchDispositionSubmitting"
+                    @click="batchAcceptPendingDisposition({ payer: 'advance_offset', label: '冲前期预收（核销前期预收客户款）' })"
+                  >冲前期预收</NButton>
+                </template>
+                <NButton size="tiny" quaternary :disabled="batchDispositionSubmitting" @click="clearPendingSelection">
+                  取消选择
+                </NButton>
+              </div>
+            </div>
+          </div>
+
           <div class="pending-entry-list">
             <div
-              v-for="entry in pendingEntryList"
+              v-for="entry in filteredPendingEntryList"
               :key="entry.id"
               :data-pending-entry-id="entry.id"
               class="pending-entry-card"
@@ -2785,6 +3022,13 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <div class="pending-entry-header">
                 <div class="pending-entry-main">
                   <div class="pending-entry-title">
+                    <NCheckbox
+                      v-if="pendingEntryList.length >= 2"
+                      :checked="selectedPendingIds.includes(String(entry.id))"
+                      :disabled="!!pendingCheckboxDisabledReason(entry) || batchDispositionSubmitting"
+                      :title="pendingCheckboxDisabledReason(entry) || '勾选参与批量确认'"
+                      @update:checked="(checked: boolean) => togglePendingEntrySelected(entry, checked)"
+                    />
                     <NTag v-if="entry.source === 'invoice_import' || entry.invoiceNumber" size="small" :bordered="false" :type="entry.direction === 'income' ? 'success' : 'warning'">
                       {{ entry.direction === 'income' ? '销项发票' : '进项发票' }}
                     </NTag>
@@ -2865,6 +3109,22 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                         员工垫付 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
                       </NButton>
                     </NDropdown>
+                    <!-- 其他股东垫付：老板本人用左『老板垫付』，非老板股东按人拆桶（与员工垫付对称） -->
+                    <NDropdown
+                      v-if="shareholderPayerOptions.length"
+                      trigger="click"
+                      :options="shareholderPayerOptions"
+                      @select="(key: string) => beginDisposition(entry, { payer: key, label: `股东垫付（计入公司欠${key.split(':')[1]}款）` })"
+                    >
+                      <NButton
+                        size="tiny"
+                        round
+                        secondary
+                        :class="{ 'disposition-chip--active': !!dispositionChoice[entry.id]?.payer?.startsWith('shareholder_personal') }"
+                      >
+                        股东垫付 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                      </NButton>
+                    </NDropdown>
                     <NButton
                       size="tiny"
                       round
@@ -2907,6 +3167,21 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       :class="{ 'disposition-chip--active': dispositionChoice[entry.id]?.payer === 'boss_personal' }"
                       @click="beginDisposition(entry, { payer: 'boss_personal', label: '老板私户代收（计入老板暂存公款）' })"
                     >老板私户收</NButton>
+                    <NDropdown
+                      v-if="shareholderPayerOptions.length"
+                      trigger="click"
+                      :options="shareholderPayerOptions"
+                      @select="(key: string) => beginDisposition(entry, { payer: key, label: `股东私户代收（计入欠${key.split(':')[1]}款）` })"
+                    >
+                      <NButton
+                        size="tiny"
+                        round
+                        secondary
+                        :class="{ 'disposition-chip--active': !!dispositionChoice[entry.id]?.payer?.startsWith('shareholder_personal') }"
+                      >
+                        股东私户收 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                      </NButton>
+                    </NDropdown>
                     <NButton
                       size="tiny"
                       round
@@ -2987,7 +3262,6 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       v-else-if="dispositionRecommendationReason(entry)"
                       class="plan-ai-reason"
                     >
-                      <i class="ri-sparkling-line" aria-hidden="true" />
                       AI 建议：{{ dispositionRecommendationReason(entry) }}
                     </span>
                     <span v-if="dispositionRecommendation[entry.id] === 'loading'" class="plan-muted">AI 正在看这张票…</span>
@@ -3618,7 +3892,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   :loading="diagnosisLoading"
                   @click="cfoDiagnosis ? (showDiagnosisModal = true) : generateDiagnosis()"
                 >
-                  <template #icon><i :class="cfoDiagnosis ? 'ri-eye-line' : 'ri-sparkling-line'" /></template>
+                  <template #icon><i :class="cfoDiagnosis ? 'ri-eye-line' : 'ri-file-chart-line'" /></template>
                   {{ cfoDiagnosis ? '查看完整诊断' : '生成 AI 诊断' }}
                 </NButton>
                 <NButton size="small" text type="primary" :loading="reportLoading" @click="downloadReport">
@@ -3800,10 +4074,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         <!-- Header -->
         <div class="manual-dialog-header">
           <div class="manual-dialog-icon"><i class="ri-quill-pen-line"></i></div>
-          <div>
+          <div class="manual-dialog-title-wrap">
             <div class="manual-dialog-title">修改分类与记账明细</div>
-            <div class="manual-dialog-subtitle">可调整归属科目、补充业务说明或研发归集，确认后才会记账并对账</div>
           </div>
+          <button
+            type="button"
+            class="manual-dialog-close"
+            aria-label="关闭"
+            @click="showManualDialog = false"
+          >
+            <i class="ri-close-line" aria-hidden="true" />
+          </button>
         </div>
 
         <!-- Layer 1: 紧凑流水横幅 -->
@@ -3846,24 +4127,22 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             <label class="manual-form-label">账目分类 <span style="color: var(--solo-expense);">*</span></label>
             <NSelect
               :value="manualForm.categoryValue"
-              :options="CATEGORY_OPTIONS"
+              :options="manualCategoryOptions"
               placeholder="输入关键字搜索分类 / 科目名 / 代码"
               filterable
               :filter="filterCategory"
               :render-label="renderCategoryLabel"
+              :render-tag="renderCategoryTag"
               :virtual-scroll="false"
+              @search="(q: string) => { manualCategoryQuery = q }"
+              @update:show="(open: boolean) => { if (!open) manualCategoryQuery = '' }"
               @update:value="handleManualCategoryChange"
             />
-            <div v-if="manualForm.categoryValue && !manualForm.categoryValue.startsWith('__')" class="manual-account-summary">
-              <div class="manual-account-summary-row">
-                <span>将记入：<b>{{ manualForm.categoryValue.split('|')[2] }} {{ manualForm.categoryValue.split('|')[3] }}</b></span>
-                <NTag size="tiny" :type="manualForm.categoryValue.startsWith('income') ? 'success' : manualForm.categoryValue.startsWith('expense') ? 'error' : 'warning'" :bordered="false">
-                  {{ categoryValueNatureLabel(manualForm.categoryValue) }}
-                </NTag>
-              </div>
-              <div v-if="categoryPlainHint(manualForm.categoryValue.split('|')[1])" class="manual-account-plain-hint">
-                {{ categoryPlainHint(manualForm.categoryValue.split('|')[1]) }}
-              </div>
+            <div
+              v-if="manualForm.categoryValue && !manualForm.categoryValue.startsWith('__') && categoryPlainHint(manualForm.categoryValue.split('|')[1])"
+              class="manual-account-plain-hint"
+            >
+              {{ categoryPlainHint(manualForm.categoryValue.split('|')[1]) }}
             </div>
           </div>
 
@@ -3888,6 +4167,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               placeholder="分摊依据（直接归集可选，如合同或领料单编号）"
               maxlength="200"
             />
+            <label v-if="manualForm.rdExpenseType === 'outsourced'" class="manual-form-label overseas-toggle">
+              <NSwitch v-model:value="manualForm.rdIsOverseas" size="small" />
+              <span>{{ manualForm.rdIsOverseas ? '委托境外研发（申报口径，受 2/3 限额约束）' : '委托境内研发' }}</span>
+            </label>
             <NText depth="3" style="display: block; margin-top: 6px; font-size: 12px;">
               找不到研发项目？
               <NButton text type="primary" size="tiny" @click="goCreateRdProject">去研发项目页新建</NButton>
@@ -3900,36 +4183,49 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </NCheckbox>
           </div>
 
-          <div class="manual-form-item">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-              <label class="manual-form-label">业务说明（选填，不确定分类时可让 AI 重判）</label>
-              <NButton size="tiny" secondary :loading="manualAiLoading" @click="refreshManualAiSuggestion">
-                根据说明更新 AI 建议
-              </NButton>
-            </div>
-            <NInput
-              v-model:value="manualForm.businessContext"
-              type="textarea"
-              placeholder="例如：这笔款项是股东暂借给公司的周转资金"
-              :autosize="{ minRows: 1, maxRows: 3 }"
-              maxlength="200"
-            />
-            <div v-if="manualSuggestionMeta.reason" class="manual-account-summary">
-              <span>AI 分析：{{ manualSuggestionMeta.reason }}</span>
+          <!-- Layer 3: 低频项默认折叠（业务说明 AI 重判 / 凭证摘要与备注） -->
+          <div class="manual-advanced-box">
+            <button
+              type="button"
+              class="manual-advanced-toggle"
+              @click="manualAiOpen = !manualAiOpen"
+            >
+              <i :class="manualAiOpen || !!manualForm.businessContext || !!manualSuggestionMeta.reason ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
+              <span>不确定分类？写业务说明让 AI 帮判</span>
+            </button>
+            <div
+              v-if="manualAiOpen || !!manualForm.businessContext || !!manualSuggestionMeta.reason"
+              class="manual-advanced-panel"
+            >
+              <div class="manual-form-item">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                  <label class="manual-form-label">业务说明</label>
+                  <NButton
+                    size="tiny"
+                    round
+                    type="primary"
+                    secondary
+                    style="font-weight: 500;"
+                    :loading="manualAiLoading"
+                    @click="refreshManualAiSuggestion"
+                  >
+                    根据说明更新 AI 建议
+                  </NButton>
+                </div>
+                <NInput
+                  v-model:value="manualForm.businessContext"
+                  type="textarea"
+                  placeholder="例如：这笔款项是股东暂借给公司的周转资金"
+                  :autosize="{ minRows: 1, maxRows: 3 }"
+                  maxlength="200"
+                />
+                <div v-if="manualSuggestionMeta.reason" class="manual-account-summary">
+                  <span>AI 分析：{{ manualSuggestionMeta.reason }}</span>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div class="manual-form-item">
-            <label class="manual-form-label">凭证摘要（选填，默认按分类自动生成）</label>
-            <NInput
-              v-model:value="manualForm.title"
-              placeholder="不填则自动生成「对方 · 分类」作为凭证摘要"
-              maxlength="50"
-              show-count
-            />
-          </div>
-
-          <!-- Layer 3: 低频备注默认折叠 -->
           <div class="manual-advanced-box">
             <button
               type="button"
@@ -3937,9 +4233,18 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               @click="manualAdvancedOpen = !manualAdvancedOpen"
             >
               <i :class="manualAdvancedOpen ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
-              <span>添加备注（选填）</span>
+              <span>修改凭证摘要 / 添加备注</span>
             </button>
             <div v-if="manualAdvancedOpen" class="manual-advanced-panel">
+              <div class="manual-form-item">
+                <label class="manual-form-label">凭证摘要（选填，默认按分类自动生成）</label>
+                <NInput
+                  v-model:value="manualForm.title"
+                  placeholder="不填则自动生成「对方 · 分类」作为凭证摘要"
+                  maxlength="50"
+                  show-count
+                />
+              </div>
               <div class="manual-form-item">
                 <label class="manual-form-label">备注</label>
                 <NInput
@@ -4020,12 +4325,15 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             <label class="manual-form-label">账目分类 <span style="color: var(--solo-expense);">*</span></label>
             <NSelect
               v-model:value="pairCategoryForm.categoryValue"
-              :options="CATEGORY_OPTIONS"
+              :options="pairCategoryOptions"
               placeholder="输入关键字搜索分类 / 科目名 / 代码"
               filterable
               :filter="filterCategory"
               :render-label="renderCategoryLabel"
+              :render-tag="renderCategoryTag"
               :virtual-scroll="false"
+              @search="(q: string) => { pairCategoryQuery = q }"
+              @update:show="(open: boolean) => { if (!open) pairCategoryQuery = '' }"
             />
             <div v-if="pairCategoryForm.categoryValue && !pairCategoryForm.categoryValue.startsWith('__')" class="manual-account-preview">
               <span>科目代码：<b>{{ pairCategoryForm.categoryValue.split('|')[2] }}</b></span>
@@ -4059,6 +4367,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               placeholder="分摊依据（直接归集可选）"
               maxlength="200"
             />
+            <label v-if="pairCategoryForm.rdExpenseType === 'outsourced'" class="manual-form-label overseas-toggle">
+              <NSwitch v-model:value="pairCategoryForm.rdIsOverseas" size="small" />
+              <span>{{ pairCategoryForm.rdIsOverseas ? '委托境外研发（申报口径，受 2/3 限额约束）' : '委托境内研发' }}</span>
+            </label>
             <NText depth="3" style="display: block; margin-top: 8px; font-size: 12px;">
               找不到研发项目？
               <NButton text type="primary" size="tiny" @click="goCreateRdProject">去研发项目页新建</NButton>
@@ -4091,21 +4403,108 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
       <div class="manual-dialog">
         <div class="manual-dialog-header">
           <div class="manual-dialog-icon"><i class="ri-edit-line"></i></div>
-          <div>
+          <div class="manual-dialog-title-wrap">
             <div class="manual-dialog-title">修改单据</div>
-            <div class="manual-dialog-subtitle">{{ editVoucherTargetEntry?.title || currentVoucherEntry?.voucherRef || currentVoucherEntry?.title || '凭证' }}</div>
+          </div>
+          <button
+            type="button"
+            class="manual-dialog-close"
+            aria-label="关闭"
+            @click="showEditVoucherDialog = false"
+          >
+            <i class="ri-close-line" aria-hidden="true" />
+          </button>
+        </div>
+
+        <!-- Layer 1: 紧凑单据横幅 -->
+        <div v-if="editVoucherTargetEntry" class="manual-stmt-banner">
+          <div class="manual-stmt-banner-main">
+            <div class="manual-stmt-banner-title">
+              <NTag
+                size="tiny"
+                :type="!entryIsOutflow(editVoucherTargetEntry) ? 'success' : 'error'"
+                :bordered="false"
+                style="font-weight: 600; flex-shrink: 0;"
+              >
+                {{
+                  editVoucherTargetEntry.source === 'invoice_import' || editVoucherTargetEntry.invoiceNumber
+                    ? (editVoucherTargetEntry.direction === 'income' ? '销项发票' : '进项发票')
+                    : (!entryIsOutflow(editVoucherTargetEntry) ? '收款' : '付款')
+                }}
+              </NTag>
+              <span class="ellipsis" :title="editVoucherTargetEntry.title">
+                <strong>{{ editVoucherTargetEntry.title || currentVoucherEntry?.voucherRef || '单据' }}</strong>
+              </span>
+            </div>
+            <div v-if="editVoucherTargetEntry.date || editVoucherTargetEntry.occurDate" class="manual-stmt-banner-meta">
+              {{ String(editVoucherTargetEntry.date || editVoucherTargetEntry.occurDate).slice(0, 10) }}
+            </div>
+          </div>
+          <div class="manual-stmt-banner-amount" :class="!entryIsOutflow(editVoucherTargetEntry) ? 'income' : 'expense'">
+            {{ !entryIsOutflow(editVoucherTargetEntry) ? '+' : '-' }}{{ formatMoney(Math.abs(Number(editVoucherTargetEntry.amount) || 0)) }}
           </div>
         </div>
 
         <div class="manual-form">
-          <div v-if="editVoucherPayerSummary" class="manual-account-preview" style="margin: 0 0 12px;">
-            <span>{{ editVoucherIsOutflowEntry ? '付款人：' : '收款去向：' }}<b>{{ editVoucherPayerSummary }}</b></span>
+          <div v-if="editVoucherIsPosted" class="plan-note" style="margin: 0 0 12px;">
+            该凭证已过账：保存会红冲原凭证并按新科目重记；摘要与自定义分录不能改。
           </div>
-          <!-- 未过账草稿：配对前先确认"这笔钱到底谁付的"，付款来源直接决定贷方科目 -->
-          <div v-if="!editVoucherIsPosted" class="manual-form-item">
-            <label class="manual-form-label">
-              {{ editVoucherTargetEntry && !entryIsOutflow(editVoucherTargetEntry) ? '这笔钱收到哪里？' : '这笔钱谁付的？' }}
+
+          <!-- Layer 2: 核心决策区（账目分类 + 研发归集 + 资金去向 + 借贷预览） -->
+          <div class="manual-form-item">
+            <label class="manual-form-label">账目分类 <span style="color: var(--solo-expense);">*</span></label>
+            <NSelect
+              v-model:value="editVoucherForm.categoryValue"
+              :options="editVoucherCategoryOptions"
+              placeholder="输入关键字搜索分类 / 科目名 / 代码"
+              filterable
+              :filter="filterCategory"
+              :render-label="renderCategoryLabel"
+              :render-tag="renderCategoryTag"
+              :virtual-scroll="false"
+              @search="(q: string) => { editVoucherCategoryQuery = q }"
+              @update:show="(open: boolean) => { if (!open) editVoucherCategoryQuery = '' }"
+              @update:value="() => editVoucherTargetEntry && loadEditVoucherPreview(editVoucherTargetEntry)"
+            />
+            <div
+              v-if="editVoucherForm.categoryValue && !editVoucherForm.categoryValue.startsWith('__') && categoryPlainHint(editVoucherForm.categoryValue.split('|')[1])"
+              class="manual-account-plain-hint"
+            >
+              {{ categoryPlainHint(editVoucherForm.categoryValue.split('|')[1]) }}
+            </div>
+          </div>
+
+          <div v-if="isRdCategoryValue(editVoucherForm.categoryValue)" class="manual-form-item">
+            <label class="manual-form-label">研发归集 <span style="color: var(--solo-expense);">*</span></label>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+              <NSelect v-model:value="editVoucherForm.rdProjectId" :options="rdProjectOptions" placeholder="选择研发项目" filterable />
+              <NSelect v-model:value="editVoucherForm.rdExpenseType" :options="rdExpenseTypeOptions" placeholder="选择费用类别" />
+            </div>
+            <NInput v-model:value="editVoucherForm.rdAllocationBasis" style="margin-top: 10px;" placeholder="分摊依据（直接归集可选）" maxlength="200" />
+            <label v-if="editVoucherForm.rdExpenseType === 'outsourced'" class="manual-form-label overseas-toggle">
+              <NSwitch v-model:value="editVoucherForm.rdIsOverseas" size="small" />
+              <span>{{ editVoucherForm.rdIsOverseas ? '委托境外研发（申报口径，受 2/3 限额约束）' : '委托境内研发' }}</span>
             </label>
+            <NText depth="3" style="display: block; margin-top: 8px; font-size: 12px;">
+              找不到研发项目？
+              <NButton text type="primary" size="tiny" @click="goCreateRdProject">去研发项目页新建</NButton>
+            </NText>
+          </div>
+
+          <!-- 未过账草稿：资金去向与付款人 -->
+          <div v-if="!editVoucherIsPosted" class="manual-form-item">
+            <div class="edit-voucher-payer-head">
+              <label class="manual-form-label" style="margin: 0;">
+                {{ editVoucherTargetEntry && !entryIsOutflow(editVoucherTargetEntry) ? '这笔钱收到哪里？' : '这笔钱谁付的？' }}
+              </label>
+              <span
+                v-if="editVoucherPayerSummary"
+                class="edit-voucher-payer-inline"
+                :title="`${editVoucherIsOutflowEntry ? '付款人：' : '收款去向：'}${editVoucherPayerSummary}`"
+              >
+                {{ editVoucherIsOutflowEntry ? '付款人：' : '收款去向：' }}{{ editVoucherPayerSummary }}
+              </span>
+            </div>
             <div class="edit-voucher-payer-chips">
               <template v-if="!editVoucherTargetEntry || entryIsOutflow(editVoucherTargetEntry)">
                 <NButton
@@ -4134,6 +4533,21 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     :class="{ 'disposition-chip--active': editVoucherForm.payer.startsWith('employee_personal') }"
                   >
                     员工垫付 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                  </NButton>
+                </NDropdown>
+                <NDropdown
+                  v-if="shareholderPayerOptions.length"
+                  trigger="click"
+                  :options="shareholderPayerOptions"
+                  @select="(key: string) => setEditVoucherSettlement({ payer: key })"
+                >
+                  <NButton
+                    size="tiny"
+                    round
+                    secondary
+                    :class="{ 'disposition-chip--active': editVoucherForm.payer.startsWith('shareholder_personal') }"
+                  >
+                    股东垫付 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
                   </NButton>
                 </NDropdown>
                 <NButton
@@ -4179,74 +4593,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               确认配对这笔流水时会按「报销垫付款」入账，不会重复记支出。
             </NText>
           </div>
-          <div v-if="editVoucherIsPosted" class="plan-note" style="margin: 0 0 12px;">
-            该凭证已过账：保存会红冲原凭证并按新科目重记；摘要与自定义分录不能改。
+          <div v-else-if="editVoucherPayerSummary" class="manual-account-preview" style="margin: 0 0 12px;">
+            <span>{{ editVoucherIsOutflowEntry ? '付款人：' : '收款去向：' }}<b>{{ editVoucherPayerSummary }}</b></span>
           </div>
-          <div class="manual-form-item">
-            <label class="manual-form-label">账目标题 <span v-if="!editVoucherIsPosted" style="color: var(--solo-expense);">*</span></label>
-            <NInput
-              v-model:value="editVoucherForm.title"
-              placeholder="请输入账目标题"
-              maxlength="50"
-              show-count
-              :disabled="editVoucherIsPosted"
-            />
-          </div>
-          <div class="manual-form-item">
-            <label class="manual-form-label">业务说明（AI 会据此重新建议科目）</label>
-            <NInput
-              v-model:value="editVoucherBusinessContext"
-              type="textarea"
-              placeholder="例如：腾讯云服务器年费，用于公司官网和小程序运行"
-              :autosize="{ minRows: 2, maxRows: 4 }"
-              maxlength="200"
-              show-count
-            />
-            <NButton
-              size="tiny"
-              secondary
-              style="margin-top: 8px;"
-              :loading="editVoucherAiLoading"
-              @click="refreshEditVoucherAi"
-            >
-              <template #icon><i class="ri-file-edit-line" /></template>
-              让 AI 根据说明重新建议
-            </NButton>
-            <div
-              v-if="editVoucherAiSuggestion?.category || editVoucherAiSuggestion?.reason"
-              class="manual-account-summary edit-voucher-ai-suggestion"
-              style="margin-top: 8px; line-height: 1.6;"
-            >
-              <div><strong>AI 建议：{{ editVoucherAiSuggestion.category }}</strong></div>
-              <div v-if="editVoucherAiSuggestion.reason" style="margin-top: 2px;">{{ editVoucherAiSuggestion.reason }}</div>
-            </div>
-          </div>
-          <div class="manual-form-item">
-            <label class="manual-form-label">账目分类 <span style="color: var(--solo-expense);">*</span></label>
-            <NSelect
-              v-model:value="editVoucherForm.categoryValue"
-              :options="CATEGORY_OPTIONS"
-              placeholder="请选择科目分类"
-              :render-label="(opt: any) => opt.disabled ? opt.label : `${opt.label}`"
-              @update:value="() => editVoucherTargetEntry && loadEditVoucherPreview(editVoucherTargetEntry)"
-            />
-            <div v-if="editVoucherForm.categoryValue && !editVoucherForm.categoryValue.startsWith('__')" class="manual-account-preview">
-              <span>科目代码：<b>{{ editVoucherForm.categoryValue.split('|')[2] }}</b></span>
-              <span style="margin-left: 12px;">科目名称：<b>{{ editVoucherForm.categoryValue.split('|')[3] }}</b></span>
-            </div>
-          </div>
-          <div v-if="isRdCategoryValue(editVoucherForm.categoryValue)" class="manual-form-item">
-            <label class="manual-form-label">研发归集 <span style="color: var(--solo-expense);">*</span></label>
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-              <NSelect v-model:value="editVoucherForm.rdProjectId" :options="rdProjectOptions" placeholder="选择研发项目" filterable />
-              <NSelect v-model:value="editVoucherForm.rdExpenseType" :options="rdExpenseTypeOptions" placeholder="选择费用类别" />
-            </div>
-            <NInput v-model:value="editVoucherForm.rdAllocationBasis" style="margin-top: 10px;" placeholder="分摊依据（直接归集可选）" maxlength="200" />
-            <NText depth="3" style="display: block; margin-top: 8px; font-size: 12px;">
-              找不到研发项目？
-              <NButton text type="primary" size="tiny" @click="goCreateRdProject">去研发项目页新建</NButton>
-            </NText>
-          </div>
+
           <div class="manual-form-item">
             <label class="manual-form-label">将落账的分录</label>
             <div class="pending-entry-plan-lines" style="margin-top: 0;">
@@ -4282,6 +4632,76 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               </div>
               <div v-else class="plan-error">
                 {{ editVoucherPreview.error || '保存前会按所选分类生成分录' }}
+              </div>
+            </div>
+          </div>
+
+          <!-- Layer 3: 低频项默认折叠（业务说明 AI 重判 / 修改账目标题） -->
+          <div class="manual-advanced-box">
+            <button
+              type="button"
+              class="manual-advanced-toggle"
+              @click="editVoucherAiOpen = !editVoucherAiOpen"
+            >
+              <i :class="editVoucherAiOpen || !!editVoucherBusinessContext || !!editVoucherAiSuggestion?.category ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
+              <span>不确定分类？写业务说明让 AI 帮判</span>
+            </button>
+            <div
+              v-if="editVoucherAiOpen || !!editVoucherBusinessContext || !!editVoucherAiSuggestion?.category"
+              class="manual-advanced-panel"
+            >
+              <div class="manual-form-item">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                  <label class="manual-form-label">业务说明</label>
+                  <NButton
+                    size="tiny"
+                    round
+                    type="primary"
+                    secondary
+                    style="font-weight: 500;"
+                    :loading="editVoucherAiLoading"
+                    @click="refreshEditVoucherAi"
+                  >
+                    让 AI 根据说明重新建议
+                  </NButton>
+                </div>
+                <NInput
+                  v-model:value="editVoucherBusinessContext"
+                  type="textarea"
+                  placeholder="例如：腾讯云服务器年费，用于公司官网和小程序运行"
+                  :autosize="{ minRows: 1, maxRows: 3 }"
+                  maxlength="200"
+                />
+                <div
+                  v-if="editVoucherAiSuggestion?.category || editVoucherAiSuggestion?.reason"
+                  class="manual-account-summary edit-voucher-ai-suggestion"
+                  style="margin-top: 8px; line-height: 1.6;"
+                >
+                  <div><strong>AI 建议：{{ editVoucherAiSuggestion.category }}</strong></div>
+                  <div v-if="editVoucherAiSuggestion.reason" style="margin-top: 2px;">{{ editVoucherAiSuggestion.reason }}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="!editVoucherIsPosted" class="manual-advanced-box">
+            <button
+              type="button"
+              class="manual-advanced-toggle"
+              @click="editVoucherTitleOpen = !editVoucherTitleOpen"
+            >
+              <i :class="editVoucherTitleOpen ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
+              <span>修改账目标题</span>
+            </button>
+            <div v-if="editVoucherTitleOpen" class="manual-advanced-panel">
+              <div class="manual-form-item">
+                <label class="manual-form-label">账目标题 <span style="color: var(--solo-expense);">*</span></label>
+                <NInput
+                  v-model:value="editVoucherForm.title"
+                  placeholder="请输入账目标题"
+                  maxlength="50"
+                  show-count
+                />
               </div>
             </div>
           </div>
@@ -4397,6 +4817,38 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         <div class="bank-balance-line"><span>银行实际期末余额</span><b>{{ bankBalanceRecon.bank_closing_balance }}</b></div>
         <div v-if="Number(bankBalanceRecon.book_difference) !== 0" class="bank-balance-warn">
           ⚠ 差了 {{ bankBalanceRecon.book_difference }}——账面和银行对不上；凭证还没过账会少算，过账后一般会平。
+        </div>
+        <div
+          v-if="bankBalanceRecon.is_multi_account && Array.isArray(bankBalanceRecon.accounts) && bankBalanceRecon.accounts.length > 0"
+          class="closing-bank-accounts-breakdown"
+        >
+          <div class="closing-bank-accounts-title">分账户余额核对明细</div>
+          <div
+            v-for="acct in bankBalanceRecon.accounts"
+            :key="acct.account_id"
+            class="closing-bank-acct-item"
+          >
+            <div class="closing-bank-acct-head">
+              <strong>{{ acct.account_name }}</strong>
+              <NTag size="small" :bordered="false" :type="acct.flow_balanced ? 'success' : 'error'">
+                {{
+                  acct.flow_balanced
+                    ? (acct.balance_source === 'opening_balance'
+                        ? '本月无流水·沿用期初'
+                        : acct.balance_source === 'prior_statement'
+                          ? '本月无流水·沿用上月'
+                          : '连续正常')
+                    : `断链差 ${acct.flow_difference}`
+                }}
+              </NTag>
+            </div>
+            <div class="closing-bank-acct-nums">
+              <span>期初 {{ acct.opening_balance }}</span>
+              <span>收入 {{ acct.income_total }}</span>
+              <span>支出 {{ acct.expense_total }}</span>
+              <span>期末 <b>{{ acct.bank_closing_balance }}</b></span>
+            </div>
+          </div>
         </div>
       </div>
       <div v-else>暂无流水余额数据。</div>
@@ -5489,6 +5941,29 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   font-size: 22px;
   flex-shrink: 0;
 }
+.manual-dialog-title-wrap {
+  flex: 1;
+  min-width: 0;
+}
+.manual-dialog-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--solo-text-muted);
+  font-size: 18px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s, color 0.15s;
+}
+.manual-dialog-close:hover {
+  background: var(--solo-bg-soft);
+  color: var(--solo-text-primary);
+}
 .manual-dialog-title {
   font-size: 16px;
   font-weight: 700;
@@ -5554,9 +6029,50 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   gap: 8px;
 }
 .manual-account-plain-hint {
-  font-size: 11px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--solo-text-muted);
+  padding: 2px 2px 0;
+}
+.manual-dialog :deep(.cat-select-tag) {
+  width: 100%;
+  min-width: 0;
+}
+.manual-dialog :deep(.cat-select-tag-value) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+.manual-dialog :deep(.cat-select-tag-label) {
+  font-size: 13px;
+  color: var(--solo-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.manual-dialog :deep(.cat-select-tag-code) {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.manual-dialog :deep(.cat-select-tag-search) {
+  display: none;
+  font-size: 13px;
+  color: var(--solo-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.manual-dialog :deep(.n-base-selection-placeholder .cat-select-tag-value) {
+  display: none;
+}
+.manual-dialog :deep(.n-base-selection-placeholder .cat-select-tag-search) {
+  display: block;
 }
 .manual-advanced-box {
   border-top: 1px solid var(--solo-border-light);
@@ -5626,6 +6142,15 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   font-size: 13px;
   font-weight: 600;
   color: var(--solo-text-secondary);
+}
+/* 委托研发境内/境外开关：label 常显（DESIGN_SYSTEM「label remains visible」） */
+.overseas-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-weight: 400;
+  cursor: pointer;
 }
 .ai-draft-loading-hint {
   display: flex;
@@ -7626,6 +8151,140 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   font-size: 13px;
   font-weight: 600;
   color: var(--solo-text-primary);
+}
+
+.pending-batch-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+  border-radius: var(--solo-radius);
+}
+
+.pending-batch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.pending-batch-select-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+
+.pending-batch-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pending-batch-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--solo-border-light);
+}
+
+.pending-batch-summary {
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pending-batch-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.edit-voucher-payer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.edit-voucher-payer-head .manual-form-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.edit-voucher-payer-inline {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 12px;
+  color: var(--solo-text-muted);
+}
+
+.closing-bank-account-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.closing-bank-account-label {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--solo-text-secondary);
+}
+
+.closing-bank-accounts-breakdown {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--solo-border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.closing-bank-accounts-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+
+.closing-bank-acct-item {
+  padding: 8px 10px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+}
+
+.closing-bank-acct-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--solo-text-primary);
+}
+
+.closing-bank-acct-nums {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--solo-text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 </style>

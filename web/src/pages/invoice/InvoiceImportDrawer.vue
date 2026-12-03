@@ -5,6 +5,7 @@ import {
   NButton, NDataTable, NInput, NSelect, NSpace, NSpin, NTag, useMessage,
 } from 'naive-ui'
 import * as XLSX from 'xlsx'
+import { readFileAsArrayBuffer } from '@/utils/workbookFile'
 import { parseInvoiceRows, importInvoices } from '@/api/invoice'
 import { relinkInvoiceAttachments, uploadInvoiceAttachments } from '@/api/invoices'
 import type { InvoiceImportRow } from '@/api/invoices'
@@ -170,59 +171,59 @@ function handleInboxImport({ kind, file }: { kind: string; file: File }) {
   handleFile(file)
 }
 
-function handleFile(file: File) {
+async function handleFile(file: File) {
   loading.value = true
-  const reader = new FileReader()
-  reader.onload = async (ev) => {
-    try {
-      const data = new Uint8Array(ev.target?.result as ArrayBuffer)
-      const workbook = XLSX.read(data, { type: 'array' })
-      const sheet = workbook.Sheets[workbook.SheetNames[0]]
-      const json = XLSX.utils.sheet_to_json(sheet, { defval: '' })
-      if (json.length === 0) {
-        message.warning('Excel 文件为空')
-        return
-      }
-      const columns = Object.keys(json[0] as any)
-      // 银行流水/资金明细不能走发票导入：模糊映射会把余额当金额。
-      // 这里允许用户手动映射，所以只拦明确像流水的文件。
-      const rejection = invoiceFileRejection(columns, { allowManualMapping: true })
-      if (rejection) {
-        message.error(rejection)
-        return
-      }
-      excelColumns.value = columns
-      excelRows.value = json as any[]
-
-      const map: Record<string, string> = {}
-      for (const col of excelColumns.value) {
-        if (TAX_BUREAU_MAP[col] !== undefined) {
-          map[col] = TAX_BUREAU_MAP[col]
-        } else {
-          const lc = col.toLowerCase()
-          if (/数电发票号码|数电号码|发票号码|发票代码|invoice.*no|invoice.*num|发票编号/.test(lc)) map[col] = 'invoice_number'
-          else if (/开票日期|发票日期|date|开票时间/.test(lc)) map[col] = 'invoice_date'
-          else if (/销.*识别号|销.*税号|销.*纳税人|seller.*tax/.test(lc)) map[col] = 'seller_tax_id'
-          else if (/购.*识别号|购.*税号|购.*纳税人|buyer.*tax/.test(lc)) map[col] = 'buyer_tax_id'
-          else if (/销售方|销方|卖方|seller|供应商|供货方/.test(lc)) map[col] = 'seller_name'
-          else if (/购买方|购方|买方|buyer|客户/.test(lc)) map[col] = 'buyer_name'
-          else if (/价税合计|总金额|total.*amount|含税金额|合计/.test(lc)) map[col] = 'total_amount'
-          else if (/金额|amount|不含税/.test(lc) && !/税额/.test(lc)) map[col] = 'amount'
-          else if (/税额|tax/.test(lc)) map[col] = 'tax_amount'
-          else if (/税率/.test(lc)) map[col] = 'tax_rate'
-          else if (/名称|货物|item|商品/.test(lc)) map[col] = 'item_name'
-          else map[col] = ''
-        }
-      }
-      columnMapping.value = map
-      step.value = 'mapping'
-    } catch {
-      message.error('解析 Excel 文件失败')
-    } finally {
-      loading.value = false
+  try {
+    const data = new Uint8Array(await readFileAsArrayBuffer(file))
+    const workbook = XLSX.read(data, { type: 'array' })
+    const sheet = workbook.Sheets[workbook.SheetNames[0]]
+    const json = XLSX.utils.sheet_to_json(sheet, { defval: '' })
+    if (json.length === 0) {
+      message.warning('Excel 文件为空')
+      return
     }
+    const columns = Object.keys(json[0] as any)
+    // 银行流水/资金明细不能走发票导入：模糊映射会把余额当金额。
+    // 这里允许用户手动映射，所以只拦明确像流水的文件。
+    const rejection = invoiceFileRejection(columns, { allowManualMapping: true })
+    if (rejection) {
+      message.error(rejection)
+      return
+    }
+    excelColumns.value = columns
+    excelRows.value = json as any[]
+
+    const map: Record<string, string> = {}
+    for (const col of excelColumns.value) {
+      if (TAX_BUREAU_MAP[col] !== undefined) {
+        map[col] = TAX_BUREAU_MAP[col]
+      } else {
+        const lc = col.toLowerCase()
+        if (/数电发票号码|数电号码|发票号码|发票代码|invoice.*no|invoice.*num|发票编号/.test(lc)) map[col] = 'invoice_number'
+        else if (/开票日期|发票日期|date|开票时间/.test(lc)) map[col] = 'invoice_date'
+        else if (/销.*识别号|销.*税号|销.*纳税人|seller.*tax/.test(lc)) map[col] = 'seller_tax_id'
+        else if (/购.*识别号|购.*税号|购.*纳税人|buyer.*tax/.test(lc)) map[col] = 'buyer_tax_id'
+        else if (/销售方|销方|卖方|seller|供应商|供货方/.test(lc)) map[col] = 'seller_name'
+        else if (/购买方|购方|买方|buyer|客户/.test(lc)) map[col] = 'buyer_name'
+        else if (/价税合计|总金额|total.*amount|含税金额|合计/.test(lc)) map[col] = 'total_amount'
+        else if (/金额|amount|不含税/.test(lc) && !/税额/.test(lc)) map[col] = 'amount'
+        else if (/税额|tax/.test(lc)) map[col] = 'tax_amount'
+        else if (/税率/.test(lc)) map[col] = 'tax_rate'
+        else if (/名称|货物|item|商品/.test(lc)) map[col] = 'item_name'
+        else map[col] = ''
+      }
+    }
+    columnMapping.value = map
+    step.value = 'mapping'
+  } catch (err) {
+    message.error(
+      err instanceof Error && err.message.startsWith('无法读取该文件')
+        ? err.message
+        : '解析 Excel 文件失败',
+    )
+  } finally {
+    loading.value = false
   }
-  reader.readAsArrayBuffer(file)
 }
 
 function safeFloat(val: any): number {

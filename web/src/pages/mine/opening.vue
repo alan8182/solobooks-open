@@ -1,6 +1,7 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { accountingErrorText } from '@/utils/errors'
 import {
   NButton, NTag, NSpace, useMessage, NInput, NSpin, NSelect, NModal, NFormItem,
@@ -12,17 +13,22 @@ import FileDropzone from '@/components/business/FileDropzone.vue'
 import * as XLSX from 'xlsx'
 import apiClient from '@/api/client'
 import { getAuthMe, requestStepUp, updateCompany } from '@/api/auth'
+import { getSetupReadiness } from '@/api/setup'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { copyToClipboard } from '@/utils/clipboard'
 import { reportErrorToast } from '@/utils/errorPresenter'
-import { sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
 import { SoloFieldHelp } from '@/components/ui'
 import {
   buildAgencyRequestCopy,
+  buildOpeningNextStepPlan,
+  isTaxRegistrationDone,
   shouldShowOpeningBalanceRow,
   type AgencyRequestScene,
   type OpeningAccountScope,
+  type OpeningCompletionMode,
+  type OpeningNextStepAction,
 } from '@/utils/openingView'
 import {
   exportOpeningTemplate,
@@ -32,6 +38,7 @@ import {
   checkOpeningPeriod,
   describeExpectedPeriod,
   expectedOpeningPeriod,
+  type DetectedBankAccount,
   type FixedAssetImportItem,
   type OpeningPeriodCheck,
   type ParseOpeningResult,
@@ -69,6 +76,7 @@ type YtdCategoryFilter = 'all' | 'revenue' | 'expense'
 type ActiveSheetTab = 'balance' | 'ytd' | 'reconcile' | 'trial'
 type StepUpMode = 'save' | 'reset'
 
+const router = useRouter()
 const message = useMessage()
 const authStore = useAuthStore()
 const viewStore = useWorkspaceViewStore()
@@ -97,6 +105,7 @@ const mainTab = ref<'opening' | 'legacy'>('opening')
 async function onLegacyImported() {
   mainTab.value = 'opening'
   await load()
+  void refreshTaxRegistrationStatus()
   await checkPendingImportFromSession()
 }
 
@@ -112,6 +121,7 @@ const stepUpVisible = ref(false)
 const stepUpMode = ref<StepUpMode>('save')
 const resetReason = ref('期初余额核对重设')
 const phone = ref('')
+const boundPhone = computed(() => String(authStore.user?.phone || phone.value || '').trim())
 const code = ref('')
 const bizId = ref('')
 const sendingCode = ref(false)
@@ -133,6 +143,50 @@ const isSmallScaleTaxpayer = computed(
   () => (currentCompany.value?.taxpayerType || '小规模纳税人') !== '一般纳税人',
 )
 const switchingToZeroStart = ref(false)
+const taxRegistrationDone = ref(false)
+const completionModalVisible = ref(false)
+const completionMode = ref<OpeningCompletionMode>('posted')
+const zeroStartCompleted = ref(false)
+
+const showNextStepBanner = computed(() => isLocked.value || zeroStartCompleted.value)
+const hasOpeningPayroll = computed(() =>
+  balanceItems.value.some(
+    (i) =>
+      (i.account_code.startsWith('2211') || i.account_code === '2221012') &&
+      ((Number(i.debit_balance) || 0) > 0 || (Number(i.credit_balance) || 0) > 0),
+  ),
+)
+const nextStepPlan = computed(() =>
+  buildOpeningNextStepPlan({
+    taxRegistrationDone: taxRegistrationDone.value,
+    startPeriod: startPeriod.value,
+    mode: isLocked.value ? 'posted' : completionMode.value,
+    voucherNo: voucherNo.value,
+    isBoss: viewStore.isBoss,
+    hasOpeningPayroll: hasOpeningPayroll.value,
+  }),
+)
+
+function goToSalarySetup() {
+  completionModalVisible.value = false
+  void router.push('/mine/salary')
+}
+
+async function refreshTaxRegistrationStatus() {
+  try {
+    const readiness = await getSetupReadiness({
+      view: viewStore.isBoss ? 'boss' : 'accounting',
+    })
+    taxRegistrationDone.value = isTaxRegistrationDone(readiness)
+  } catch {
+    // 就绪度拉取失败时不阻断期初主流程，默认保留税费种认定入口
+  }
+}
+
+function handleNextStepAction(action: OpeningNextStepAction) {
+  completionModalVisible.value = false
+  void router.push(action.to)
+}
 
 async function switchToZeroStart() {
   const cid = authStore.currentCompanyId
@@ -143,7 +197,13 @@ async function switchToZeroStart() {
       onboardingType: 'new',
       onboardingChangeReason: 'zero_opening_confirmed',
     })
-    await authStore.fetchProfile()
+    await Promise.all([
+      authStore.fetchProfile().catch(() => {}),
+      refreshTaxRegistrationStatus(),
+    ])
+    completionMode.value = 'zero_start'
+    zeroStartCompleted.value = true
+    completionModalVisible.value = true
     message.success('已转为从零起账，现在可以导入业务数据或记账')
   } catch (e: unknown) {
     reportErrorToast(message, e, '切换建账方式失败')
@@ -162,8 +222,10 @@ watch(startMonth, (m) => {
 // 往来科目前缀白名单与后端 core/chart_policy.PARTNER_ACCOUNT_PREFIXES 同口径。
 // 曾经这里是精确 Set.has 且列了 1121/2201（后端没有）、漏了 1221 前缀，
 // 导致子级往来码（1122001）不显示客商输入框——两边漂移过。
+// 3001 实收资本也要能按股东录入往来对象：后端 chart_policy 与期初导入
+// （openingBalanceImport.ts）早已含 3001，手输表格这里漏了，三处口径以此为准收敛。
 const partnerAccountCodes = new Set([
-  '1122', '1123', '2202', '2203', '1221', '2241',
+  '1122', '1123', '2202', '2203', '1221', '2241', '3001',
 ])
 
 // 贷方余额性质科目（备抵资产 + 负债 + 权益 + 收入类）
@@ -238,7 +300,7 @@ const filteredYtdItems = computed(() => {
     const isRev = isCreditNormal(item.account_code)
     if (ytdCategoryFilter.value === 'revenue' && !isRev) return false
     if (ytdCategoryFilter.value === 'expense' && isRev) return false
-    if (onlyFilled.value && !(item.debit_balance > 0 || item.credit_balance > 0)) {
+    if (onlyFilled.value && item.debit_balance === 0 && item.credit_balance === 0) {
       return false
     }
     if (q) {
@@ -251,10 +313,10 @@ const filteredYtdItems = computed(() => {
 })
 
 const filledBalanceCount = computed(() =>
-  balanceItems.value.filter(i => (i.debit_balance || 0) > 0 || (i.credit_balance || 0) > 0).length
+  balanceItems.value.filter(i => (i.debit_balance || 0) !== 0 || (i.credit_balance || 0) !== 0).length
 )
 const filledYtdCount = computed(() =>
-  ytdItems.value.filter(i => (i.debit_balance || 0) > 0 || (i.credit_balance || 0) > 0).length
+  ytdItems.value.filter(i => (i.debit_balance || 0) !== 0 || (i.credit_balance || 0) !== 0).length
 )
 const isBlankState = computed(
   () =>
@@ -556,6 +618,25 @@ const importPreviewRows = ref<TrialBalanceRow[]>([])
 const importColumns = ref<TrialBalanceColumns | null>(null)
 const savedTrialBalanceRows = ref<TrialBalanceRow[]>([])
 const savedTrialBalanceColumns = ref<TrialBalanceColumns | null>(null)
+// 旧代账 1002* 子科目识别出的多对公银行账户（保存期初时可选一键同步建档）
+const detectedBankAccounts = ref<DetectedBankAccount[]>([])
+const syncDetectedBankAccounts = ref(true)
+const openingBank1002Total = computed(() =>
+  Math.round(
+    balanceItems.value
+      .filter(i => i.account_code === '1002')
+      .reduce((sum, i) => sum + (Number(i.debit_balance) || 0) - (Number(i.credit_balance) || 0), 0) * 100,
+  ) / 100,
+)
+const detectedBankAccountsTotal = computed(() =>
+  Math.round(
+    detectedBankAccounts.value.reduce((sum, a) => sum + (Number(a.opening_balance) || 0), 0) * 100,
+  ) / 100,
+)
+const detectedBankAccountsMismatch = computed(() =>
+  detectedBankAccounts.value.length > 0
+  && Math.abs(detectedBankAccountsTotal.value - openingBank1002Total.value) >= 0.01,
+)
 const activeTrialBalanceRows = computed(() =>
   importPreviewRows.value.length > 0 ? importPreviewRows.value : savedTrialBalanceRows.value,
 )
@@ -565,7 +646,11 @@ const activeTrialBalanceColumns = computed(() =>
 
 function triggerUpload() {
   if (isLocked.value) {
-    message.warning('期初凭证已过账锁定；如需重新导入，请先点击「冲销并重设期初」')
+    message.warning(
+      viewStore.isBoss
+        ? '初始余额已锁定；如需重新导入，请先点击「解锁并重设期初」'
+        : '期初凭证已过账锁定；如需重新导入，请先点击「冲销并重设期初」',
+    )
     return
   }
   fileInputRef.value?.click()
@@ -601,6 +686,10 @@ function applyImportResult(parseResult: any) {
   unmatchedRows.value = parseResult.unmatchedRows || []
   importPreviewRows.value = parseResult.previewRows || []
   importColumns.value = parseResult.columns || null
+  detectedBankAccounts.value = Array.isArray(parseResult.detectedBankAccounts)
+    ? parseResult.detectedBankAccounts.map((a: DetectedBankAccount) => ({ ...a }))
+    : []
+  syncDetectedBankAccounts.value = detectedBankAccounts.value.length > 0
   importModalTab.value = unmatchedRows.value.length > 0 ? 'mapping' : 'preview'
   highlightedMappingKey.value = ''
 
@@ -673,7 +762,7 @@ function buildPrefilledMappings(
       prefilled[key] = saved
       continue
     }
-    const direction = row.debit > 0 ? 'debit' : row.credit > 0 ? 'credit' : undefined
+    const direction = row.debit > 0 ? 'debit' : (row.credit > 0 || row.debit < 0) ? 'credit' : undefined
     const suggestion = suggestMappingTarget(row.originalCode, row.originalName, allAccounts, direction)
     if (suggestion) {
       prefilled[key] = suggestion
@@ -897,13 +986,55 @@ async function load() {
   }
 }
 
+function findNegativeOpeningRow(
+  rows: BalanceItem[],
+): { item: BalanceItem; side: 'debit' | 'credit'; value: number } | null {
+  for (const item of rows) {
+    const debit = Number(item.debit_balance) || 0
+    if (debit < 0) return { item, side: 'debit', value: debit }
+    const credit = Number(item.credit_balance) || 0
+    if (credit < 0) return { item, side: 'credit', value: credit }
+  }
+  return null
+}
+
 function openSaveModal() {
   if (!isBalanced.value) {
     message.warning('资产负债期初借方合计与贷方合计不相等（或金额为 0），请先配平后再提交')
     return
   }
+  const negBalance = findNegativeOpeningRow(balanceItems.value)
+  if (negBalance) {
+    activeTab.value = 'balance'
+    const { item, side, value } = negBalance
+    const label = item.account_name ? `${item.account_code}（${item.account_name}）` : item.account_code
+    const sideLabel = side === 'debit' ? '借方' : '贷方'
+    const oppLabel = side === 'debit' ? '贷方' : '借方'
+    message.warning(
+      `资产负债期初科目 ${label} 的${sideLabel}为负数（${value.toFixed(2)}），请将该行${sideLabel}改为 0，并在${oppLabel}填入 ${Math.abs(value).toFixed(2)} 后再提交`,
+    )
+    return
+  }
+  if (isMidYear.value) {
+    const negYtd = findNegativeOpeningRow(ytdItems.value)
+    if (negYtd) {
+      activeTab.value = 'ytd'
+      const { item, side, value } = negYtd
+      const label = item.account_name ? `${item.account_code}（${item.account_name}）` : item.account_code
+      const sideLabel = side === 'debit' ? '借方' : '贷方'
+      const oppLabel = side === 'debit' ? '贷方' : '借方'
+      message.warning(
+        `损益本年累计科目 ${label} 的${sideLabel}为负数（${value.toFixed(2)}），请将该行${sideLabel}改为 0，并在${oppLabel}填入 ${Math.abs(value).toFixed(2)} 后再提交`,
+      )
+      return
+    }
+  }
   if (isLocked.value) {
-    message.warning('期初凭证已过账锁定；如需调整，请先点击「冲销并重设期初」')
+    message.warning(
+      viewStore.isBoss
+        ? '初始余额已锁定；如需调整，请先点击「解锁并重设期初」'
+        : '期初凭证已过账锁定；如需调整，请先点击「冲销并重设期初」',
+    )
     return
   }
   if (
@@ -911,7 +1042,11 @@ function openSaveModal() {
     (appliedPeriod.value.fiscalYear !== fiscalYear.value ||
       appliedPeriod.value.startMonth !== startMonth.value)
   ) {
-    message.warning('建账年月已变更，这份余额表的期间不再匹配，请重新导入余额表后再生成期初凭证')
+    message.warning(
+      viewStore.isBoss
+        ? '建账年月已变更，这份余额表的期间不再匹配，请重新导入余额表后再确认锁定'
+        : '建账年月已变更，这份余额表的期间不再匹配，请重新导入余额表后再生成期初凭证',
+    )
     return
   }
   stepUpMode.value = 'save'
@@ -928,8 +1063,8 @@ async function sendCode() {
   try {
     const outcome = await sendVerificationCode(
       message,
-      phone.value,
-      '请输入当前账号已绑定的手机号',
+      boundPhone.value,
+      '当前账号尚未绑定手机号，请先前往个人设置绑定',
     )
     if (outcome.ok) bizId.value = outcome.bizId
   } finally {
@@ -938,18 +1073,24 @@ async function sendCode() {
 }
 
 async function confirmStepUpAction() {
-  if (!phone.value || !code.value) {
-    message.warning('请输入手机号和短信验证码')
+  if (!boundPhone.value) {
+    message.warning('当前账号尚未绑定手机号，请先前往个人设置绑定')
+    return
+  }
+  if (!code.value.trim()) {
+    message.warning('请输入短信验证码')
     return
   }
   saving.value = true
+  let stepUpSucceeded = false
   try {
     const auth = await requestStepUp({
       action: 'adjust_opening_balance',
-      phone: phone.value,
-      code: code.value,
+      phone: boundPhone.value,
+      code: code.value.trim(),
       bizId: bizId.value || undefined,
     })
+    stepUpSucceeded = true
 
     if (stepUpMode.value === 'reset') {
       await apiClient.post(
@@ -966,6 +1107,8 @@ async function confirmStepUpAction() {
       )
       stepUpVisible.value = false
       code.value = ''
+      completionModalVisible.value = false
+      zeroStartCompleted.value = false
       message.success('原期初凭证已红字冲销，现在可以重新编辑或导入期初余额')
       await load()
       await authStore.fetchProfile().catch(() => {})
@@ -1011,6 +1154,16 @@ async function confirmStepUpAction() {
           : undefined,
         trial_balance_columns: importColumns.value || undefined,
         fixed_assets: fixedAssets.value.length > 0 ? fixedAssets.value : undefined,
+        bank_accounts:
+          syncDetectedBankAccounts.value && detectedBankAccounts.value.length > 0
+            ? detectedBankAccounts.value.map(a => ({
+                name: a.name,
+                bank_name: a.bank_name,
+                account_no: a.account_no,
+                account_type: a.account_type,
+                opening_balance: Number(a.opening_balance) || 0,
+              }))
+            : undefined,
       },
       {
         headers: {
@@ -1021,11 +1174,22 @@ async function confirmStepUpAction() {
     )
     stepUpVisible.value = false
     code.value = ''
-    message.success('期初凭证已生成并过账锁定')
+    message.success(viewStore.isBoss ? '初始余额已确认并锁定' : '期初凭证已生成并过账锁定')
     await load()
-    await authStore.fetchProfile().catch(() => {})
+    await Promise.all([
+      authStore.fetchProfile().catch(() => {}),
+      refreshTaxRegistrationStatus(),
+    ])
+    completionMode.value = 'posted'
+    zeroStartCompleted.value = false
+    completionModalVisible.value = true
   } catch (e: unknown) {
-    reportErrorToast(message, e, '操作失败，请稍后重试')
+    if (stepUpSucceeded) {
+      // 短信认证已通过并消耗，保存/重置报错时关闭短信弹窗，避免遮挡页面或误导用户以为短信校验失败
+      stepUpVisible.value = false
+      code.value = ''
+    }
+    reportErrorToast(message, e, '期初保存失败，请检查提示后重试')
   } finally {
     saving.value = false
   }
@@ -1075,6 +1239,7 @@ async function bootstrapOpeningPage() {
   }
 
   await load()
+  void refreshTaxRegistrationStatus()
   await checkPendingImportFromSession()
 }
 
@@ -1098,6 +1263,9 @@ watch(
   (next, prev) => {
     if (next === prev) return
     stepUpVisible.value = false
+    completionModalVisible.value = false
+    zeroStartCompleted.value = false
+    taxRegistrationDone.value = false
     manualEntryExpanded.value = false
     importSummary.value = null
     onlyFilled.value = false
@@ -1149,7 +1317,7 @@ watch(
             <h2>期初余额设置</h2>
             <span v-if="isLocked" class="status-pill pill-locked">
               <i class="ri-lock-2-line" />
-              已过账锁定 {{ voucherNo ? `· ${voucherNo}` : '' }}
+              {{ viewStore.isBoss ? '初始余额已锁定' : `已过账锁定${voucherNo ? ` · ${voucherNo}` : ''}` }}
             </span>
             <span v-else-if="isMidYear" class="status-pill pill-midyear">
               <i class="ri-calendar-event-line" />
@@ -1207,7 +1375,7 @@ watch(
             @click="openResetModal"
           >
             <template #icon><i class="ri-refresh-line" /></template>
-            冲销并重设期初
+            {{ viewStore.isBoss ? '解锁并重设期初' : '冲销并重设期初' }}
           </NButton>
           <NButton
             v-else
@@ -1219,9 +1387,47 @@ watch(
             @click="openSaveModal"
           >
             <template #icon><i class="ri-check-double-line" /></template>
-            生成期初凭证
+            {{ viewStore.isBoss ? '确认并锁定期初' : '生成期初凭证' }}
           </NButton>
         </div>
+      </div>
+    </div>
+
+    <!-- 期初建账完成后的常驻下一步引导条（过账锁定或转为从零起账均展示） -->
+    <div v-if="showNextStepBanner" class="opening-ready-banner" role="region" aria-label="期初建账下一步引导">
+      <div class="opening-ready-left">
+        <span class="opening-ready-icon" aria-hidden="true">
+          <i class="ri-checkbox-circle-fill" />
+        </span>
+        <div class="opening-ready-copy">
+          <strong>{{ nextStepPlan.bannerTitle }}</strong>
+          <span>{{ nextStepPlan.bannerDescription }}</span>
+        </div>
+      </div>
+      <div class="opening-ready-actions">
+        <NButton
+          size="small"
+          quaternary
+          @click="handleNextStepAction(nextStepPlan.secondary)"
+        >
+          {{ nextStepPlan.secondary.buttonLabel }}
+        </NButton>
+        <NButton
+          type="primary"
+          size="small"
+          @click="handleNextStepAction(nextStepPlan.primary)"
+        >
+          {{ nextStepPlan.primary.buttonLabel }}
+          <template #icon><i class="ri-arrow-right-line" /></template>
+        </NButton>
+      </div>
+      <div v-if="nextStepPlan.payrollHint" class="opening-payroll-hint">
+        <i class="ri-user-star-line" aria-hidden="true" />
+        <span>{{ nextStepPlan.payrollHint }}</span>
+        <NButton text type="primary" size="tiny" @click="goToSalarySetup">
+          去录入员工
+          <template #icon><i class="ri-arrow-right-line" /></template>
+        </NButton>
       </div>
     </div>
 
@@ -1394,16 +1600,16 @@ watch(
       <div class="summary-verdict">
         <span v-if="isLocked" class="verdict-badge badge-locked">
           <i class="ri-shield-check-line" />
-          期初已过账锁定
+          {{ viewStore.isBoss ? '初始余额已锁定' : '期初已过账锁定' }}
         </span>
         <template v-else-if="isBalanced">
           <span class="verdict-badge badge-balanced">
             <i class="ri-checkbox-circle-line" />
-            {{ viewStore.isBoss ? '已配平 · 可以生成期初' : '借贷平衡 · 满足建账标准' }}
+            {{ viewStore.isBoss ? '账已配平 · 可以确认锁定' : '借贷平衡 · 满足建账标准' }}
           </span>
           <NButton type="primary" size="small" :loading="saving" @click="openSaveModal">
             <template #icon><i class="ri-shield-check-line" /></template>
-            生成期初凭证
+            {{ viewStore.isBoss ? '确认并锁定期初' : '生成期初凭证' }}
           </NButton>
         </template>
         <span v-else-if="totalDebit === 0 && totalCredit === 0" class="verdict-badge badge-empty">
@@ -1690,7 +1896,7 @@ watch(
               <tr
                 v-for="item in filteredBalanceItems"
                 :key="item.account_code + '|' + (item.partner_name || '')"
-                :class="{ 'row-filled': (item.debit_balance || 0) > 0 || (item.credit_balance || 0) > 0 }"
+                :class="{ 'row-filled': (item.debit_balance || 0) !== 0 || (item.credit_balance || 0) !== 0 }"
               >
                 <td class="col-code">
                   <span>{{ item.account_code }}</span>
@@ -1783,7 +1989,7 @@ watch(
               <tr
                 v-for="item in filteredYtdItems"
                 :key="item.account_code"
-                :class="{ 'row-filled': (item.debit_balance || 0) > 0 || (item.credit_balance || 0) > 0 }"
+                :class="{ 'row-filled': (item.debit_balance || 0) !== 0 || (item.credit_balance || 0) !== 0 }"
               >
                 <td class="col-code">
                   <span>{{ item.account_code }}</span>
@@ -2054,7 +2260,9 @@ watch(
         <NAlert :type="importSummary.isBalanced ? 'success' : 'warning'" :bordered="false">
           {{
             importSummary.isBalanced
-              ? '导入成功且借贷已平衡！核对无误后即可生成期初凭证。'
+              ? (viewStore.isBoss
+                  ? '导入成功且账已配平！核对无误后即可点击「确认并锁定期初」。'
+                  : '导入成功且借贷已平衡！核对无误后即可生成期初凭证。')
               : '已识别的数据已填入主表；请优先在「待确认映射」指定未匹配科目并重算，也可随时去主表手工调整。'
           }}
         </NAlert>
@@ -2194,6 +2402,34 @@ watch(
           />
         </div>
 
+        <div v-if="detectedBankAccounts.length > 0" class="detected-bank-accounts-box">
+          <div class="detected-bank-header">
+            <div class="detected-bank-title">
+              <span>识别到 {{ detectedBankAccounts.length }} 个对公银行账户</span>
+              <span class="detected-bank-sub">
+                总账仍汇总计入 1002，保存期初时自动建档并保留各户期初余额，便于后续按卡对账
+              </span>
+            </div>
+            <NSwitch v-model:value="syncDetectedBankAccounts" size="small">
+              <template #checked>同步建档</template>
+              <template #unchecked>暂不建档</template>
+            </NSwitch>
+          </div>
+          <div v-if="syncDetectedBankAccounts" class="detected-bank-list">
+            <div v-for="acct in detectedBankAccounts" :key="acct.original_code + acct.name" class="detected-bank-row">
+              <span class="detected-bank-name">{{ acct.name }}</span>
+              <NTag size="small" :bordered="false" :type="acct.account_type === 'basic' ? 'info' : 'default'">
+                {{ acct.account_type === 'basic' ? '基本户' : '一般户' }}
+              </NTag>
+              <span v-if="acct.account_no" class="detected-bank-no">尾号 {{ acct.account_no.slice(-4) }}</span>
+              <span class="detected-bank-bal">¥{{ Number(acct.opening_balance).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</span>
+            </div>
+            <div v-if="detectedBankAccountsMismatch" class="detected-bank-warn">
+              各户期初合计（¥{{ detectedBankAccountsTotal.toFixed(2) }}）与 1002 期初余额（¥{{ openingBank1002Total.toFixed(2) }}）不一致，保存后请在银行对账页「银行账户」核对。
+            </div>
+          </div>
+        </div>
+
         <div v-if="nonDuplicateImportWarnings.length" class="warnings-box">
           <span class="warning-title">其他提示（{{ nonDuplicateImportWarnings.length }}）：</span>
           <ul class="warning-list">
@@ -2239,27 +2475,48 @@ watch(
     <NModal
       v-model:show="stepUpVisible"
       preset="card"
-      :title="stepUpMode === 'reset' ? '短信验证：冲销并重设期初凭证' : '短信确认：生成并锁定期初凭证'"
+      :title="stepUpMode === 'reset'
+        ? (viewStore.isBoss ? '短信验证：解锁并重设期初' : '短信验证：冲销并重设期初凭证')
+        : (viewStore.isBoss ? '短信确认：锁定初始余额' : '短信确认：生成并锁定期初凭证')"
       style="max-width: 440px"
     >
       <NFormItem v-if="stepUpMode === 'reset'" label="冲销重设原因">
         <NInput v-model:value="resetReason" placeholder="例如：补录往来期初或修正借贷余额" />
       </NFormItem>
       <NFormItem label="已绑定手机号">
-        <NInput v-model:value="phone" placeholder="请输入当前账号手机号" />
+        <div v-if="boundPhone" class="bound-phone-pill">
+          <i class="ri-smartphone-line" aria-hidden="true" />
+          <span class="bound-phone-num">{{ maskPhone(boundPhone) }}</span>
+          <span class="bound-phone-tag">当前账号自动带入</span>
+        </div>
+        <div v-else class="bound-phone-missing">
+          当前账号尚未绑定手机号，请先前往「我的」绑定手机号后再操作。
+        </div>
       </NFormItem>
       <NFormItem label="短信验证码">
         <NSpace :wrap="false" style="width: 100%">
-          <NInput v-model:value="code" placeholder="请输入验证码" />
-          <NButton :loading="sendingCode" @click="sendCode">发送验证码</NButton>
+          <NInput v-model:value="code" placeholder="请输入 6 位验证码" :disabled="!boundPhone" />
+          <NButton :loading="sendingCode" :disabled="!boundPhone || sendingCode" @click="sendCode">
+            发送验证码
+          </NButton>
         </NSpace>
       </NFormItem>
       <p class="step-up-note">
         <template v-if="stepUpMode === 'reset'">
-          确认后系统将对当前已过账的<strong>期初凭证（含年中累计损益过渡凭证）</strong>生成红字冲销分录，并解除期初锁定以便重新编辑。
+          <template v-if="viewStore.isBoss">
+            确认后将解锁当前期初余额以便重新编辑或导入，系统底层会自动保留原期初的红字冲销记录以保证账目可追溯。
+          </template>
+          <template v-else>
+            确认后系统将对当前已过账的<strong>期初凭证（含年中累计损益过渡凭证）</strong>生成红字冲销分录，并解除期初锁定以便重新编辑。
+          </template>
         </template>
         <template v-else>
-          确认后将生成系统不可直接篡改的<strong>期初凭证（Opening Journal）</strong>并过账锁定；如需更正，可通过「冲销并重设期初」留痕调整。
+          <template v-if="viewStore.isBoss">
+            确认后将锁定这组余额作为记账起点（系统自动生成期初凭证）；后续如需更正，可通过「解锁并重设期初」留痕调整。
+          </template>
+          <template v-else>
+            确认后将生成系统不可直接篡改的<strong>期初凭证（Opening Journal）</strong>并过账锁定；如需更正，可通过「冲销并重设期初」留痕调整。
+          </template>
         </template>
       </p>
       <NSpace justify="end">
@@ -2267,11 +2524,102 @@ watch(
         <NButton
           :type="stepUpMode === 'reset' ? 'error' : 'primary'"
           :loading="saving"
+          :disabled="!boundPhone"
           @click="confirmStepUpAction"
         >
-          {{ stepUpMode === 'reset' ? '确认冲销并解锁' : '确认生成并过账' }}
+          {{ stepUpMode === 'reset'
+            ? (viewStore.isBoss ? '确认解锁并重设' : '确认冲销并解锁')
+            : (viewStore.isBoss ? '确认并锁定' : '确认生成并过账') }}
         </NButton>
       </NSpace>
+    </NModal>
+
+    <!-- 期初建账完成：下一步行动引导弹窗 -->
+    <NModal
+      v-model:show="completionModalVisible"
+      preset="card"
+      :title="nextStepPlan.modalTitle"
+      style="width: 640px; max-width: 92vw;"
+    >
+      <div class="opening-complete-panel">
+        <div class="opening-complete-header">
+          <i class="ri-checkbox-circle-fill opening-complete-icon" aria-hidden="true" />
+          <div class="opening-complete-text">
+            <h3>{{ nextStepPlan.modalTitle }}</h3>
+            <p>{{ nextStepPlan.modalSummary }}</p>
+          </div>
+        </div>
+
+        <div class="opening-next-cards">
+          <div
+            class="opening-next-card is-primary"
+            role="button"
+            tabindex="0"
+            @click="handleNextStepAction(nextStepPlan.primary)"
+            @keydown.enter.prevent="handleNextStepAction(nextStepPlan.primary)"
+            @keydown.space.prevent="handleNextStepAction(nextStepPlan.primary)"
+          >
+            <div v-if="nextStepPlan.primary.badge" class="opening-next-badge">
+              {{ nextStepPlan.primary.badge }}
+            </div>
+            <div class="opening-next-content">
+              <i :class="nextStepPlan.primary.icon" class="opening-next-icon" aria-hidden="true" />
+              <div class="opening-next-copy">
+                <strong>{{ nextStepPlan.primary.title }}</strong>
+                <span>{{ nextStepPlan.primary.description }}</span>
+              </div>
+            </div>
+            <NButton
+              type="primary"
+              size="small"
+              @click.stop="handleNextStepAction(nextStepPlan.primary)"
+            >
+              {{ nextStepPlan.primary.buttonLabel }}
+            </NButton>
+          </div>
+
+          <div
+            class="opening-next-card"
+            role="button"
+            tabindex="0"
+            @click="handleNextStepAction(nextStepPlan.secondary)"
+            @keydown.enter.prevent="handleNextStepAction(nextStepPlan.secondary)"
+            @keydown.space.prevent="handleNextStepAction(nextStepPlan.secondary)"
+          >
+            <div class="opening-next-content">
+              <i :class="nextStepPlan.secondary.icon" class="opening-next-icon" aria-hidden="true" />
+              <div class="opening-next-copy">
+                <strong>{{ nextStepPlan.secondary.title }}</strong>
+                <span>{{ nextStepPlan.secondary.description }}</span>
+              </div>
+            </div>
+            <NButton
+              secondary
+              size="small"
+              @click.stop="handleNextStepAction(nextStepPlan.secondary)"
+            >
+              {{ nextStepPlan.secondary.buttonLabel }}
+            </NButton>
+          </div>
+        </div>
+
+        <div v-if="nextStepPlan.payrollHint" class="opening-payroll-hint is-modal">
+          <i class="ri-user-star-line" aria-hidden="true" />
+          <span>{{ nextStepPlan.payrollHint }}</span>
+          <NButton text type="primary" size="tiny" @click="goToSalarySetup">
+            去录入员工
+            <template #icon><i class="ri-arrow-right-line" /></template>
+          </NButton>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="opening-complete-footer">
+          <NButton quaternary size="small" @click="completionModalVisible = false">
+            留在本页核对明细
+          </NButton>
+        </div>
+      </template>
     </NModal>
     </div>
   </div>
@@ -2900,7 +3248,8 @@ watch(
   color: var(--solo-text-muted);
 }
 .col-dir {
-  width: 84px;
+  width: 112px;
+  white-space: nowrap;
 }
 .dir-badge {
   display: inline-block;
@@ -2908,6 +3257,7 @@ watch(
   border-radius: var(--solo-radius-pill);
   font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .dir-debit {
   background: var(--solo-bg-blue-soft);
@@ -3280,9 +3630,275 @@ watch(
   font-size: 14px;
   flex-shrink: 0;
 }
+.opening-ready-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  border: 1px solid var(--solo-border);
+  border-left: 3px solid var(--solo-primary);
+  border-radius: var(--solo-radius-control);
+  background: var(--solo-bg-blue-soft);
+}
+.opening-ready-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1;
+  min-width: 240px;
+}
+.opening-ready-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  color: var(--solo-income);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.opening-ready-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.opening-ready-copy strong {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--solo-text-primary);
+}
+.opening-ready-copy span {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--solo-text-secondary);
+}
+.opening-ready-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.opening-complete-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 4px 0 6px;
+}
+.opening-complete-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px;
+  background: var(--solo-bg-blue-soft);
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-control);
+}
+.opening-complete-icon {
+  font-size: 26px;
+  color: var(--solo-income);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.opening-complete-text h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--solo-text-primary);
+}
+.opening-complete-text p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--solo-text-secondary);
+}
+.opening-next-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.opening-next-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px;
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-control);
+  background: var(--solo-bg-card);
+  cursor: pointer;
+  transition: border-color 160ms ease-out, background-color 160ms ease-out;
+}
+.opening-next-card:hover {
+  border-color: var(--solo-primary);
+  background: var(--solo-bg-blue-soft);
+}
+.opening-next-card:focus-visible {
+  outline: 2px solid var(--solo-primary);
+  outline-offset: 2px;
+}
+.opening-next-card.is-primary {
+  border-color: var(--solo-primary);
+}
+.opening-next-badge {
+  position: absolute;
+  top: -10px;
+  left: 14px;
+  background: var(--solo-primary);
+  color: var(--solo-bg-card);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 9999px;
+}
+.opening-next-content {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: 1;
+  min-width: 0;
+}
+.opening-next-icon {
+  font-size: 24px;
+  color: var(--solo-primary);
+  flex-shrink: 0;
+}
+.opening-next-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.opening-next-copy strong {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--solo-text-primary);
+}
+.opening-next-copy span {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--solo-text-secondary);
+}
+.opening-complete-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+.opening-payroll-hint {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 12px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-warning-bg);
+  color: var(--solo-text-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.opening-payroll-hint i {
+  color: var(--solo-warning);
+  font-size: 14px;
+  flex-shrink: 0;
+}
+.opening-payroll-hint.is-modal {
+  flex-basis: auto;
+}
+.bound-phone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 12px;
+  border-radius: var(--solo-radius-control);
+  border: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-soft);
+  color: var(--solo-text-primary);
+  font-size: 13.5px;
+}
+.bound-phone-pill i {
+  color: var(--solo-primary);
+  font-size: 15px;
+}
+.bound-phone-num {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.bound-phone-tag {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
+}
+.bound-phone-missing {
+  font-size: 12.5px;
+  color: var(--solo-expense);
+  line-height: 1.5;
+}
+.detected-bank-accounts-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--solo-radius-control);
+  border: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-soft);
+}
+.detected-bank-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.detected-bank-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+.detected-bank-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--solo-text-muted);
+}
+.detected-bank-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.detected-bank-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--solo-text-primary);
+}
+.detected-bank-name {
+  font-weight: 500;
+}
+.detected-bank-no {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+}
+.detected-bank-bal {
+  margin-left: auto;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.detected-bank-warn {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--solo-expense);
+}
 @media (max-width: 760px) {
   .import-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .opening-next-card {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }
 </style>

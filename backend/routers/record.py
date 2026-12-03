@@ -12,7 +12,7 @@ from decimal import Decimal
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Header, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import (
     RecordTextRequest, RecordTextResponse,
     RecordReceiptResponse,
@@ -289,7 +289,7 @@ async def _parse_receipt_from_bytes(
 @router.post("/text", response_model=RecordTextResponse)
 async def record_text(
     req: RecordTextRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     """文字/语音记账 — LLM 分类 + 科目映射 + 税务标签（注入公司画像 top-K 分类习惯）"""
@@ -373,7 +373,7 @@ async def record_text(
 
 
 @router.post("/receipt", response_model=RecordReceiptResponse)
-async def record_receipt(image: UploadFile = File(...), ctx: AuthContext = Depends(require_auth)):
+async def record_receipt(image: UploadFile = File(...), ctx: AuthContext = Depends(require_write_role)):
     """
     拍单据 — 智谱 OCR 提取文字 + 通义文本模型结构化（科目/发票字段与 VL 版一致）。
 
@@ -392,7 +392,7 @@ async def record_receipt(image: UploadFile = File(...), ctx: AuthContext = Depen
 
 
 @router.post("/receipt-url", response_model=RecordReceiptResponse)
-async def record_receipt_url(req: CloudFileRequest, ctx: AuthContext = Depends(require_auth)):
+async def record_receipt_url(req: CloudFileRequest, ctx: AuthContext = Depends(require_write_role)):
     """拍单据（云存储 URL 版）：下载临时文件后复用 OCR 流程。"""
     await require_migration_opening_ready(ctx.company_id)
     if not (ZHIPU_API_KEY and ZHIPU_API_KEY.strip()):
@@ -415,7 +415,7 @@ async def _require_paid_speech_member(ctx: AuthContext) -> None:
 
 
 @router.post("/speech", response_model=SpeechTextResponse)
-async def record_speech(audio: UploadFile = File(...), ctx: AuthContext = Depends(require_auth)):
+async def record_speech(audio: UploadFile = File(...), ctx: AuthContext = Depends(require_write_role)):
     """
     语音转文字：接收小程序 RecorderManager 等上传的短音频，调用 DashScope Paraformer。
     个人主体小程序无需微信同声传译插件。
@@ -437,7 +437,7 @@ async def record_speech(audio: UploadFile = File(...), ctx: AuthContext = Depend
 
 
 @router.post("/speech-url", response_model=SpeechTextResponse)
-async def record_speech_url(req: CloudFileRequest, ctx: AuthContext = Depends(require_auth)):
+async def record_speech_url(req: CloudFileRequest, ctx: AuthContext = Depends(require_write_role)):
     """语音转文字（云存储 URL 版）：下载临时文件后调用 ASR。"""
     await _require_paid_speech_member(ctx)
     content, resp_ct = await _fetch_cloud_file(req.fileUrl)
@@ -458,7 +458,7 @@ async def record_speech_url(req: CloudFileRequest, ctx: AuthContext = Depends(re
 
 
 @router.post("/batch", response_model=RecordBatchResponse)
-async def record_batch(req: RecordBatchRequest, ctx: AuthContext = Depends(require_auth)):
+async def record_batch(req: RecordBatchRequest, ctx: AuthContext = Depends(require_write_role)):
     """连续日志拆分"""
     await require_migration_opening_ready(ctx.company_id)
     result = await asyncio.to_thread(
@@ -479,7 +479,7 @@ async def record_batch(req: RecordBatchRequest, ctx: AuthContext = Depends(requi
 async def record_confirm(
     req: ConfirmRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -545,6 +545,7 @@ async def record_confirm(
                 "allocationMethod": req.rdAllocationMethod or "direct",
                 "allocationBasis": req.rdAllocationBasis,
                 "notes": req.rdNotes,
+                "isOverseas": bool(req.rdIsOverseas),
             },
         }
     payload = {
@@ -613,7 +614,7 @@ class EntryAuxiliaryRequest(BaseModel):
 async def assign_entry_auxiliary_route(
     entry_id: str,
     req: EntryAuxiliaryRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     """给草稿凭证补挂或清除辅助核算（已过账凭证不可改，只能红冲后重做）。"""
     from services.auxiliary_service import assign_entry_auxiliary
@@ -650,7 +651,7 @@ async def patch_entry(
     entry_id: str,
     req: EntryUpdateRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -707,12 +708,15 @@ async def preview_entry_voucher(
         payer=req.payer,
         payment_status=req.paymentStatus,
         category=req.category,
+        account_code=req.accountCode,
+        account_name=req.accountName,
         rd_detail={
             "rdProjectId": req.rdProjectId,
             "rdExpenseType": req.rdExpenseType,
             "rdOriginalAmount": req.rdOriginalAmount,
             "rdAllocationMethod": req.rdAllocationMethod,
             "rdAllocationBasis": req.rdAllocationBasis,
+            "rdIsOverseas": req.rdIsOverseas,
         },
     )
 
@@ -722,7 +726,7 @@ async def adjust_entry_voucher_lines(
     entry_id: str,
     req: VoucherLinesAdjustRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -769,7 +773,7 @@ async def adjust_entry_voucher_lines(
 async def remove_entry(
     entry_id: str,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):

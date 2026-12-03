@@ -133,10 +133,24 @@ async def _ensure_schema() -> None:
                 company_id TEXT PRIMARY KEY,
                 owner_user_id TEXT NOT NULL,
                 payload TEXT NOT NULL,
+                base_currency TEXT NOT NULL DEFAULT 'CNY',
+                accounting_standard TEXT NOT NULL DEFAULT 'small_enterprise_cn',
+                posting_policy TEXT NOT NULL DEFAULT 'owner_self_post',
+                timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_auth_companies_owner ON auth_companies(owner_user_id);
+
+            CREATE TABLE IF NOT EXISTS company_members (
+                company_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (company_id, user_id)
+            );
 
             CREATE TABLE IF NOT EXISTS auth_consents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -249,18 +263,45 @@ async def _persist_user(conn, user: Dict) -> None:
     )
 
 
+def _hydrate_company_row(row, user_id: str) -> Dict | None:
+    try:
+        co = _json_object(row["payload"])
+    except Exception:
+        return None
+    cid = row["company_id"]
+    owner_uid = row["owner_user_id"]
+    co.setdefault("company_id", cid)
+    co.setdefault("owner_user_id", owner_uid)
+    member_role = row["member_role"] if "member_role" in row.keys() else None
+    role = member_role or ("owner" if owner_uid == user_id else "viewer")
+    policy = (row["posting_policy"] if "posting_policy" in row.keys() else None) or co.get("postingPolicy") or "owner_self_post"
+    co["role"] = role
+    co["is_owner"] = owner_uid == user_id
+    co["postingPolicy"] = policy
+    co["posting_policy"] = policy
+    return co
+
+
 async def _list_companies_for_user(conn, user_id: str) -> List[Dict]:
     cursor = await conn.execute(
-        "SELECT payload FROM auth_companies WHERE owner_user_id = ? ORDER BY created_at ASC",
-        (user_id,),
+        """
+        SELECT ac.company_id, ac.owner_user_id, ac.payload, ac.posting_policy,
+               cm.role AS member_role
+        FROM auth_companies ac
+        LEFT JOIN company_members cm
+          ON cm.company_id = ac.company_id AND cm.user_id = ?
+        WHERE (cm.user_id IS NOT NULL AND cm.status = 'active')
+           OR (cm.user_id IS NULL AND ac.owner_user_id = ?)
+        ORDER BY ac.created_at ASC
+        """,
+        (user_id, user_id),
     )
     rows = await cursor.fetchall()
     out: List[Dict] = []
     for r in rows:
-        try:
-            out.append(_json_object(r["payload"]))
-        except Exception:
-            continue
+        co = _hydrate_company_row(r, user_id)
+        if co is not None:
+            out.append(co)
     return out
 
 
@@ -335,11 +376,15 @@ async def _ensure_user_company(conn, user: Dict) -> Dict | None:
     companies = await _list_companies_for_user(conn, user["user_id"])
     cid = user.get("current_company_id") or ""
     company = next((c for c in companies if c.get("company_id") == cid), None)
-    if company is None and companies:
-        # 当前账套失效（如被删除）时回到第一本，避免登录后无账套
-        company = companies[0]
-        user["current_company_id"] = company["company_id"]
-        await _persist_user(conn, user)
+    if company is None:
+        if companies:
+            # 当前账套失效（如被删除/被移出）时回到第一本，避免登录后无账套
+            company = companies[0]
+            user["current_company_id"] = company["company_id"]
+            await _persist_user(conn, user)
+        elif cid:
+            user["current_company_id"] = ""
+            await _persist_user(conn, user)
     return company
 
 
@@ -868,15 +913,23 @@ async def set_user_current_company(user_id: str, company_id: str) -> Tuple[Dict,
         if not row:
             return None
         cursor = await conn.execute(
-            "SELECT payload FROM auth_companies WHERE company_id = ? AND owner_user_id = ?",
-            (company_id, user_id),
+            """
+            SELECT ac.company_id, ac.owner_user_id, ac.payload, ac.posting_policy,
+                   cm.role AS member_role
+            FROM auth_companies ac
+            LEFT JOIN company_members cm
+              ON cm.company_id = ac.company_id AND cm.user_id = ?
+            WHERE ac.company_id = ?
+              AND ((cm.user_id IS NOT NULL AND cm.status = 'active')
+                   OR (cm.user_id IS NULL AND ac.owner_user_id = ?))
+            """,
+            (user_id, company_id, user_id),
         )
         company = await cursor.fetchone()
         if not company:
             return None
-        try:
-            co = _json_object(company["payload"])
-        except Exception:
+        co = _hydrate_company_row(company, user_id)
+        if co is None:
             return None
         user = _row_to_user(row)
         # payload 可能是空对象（历史数据/精简创建路径），公司 id 以列值为准
@@ -929,7 +982,13 @@ async def create_company(user_id: str, name: str, extra: dict | None = None) -> 
         }
         await _insert_company(conn, company)
         await conn.commit()
-        return company
+        return {
+            **company,
+            "role": "owner",
+            "is_owner": True,
+            "postingPolicy": "owner_self_post",
+            "posting_policy": "owner_self_post",
+        }
     finally:
         await conn.close()
 

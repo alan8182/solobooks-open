@@ -2,13 +2,16 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 import { useUsageStore } from '@/stores/usage'
 
 const DISMISS_KEY = 'solo:promo-banner-dismissed'
 
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 const usageStore = useUsageStore()
+const isOwner = computed(() => authStore.canManageBilling)
 
 function readDismissed(): boolean {
   try {
@@ -49,25 +52,30 @@ function dismiss() {
   <div v-if="visible" class="quota-low-banner" role="status">
     <div class="banner-copy">
       <i class="ri-flashlight-line" aria-hidden="true" />
-      <span>
+      <span v-if="isOwner">
         {{ remainingText }}，新人可享 <strong>¥1 解锁 80 万 Token（30 天有效）</strong>，或直接升级云端标准版。
+      </span>
+      <span v-else>
+        当前企业 AI 额度即将用完（{{ remainingText }}），请联系企业所有者扩容或充值。
       </span>
     </div>
     <div class="banner-actions">
-      <button
-        type="button"
-        class="banner-button primary"
-        @click="router.push('/mine/plan?promo=first_month')"
-      >
-        ¥1 解锁 80 万
-      </button>
-      <button
-        type="button"
-        class="banner-button"
-        @click="router.push('/mine/plan?plan=standard')"
-      >
-        升级标准版 ¥598/年
-      </button>
+      <template v-if="isOwner">
+        <button
+          type="button"
+          class="banner-button primary"
+          @click="router.push('/mine/plan?promo=first_month')"
+        >
+          ¥1 解锁 80 万
+        </button>
+        <button
+          type="button"
+          class="banner-button"
+          @click="router.push('/mine/plan?plan=standard')"
+        >
+          升级标准版 ¥598/年
+        </button>
+      </template>
       <button type="button" class="banner-close" aria-label="关闭提醒" @click="dismiss">
         <i class="ri-close-line" aria-hidden="true" />
       </button>

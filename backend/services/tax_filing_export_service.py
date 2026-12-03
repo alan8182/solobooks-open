@@ -34,7 +34,7 @@ EXPORT_DIR = BACKEND_DIR / "data" / "tax_exports"
 # 贷方性质科目：累计折旧/摊销 + 损益收入类（《小企业会计准则》5xxx 收入段）
 CREDIT_NATURE_CODES = {"1602", "1702", "5001", "5051", "5111", "5301"}
 CREDIT_NATURE_PREFIXES = tuple(CREDIT_NATURE_CODES)
-CASH_ACCOUNT_CODES = {"1001", "1002", "1012001", "1012002", "1012"}
+CASH_ACCOUNT_CODES = {"1001", "1002", "1012001", "1012002", "1012003", "1012"}
 
 
 @dataclass
@@ -390,19 +390,25 @@ def _profit_map(movements: Dict[str, dict[str, Any]]) -> Dict[str, Decimal]:
 
 # YTD 毛额读取时的收入性质码：贷方累计即收入（_profit_map 读到的全部贷方性质损益码）
 _YTD_GROSS_REVENUE_CODES = {"5001", "5051", "5111", "5301"}
+# YTD 毛额读取时的费用备抵码：贷方累计冲减费用（5603005 利息收入，借方是月结转损益对称数）
+_YTD_GROSS_CONTRA_EXPENSE_CODES = ("5603005",)
 
 
 def _profit_items_gross(movements: Dict[str, dict[str, Any]]) -> Dict[str, Decimal]:
-    """YTD 过渡凭证的方向毛额读取：收入性质码取贷方累计，其余损益码取借方累计。
+    """YTD 过渡凭证的方向毛额读取：收入性质码取贷方累计，备抵费用取 -贷方，其余损益码取借方累计。
 
     原账本每月结转损益时，损益科目本年累计借贷双方等额（净额为 0），净额口径
     会把启用前月份的利润表读成全 0；方向毛额恰好还原原账本的利润表本年累计。
     """
     revenue_prefixes = tuple(_YTD_GROSS_REVENUE_CODES)
-    balances = {
-        code: (info["credit"] if code.startswith(revenue_prefixes) else info["debit"])
-        for code, info in movements.items()
-    }
+    balances: Dict[str, Decimal] = {}
+    for code, info in movements.items():
+        if code.startswith(revenue_prefixes):
+            balances[code] = info["credit"]
+        elif code.startswith(_YTD_GROSS_CONTRA_EXPENSE_CODES):
+            balances[code] = -info["credit"]
+        else:
+            balances[code] = info["debit"]
     return _profit_items(balances)
 
 

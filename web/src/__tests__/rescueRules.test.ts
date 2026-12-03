@@ -109,6 +109,26 @@ describe('rescue context quality', () => {
     const reason = typeof match!.rule.reason === 'function' ? match!.rule.reason(match!.ctx) : ''
     expect(reason).toContain('221101')
   })
+
+  it('explains how to flip negative YTD amount to opposite side', () => {
+    const match = rescueRuleFor(
+      errWith('OPENING_NEGATIVE_AMOUNT', '损益本年累计存在负数', {
+        section: 'ytd',
+        accountCode: '5603005',
+        accountName: '财务费用-利息收入',
+        side: 'debit',
+        oppositeSide: 'credit',
+        amount: '-21.05',
+        absAmount: '21.05',
+      }),
+    )
+    expect(match).not.toBeNull()
+    const reason = typeof match!.rule.reason === 'function' ? match!.rule.reason(match!.ctx) : ''
+    expect(reason).toContain('5603005')
+    expect(reason).toContain('-21.05')
+    expect(reason).toContain('21.05')
+    expect(reason).toContain('贷方')
+  })
 })
 
 describe('rescue queue', () => {

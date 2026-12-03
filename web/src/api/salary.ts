@@ -20,8 +20,52 @@ export interface Employee {
   /** 月度专项附加扣除合计（子女教育/房贷/赡养老人等），个税试算用 */
   special_additional_deduction?: number
   is_active?: number
+  /** 选填 PII：仅编辑详情接口返回，列表不含 */
+  id_card_no?: string | null
+  bank_account_no?: string | null
   created_at?: string
   updated_at?: string
+}
+
+export interface EmployeeImportRow {
+  row: number
+  name: string
+  department: string
+  hire_date?: string | number | null
+  base_salary?: number | string | null
+  social_security_base?: number | string | null
+  housing_fund_base?: number | string | null
+  special_additional_deduction?: number | string | null
+  is_owner?: boolean | string | number | null
+  id_card_no?: string | null
+  bank_account_no?: string | null
+}
+
+export type EmployeeImportStatus = 'new' | 'duplicate' | 'error' | 'imported'
+
+export interface EmployeeImportPreviewRow {
+  row: number
+  name: string
+  department: string
+  status: EmployeeImportStatus
+  reasons: string[]
+  warnings: string[]
+}
+
+export interface EmployeeImportPreview {
+  total: number
+  valid_count: number
+  duplicate_count: number
+  error_count: number
+  rows: EmployeeImportPreviewRow[]
+  new_departments: string[]
+  owner_count: number
+  archived_matches: number
+}
+
+export interface EmployeeImportResult extends EmployeeImportPreview {
+  imported: number
+  created: Array<{ id: string; name: string; department: string; is_owner: boolean }>
 }
 
 export interface SalaryRecord {
@@ -42,6 +86,8 @@ export interface SalaryRecord {
   company_housing_fund?: number
   net_salary: number
   total_cost: number
+  /** 补助/扣款说明：导出工资表与工资条时作为备注列 */
+  remark?: string | null
 }
 
 export interface CarryForwardMeta {
@@ -57,6 +103,14 @@ export interface CarryForwardMeta {
   headcountDiff?: number
   taxDiff?: string
   changeReasons: string[]
+}
+
+export interface MissingEmployeesSignal {
+  hasOpeningPayroll: boolean
+  hasStatementPayroll: boolean
+  openingLabels: string[]
+  statementLabels: string[]
+  summary: string
 }
 
 export interface SalarySheet {
@@ -83,6 +137,7 @@ export interface SalarySheet {
   personal_housing_fund_total?: number
   company_housing_fund_total?: number
   carryForward?: CarryForwardMeta | null
+  missingEmployeesSignal?: MissingEmployeesSignal | null
   records: SalaryRecord[]
 }
 
@@ -135,6 +190,19 @@ export interface RdSalaryAllocation {
 
 export function getEmployees(): Promise<Employee[]> {
   return apiClient.get<Employee[]>('/api/salary/employees')
+}
+
+/** 编辑弹窗专用详情：含完整身份证号/银行卡号（仅记账角色可调） */
+export function getEmployee(id: string): Promise<Employee> {
+  return apiClient.get<Employee>(`/api/salary/employees/${id}`)
+}
+
+export function parseEmployeeImport(rows: EmployeeImportRow[]): Promise<EmployeeImportPreview> {
+  return apiClient.post<EmployeeImportPreview>('/api/salary/employees/import/parse', { rows })
+}
+
+export function importEmployees(rows: EmployeeImportRow[]): Promise<EmployeeImportResult> {
+  return apiClient.post<EmployeeImportResult>('/api/salary/employees/import', { rows })
 }
 
 export function addEmployee(data: Employee): Promise<Employee> {

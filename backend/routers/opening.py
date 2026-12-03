@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Header, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from db.session import get_db_session
 from services.opening_balance_service import (
     check_balanced,
@@ -20,6 +20,7 @@ from services.opening_balance_service import (
     save_tax_opening_memory,
 )
 from services.accounting_core_service import get_idempotent_response, save_idempotent_response
+from services.bank_account_service import sync_bank_accounts_from_opening
 
 router = APIRouter(prefix="/api/opening", tags=["opening"], dependencies=[Depends(require_auth)])
 
@@ -62,6 +63,17 @@ class TrialBalanceItem(BaseModel):
     note: str = ""
 
 
+class OpeningBankAccountItem(BaseModel):
+    """期初余额表识别出的对公银行账户分户信息（不改变 1002 总账凭证，用于同步 bank_accounts 档案）。"""
+    model_config = ConfigDict(extra="ignore")
+    name: str
+    bank_name: str = ""
+    account_no: str = ""
+    account_type: str = "general"
+    opening_balance: Decimal = Decimal("0")
+    note: str = ""
+
+
 class SaveOpeningRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     fiscal_year: int
@@ -77,6 +89,8 @@ class SaveOpeningRequest(BaseModel):
     # 导入原表快照：随期初凭证 metadata 落库，供事后核对，不参与分录
     trial_balance_items: Optional[List[TrialBalanceItem]] = None
     trial_balance_columns: Optional[dict[str, str]] = None
+    # 期初余额表识别出的多对公银行账户（可选，随期初保存一键建档）
+    bank_accounts: Optional[List[OpeningBankAccountItem]] = None
 
 
 class ResetOpeningRequest(BaseModel):
@@ -110,7 +124,7 @@ async def get_balances(
 async def save_balances(
     req: SaveOpeningRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
     session: AsyncSession = Depends(get_db_session),
     step_up_token: str | None = Header(default=None, alias="Step-Up-Token"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -150,7 +164,16 @@ async def save_balances(
         trial_balance_columns=req.trial_balance_columns,
         session=session,
     )
+    synced_bank_accounts = None
+    if req.bank_accounts:
+        synced_bank_accounts = await sync_bank_accounts_from_opening(
+            ctx.company_id,
+            [acct.model_dump() for acct in req.bank_accounts],
+            session=session,
+        )
     response = {"ok": True, "entry": entry}
+    if synced_bank_accounts is not None:
+        response["bankAccounts"] = synced_bank_accounts
     await save_idempotent_response(
         session,
         company_id=ctx.company_id,
@@ -167,7 +190,7 @@ async def save_balances(
 async def reset_balances(
     req: ResetOpeningRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
     session: AsyncSession = Depends(get_db_session),
     step_up_token: str | None = Header(default=None, alias="Step-Up-Token"),
 ):
@@ -197,7 +220,7 @@ async def balance_status(
 async def update_tax_memory(
     req: UpdateTaxMemoryRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     """独立保存企业所得税期初抵扣基数（不触及期初会计凭证，锁账后也可补填）。"""

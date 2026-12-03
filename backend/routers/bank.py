@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import get_db_session
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role, require_write_role
 from services.setup_readiness_service import (
     assert_migration_opening_ready,
     require_migration_opening_ready,
@@ -42,6 +42,14 @@ from services.bank_llm_prompts import BANK_COLUMN_MAPPING_PROMPT
 from services.llm import safe_chat_text_json
 from services.audit_service import log_action
 from core.money import ZERO, money
+from services.bank_account_service import (
+    create_bank_account,
+    deactivate_bank_account,
+    get_bank_account_latest_balance,
+    list_bank_accounts,
+    sync_bank_accounts_from_opening,
+    update_bank_account,
+)
 from services.accounting_core_service import (
     get_idempotent_response,
     save_idempotent_response,
@@ -54,9 +62,148 @@ logger = logging.getLogger(__name__)
 
 
 
+class BankAccountCreateRequest(BaseModel):
+    name: str
+    bank_name: str = ""
+    account_no: str = ""
+    account_type: str = "general"
+    opening_balance: float = 0.0
+    is_default: bool = False
+    note: str = ""
+
+
+class BankAccountUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    bank_name: Optional[str] = None
+    account_no: Optional[str] = None
+    account_type: Optional[str] = None
+    opening_balance: Optional[float] = None
+    is_default: Optional[bool] = None
+    note: Optional[str] = None
+
+
+class BankAccountSyncOpeningRequest(BaseModel):
+    accounts: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+@router.get("/accounts")
+async def get_bank_accounts(
+    include_inactive: bool = False,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """获取本公司对公银行账户档案列表（单账户零打扰，活跃账户>=2时前端开启多户模式）。"""
+    items = await list_bank_accounts(
+        ctx.company_id,
+        include_inactive=include_inactive,
+        session=session,
+    )
+    active_items = [item for item in items if item.get("isActive")]
+    default_item = next((item for item in active_items if item.get("isDefault")), None) or (
+        active_items[0] if active_items else None
+    )
+    return {
+        "items": items,
+        "defaultAccountId": default_item["id"] if default_item else None,
+        "isMultiAccount": len(active_items) >= 2,
+    }
+
+
+@router.post("/accounts")
+async def create_bank_account_endpoint(
+    req: BankAccountCreateRequest,
+    ctx: AuthContext = Depends(require_posting_role),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """新增对公银行账户（基本户/一般户）。"""
+    try:
+        item = await create_bank_account(
+            ctx.company_id,
+            name=req.name,
+            bank_name=req.bank_name,
+            account_no=req.account_no,
+            account_type=req.account_type,
+            opening_balance=req.opening_balance,
+            is_default=req.is_default,
+            note=req.note,
+            session=session,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item}
+
+
+@router.put("/accounts/{account_id}")
+async def update_bank_account_endpoint(
+    account_id: str,
+    req: BankAccountUpdateRequest,
+    ctx: AuthContext = Depends(require_posting_role),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """编辑对公银行账户档案（名称、账号、期初余额、默认账户等）。"""
+    try:
+        item = await update_bank_account(
+            ctx.company_id,
+            account_id,
+            name=req.name,
+            bank_name=req.bank_name,
+            account_no=req.account_no,
+            account_type=req.account_type,
+            opening_balance=req.opening_balance,
+            is_default=req.is_default,
+            note=req.note,
+            session=session,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item}
+
+
+@router.post("/accounts/{account_id}/deactivate")
+async def deactivate_bank_account_endpoint(
+    account_id: str,
+    ctx: AuthContext = Depends(require_posting_role),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """停用已销户对公账户（余额必须为 0 元）。"""
+    await ensure_bank_schema()
+    latest_balance = await get_bank_account_latest_balance(
+        ctx.company_id, account_id, session=session
+    )
+    try:
+        item = await deactivate_bank_account(
+            ctx.company_id,
+            account_id,
+            latest_balance=latest_balance,
+            session=session,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item}
+
+
+@router.post("/accounts/sync-opening")
+async def sync_bank_accounts_opening_endpoint(
+    req: BankAccountSyncOpeningRequest,
+    ctx: AuthContext = Depends(require_posting_role),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """从期初余额表一键同步多对公银行账户档案及期初余额。"""
+    try:
+        items = await sync_bank_accounts_from_opening(
+            ctx.company_id,
+            req.accounts,
+            session=session,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"items": items, "isMultiAccount": len(items) >= 2}
+
+
 class ImportRequest(BaseModel):
     csv_content: str
     statement_id: str = ""
+    bank_account_id: str = ""
     force_duplicates: bool = False
 
 
@@ -64,7 +211,7 @@ class ImportRequest(BaseModel):
 async def import_bank(
     req: ImportRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -84,6 +231,7 @@ async def import_bank(
         user_id=ctx.user_id,
         rows=list(csv.DictReader(io.StringIO(req.csv_content))),
         statement_id=req.statement_id,
+        bank_account_id=req.bank_account_id,
         request_id=request.headers.get("X-Request-ID") or str(uuid4()),
         force_duplicates=req.force_duplicates,
     )
@@ -95,15 +243,20 @@ async def import_bank(
 
 
 @router.get("/statements")
-async def list_statements(statement_id: str = "", ctx: AuthContext = Depends(require_auth)):
+async def list_statements(
+    statement_id: str = "",
+    bank_account_id: str = "",
+    ctx: AuthContext = Depends(require_auth),
+):
     """查看银行流水"""
     sid = statement_id or None
-    items = await get_statements(ctx.company_id, sid)
+    aid = bank_account_id or None
+    items = await get_statements(ctx.company_id, sid, bank_account_id=aid)
     return {"items": items}
 
 
 @router.post("/match")
-async def match_statements(ctx: AuthContext = Depends(require_auth)):
+async def match_statements(ctx: AuthContext = Depends(require_posting_role)):
     """自动匹配银行流水与账务记录"""
     result = await auto_match(ctx.company_id)
     return result
@@ -122,7 +275,7 @@ class RepairEffectRequest(BaseModel):
 
 
 @router.post("/repair-effect")
-async def repair_effect(req: RepairEffectRequest, ctx: AuthContext = Depends(require_auth),
+async def repair_effect(req: RepairEffectRequest, ctx: AuthContext = Depends(require_posting_role),
                         session: AsyncSession = Depends(get_db_session)):
     """修复已匹配流水与 1002 银行存款影响不一致的确定性问题。"""
     try:
@@ -145,7 +298,7 @@ async def repair_effect(req: RepairEffectRequest, ctx: AuthContext = Depends(req
 @router.post("/reconciliations/resync/{statement_id}")
 async def resync_statement_reconciliation(
     statement_id: str,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     """重建流水 ↔ 凭证的核心对账链接（幂等自愈）。
@@ -213,6 +366,7 @@ async def list_statement_ids(ctx: AuthContext = Depends(require_auth)):
 class ImportJsonRequest(BaseModel):
     rows: List[Dict[str, Any]]
     statement_id: str = ""
+    bank_account_id: str = ""
     # 同日+同摘要+同金额可能是真实两笔交易，默认拦截并返回明细，确认后才强制导入
     force_duplicates: bool = False
 
@@ -221,7 +375,7 @@ class ImportJsonRequest(BaseModel):
 async def import_bank_json(
     req: ImportJsonRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -241,6 +395,7 @@ async def import_bank_json(
         user_id=ctx.user_id,
         rows=req.rows,
         statement_id=req.statement_id,
+        bank_account_id=req.bank_account_id,
         request_id=request.headers.get("X-Request-ID") or str(uuid4()),
         force_duplicates=req.force_duplicates,
     )
@@ -256,7 +411,7 @@ class ParseColumnsRequest(BaseModel):
 
 
 @router.post("/parse-columns")
-async def parse_bank_columns(req: ParseColumnsRequest, ctx: AuthContext = Depends(require_auth)):
+async def parse_bank_columns(req: ParseColumnsRequest, ctx: AuthContext = Depends(require_write_role)):
     """LLM 列映射：将 Excel 列名映射到系统字段"""
     await require_migration_opening_ready(ctx.company_id)
     prompt = BANK_COLUMN_MAPPING_PROMPT.format(columns=", ".join(req.columns))
@@ -279,7 +434,7 @@ class AiSuggestRequest(BaseModel):
 
 
 @router.post("/ai-suggest")
-async def ai_suggest(payload: AiSuggestRequest, ctx: AuthContext = Depends(require_auth)):
+async def ai_suggest(payload: AiSuggestRequest, ctx: AuthContext = Depends(require_write_role)):
     """AI 智能识别未匹配银行流水"""
     month = (payload.month or "").strip() or None
     if month:
@@ -362,7 +517,7 @@ async def list_category_rules(
 async def patch_category_rule(
     rule_id: str,
     req: CategoryRuleUpdateRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     result = await update_company_category_rule(
         ctx.company_id,
@@ -378,7 +533,7 @@ async def patch_category_rule(
 @router.delete("/category-rules/{rule_id}")
 async def remove_category_rule(
     rule_id: str,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     if not await delete_company_category_rule(
         ctx.company_id, rule_id, user_id=ctx.user_id
@@ -390,7 +545,7 @@ async def remove_category_rule(
 @router.post("/batch-confirm-rules")
 async def batch_confirm_rules(
     req: BatchConfirmRulesRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
     request: Request = None,
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -549,12 +704,16 @@ async def batch_confirm_rules(
 @router.post("/confirm-suggestion")
 async def confirm_suggestion(
     req: ConfirmSuggestionRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     request: Request = None,
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     """确认 AI 建议：匹配已有记录或新建记录"""
+    if ctx.role not in {"owner", "accountant"} and (
+        req.auto_post or req.reversePostedBankEntries or req.type == "match"
+    ):
+        raise HTTPException(status_code=403, detail="当前角色无权执行过账或银行对账匹配操作")
     from services.database import get_conn
     from services.entry_service import save_entry
 
@@ -605,7 +764,7 @@ class ClassifyStatementRequest(BaseModel):
 
 
 @router.post("/classify-statement")
-async def classify_statement(req: ClassifyStatementRequest, ctx: AuthContext = Depends(require_auth)):
+async def classify_statement(req: ClassifyStatementRequest, ctx: AuthContext = Depends(require_write_role)):
     """实时对单笔银行流水进行 AI 分类建议"""
     res = await classify_single_statement(ctx.company_id, req.statement_id, req.business_context, user_id=ctx.user_id)
     if not res:
@@ -614,7 +773,7 @@ async def classify_statement(req: ClassifyStatementRequest, ctx: AuthContext = D
 
 
 @router.delete("/statements/{id}")
-async def delete_statement(id: str, ctx: AuthContext = Depends(require_auth)):
+async def delete_statement(id: str, ctx: AuthContext = Depends(require_write_role)):
     """删除单笔银行流水"""
     await ensure_bank_schema()
     deleted = await delete_statements(ctx.company_id, [id], user_id=ctx.user_id)
@@ -628,7 +787,7 @@ class BatchDeleteRequest(BaseModel):
 
 
 @router.post("/statements/batch-delete")
-async def batch_delete_statements(req: BatchDeleteRequest, ctx: AuthContext = Depends(require_auth)):
+async def batch_delete_statements(req: BatchDeleteRequest, ctx: AuthContext = Depends(require_write_role)):
     """批量删除银行流水，并同步解除匹配关系、清理来源事实"""
     await ensure_bank_schema()
     deleted = await delete_statements(ctx.company_id, req.ids, user_id=ctx.user_id)

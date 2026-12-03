@@ -28,7 +28,7 @@ from config import (
     WECHAT_WEB_TICKET_TTL_SECONDS,
     wechat_web_login_enabled,
 )
-from deps.auth import AuthContext, require_auth, _dev_fallback_enabled
+from deps.auth import AuthContext, require_auth, require_user_auth, _dev_fallback_enabled
 from models.schemas import (
     WechatLoginRequest,
     WechatLoginResponse,
@@ -106,30 +106,59 @@ DEFAULT_TOS_VERSION = "v1.0"
 DEFAULT_PRIVACY_VERSION = "v1.0"
 
 
+async def _notify_new_signup(user: dict, company: dict, source: str) -> None:
+    """企业微信「新用户注册」推送；服务内部全捕获，失败不影响注册返回。"""
+    from services import wecom_webhook_service
+
+    await wecom_webhook_service.notify_new_signup(
+        user_id=str(user.get("user_id") or ""),
+        phone=str(user.get("phone") or ""),
+        nickname=str(user.get("nickname") or ""),
+        company=company,
+        source=source,
+    )
+
+
 async def _prepare_signup_company(
-    user: dict, company: dict | None, is_new: bool
-) -> dict:
+    user: dict,
+    company: dict | None,
+    is_new: bool,
+    source: str = "",
+    invite_token: str | None = None,
+) -> dict | None:
     """新注册用户：生成演示账套并设为当前账套。
 
-    演示账套生成失败时回退一本空白正式账套——登录必须始终有账可用，
-    否则 JWT 签发不出 company_id，用户会卡在无法进入系统的状态。
+    若带着有效的企业邀请令牌首次注册（invite_token），跳过空白/演示账套创建，
+    由随后的接受邀请动作直接将用户带入受邀公司，避免生成多余垃圾账套。
     """
     if company is not None:
         return company
+
+    if invite_token:
+        from services.member_service import is_valid_pending_invitation
+
+        if await is_valid_pending_invitation(invite_token):
+            return None
+
+    resolved_company: dict | None = None
     if is_new:
         try:
             demo = await demo_book_service.create_demo_company(user["user_id"])
             demo_company = await get_company(demo["companyId"])
             if demo_company:
                 await set_user_current_company(user["user_id"], demo["companyId"])
-                return demo_company
+                resolved_company = demo_company
         except Exception:  # noqa: BLE001 - 演示失败不能阻断注册
             logger.exception("注册生成演示账套失败，回退空账套 user_id=%s", user["user_id"])
-    fallback = await create_company(
-        user["user_id"], demo_book_service.EMPTY_COMPANY_NAME
-    )
-    await set_user_current_company(user["user_id"], fallback["company_id"])
-    return fallback
+    if resolved_company is None:
+        fallback = await create_company(
+            user["user_id"], demo_book_service.EMPTY_COMPANY_NAME
+        )
+        await set_user_current_company(user["user_id"], fallback["company_id"])
+        resolved_company = fallback
+    if is_new:
+        await _notify_new_signup(user, resolved_company, source)
+    return resolved_company
 
 
 @router.post("/step-up", response_model=StepUpResponse)
@@ -320,7 +349,11 @@ async def wechat_login(req: WechatLoginRequest, request: Request):
     session = await _exchange_wechat_session(req.code, request, trace_id)
     openid = session["openid"]
     user, company, is_new = await get_or_create_user(openid)
-    company = await _prepare_signup_company(user, company, is_new)
+    invite_token = req.invite_token or req.inviteToken
+    company = await _prepare_signup_company(
+        user, company, is_new, source="小程序登录", invite_token=invite_token
+    )
+    cid = (company or {}).get("company_id") or ""
 
     await save_privacy_consent(
         user_id=user["user_id"],
@@ -332,16 +365,16 @@ async def wechat_login(req: WechatLoginRequest, request: Request):
     token = create_access_token(
         {
             "sub": user["user_id"],
-            "company_id": company["company_id"],
+            "company_id": cid,
         }
     )
-    await log_action(company["company_id"], user["user_id"], "login", "user", user["user_id"],
+    await log_action(cid, user["user_id"], "login", "user", user["user_id"],
                      {"method": "wechat"})
     return {
         "access_token": token,
         "token_type": "Bearer",
         "user_id": user["user_id"],
-        "company_id": company["company_id"],
+        "company_id": cid,
         "expires_in": str(JWT_EXPIRES_IN),
         "has_password": bool((user or {}).get("password_hash")),
     }
@@ -385,20 +418,24 @@ async def phone_login(req: PhoneLoginRequest, request: Request):
             raise
         clear_failures(*keys)
     user, company, is_new = await get_or_create_user_by_phone(req.phone)
-    company = await _prepare_signup_company(user, company, is_new)
+    invite_token = req.invite_token or req.inviteToken
+    company = await _prepare_signup_company(
+        user, company, is_new, source="手机验证码登录", invite_token=invite_token
+    )
+    cid = (company or {}).get("company_id") or ""
     token = create_access_token(
         {
             "sub": user["user_id"],
-            "company_id": company["company_id"],
+            "company_id": cid,
         }
     )
-    await log_action(company["company_id"], user["user_id"], "login", "user", user["user_id"],
+    await log_action(cid, user["user_id"], "login", "user", user["user_id"],
                      {"method": "phone"})
     return {
         "access_token": token,
         "token_type": "Bearer",
         "user_id": user["user_id"],
-        "company_id": company["company_id"],
+        "company_id": cid,
         "expires_in": str(JWT_EXPIRES_IN),
         "has_password": bool((user or {}).get("password_hash")),
     }
@@ -429,20 +466,25 @@ async def password_login(req: PasswordLoginRequest, request: Request):
     clear_failures(*keys)
 
     user, company, is_new = await get_or_create_user_by_phone(phone)
-    company = await _prepare_signup_company(user, company, is_new)
+    # 密码登录从不自动注册，is_new 恒为 False；传 source 仅为参数完整性
+    invite_token = req.invite_token or req.inviteToken
+    company = await _prepare_signup_company(
+        user, company, is_new, source="密码登录", invite_token=invite_token
+    )
+    cid = (company or {}).get("company_id") or ""
     token = create_access_token(
         {
             "sub": user["user_id"],
-            "company_id": company["company_id"],
+            "company_id": cid,
         }
     )
-    await log_action(company["company_id"], user["user_id"], "login", "user", user["user_id"],
+    await log_action(cid, user["user_id"], "login", "user", user["user_id"],
                      {"method": "password"})
     return {
         "access_token": token,
         "token_type": "Bearer",
         "user_id": user["user_id"],
-        "company_id": company["company_id"],
+        "company_id": cid,
         "expires_in": str(JWT_EXPIRES_IN),
         "has_password": True,
     }
@@ -502,15 +544,20 @@ async def phone_bind(req: PhoneBindRequest, ctx: AuthContext = Depends(require_a
 
 
 @router.get("/me")
-async def auth_me(ctx: AuthContext = Depends(require_auth)):
+async def auth_me(ctx: AuthContext = Depends(require_user_auth)):
     """Get current user and company profile."""
     profile = await get_user_profile(ctx.user_id)
     if profile is None:
         raise HTTPException(status_code=404, detail="用户不存在")
 
     user = profile["user"]
-    current_company = profile["current_company"] or {}
     companies = profile["companies"]
+    # 若令牌自带有效 company_id 则优先以令牌上下文匹配，避免切账套前短暂不一致
+    current_company = (
+        next((c for c in companies if c.get("company_id") == ctx.company_id), None)
+        or profile["current_company"]
+        or {}
+    )
 
     opening_balance_required = False
     opening_balance_reason = None
@@ -535,6 +582,10 @@ async def auth_me(ctx: AuthContext = Depends(require_auth)):
         "wechat_web_bound": bool(user.get("wechat_web_openid")),
         "has_password": bool(user.get("password_hash")),
         "current_company_id": company_id,
+        "current_role": current_company.get("role") if company_id else None,
+        "current_posting_policy": (
+            current_company.get("postingPolicy") or current_company.get("posting_policy") or "owner_self_post"
+        ),
         "companies": companies,
         "opening_balance_required": opening_balance_required,
         "opening_balance_reason": opening_balance_reason,
@@ -782,12 +833,16 @@ async def wechat_web_bind_phone(req: WechatWebBindPhoneRequest, request: Request
         status = 400 if ("失效" in message or "重新扫码" in message) else 409
         raise HTTPException(status_code=status, detail=message) from exc
 
-    company = await _prepare_signup_company(user, company, is_new)
+    invite_token = req.invite_token or req.inviteToken
+    company = await _prepare_signup_company(
+        user, company, is_new, source="官网微信扫码", invite_token=invite_token
+    )
+    cid = (company or {}).get("company_id") or ""
     token = create_access_token(
-        {"sub": user["user_id"], "company_id": company["company_id"]}
+        {"sub": user["user_id"], "company_id": cid}
     )
     await log_action(
-        company["company_id"],
+        cid,
         user["user_id"],
         "login",
         "user",
@@ -805,7 +860,7 @@ async def wechat_web_bind_phone(req: WechatWebBindPhoneRequest, request: Request
             "access_token": token,
             "token_type": "Bearer",
             "user_id": user["user_id"],
-            "company_id": company["company_id"],
+            "company_id": cid,
             "expires_in": str(JWT_EXPIRES_IN),
             "has_password": bool((user or {}).get("password_hash")),
             "merged": merged,
@@ -817,7 +872,7 @@ async def wechat_web_bind_phone(req: WechatWebBindPhoneRequest, request: Request
 
 
 @router.post("/switch-company", response_model=WechatLoginResponse)
-async def switch_company(req: SwitchCompanyRequest, ctx: AuthContext = Depends(require_auth)):
+async def switch_company(req: SwitchCompanyRequest, ctx: AuthContext = Depends(require_user_auth)):
     """切换当前账本/company 并签发携带新 company_id 的 JWT。"""
     cid = req.company_id or req.companyId
     if not cid:
@@ -842,7 +897,7 @@ async def switch_company(req: SwitchCompanyRequest, ctx: AuthContext = Depends(r
     }
 
 @router.post("/profile")
-async def update_profile(req: dict, ctx: AuthContext = Depends(require_auth)):
+async def update_profile(req: dict, ctx: AuthContext = Depends(require_user_auth)):
     """Update user's nickname or avatar."""
     nickname = req.get("nickname")
     avatar = req.get("avatar")
@@ -854,7 +909,7 @@ async def update_profile(req: dict, ctx: AuthContext = Depends(require_auth)):
     }
 
 @router.post("/companies")
-async def auth_create_company(req: dict, ctx: AuthContext = Depends(require_auth)):
+async def auth_create_company(req: dict, ctx: AuthContext = Depends(require_user_auth)):
     """Create a new company for current user."""
     from services.quota_service import ensure_within_company_limit
 
@@ -950,10 +1005,51 @@ async def auth_update_company(company_id: str, req: dict, ctx: AuthContext = Dep
                     {"companyId": company_id},
                 )
             onboarding_change = (old_type, new_type)
+    posting_policy_update: tuple[str, str] | None = None
+    if "postingPolicy" in req or "posting_policy" in req:
+        new_policy = str(req.get("postingPolicy") or req.get("posting_policy") or "").strip()
+        if new_policy not in ("owner_self_post", "maker_checker"):
+            raise AccountingError(
+                "INVALID_POSTING_POLICY",
+                "复核策略仅支持 owner_self_post 或 maker_checker",
+                422,
+            )
+        async with session_scope() as session:
+            comp_row = await session.get(Company, company_id)
+            if comp_row is None or comp_row.owner_user_id != ctx.user_id:
+                raise HTTPException(status_code=403, detail="主体不存在或无权操作")
+            old_policy = comp_row.posting_policy or "owner_self_post"
+            if new_policy != old_policy:
+                comp_row.posting_policy = new_policy
+                posting_policy_update = (old_policy, new_policy)
     try:
         company = await update_company(ctx.user_id, company_id, req)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if posting_policy_update is not None:
+        from services.accounting_core_service import record_audit
+
+        old_p, new_p = posting_policy_update
+        async with session_scope() as session:
+            await record_audit(
+                session,
+                company_id=company_id,
+                user_id=ctx.user_id,
+                action="change_posting_policy",
+                entity_type="company",
+                entity_id=company_id,
+                request_id=str(uuid4()),
+                before={"postingPolicy": old_p},
+                after={"postingPolicy": new_p},
+                reason=str(req.get("postingPolicyReason") or "owner_updated"),
+            )
+    async with session_scope() as session:
+        comp_row = await session.get(Company, company_id)
+        if comp_row is not None:
+            company["postingPolicy"] = comp_row.posting_policy
+            company["posting_policy"] = comp_row.posting_policy
+            company["role"] = "owner"
+            company["is_owner"] = True
     if onboarding_change is not None:
         from services.accounting_core_service import record_audit
 

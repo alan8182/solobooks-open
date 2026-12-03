@@ -16,7 +16,12 @@ from core.chart_policy import CONTAINER_CODES
 from core.money import ZERO, money, money_text
 from db.models import ChartAccount, JournalEntry, JournalLine
 from db.session import session_scope
-from services.account_mapper import PAYER_BOSS, PAYER_COMPANY, normalize_payer
+from services.account_mapper import (
+    PAYER_BOSS,
+    PAYER_COMPANY,
+    SHAREHOLDER_PAYER_PREFIX,
+    normalize_payer,
+)
 from services.reversal_pairs import same_period_reversal_exclusions
 
 POSTED_STATUSES = ("posted", "reversed")
@@ -276,6 +281,28 @@ ADVANCE_PAYABLE_PREFIX = "2241"
 BOSS_ADVANCE_LABEL = "老板（股东）"
 
 
+async def _boss_bucket_label(company_id: str) -> str:
+    """老板桶显示名：股东档案经营者 → 员工档案业主（fallback）→ 通用标签。
+
+    历史 payer=boss_personal 凭证（已过账不可改）继续归老板桶，但展示名
+    跟随主数据：录了股东档案就显示老板姓名，而不是笼统的「老板（股东）」。
+    """
+    try:
+        from services.shareholder_service import get_boss_person_name as get_shareholder_boss_name
+
+        async with session_scope() as session:
+            name = await get_shareholder_boss_name(session, company_id)
+        if name:
+            return name
+        from services.auxiliary_service import get_boss_person_name as get_employee_boss_name
+
+        async with session_scope() as session:
+            name = await get_employee_boss_name(session, company_id)
+        return name or BOSS_ADVANCE_LABEL
+    except Exception:
+        return BOSS_ADVANCE_LABEL
+
+
 async def query_advance_balances(company_id: str, month: str) -> dict[str, Any]:
     """股东/员工垫付台账：按垫付人汇总其他应付款的期初、本期发生与期末未报。
 
@@ -311,6 +338,7 @@ async def query_advance_balances(company_id: str, month: str) -> dict[str, Any]:
     buckets: dict[str, dict[str, Any]] = {}
     other = {"advance": ZERO, "reimbursed": ZERO, "count": 0}
     total = {"opening": ZERO, "advance": ZERO, "reimbursed": ZERO}
+    boss_label = await _boss_bucket_label(company_id)
     for entry, line in rows:
         metadata = entry.metadata_json if isinstance(entry.metadata_json, dict) else {}
         payer = normalize_payer(metadata.get("payer"))
@@ -324,14 +352,21 @@ async def query_advance_balances(company_id: str, month: str) -> dict[str, Any]:
                 other["reimbursed"] += amount
             continue
 
-        payee, _, employee_name = payer.partition(":")
+        payee, _, person_name = payer.partition(":")
         is_boss = payee == PAYER_BOSS
+        is_shareholder = payee == SHAREHOLDER_PAYER_PREFIX
+        if is_boss:
+            kind, bucket_name = "boss", boss_label
+        elif is_shareholder:
+            kind, bucket_name = "shareholder", (person_name or "股东")
+        else:
+            kind, bucket_name = "employee", (person_name or "员工")
         bucket = buckets.setdefault(
             payer,
             {
                 "payer": payer,
-                "kind": "boss" if is_boss else "employee",
-                "name": BOSS_ADVANCE_LABEL if is_boss else (employee_name or "员工"),
+                "kind": kind,
+                "name": bucket_name,
                 "opening": ZERO,
                 "advance": ZERO,
                 "reimbursed": ZERO,
@@ -392,8 +427,15 @@ async def query_advance_balances(company_id: str, month: str) -> dict[str, Any]:
         total["advance"] += bucket["advance"]
         total["reimbursed"] += bucket["reimbursed"]
 
-    # 老板排最前（老板最关心自己垫了多少），其余按未报余额从大到小
-    items.sort(key=lambda row: (row["kind"] != "boss", -Decimal(row["closing"]), row["name"]))
+    # 老板排最前、其余股东次之（老板最关心自己垫了多少），其余按未报余额从大到小
+    items.sort(
+        key=lambda row: (
+            row["kind"] != "boss",
+            row["kind"] == "employee",
+            -Decimal(row["closing"]),
+            row["name"],
+        )
+    )
     return {
         "accountCode": ADVANCE_PAYABLE_PREFIX,
         "month": month,

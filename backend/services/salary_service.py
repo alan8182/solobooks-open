@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import re
 import json
 import calendar
 from collections import defaultdict
@@ -17,7 +18,7 @@ from services.database import get_conn
 from services.json_utils import json_dumps
 from services.entry_service import save_entry
 from services.llm import _uid
-from core.money import CENT, ZERO, money, money_text, rate
+from core.money import CENT, ZERO, MoneyError, money, money_text, rate
 
 SALARY_MONEY_FIELDS = {
     "base_salary", "social_security_base", "bonus", "allowance", "deduction",
@@ -504,7 +505,8 @@ async def parse_tax_rates_screenshot(
         chat_vision_json,
         TAX_RATES_VL_PROMPT,
         image_data_url,
-        model="qwen-vl-ocr",
+        # 模型名由 QWEN_VL_MODEL 决定，禁止硬编码：生产切到 DeepSeek 等供应商时
+        # 写死 qwen-vl-ocr 会直接 400（模型不存在）。
         max_tokens=2048,
         scene="tax_rates_ocr",
         user_id=user_id,
@@ -540,15 +542,19 @@ async def recalculate_draft_withholdings(
     employee_ids: Optional[list[str]] = None,
     ignore_non_draft: bool = False,
 ) -> Dict[str, Any]:
-    """按账套费率或员工最新缴费基数重算草稿工资表的社保公积金两列并回写实发/成本。
+    """按账套费率或员工最新档案重算草稿工资表的社保、公积金与累计预扣个税并回写实发/成本。
 
-    改了比例或员工基数但工资表里存的还是旧数时，「缴公积金/缴社保」凭证金额仍然是错的。
+    改了比例、缴费基数或专项附加扣除但工资表里存的还是旧数时，个税与「缴公积金/缴社保」金额仍然是错的。
     已计提/已发放的月份一律不动（凭证已入账，要改必须先冲销计提）。
-    传入 employee_ids 时仅重算指定员工行，同时跨全表所有行汇总新的公积金合计数。
+    传入 employee_ids 时仅重算指定员工行（含个税，不动其他员工），同时跨全表所有行汇总新的公积金合计数。
     """
     await _ensure_db_ready()
-    conn = await get_conn()
+    conn: Any = None
+    sheet_id: Optional[str] = None
+    iit_items: list[Dict[str, Any]] = []
     try:
+        conn = await get_conn()
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         cursor = await conn.execute(
             "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
             (company_id, month),
@@ -564,6 +570,7 @@ async def recalculate_draft_withholdings(
                 return await get_or_create_salary_sheet(company_id, month)
             raise ValueError("已计提的工资表不能按新比例重算，请先冲销计提凭证")
 
+        sheet_id = str(sheet["id"])
         rates = await load_payroll_rates(conn, company_id)
         cursor = await conn.execute(
             "SELECT sr.id, sr.employee_id, sr.base_salary, sr.bonus, sr.allowance, sr.deduction, "
@@ -571,7 +578,7 @@ async def recalculate_draft_withholdings(
             "e.social_security_base, e.housing_fund_base "
             "FROM salary_records sr JOIN employees e ON e.id = sr.employee_id "
             "WHERE sr.sheet_id = ?",
-            (sheet["id"],),
+            (sheet_id,),
         )
         records = [dict(r) for r in await cursor.fetchall()]
         target_emp_ids = {str(eid) for eid in employee_ids} if employee_ids else None
@@ -615,16 +622,34 @@ async def recalculate_draft_withholdings(
                 "company_social_security = ?, net_salary = ?, total_cost = ?, "
                 "personal_housing_fund = ?, company_housing_fund = ?, updated_at = ? "
                 "WHERE id = ? AND sheet_id = ?",
-                (pers_ss, comp_ss, net, cost, p_hf, c_hf, now, record["id"], sheet["id"]),
+                (pers_ss, comp_ss, net, cost, p_hf, c_hf, now, record["id"], sheet_id),
             )
+            iit_items.append({
+                "employeeId": str(record["employee_id"]),
+                "gross": max(gross, ZERO),
+                "withheld": max(pers_ss, ZERO),
+            })
         await conn.execute(
             "UPDATE salary_sheets SET personal_housing_fund_total = ?, "
             "company_housing_fund_total = ?, updated_at = ? WHERE id = ?",
-            (tot_p_hf, tot_c_hf, now, sheet["id"]),
+            (tot_p_hf, tot_c_hf, now, sheet_id),
         )
         await conn.commit()
     finally:
-        await conn.close()
+        if conn is not None:
+            await conn.close()
+            conn = None
+
+    if sheet_id and iit_items:
+        # 外层连接已释放，再走累计预扣个税重算，避免 SQLite 双连接锁库
+        await _apply_auto_iit_and_carry_rd_allocations(
+            company_id,
+            month,
+            sheet_id,
+            None,
+            iit_items,
+            [],
+        )
     return await get_or_create_salary_sheet(company_id, month)
 
 
@@ -996,6 +1021,88 @@ async def _compute_carry_forward_meta(
     }
 
 
+_OPENING_PAYROLL_SIGNAL_CODES = (
+    ("221101", "工资"),
+    ("221102", "单位社保"),
+    ("221104", "代扣社保公积金"),
+    ("221105", "住房公积金"),
+    ("2221012", "代扣个税"),
+)
+
+
+async def _compute_missing_employees_signal(
+    conn,
+    company_id: str,
+    month: str,
+    records: list[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """当月工资表无员工记录时，检查期初余额与当月银行流水是否存在薪酬痕迹。
+
+    避免把原本有员工、有社保公积金的企业误判为「轻资产/一人企业无需计提」。
+    """
+    if records:
+        return None
+
+    opening_labels: list[str] = []
+    try:
+        fiscal_year = int(str(month)[:4])
+        from services.opening_balance_service import get_opening_balances
+
+        opening_items = await get_opening_balances(company_id, fiscal_year)
+        nonzero_codes = {
+            str(it.get("account_code") or "")
+            for it in opening_items
+            if money(it.get("debit_balance") or ZERO) > ZERO
+            or money(it.get("credit_balance") or ZERO) > ZERO
+        }
+        for code, label in _OPENING_PAYROLL_SIGNAL_CODES:
+            if code in nonzero_codes and label not in opening_labels:
+                opening_labels.append(label)
+    except Exception:
+        pass
+
+    statement_labels: list[str] = []
+    try:
+        cur = await conn.execute(
+            "SELECT description FROM bank_statements WHERE company_id = ? AND transaction_date LIKE ? AND amount < 0",
+            (company_id, f"{month}%"),
+        )
+        rows = await cur.fetchall()
+        keyword_groups = (
+            (("工资", "薪资", "代发"), "工资"),
+            (("社保", "社会保险"), "社保"),
+            (("公积金",), "公积金"),
+            (("个人所得税", "个税"), "个税"),
+        )
+        for r in rows:
+            desc = str(r["description"] or "")
+            for keywords, label in keyword_groups:
+                if any(kw in desc for kw in keywords) and label not in statement_labels:
+                    statement_labels.append(label)
+    except Exception:
+        pass
+
+    if not opening_labels and not statement_labels:
+        return None
+
+    evidence_parts: list[str] = []
+    if opening_labels:
+        evidence_parts.append(f"期初有{'、'.join(opening_labels)}余额")
+    if statement_labels:
+        evidence_parts.append(f"本月有{'、'.join(statement_labels)}支出流水")
+    summary = (
+        f"检测到{'，且'.join(evidence_parts)}，但尚未录入员工档案。"
+        "请先录入员工与社保公积金基数，否则无法计提并核销本月五险一金。"
+    )
+    return {
+        "hasOpeningPayroll": bool(opening_labels),
+        "hasStatementPayroll": bool(statement_labels),
+        "openingLabels": opening_labels,
+        "statementLabels": statement_labels,
+        "summary": summary,
+    }
+
+
 async def _enrich_salary_sheet(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
     records = list(sheet.get("records") or [])
     statuses = sheet.get("voucherStatuses") or await _entry_statuses(
@@ -1065,6 +1172,9 @@ async def _enrich_salary_sheet(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
         r["company_social_insurance"] = money_text(money(c_ss - c_hf_part))
 
     sheet["carryForward"] = await _compute_carry_forward_meta(
+        conn, str(sheet["company_id"]), str(sheet["month"]), records
+    )
+    sheet["missingEmployeesSignal"] = await _compute_missing_employees_signal(
         conn, str(sheet["company_id"]), str(sheet["month"]), records
     )
 
@@ -1166,6 +1276,17 @@ async def _ensure_schema() -> None:
         )
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_employees_company ON employees(company_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_records_sheet ON salary_records(sheet_id)")
+        # 选填 PII 的并发导入兜底：同一账套非空身份证号唯一（PG 由 Alembic 建索引）
+        try:
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_company_idcard_nonempty "
+                "ON employees(company_id, id_card_no) "
+                "WHERE id_card_no IS NOT NULL AND id_card_no != ''"
+            )
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            if "already exists" not in message and "duplicate" not in message:
+                raise
         # 增量列：社保/个税缴纳凭证（2026-09-30 补丁）；业主标记（经营所得 B 表
         # 业主工资自动识别，2026-10-18 补丁）。对已有库幂等。
         for table, column, ddl in (
@@ -1187,8 +1308,12 @@ async def _ensure_schema() -> None:
             ("employees", "special_additional_deduction", "NUMERIC(20,2) NOT NULL DEFAULT 0.0"),
             ("employees", "code", "TEXT NOT NULL DEFAULT ''"),
             ("employees", "housing_fund_base", "NUMERIC(20,2)"),
+            ("employees", "id_card_no", "TEXT"),
+            ("employees", "bank_account_no", "TEXT"),
             ("salary_records", "personal_housing_fund", "NUMERIC(20,2)"),
             ("salary_records", "company_housing_fund", "NUMERIC(20,2)"),
+            # 补助/扣款说明：可打印工资表与工资条的备注列，2026-12-03 补丁
+            ("salary_records", "remark", "TEXT"),
         ):
             try:
                 await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
@@ -1280,6 +1405,31 @@ async def _load_company_payload(conn, company_id: str) -> Optional[Dict[str, Any
         except (TypeError, ValueError):
             payload = {}
     return payload if isinstance(payload, dict) else {}
+
+
+async def _book_start_month(conn, company_id: str) -> Optional[str]:
+    """账套启用月（YYYY-MM）；未设置或格式不合法时返回 None（不施加限制）。"""
+    payload = await _load_company_payload(conn, company_id) or {}
+    raw = str(payload.get("startDate") or "").strip()[:7]
+    try:
+        return datetime.strptime(raw, "%Y-%m").strftime("%Y-%m")
+    except ValueError:
+        return None
+
+
+async def _assert_salary_month_in_book_range(conn, company_id: str, month: str) -> None:
+    """启用日期是记账起点：启用月之前没有本账套的工资业务，不能建/改工资表。
+
+    和记账入口 assert_book_started 同口径：启用前的工资只能在期初设置里带入，
+    否则会出现「银行页/结账里看不到，工资页却能录入」的跨层漂移。
+    """
+    start = await _book_start_month(conn, company_id)
+    if start and str(month)[:7] < start:
+        raise ValueError(
+            f"账套启用日期为 {start}-01，{month} 不在本账套记账范围内："
+            "启用前的工资请在「我的 → 期初设置」作为期初余额带入，"
+            "或到「主体管理」调整启用日期"
+        )
 
 
 async def _write_company_payload(conn, company_id: str, payload: Dict[str, Any]) -> None:
@@ -1392,6 +1542,237 @@ async def _ensure_department_registered(conn, company_id: str, department: str) 
 
 # --- Employee Management ---
 
+_ID_CARD_RE = re.compile(r"^\d{17}[\dX]$")
+_BANK_ACCOUNT_RE = re.compile(r"^\d{8,30}$")
+_EMPLOYEE_IMPORT_MAX_ROWS = 500
+
+
+def _normalize_id_card(value: Any) -> Optional[str]:
+    text = re.sub(r"\s", "", str(value or "")).upper()
+    if not text:
+        return None
+    if not _ID_CARD_RE.match(text):
+        raise ValueError("身份证号格式不正确（应为 18 位，末位可为 X）")
+    return text
+
+
+def _normalize_bank_account(value: Any) -> Optional[str]:
+    text = re.sub(r"[\s-]", "", str(value or ""))
+    if not text:
+        return None
+    if not _BANK_ACCOUNT_RE.match(text):
+        raise ValueError("银行卡号格式不正确（应为 8–30 位数字）")
+    return text
+
+
+def _serialize_employee(row: Any, *, include_pii: bool = False) -> Dict[str, Any]:
+    """员工档案出参：列表/创建/更新默认剔除 PII，只有编辑详情返回完整值。"""
+    data = _serialize_money_fields(dict(row))
+    if not include_pii:
+        data.pop("id_card_no", None)
+        data.pop("bank_account_no", None)
+    return data
+
+
+def _coerce_import_bool(value: Any) -> bool:
+    if value is None or str(value).strip() == "":
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"是", "y", "yes", "true", "1"}:
+        return True
+    if text in {"否", "n", "no", "false", "0"}:
+        return False
+    raise ValueError("「是否老板」应填 是/否、Y/N、true/false 或 1/0")
+
+
+def _import_money(value: Any, label: str, *, default: Any = ZERO) -> Decimal:
+    if value is None or str(value).strip() == "":
+        return money(default, allow_negative=False)
+    try:
+        return money(value, allow_negative=False)
+    except MoneyError as exc:
+        raise ValueError(f"{label}{exc}") from exc
+
+
+def _normalize_import_row(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """把一行导入数据归一化；任何业务错误都抛 ValueError，由调用方按行收集。"""
+    name = str(raw.get("name") or "").strip()
+    department = str(raw.get("department") or "").strip()
+    if not name:
+        raise ValueError("姓名不能为空")
+    if not department:
+        raise ValueError("部门不能为空")
+    return {
+        "name": name,
+        "department": department,
+        "hire_date": _normalize_hire_date(raw.get("hire_date")),
+        "base_salary": _import_money(raw.get("base_salary"), "基本工资"),
+        "social_security_base": _import_money(raw.get("social_security_base"), "社保基数"),
+        "housing_fund_base": (
+            None
+            if raw.get("housing_fund_base") is None or str(raw.get("housing_fund_base")).strip() == ""
+            else _import_money(raw.get("housing_fund_base"), "公积金基数")
+        ),
+        "special_additional_deduction": _import_money(
+            raw.get("special_additional_deduction"), "专项附加扣除"
+        ),
+        "is_owner": _coerce_import_bool(raw.get("is_owner")),
+        "id_card_no": _normalize_id_card(raw.get("id_card_no")),
+        "bank_account_no": _normalize_bank_account(raw.get("bank_account_no")),
+    }
+
+
+async def _employee_import_plan(conn: Any, company_id: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """只读地校验每一行：新增 / 重复 / 错误，并汇总新部门与已离职同名提示。"""
+    if len(rows) > _EMPLOYEE_IMPORT_MAX_ROWS:
+        raise ValueError(f"单次最多导入 {_EMPLOYEE_IMPORT_MAX_ROWS} 行，请拆分文件后再试")
+
+    cursor = await conn.execute(
+        "SELECT name, department, id_card_no, is_active FROM employees WHERE company_id = ?",
+        (company_id,),
+    )
+    existing = [dict(r) for r in await cursor.fetchall()]
+    active_ids = {str(e["id_card_no"]).upper() for e in existing if e["is_active"] and e["id_card_no"]}
+    active_pairs = {(str(e["name"]), str(e["department"])) for e in existing if e["is_active"]}
+    archived_ids = {str(e["id_card_no"]).upper() for e in existing if not e["is_active"] and e["id_card_no"]}
+    archived_pairs = {(str(e["name"]), str(e["department"])) for e in existing if not e["is_active"]}
+    registered_departments = {str(d["name"]) for d in await load_departments(conn, company_id)}
+
+    seen_ids: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
+    results: List[Dict[str, Any]] = []
+    new_departments: set[str] = set()
+    owner_count = 0
+    archived_matches = 0
+
+    for index, raw in enumerate(rows):
+        row_no = int(raw.get("row") or (index + 2))
+        raw_name = str(raw.get("name") or "").strip()
+        raw_department = str(raw.get("department") or "").strip()
+        try:
+            item = _normalize_import_row(raw)
+        except ValueError as exc:
+            results.append({
+                "row": row_no, "name": raw_name, "department": raw_department,
+                "status": "error", "reasons": [str(exc)], "warnings": [],
+            })
+            continue
+
+        reasons: List[str] = []
+        warnings: List[str] = []
+        id_card = item["id_card_no"]
+        pair = (item["name"], item["department"])
+
+        if id_card:
+            if id_card in seen_ids:
+                reasons.append("文件内身份证号重复")
+            elif id_card in active_ids:
+                reasons.append("身份证号已存在于在职员工")
+        else:
+            if pair in seen_pairs:
+                reasons.append("文件内姓名+部门重复")
+            elif pair in active_pairs:
+                reasons.append("同姓名+部门的在职员工已存在")
+
+        if not reasons:
+            if id_card and id_card in archived_ids:
+                warnings.append("存在已离职的同身份证员工，将按新员工建档")
+            elif not id_card and pair in archived_pairs:
+                warnings.append("存在已离职的同名同部门员工，将按新员工建档")
+
+        if reasons:
+            results.append({
+                "row": row_no, "name": item["name"], "department": item["department"],
+                "status": "duplicate", "reasons": reasons, "warnings": warnings,
+            })
+            continue
+
+        if id_card:
+            seen_ids.add(id_card)
+        else:
+            seen_pairs.add(pair)
+        if warnings:
+            archived_matches += 1
+        if item["is_owner"]:
+            owner_count += 1
+        if item["department"] not in registered_departments:
+            new_departments.add(item["department"])
+            registered_departments.add(item["department"])
+        results.append({
+            "row": row_no, "name": item["name"], "department": item["department"],
+            "status": "new", "reasons": [], "warnings": warnings, "item": item,
+        })
+
+    return {
+        "total": len(rows),
+        "valid_count": sum(1 for r in results if r["status"] == "new"),
+        "duplicate_count": sum(1 for r in results if r["status"] == "duplicate"),
+        "error_count": sum(1 for r in results if r["status"] == "error"),
+        "rows": results,
+        "new_departments": sorted(new_departments),
+        "owner_count": owner_count,
+        "archived_matches": archived_matches,
+    }
+
+
+async def parse_employee_import(company_id: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """批量导入预览：只读，不写库、不登记部门。"""
+    await _ensure_db_ready()
+    conn = await get_conn()
+    try:
+        plan = await _employee_import_plan(conn, company_id, rows)
+        # item 是内部归一化结果，不返回给前端
+        for row in plan["rows"]:
+            row.pop("item", None)
+        return plan
+    finally:
+        await conn.close()
+
+
+async def import_employees(company_id: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """确认导入：重新校验后仅插入 new 行；整批一次提交。"""
+    await _ensure_db_ready()
+    conn = await get_conn()
+    try:
+        plan = await _employee_import_plan(conn, company_id, rows)
+        now = _now_iso()
+        imported = 0
+        created: List[Dict[str, Any]] = []
+        for row in plan["rows"]:
+            item = row.pop("item", None)
+            if row["status"] != "new" or not item:
+                continue
+            await _ensure_department_registered(conn, company_id, item["department"])
+            eid = f"emp-{_uid()}"
+            await conn.execute(
+                "INSERT INTO employees (id, company_id, name, department, base_salary, "
+                "social_security_base, housing_fund_base, is_owner, hire_date, "
+                "special_additional_deduction, id_card_no, bank_account_no, is_active, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                (
+                    eid, company_id, item["name"], item["department"], item["base_salary"],
+                    item["social_security_base"], item["housing_fund_base"],
+                    1 if item["is_owner"] else 0, item["hire_date"],
+                    item["special_additional_deduction"], item["id_card_no"],
+                    item["bank_account_no"], now, now,
+                ),
+            )
+            imported += 1
+            row["status"] = "imported"
+            created.append({"id": eid, "name": item["name"], "department": item["department"], "is_owner": item["is_owner"]})
+        await conn.commit()
+        return {
+            **{k: v for k, v in plan.items() if k != "rows"},
+            "imported": imported,
+            "rows": plan["rows"],
+            "created": created,
+        }
+    finally:
+        await conn.close()
+
+
 async def list_employees(company_id: str) -> List[Dict[str, Any]]:
     await _ensure_db_ready()
     conn = await get_conn()
@@ -1401,7 +1782,22 @@ async def list_employees(company_id: str) -> List[Dict[str, Any]]:
             (company_id,),
         )
         rows = await cursor.fetchall()
-        return [_serialize_money_fields(dict(r)) for r in rows]
+        return [_serialize_employee(r) for r in rows]
+    finally:
+        await conn.close()
+
+
+async def get_employee(company_id: str, employee_id: str) -> Optional[Dict[str, Any]]:
+    """编辑弹窗专用详情：包含完整 PII，权限由路由层限制为记账角色。"""
+    await _ensure_db_ready()
+    conn = await get_conn()
+    try:
+        cursor = await conn.execute(
+            "SELECT * FROM employees WHERE company_id = ? AND id = ?",
+            (company_id, employee_id),
+        )
+        row = await cursor.fetchone()
+        return _serialize_employee(row, include_pii=True) if row else None
     finally:
         await conn.close()
 
@@ -1410,7 +1806,9 @@ async def create_employee(company_id: str, name: str, department: str,
                           is_owner: bool = False,
                           hire_date: Any = None,
                           special_additional_deduction: Any = ZERO,
-                          housing_fund_base: Any = None) -> Dict[str, Any]:
+                          housing_fund_base: Any = None,
+                          id_card_no: Any = None,
+                          bank_account_no: Any = None) -> Dict[str, Any]:
     await _ensure_db_ready()
     conn = await get_conn()
     try:
@@ -1421,22 +1819,30 @@ async def create_employee(company_id: str, name: str, department: str,
         hf_base = money(housing_fund_base, allow_negative=False) if housing_fund_base is not None else None
         hire_date = _normalize_hire_date(hire_date)
         special = money(special_additional_deduction, allow_negative=False)
+        id_card = _normalize_id_card(id_card_no)
+        bank_account = _normalize_bank_account(bank_account_no)
         # 新部门直接落进账套字典，用户不必先去「部门设置」登记
         await _ensure_department_registered(conn, company_id, department)
-        await conn.execute(
-            "INSERT INTO employees (id, company_id, name, department, base_salary, social_security_base, housing_fund_base, is_owner, hire_date, special_additional_deduction, is_active, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
-            (eid, company_id, name, department, base_salary, social_security_base, hf_base, 1 if is_owner else 0, hire_date, special, now, now),
-        )
-        await conn.commit()
-        return {
+        try:
+            await conn.execute(
+                "INSERT INTO employees (id, company_id, name, department, base_salary, social_security_base, housing_fund_base, is_owner, hire_date, special_additional_deduction, id_card_no, bank_account_no, is_active, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                (eid, company_id, name, department, base_salary, social_security_base, hf_base, 1 if is_owner else 0, hire_date, special, id_card, bank_account, now, now),
+            )
+            await conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            if "unique" in message or "duplicate" in message:
+                raise ValueError("身份证号已存在于本账套其他员工") from exc
+            raise
+        return _serialize_employee({
             "id": eid, "company_id": company_id, "name": name, "department": department,
-            "base_salary": money_text(base_salary), "social_security_base": money_text(social_security_base),
-            "housing_fund_base": money_text(hf_base) if hf_base is not None else None,
+            "base_salary": base_salary, "social_security_base": social_security_base,
+            "housing_fund_base": hf_base,
             "is_owner": 1 if is_owner else 0, "hire_date": hire_date,
-            "special_additional_deduction": money_text(special),
-            "is_active": 1, "created_at": now, "updated_at": now
-        }
+            "special_additional_deduction": special,
+            "is_active": 1, "created_at": now, "updated_at": now,
+        })
     finally:
         await conn.close()
 
@@ -1449,6 +1855,7 @@ async def update_employee(company_id: str, employee_id: str, updates: Dict[str, 
         for key in (
             "name", "department", "base_salary", "social_security_base", "housing_fund_base",
             "is_active", "is_owner", "hire_date", "special_additional_deduction",
+            "id_card_no", "bank_account_no",
         ):
             if key not in updates:
                 continue
@@ -1463,6 +1870,10 @@ async def update_employee(company_id: str, employee_id: str, updates: Dict[str, 
                 coerced = money(value, allow_negative=False)
             elif key == "hire_date":
                 coerced = _normalize_hire_date(value)
+            elif key == "id_card_no":
+                coerced = _normalize_id_card(value)
+            elif key == "bank_account_no":
+                coerced = _normalize_bank_account(value)
             else:
                 coerced = value
             fields.append(f"{key} = ?")
@@ -1476,15 +1887,21 @@ async def update_employee(company_id: str, employee_id: str, updates: Dict[str, 
         values.append(_now_iso())
         values.extend([company_id, employee_id])
         
-        await conn.execute(
-            f"UPDATE employees SET {', '.join(fields)} WHERE company_id = ? AND id = ?",
-            values,
-        )
-        await conn.commit()
+        try:
+            await conn.execute(
+                f"UPDATE employees SET {', '.join(fields)} WHERE company_id = ? AND id = ?",
+                values,
+            )
+            await conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            if "unique" in message or "duplicate" in message:
+                raise ValueError("身份证号已存在于本账套其他员工") from exc
+            raise
         
         cursor = await conn.execute("SELECT * FROM employees WHERE company_id = ? AND id = ?", (company_id, employee_id))
         row = await cursor.fetchone()
-        return _serialize_money_fields(dict(row)) if row else None
+        return _serialize_employee(row) if row else None
     finally:
         await conn.close()
 
@@ -1570,12 +1987,14 @@ async def social_insurance_month_summary(company_id: str, year: int) -> Dict[str
 
 
 async def sum_owner_salary_cost(company_id: str, fiscal_year: int) -> Decimal:
-    """业主/投资者本人年度工资薪金（应发口径 = 基本工资 + 奖金 + 津贴）。
+    """业主/投资者本人年度工资薪金（应发口径 = 基本工资 + 奖金 + 津贴 + 已计提年终奖）。
 
     经营所得 B 表"业主工资不得税前扣除"调增的自动预填来源：名册里标记
-    is_owner 的员工的年度工资记录合计。无业主标记或无记录时返回 0。
+    is_owner 的员工的年度工资记录与年终奖记录合计。无业主标记或无记录时返回 0。
     注意这是"计入费用的应发工资"，个人社保与个税是代扣项，不属于调增口径。
     """
+    from services.salary_iit_service import _table_exists
+
     await _ensure_db_ready()
     conn = await get_conn()
     try:
@@ -1589,7 +2008,20 @@ async def sum_owner_salary_cost(company_id: str, fiscal_year: int) -> Decimal:
             (company_id, f"{fiscal_year}-%"),
         )
         row = await cursor.fetchone()
-        return money(row["total"] if row else 0)
+        total = money(row["total"] if row else 0)
+        if await _table_exists(conn, "annual_bonus_sheets") and await _table_exists(conn, "annual_bonus_records"):
+            ab_cursor = await conn.execute(
+                "SELECT COALESCE(SUM(brec.bonus_amount), 0) AS total "
+                "FROM annual_bonus_records brec "
+                "JOIN employees e ON e.id = brec.employee_id "
+                "JOIN annual_bonus_sheets bsheet ON bsheet.id = brec.sheet_id "
+                "WHERE e.company_id = ? AND e.is_owner = 1 AND bsheet.fiscal_year = ? "
+                "AND bsheet.status IN ('accrued', 'paid')",
+                (company_id, int(fiscal_year)),
+            )
+            ab_row = await ab_cursor.fetchone()
+            total = money(total + money(ab_row["total"] if ab_row else 0))
+        return total
     finally:
         await conn.close()
 
@@ -2009,10 +2441,15 @@ async def get_or_create_salary_sheet(company_id: str, month: str) -> Dict[str, A
 
         if sheet_row:
             sheet = await _load_existing_sheet_dict(conn, sheet_row)
+            start = await _book_start_month(conn, company_id)
+            # 启用月之前的历史工资表只读展示：不跑自愈补人/回写，避免静默改动账套范围外的数据。
+            if start and str(month)[:7] < start:
+                return await _enrich_salary_sheet(conn, sheet)
             sheet = await _sync_draft_sheet(conn, sheet)
             return await _enrich_salary_sheet(conn, sheet)
 
-        # If not, create a new draft sheet
+        # If not, create a new draft sheet. 已存在的历史工资表仍可查看，避免数据不可见后无从处理。
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         sheet_id = f"sht-{_uid()}"
         now = _now_iso()
 
@@ -2141,6 +2578,7 @@ async def sync_draft_sheet_from_previous(
     await _ensure_db_ready()
     conn = await get_conn()
     try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         cursor = await conn.execute(
             "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
             (company_id, month),
@@ -2270,6 +2708,7 @@ async def update_salary_records(company_id: str, month: str, records: List[Dict[
     await _ensure_db_ready()
     conn = await get_conn()
     try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         # Check sheet status first
         cursor = await conn.execute(
             "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
@@ -2286,7 +2725,7 @@ async def update_salary_records(company_id: str, month: str, records: List[Dict[
         now = _now_iso()
 
         cursor_existing = await conn.execute(
-            "SELECT id, personal_social_security, personal_housing_fund, company_social_security, company_housing_fund FROM salary_records WHERE sheet_id = ?",
+            "SELECT id, personal_social_security, personal_housing_fund, company_social_security, company_housing_fund, remark FROM salary_records WHERE sheet_id = ?",
             (sheet_id,),
         )
         existing_recs = {dict(row)["id"]: dict(row) for row in await cursor_existing.fetchall()}
@@ -2299,6 +2738,12 @@ async def update_salary_records(company_id: str, month: str, records: List[Dict[
             deduction = money(r.get("deduction") or ZERO, allow_negative=False)
 
             existing = existing_recs.get(r.get("id")) or {}
+            # 备注允许清空（空串 → NULL）；旧客户端不传 remark 时保留库里原值
+            remark_raw = r.get("remark")
+            if remark_raw is None:
+                remark_value = existing.get("remark")
+            else:
+                remark_value = str(remark_raw).strip()[:200] or None
 
             p_ss_val = r.get("personal_social_security")
             p_si_val = r.get("personal_social_insurance")
@@ -2367,15 +2812,15 @@ async def update_salary_records(company_id: str, month: str, records: List[Dict[
 
             if p_hf is not None or c_hf is not None:
                 await conn.execute(
-                    "UPDATE salary_records SET base_salary=?, bonus=?, allowance=?, deduction=?, personal_social_security=?, personal_tax=?, company_social_security=?, net_salary=?, total_cost=?, personal_housing_fund=?, company_housing_fund=?, updated_at=? "
+                    "UPDATE salary_records SET base_salary=?, bonus=?, allowance=?, deduction=?, personal_social_security=?, personal_tax=?, company_social_security=?, net_salary=?, total_cost=?, personal_housing_fund=?, company_housing_fund=?, remark=?, updated_at=? "
                     "WHERE id = ? AND sheet_id = ?",
-                    (base, bonus, allowance, deduction, p_ss, p_tax, c_ss, net, cost, p_hf, c_hf, now, r["id"], sheet_id),
+                    (base, bonus, allowance, deduction, p_ss, p_tax, c_ss, net, cost, p_hf, c_hf, remark_value, now, r["id"], sheet_id),
                 )
             else:
                 await conn.execute(
-                    "UPDATE salary_records SET base_salary=?, bonus=?, allowance=?, deduction=?, personal_social_security=?, personal_tax=?, company_social_security=?, net_salary=?, total_cost=?, updated_at=? "
+                    "UPDATE salary_records SET base_salary=?, bonus=?, allowance=?, deduction=?, personal_social_security=?, personal_tax=?, company_social_security=?, net_salary=?, total_cost=?, remark=?, updated_at=? "
                     "WHERE id = ? AND sheet_id = ?",
-                    (base, bonus, allowance, deduction, p_ss, p_tax, c_ss, net, cost, now, r["id"], sheet_id),
+                    (base, bonus, allowance, deduction, p_ss, p_tax, c_ss, net, cost, remark_value, now, r["id"], sheet_id),
                 )
 
         await conn.execute(
@@ -2401,6 +2846,7 @@ async def accrue_salary_sheet(company_id: str, user_id: str, month: str) -> Dict
     await _ensure_db_ready()
     conn = await get_conn()
     try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         # Check sheet
         cursor = await conn.execute(
             "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
@@ -2865,6 +3311,7 @@ async def pay_salary_sheet(company_id: str, user_id: str, month: str, *, pay_dat
         raise ValueError("pay_date 格式应为 YYYY-MM-DD") from exc
     conn = await get_conn()
     try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         # Check sheet
         cursor = await conn.execute(
             "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
@@ -3099,6 +3546,7 @@ async def apply_salary_payment_from_statement(
     await _ensure_db_ready()
     conn = await get_conn()
     try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         sheet_row = await (
             await conn.execute(
                 "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
@@ -3198,6 +3646,7 @@ async def pay_payroll_liability(
         raise ValueError("kind 必须是 social_security、housing_fund 或 tax")
     conn = await get_conn()
     try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
         cursor = await conn.execute(
             "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
             (company_id, month),
@@ -3562,128 +4011,360 @@ async def _require_sheet(conn, company_id: str, month: str) -> None:
         raise ValueError(f"{month} 还没有工资表，请先在工资页生成当月工资表")
 
 
-async def export_salary_sheet_csv(company_id: str, month: str) -> tuple[str, str]:
-    """导出整月工资表（含合计行）。返回 (csv 文本, 文件名)。"""
-    await _ensure_db_ready()
+# --- 导出：工资表 / 工资条（可打印 XLSX） ---
+#
+# 小微企业真正要的是「能打印、能签字、能发」的工资表，而不是更多明细字段。
+# 因此导出生成带表头、合计、大写金额和签字栏的 xlsx；补贴/扣款的构成由
+# salary_records.remark 说明列承载，不新增细分列。
+
+
+def _xlsx_bytes(workbook: Any) -> bytes:
+    from io import BytesIO
+
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def _pct(value: Any) -> str:
+    return f"{float(value) * 100:g}%"
+
+
+async def _salary_export_context(company_id: str, month: str):
+    """导出共用数据：工资表、部门、本年已预扣个税、费率口径、账套名。"""
     conn = await get_conn()
     try:
         await _require_sheet(conn, company_id, month)
+        payload = await _load_company_payload(conn, company_id) or {}
+        company_name = str(payload.get("name") or payload.get("company_name") or "账套")
+        cursor = await conn.execute(
+            "SELECT id, department FROM employees WHERE company_id = ?", (company_id,)
+        )
+        departments = {
+            str(row["id"]): str(row["department"] or "")
+            for row in await cursor.fetchall()
+        }
+        # 「本年累计个税」= 本年已计提/已发放月份的个人所得税之和 + 本月。
+        # 与 salary_iit_service 的累计口径一致：草稿月份不计入历史累计。
+        year = str(month)[:4]
+        cursor = await conn.execute(
+            "SELECT sr.employee_id, COALESCE(SUM(sr.personal_tax), 0) AS tax "
+            "FROM salary_records sr JOIN salary_sheets ss ON ss.id = sr.sheet_id "
+            "WHERE ss.company_id = ? AND ss.month >= ? AND ss.month < ? "
+            "AND ss.status IN ('accrued', 'paid') "
+            "GROUP BY sr.employee_id",
+            (company_id, f"{year}-01", month),
+        )
+        prior_tax = {
+            str(row["employee_id"]): money(row["tax"] or ZERO)
+            for row in await cursor.fetchall()
+        }
     finally:
         await conn.close()
 
     sheet = await get_or_create_salary_sheet(company_id, month)
+    rates = await get_payroll_rates(company_id)
+    return sheet, departments, prior_tax, rates, company_name
+
+
+def _style_export_sheet(ws: Any, header_row: int, last_row: int, last_col: int) -> None:
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    thin = Side(style="thin", color="D9D9D9")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    fill = PatternFill("solid", fgColor="F3F4F6")
+    for row in ws.iter_rows(min_row=header_row, max_row=last_row, max_col=last_col):
+        for cell in row:
+            cell.border = border
+            if cell.row == header_row:
+                cell.font = Font(bold=True)
+                cell.fill = fill
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            else:
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+
+def _setup_print(ws: Any, *, landscape: bool, print_area: str, title_rows: Optional[str] = None) -> None:
+    from openpyxl.worksheet.properties import PageSetupProperties
+
+    ws.page_setup.orientation = "landscape" if landscape else "portrait"
+    ws.page_setup.paperSize = 9  # A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+    ws.print_area = print_area
+    if title_rows:
+        ws.print_title_rows = title_rows
+
+
+def _build_salary_sheet_workbook(
+    sheet: Dict[str, Any],
+    departments: Dict[str, str],
+    prior_tax: Dict[str, Decimal],
+    rates: Dict[str, Any],
+    company_name: str,
+) -> tuple[Any, str]:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+    from openpyxl.utils import get_column_letter
+
+    from core.money_upper import amount_to_chinese_capital
+
+    month = str(sheet["month"])
+    year, month_no = month[:4], int(month[5:7])
     records = sheet.get("records") or []
-    payroll_rates = await get_payroll_rates(company_id)
-
-    # salary_records 本身不存部门，导出要从名册补（工资表接口也不返回部门）
-    conn = await get_conn()
-    try:
-        cursor = await conn.execute(
-            "SELECT id, department FROM employees WHERE company_id = ?", (company_id,)
-        )
-        departments = {str(row["id"]): str(row["department"]) for row in await cursor.fetchall()}
-    finally:
-        await conn.close()
-
-    header = [
-        "姓名", "部门", "基本工资", "奖金", "补助/津贴", "考勤扣款", "应发工资",
-        "个人社保公积金", "个税代扣", "实发工资", "单位社保公积金", "企业总成本",
+    headers = [
+        "序号", "部门", "姓名", "基本工资", "奖金", "补助/津贴", "考勤扣款",
+        "应发工资", "个人社保公积金", "个税代扣", "本年累计个税",
+        "实发工资", "单位社保公积金", "企业总成本", "说明",
     ]
-    rows: list[list[Any]] = [[f"{month} 工资表"], [], header]
-    totals = {"gross": ZERO, "personal": ZERO, "tax": ZERO, "net": ZERO, "company": ZERO, "cost": ZERO}
-    for record in records:
-        gross = money(
-            money(record["base_salary"])
-            + money(record["bonus"])
-            + money(record["allowance"])
-            - money(record["deduction"])
-        )
+    last_col = len(headers)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = f"{month}工资表"
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
+    title = ws.cell(row=1, column=1, value=f"{company_name} {year}年{month_no}月工资表")
+    title.font = Font(size=16, bold=True)
+    title.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 28
+
+    ws.cell(row=2, column=1, value=f"制表日期：{datetime.now().strftime('%Y-%m-%d')}")
+    ws.cell(row=2, column=last_col, value="单位：元").alignment = Alignment(horizontal="right")
+
+    header_row = 3
+    for column, name in enumerate(headers, 1):
+        ws.cell(row=header_row, column=column, value=name)
+
+    totals = {
+        "base_salary": ZERO, "bonus": ZERO, "allowance": ZERO, "deduction": ZERO,
+        "gross": ZERO, "personal": ZERO, "tax": ZERO, "ytd": ZERO,
+        "net": ZERO, "company": ZERO, "cost": ZERO,
+    }
+    first_row = header_row + 1
+    for index, record in enumerate(records, 1):
+        row = first_row + index - 1
+        base = money(record["base_salary"])
+        bonus = money(record["bonus"])
+        allowance = money(record["allowance"])
+        deduction = money(record["deduction"])
+        gross = money(base + bonus + allowance - deduction)
         personal = money(record["personal_social_security"])
         tax = money(record["personal_tax"])
+        ytd = money((prior_tax.get(str(record["employee_id"])) or ZERO) + tax)
         net = money(record["net_salary"])
-        company_ss = money(record["company_social_security"])
+        company = money(record["company_social_security"])
         cost = money(record["total_cost"])
-        totals["gross"] = money(totals["gross"] + gross)
-        totals["personal"] = money(totals["personal"] + personal)
-        totals["tax"] = money(totals["tax"] + tax)
-        totals["net"] = money(totals["net"] + net)
-        totals["company"] = money(totals["company"] + company_ss)
-        totals["cost"] = money(totals["cost"] + cost)
-        rows.append([
+
+        values = [
+            index,
+            departments.get(str(record["employee_id"]), ""),
             record["employee_name"],
-            record.get("department") or departments.get(str(record["employee_id"]), ""),
-            money_text(record["base_salary"]),
-            money_text(record["bonus"]),
-            money_text(record["allowance"]),
-            money_text(record["deduction"]),
-            money_text(gross),
-            money_text(personal),
-            money_text(tax),
-            money_text(net),
-            money_text(company_ss),
-            money_text(cost),
-        ])
-    rows.append([
-        "合计", f"{len(records)} 人", "", "", "", "",
-        money_text(totals["gross"]), money_text(totals["personal"]), money_text(totals["tax"]),
-        money_text(totals["net"]), money_text(totals["company"]), money_text(totals["cost"]),
-    ])
+            base, bonus, allowance, deduction, gross, personal, tax, ytd,
+            net, company, cost,
+            record.get("remark") or "",
+        ]
+        for column, value in enumerate(values, 1):
+            cell = ws.cell(
+                row=row,
+                column=column,
+                value=float(value) if isinstance(value, Decimal) else value,
+            )
+            if 4 <= column <= 14:
+                cell.number_format = "#,##0.00"
 
-    social_rates = payroll_rates["rates"]
-    rows.append([])
-    rows.append([
-        "费率口径",
-        "个人社保", social_rates["socialPersonal"],
-        "个人公积金", social_rates["housingPersonal"],
-        "单位社保", social_rates["socialCompany"],
-        "单位公积金", social_rates["housingCompany"],
-        "（账套自定义）" if payroll_rates.get("isCustomized") else "（默认杭州口径）",
-    ])
-    return _csv_rows(rows), f"工资表-{month}.csv"
+        for key, amount in (
+            ("base_salary", base), ("bonus", bonus), ("allowance", allowance),
+            ("deduction", deduction), ("gross", gross), ("personal", personal),
+            ("tax", tax), ("ytd", ytd), ("net", net), ("company", company), ("cost", cost),
+        ):
+            totals[key] = money(totals[key] + amount)
+
+    total_row = first_row + len(records)
+    ws.cell(row=total_row, column=1, value="合计")
+    ws.cell(row=total_row, column=2, value=f"{len(records)} 人")
+    for column, key in enumerate(
+        ("base_salary", "bonus", "allowance", "deduction", "gross", "personal",
+         "tax", "ytd", "net", "company", "cost"),
+        start=4,
+    ):
+        cell = ws.cell(row=total_row, column=column, value=float(totals[key]))
+        cell.number_format = "#,##0.00"
+        cell.font = Font(bold=True)
+
+    capital_row = total_row + 2
+    ws.merge_cells(start_row=capital_row, start_column=1, end_row=capital_row, end_column=last_col)
+    ws.cell(
+        row=capital_row,
+        column=1,
+        value=f"实发合计（大写）：人民币 {amount_to_chinese_capital(totals['net'])}",
+    ).font = Font(bold=True)
+
+    rate_row = capital_row + 1
+    rate_values = rates["rates"]
+    ws.merge_cells(start_row=rate_row, start_column=1, end_row=rate_row, end_column=last_col)
+    ws.cell(
+        row=rate_row,
+        column=1,
+        value=(
+            f"社保公积金费率：个人社保 {_pct(rate_values['socialPersonal'])}　"
+            f"个人公积金 {_pct(rate_values['housingPersonal'])}　"
+            f"单位社保 {_pct(rate_values['socialCompany'])}　"
+            f"单位公积金 {_pct(rate_values['housingCompany'])}"
+            f"（{'账套自定义' if rates.get('isCustomized') else '默认口径'}）"
+        ),
+    )
+
+    signature_row = rate_row + 2
+    ws.merge_cells(start_row=signature_row, start_column=1, end_row=signature_row, end_column=last_col)
+    ws.cell(
+        row=signature_row,
+        column=1,
+        value="制表：______________　　审核：______________　　负责人：______________",
+    )
+
+    _style_export_sheet(ws, header_row, total_row, last_col)
+    for column, width in enumerate(
+        (6, 12, 10, 11, 10, 11, 10, 11, 15, 10, 12, 11, 15, 13, 26), 1
+    ):
+        ws.column_dimensions[get_column_letter(column)].width = width
+    ws.freeze_panes = f"A{first_row}"
+    _setup_print(
+        ws,
+        landscape=True,
+        print_area=f"A1:{get_column_letter(last_col)}{signature_row}",
+        title_rows=f"1:{header_row}",
+    )
+    return wb, f"工资表-{month}.xlsx"
 
 
-async def export_payslip_csv(company_id: str, month: str, record_id: str) -> tuple[str, str]:
-    """导出单人工资条。返回 (csv 文本, 文件名)。"""
-    await _ensure_db_ready()
-    conn = await get_conn()
-    try:
-        await _require_sheet(conn, company_id, month)
-        cursor = await conn.execute(
-            "SELECT sr.*, e.department FROM salary_records sr "
-            "JOIN salary_sheets ss ON ss.id = sr.sheet_id "
-            "LEFT JOIN employees e ON e.id = sr.employee_id "
-            "WHERE ss.company_id = ? AND ss.month = ? AND sr.id = ?",
-            (company_id, month, record_id),
-        )
-        record = await cursor.fetchone()
-    finally:
-        await conn.close()
+def _build_payslip_workbook(
+    sheet: Dict[str, Any],
+    record: Dict[str, Any],
+    department: str,
+    prior_tax: Dict[str, Decimal],
+) -> tuple[Any, str]:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+    from openpyxl.utils import get_column_letter
+
+    from core.money_upper import amount_to_chinese_capital
+
+    month = str(sheet["month"])
+    base = money(record["base_salary"])
+    bonus = money(record["bonus"])
+    allowance = money(record["allowance"])
+    deduction = money(record["deduction"])
+    gross = money(base + bonus + allowance - deduction)
+    personal_total = money(record["personal_social_security"])
+    p_si = money(record.get("personal_social_insurance") or ZERO)
+    p_hf = money(record.get("personal_housing_fund") or ZERO)
+    if money(p_si + p_hf) != personal_total:
+        p_si, p_hf = personal_total, ZERO
+    tax = money(record["personal_tax"])
+    ytd = money((prior_tax.get(str(record["employee_id"])) or ZERO) + tax)
+    net = money(record["net_salary"])
+    company_total = money(record["company_social_security"])
+    c_si = money(record.get("company_social_insurance") or ZERO)
+    c_hf = money(record.get("company_housing_fund") or ZERO)
+    if money(c_si + c_hf) != company_total:
+        c_si, c_hf = company_total, ZERO
+    cost = money(record["total_cost"])
+
+    items = [
+        ("基本工资", base),
+        ("奖金", bonus),
+        ("补助/津贴", allowance),
+        ("考勤扣款", deduction),
+        ("应发工资", gross),
+        ("个人社保", p_si),
+        ("个人公积金", p_hf),
+        ("个人所得税", tax),
+        ("实发工资", net),
+        ("单位社保", c_si),
+        ("单位公积金", c_hf),
+        ("企业总成本", cost),
+        ("本年累计个税", ytd),
+    ]
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "工资条"
+    ws.merge_cells("A1:B1")
+    title = ws.cell(row=1, column=1, value=f"{month} 工资条")
+    title.font = Font(size=16, bold=True)
+    title.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 26
+
+    ws.cell(row=2, column=1, value=f"姓名：{record['employee_name']}")
+    if department:
+        ws.cell(row=2, column=2, value=f"部门：{department}")
+
+    header_row = 4
+    ws.cell(row=header_row, column=1, value="项目")
+    ws.cell(row=header_row, column=2, value="金额（元）")
+    for offset, (label, amount) in enumerate(items, 1):
+        row = header_row + offset
+        ws.cell(row=row, column=1, value=label)
+        cell = ws.cell(row=row, column=2, value=float(amount))
+        cell.number_format = "#,##0.00"
+    last_item_row = header_row + len(items)
+
+    capital_row = last_item_row + 2
+    ws.merge_cells(start_row=capital_row, start_column=1, end_row=capital_row, end_column=2)
+    ws.cell(
+        row=capital_row,
+        column=1,
+        value=f"实发合计（大写）：人民币 {amount_to_chinese_capital(net)}",
+    ).font = Font(bold=True)
+
+    remark_row = capital_row + 1
+    ws.merge_cells(start_row=remark_row, start_column=1, end_row=remark_row, end_column=2)
+    ws.cell(row=remark_row, column=1, value=f"说明：{record.get('remark') or '—'}")
+
+    signature_row = remark_row + 2
+    ws.merge_cells(start_row=signature_row, start_column=1, end_row=signature_row, end_column=2)
+    ws.cell(row=signature_row, column=1, value="员工签收：______________　　日期：______________")
+
+    _style_export_sheet(ws, header_row, last_item_row, 2)
+    ws.column_dimensions[get_column_letter(1)].width = 20
+    ws.column_dimensions[get_column_letter(2)].width = 18
+    _setup_print(
+        ws,
+        landscape=False,
+        print_area=f"A1:B{signature_row}",
+        title_rows=f"1:{header_row}",
+    )
+    return wb, f"工资条-{month}-{record['employee_name']}.xlsx"
+
+
+async def export_salary_sheet_xlsx(company_id: str, month: str) -> tuple[bytes, str]:
+    """导出整月工资表为可打印签字的 xlsx（含合计、大写金额与签字栏）。"""
+    sheet, departments, prior_tax, rates, company_name = await _salary_export_context(
+        company_id, month
+    )
+    workbook, filename = _build_salary_sheet_workbook(
+        sheet, departments, prior_tax, rates, company_name
+    )
+    return _xlsx_bytes(workbook), filename
+
+
+async def export_payslip_xlsx(company_id: str, month: str, record_id: str) -> tuple[bytes, str]:
+    """导出单人工资条 xlsx，可直接发给员工签字。"""
+    sheet, departments, prior_tax, _rates, _company_name = await _salary_export_context(
+        company_id, month
+    )
+    record = next(
+        (item for item in sheet.get("records") or [] if str(item.get("id")) == str(record_id)),
+        None,
+    )
     if not record:
         raise ValueError("工资条不存在")
-    record = dict(record)
-
-    gross = money(
-        money(record["base_salary"])
-        + money(record["bonus"])
-        + money(record["allowance"])
-        - money(record["deduction"])
+    workbook, filename = _build_payslip_workbook(
+        sheet,
+        record,
+        departments.get(str(record["employee_id"]), ""),
+        prior_tax,
     )
-    rows: list[list[Any]] = [
-        [f"{month} 工资条"],
-        [],
-        ["姓名", record["employee_name"]],
-        ["部门", record.get("department") or ""],
-        [],
-        ["项目", "金额（元）"],
-        ["基本工资", money_text(record["base_salary"])],
-        ["奖金", money_text(record["bonus"])],
-        ["补助/津贴", money_text(record["allowance"])],
-        ["考勤扣款", money_text(record["deduction"])],
-        ["应发工资", money_text(gross)],
-        ["个人社保公积金", money_text(record["personal_social_security"])],
-        ["个税代扣", money_text(record["personal_tax"])],
-        ["实发工资", money_text(record["net_salary"])],
-        ["单位社保公积金", money_text(record["company_social_security"])],
-        ["企业总成本", money_text(record["total_cost"])],
-    ]
-    return _csv_rows(rows), f"工资条-{month}-{record['employee_name']}.csv"
+    return _xlsx_bytes(workbook), filename

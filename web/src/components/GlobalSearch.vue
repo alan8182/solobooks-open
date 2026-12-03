@@ -160,7 +160,7 @@ const matchedPages = computed(() => {
   const q = query.value.trim().toLowerCase()
   if (!q) {
     // 空查询时返回高频页面
-    const highFrequencyPaths = ['/', '/ledger', '/invoices', '/reports', '/mine']
+    const highFrequencyPaths = ['/', '/vouchers', '/invoices', '/reports', '/mine']
     return allPages.value.filter(p => highFrequencyPaths.includes(p.path))
   }
   return allPages.value.filter(p => (

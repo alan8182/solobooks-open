@@ -11,6 +11,12 @@ import { defineComponent, h, nextTick } from 'vue'
 import { NDialogProvider, NMessageProvider } from 'naive-ui'
 import RdExpensesPage from '@/pages/rd/index.vue'
 import router from '@/router'
+import { saveBlobFile } from '@/utils/download'
+import { exportRdAuditPapers, exportRdOfficialAuxiliary } from '@/api/rd'
+
+vi.mock('@/utils/download', () => ({
+  saveBlobFile: vi.fn(),
+}))
 
 vi.mock('@/api/rd', () => ({
   getRdProjects: vi.fn().mockResolvedValue([
@@ -131,6 +137,8 @@ vi.mock('@/api/rd', () => ({
   updateRdProject: vi.fn().mockResolvedValue({ id: 'prj-1' }),
   correctRdUnallocated: vi.fn().mockResolvedValue({ originalEntryId: 'ent-unalloc-1' }),
   createRdEvidence: vi.fn().mockResolvedValue({ id: 'doc-new' }),
+  exportRdOfficialAuxiliary: vi.fn().mockResolvedValue(new Blob(['aux'], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })),
+  exportRdAuditPapers: vi.fn().mockResolvedValue(new Blob(['papers'], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })),
 }))
 
 function createTestRouter(initialTab?: string) {
@@ -270,5 +278,57 @@ describe('研发费用模块（/rd-expenses）重构优化', () => {
     expect(wrapper.text()).toContain('小微企业研发费用税前加计扣除口径')
     // 内部规则代号不应作为界面文案暴露给用户
     expect(wrapper.text()).not.toContain('2026.Q3')
+  }),
+
+  it('官方辅助账与审计底稿导出：调用后端接口并把 blob 交给统一落盘出口', async () => {
+    setActivePinia(createPinia())
+    const testRouter = createTestRouter()
+    await testRouter.isReady()
+
+    const TestHost = defineComponent({
+      render() {
+        return h(NDialogProvider, null, {
+          default: () =>
+            h(NMessageProvider, null, {
+              default: () => h(RdExpensesPage),
+            }),
+        })
+      },
+    })
+
+    const wrapper = mount(TestHost, {
+      global: {
+        plugins: [testRouter],
+      },
+    })
+
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    const findButton = (label: string) =>
+      wrapper.findAll('button').find((button) => button.text().includes(label))
+
+    const officialButton = findButton('导出官方辅助账')
+    const papersButton = findButton('导出审计底稿')
+    expect(officialButton).toBeDefined()
+    expect(papersButton).toBeDefined()
+
+    await officialButton!.trigger('click')
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(exportRdOfficialAuxiliary).toHaveBeenCalledWith({
+      startDate: expect.any(String),
+      endDate: expect.any(String),
+      projectId: undefined,
+    })
+
+    await papersButton!.trigger('click')
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(exportRdAuditPapers).toHaveBeenCalledWith({
+      startDate: expect.any(String),
+      endDate: expect.any(String),
+    })
+    expect(saveBlobFile).toHaveBeenCalledTimes(2)
   })
 })

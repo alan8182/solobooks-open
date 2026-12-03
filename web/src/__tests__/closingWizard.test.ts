@@ -19,6 +19,7 @@ import {
   computeBossLedgerSummary,
   isReversalLikeEntry,
   canResetEntryDisposition,
+  isInvoiceReimbursementPosted,
   isLiveInvoiceEntry,
   invoiceDedupKey,
   isPreferredInvoiceEntry,
@@ -36,6 +37,7 @@ import {
   formatMatchAccountLabel,
   formatMatchCategoryBasis,
   isFallbackInvoiceCategory,
+  openingPayrollActionLabel,
   statementSellerAffinity,
   reconciliationDifference,
   voucherLinesSummary,
@@ -46,6 +48,10 @@ import {
   dispositionCategoryOf,
   isEffectiveRdProject,
   hasEffectiveRdProjects,
+  batchDispositionBlockReason,
+  pendingEntryCategoryBuckets,
+  summarizeBatchDisposition,
+  mergeSearchableCategoryOptions,
 } from '@/utils/closingWizard'
 import { sortEntriesByDateDescending } from '@/utils/entrySort'
 
@@ -394,6 +400,19 @@ describe('non-bank settled entries disposition check', () => {
       entryType: 'reversal',
       status: 'posted',
     })).toBe(false)
+  })
+
+  it('blocks direct two-step confirm for posted invoice reimbursement suggestions', () => {
+    // 已过账发票的垫付报销建议：银行页不能原地改 payer 确认（确认层 409），
+    // 必须到结账向导走垫付去向确认（自动红冲重记）。
+    expect(isInvoiceReimbursementPosted({
+      invoiceReimbursement: { entryId: 'inv-posted', entryPosted: true },
+    })).toBe(true)
+    expect(isInvoiceReimbursementPosted({
+      invoiceReimbursement: { entryId: 'inv-draft' },
+    })).toBe(false)
+    expect(isInvoiceReimbursementPosted(null)).toBe(false)
+    expect(isInvoiceReimbursementPosted({ type: 'match' })).toBe(false)
   })
 
   it('formats boss-friendly accounting explanations accurately', () => {
@@ -1048,5 +1067,174 @@ describe('multi-invoice and advancement reimbursement helpers', () => {
     expect(fallback.empOnly).toBe(88)
     expect(fallback.companyOwesBossAndEmp).toBe(298)
     expect(isUnreimbursedPersonalAdvanceEntry({ id: 'e-zhipu', direction: 'expense', payer: 'boss_personal', billingStatus: 'reconciled', paymentDate: '2026-10-26' }, '2026-10')).toBe(false)
+  })
+
+  it('其他股东垫付独立成桶：shareholder 台账与草稿都不并入员工桶', () => {
+    const shareholderBalances = {
+      month: '2026-10',
+      items: [
+        {
+          payer: 'boss_personal',
+          kind: 'boss' as unknown as 'boss',
+          name: '杨云飞',
+          opening: '0.00',
+          advance: '434.00',
+          reimbursed: '0.00',
+          closing: '434.00',
+          count: 1,
+          lastDate: '2026-10-12',
+          entries: [],
+        },
+        {
+          // 后端多股东改造后会返回 kind='shareholder' 的独立桶
+          payer: 'shareholder_personal:李四',
+          kind: 'shareholder' as unknown as 'shareholder',
+          name: '李四',
+          opening: '0.00',
+          advance: '600.00',
+          reimbursed: '0.00',
+          closing: '600.00',
+          count: 1,
+          lastDate: '2026-10-20',
+          entries: [],
+        },
+      ],
+      totals: { opening: '0.00', advance: '1034.00', reimbursed: '0.00', closing: '1034.00' },
+    }
+    const summary = computeBossLedgerSummary([], shareholderBalances as any, '2026-10')
+    expect(summary.bossOnly).toBe(434)
+    expect(summary.shareholderOnly).toBe(600)
+    expect(summary.empOnly).toBe(0)
+    expect(summary.companyOwesBossAndEmp).toBe(1034)
+
+    // 回退本地口径：shareholder_personal 草稿进股东桶，不进员工桶
+    const fallback = computeBossLedgerSummary(
+      [
+        { id: 'e-sh-draft', direction: 'expense', amount: 200, payer: 'shareholder_personal:李四', billingStatus: 'has_invoice', voucherStatus: 'draft' },
+        { id: 'e-emp-draft', direction: 'expense', amount: 50, payer: 'employee_personal:王五', billingStatus: 'has_invoice', voucherStatus: 'draft' },
+      ],
+      null,
+      '2026-10',
+    )
+    expect(fallback.shareholderOnly).toBe(200)
+    expect(fallback.empOnly).toBe(50)
+    expect(fallback.bossOnly).toBe(0)
+    expect(
+      isUnreimbursedPersonalAdvanceEntry(
+        { id: 'e-sh-draft', direction: 'expense', payer: 'shareholder_personal:李四', billingStatus: 'has_invoice' },
+        '2026-10',
+      ),
+    ).toBe(true)
+  })
+
+  it('openingPayrollActionLabel 在老板视图下转为业务白话，会计视图保留科目码', () => {
+    expect(openingPayrollActionLabel({ kind: 'salary', accountCode: '221101' }, true)).toBe('结清建账前工资')
+    expect(openingPayrollActionLabel({ kind: 'social_security', accountCode: '221102' }, true)).toBe('结清建账前社保')
+    expect(openingPayrollActionLabel({ kind: 'housing_fund', accountCode: '221105' }, true)).toBe('结清建账前公积金')
+    expect(openingPayrollActionLabel({ kind: 'iit', accountCode: '2221012' }, true)).toBe('结清建账前个税')
+    expect(
+      openingPayrollActionLabel(
+        { kind: 'salary', allocations: [{ accountCode: '221102' }, { accountCode: '221101' }] },
+        true,
+      ),
+    ).toBe('结清建账前应付')
+
+    expect(openingPayrollActionLabel({ kind: 'salary', accountCode: '221101' }, false)).toBe('冲销期初应付（221101）')
+    expect(
+      openingPayrollActionLabel(
+        { kind: 'social_security', allocations: [{ accountCode: '221102' }, { accountCode: '221101' }] },
+        false,
+      ),
+    ).toBe('冲销期初应付（221102+221101）')
+  })
+
+  it('batchDispositionBlockReason 拦截疑似流水/前期付款/研发/未分类单据，保留常规分类可批量', () => {
+    expect(batchDispositionBlockReason({ category: '咨询费' })).toBeNull()
+    expect(batchDispositionBlockReason({ category: '咨询费' }, { hasStatementCandidate: true })).toContain('公户流水')
+    expect(batchDispositionBlockReason({ category: '咨询费' }, { hasPriorPaidSuggestion: true })).toContain('前期已付款')
+    expect(batchDispositionBlockReason({ category: '' })).toContain('尚未分类')
+    expect(batchDispositionBlockReason({ category: RD_EXPENSE_CATEGORY })).toContain('研发支出')
+    expect(batchDispositionBlockReason({ category: '工资发放' })).toContain('系统专用')
+  })
+
+  it('pendingEntryCategoryBuckets 与 summarizeBatchDisposition 按分聚合且按数量降序排列', () => {
+    const entries = [
+      { category: '信息技术服务费', amount: -1400 },
+      { category: '咨询费', amount: -200.1 },
+      { category: '咨询费', amount: -400.2 },
+      { category: '', amount: -50 },
+    ]
+    expect(pendingEntryCategoryBuckets(entries)).toEqual([
+      { key: '咨询费', label: '咨询费', count: 2 },
+      { key: '未分类', label: '未分类', count: 1 },
+      { key: '信息技术服务费', label: '信息技术服务费', count: 1 },
+    ])
+    const summary = summarizeBatchDisposition(entries)
+    expect(summary.count).toBe(4)
+    expect(summary.totalAmount).toBe(2050.3)
+    expect(summary.categorySummary).toBe('咨询费 2 笔 · 未分类 1 笔 · 信息技术服务费 1 笔')
+  })
+
+  it('mergeSearchableCategoryOptions 默认隐藏非常见科目，搜索时追加全部合规末级科目，且清空搜索保留已选回显', () => {
+    const baseOptions = [
+      { label: '── 常见费用 ──', value: '__header_exp__', disabled: true },
+      { label: '差旅费', value: 'expense|差旅费|5602006|管理费用-差旅费' },
+    ]
+    const coaAccounts = [
+      { code: '5601', name: '销售费用', parentCode: '损益-费用类', isLeaf: true },
+      { code: '5601006', name: '差旅费', parentCode: '5601', isLeaf: true },
+      { code: '5602006', name: '差旅费', parentCode: '5602', isLeaf: true }, // 已在常见分类中，应去重
+      { code: '5111', name: '投资收益', parentCode: '损益-收入类', isLeaf: true }, // 收入科目，付款应隐藏
+      { code: '1002', name: '银行存款', parentCode: '资产类', isLeaf: true }, // 禁选科目
+      { code: '3103', name: '本年利润', parentCode: '权益类', isLeaf: true }, // 禁选科目
+      { code: '430100102', name: '直接投入', parentCode: '4301001', isLeaf: true }, // 研发子目需走研发归集
+      { code: '1221', name: '其他应收款', parentCode: '资产类', isLeaf: false }, // 容器父级
+    ]
+
+    // 1. 无搜索词：保持常见分类精简列表
+    const defaultList = mergeSearchableCategoryOptions({
+      baseOptions,
+      coaAccounts,
+      isPayment: true,
+      searchQuery: '',
+      selectedValue: 'expense|差旅费|5602006|管理费用-差旅费',
+    })
+    expect(defaultList).toEqual(baseOptions)
+
+    // 2. 有搜索词（付款）：追加「── 全部会计科目 ──」，含 5601006，去重 5602006，过滤 5111/1002/3103/430100102/1221
+    const searchingExpense = mergeSearchableCategoryOptions({
+      baseOptions,
+      coaAccounts,
+      isPayment: true,
+      searchQuery: '差旅',
+      selectedValue: '',
+    })
+    const codes = searchingExpense
+      .filter((o) => !o.disabled)
+      .map((o) => String(o.value).split('|')[2])
+    expect(searchingExpense.some((o) => o.label === '── 全部会计科目 ──')).toBe(true)
+    expect(codes).toEqual(['5602006', '5601', '5601006'])
+    expect(searchingExpense.find((o) => String(o.value).includes('|5601006|'))?.label).toBe('销售费用-差旅费')
+
+    // 3. 有搜索词（收款）：能搜到 5111 投资收益
+    const searchingIncome = mergeSearchableCategoryOptions({
+      baseOptions: [],
+      coaAccounts,
+      isPayment: false,
+      searchQuery: '投资',
+      selectedValue: '',
+    })
+    expect(searchingIncome.some((o) => o.value === 'income|投资收益|5111|投资收益')).toBe(true)
+
+    // 4. 清空搜索词后，若已选中非常见科目 5601006，保留「── 当前科目 ──」确保正常回显
+    const selectedPersist = mergeSearchableCategoryOptions({
+      baseOptions,
+      coaAccounts,
+      isPayment: true,
+      searchQuery: '',
+      selectedValue: 'expense|销售费用-差旅费|5601006|销售费用-差旅费',
+    })
+    expect(selectedPersist.some((o) => o.label === '── 当前科目 ──')).toBe(true)
+    expect(selectedPersist.some((o) => o.value === 'expense|销售费用-差旅费|5601006|销售费用-差旅费')).toBe(true)
   })
 })

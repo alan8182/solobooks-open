@@ -161,6 +161,7 @@ async def _write_usage_async(row: dict) -> None:
                 tokens=row["total_tokens"],
                 scene=row.get("scene") or "",
                 model=row.get("model") or "",
+                company_id=row.get("company_id"),
             )
 
 
@@ -182,6 +183,7 @@ def _write_usage_sync(row: dict) -> None:
                 tokens=row["total_tokens"],
                 scene=row.get("scene") or "",
                 model=row.get("model") or "",
+                company_id=row.get("company_id"),
             )
         session.commit()
 
@@ -269,7 +271,7 @@ def llm_circuit_state() -> dict:
 def chat_text(system_prompt: str, user_message: str, **kwargs) -> str:
     global _LLM_DISABLED
     # 配额卡口：套餐未设限（当前默认）时零开销直通；设限后超限抛 QuotaExceededError(402)
-    ensure_within_quota(kwargs.get("user_id"))
+    ensure_within_quota(kwargs.get("user_id"), company_id=kwargs.get("company_id"))
     model = kwargs.get("model", QWEN_TEXT_MODEL)
     attribution = _usage_kwargs(kwargs)
     started = time.monotonic()
@@ -404,7 +406,7 @@ def _to_image_data_url(source: str) -> str:
 def chat_vision(system_prompt: str, image_url: str, **kwargs) -> str:
     """多模态调用（OpenAI 协议）：image_url 支持 http(s)/data URI/本地文件路径。"""
     global _LLM_DISABLED
-    ensure_within_quota(kwargs.get("user_id"))
+    ensure_within_quota(kwargs.get("user_id"), company_id=kwargs.get("company_id"))
     model = kwargs.get("model", QWEN_VL_MODEL)
     attribution = _usage_kwargs(kwargs)
     started = time.monotonic()
@@ -507,7 +509,7 @@ async def chat_tools_stream_async(
     """
     global _LLM_DISABLED
     # 配额卡口：设限后每回合（一次 LLM 调用）检查一次，超限抛 QuotaExceededError(402)
-    await ensure_within_quota_async(kwargs.get("user_id"))
+    await ensure_within_quota_async(kwargs.get("user_id"), company_id=kwargs.get("company_id"))
     model = kwargs.get("model", QWEN_TEXT_MODEL)
     attribution = _usage_kwargs(kwargs)
     started = time.monotonic()

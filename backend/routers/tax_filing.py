@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from services import filing_deadline_service, filing_package_service
 
 router = APIRouter(prefix="/api/tax-filing", tags=["tax-filing"], dependencies=[Depends(require_auth)])
@@ -25,7 +25,7 @@ class WaiveRequest(BaseModel):
 
 
 @router.post("/deadlines/refresh")
-async def refresh_deadlines(year: Optional[int] = None, ctx: AuthContext = Depends(require_auth)):
+async def refresh_deadlines(year: Optional[int] = None, ctx: AuthContext = Depends(require_posting_role)):
     """按规则物化当年征期（幂等）。"""
     return await filing_deadline_service.refresh_deadlines(ctx.company_id, year)
 
@@ -124,7 +124,7 @@ async def get_iit_annual_assist(req: IitAnnualRequest, ctx: AuthContext = Depend
 async def mark_item_filed(
     deadline_id: str,
     req: Optional[MarkFiledRequest] = None,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """标记某申报事项已完成（可附回执归档信息）。"""
     try:
@@ -142,7 +142,7 @@ async def mark_item_filed(
 async def waive_item(
     deadline_id: str,
     req: Optional[WaiveRequest] = None,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """把某申报事项标记为本期不适用（豁免），不参与逾期统计与催办。"""
     try:

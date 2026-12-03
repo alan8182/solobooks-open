@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db_session
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import (
     AggregationApplyRulesRequest,
     AggregationDimensionCreate,
@@ -85,7 +85,7 @@ async def dimensions(
 async def add_dimension(
     body: AggregationDimensionCreate,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await create_dimension(
@@ -99,7 +99,7 @@ async def edit_dimension(
     dimension_id: str,
     body: AggregationDimensionUpdate,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await update_dimension(
@@ -125,7 +125,7 @@ async def add_member(
     dimension_id: str,
     body: AggregationMemberCreate,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await create_member(
@@ -139,7 +139,7 @@ async def edit_member(
     member_id: str,
     body: AggregationMemberUpdate,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await update_member(
@@ -162,7 +162,7 @@ async def edit_rules(
     dimension_id: str,
     body: AggregationRulesReplaceRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     items = await replace_rules(
@@ -203,7 +203,7 @@ async def allocate(
     journal_line_id: str,
     body: AggregationReplaceRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await replace_line_allocations(
@@ -217,7 +217,7 @@ async def deallocate(
     journal_line_id: str,
     request: Request,
     dimension_id: str = Query(alias="dimensionId"),
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await clear_line_allocations(
@@ -250,7 +250,7 @@ async def report(
 async def run_rules(
     body: AggregationApplyRulesRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await apply_rules(
@@ -277,7 +277,7 @@ async def report_line_rules(
 async def replace_report_line_rules_endpoint(
     body: ReportLineRulesReplaceRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await replace_report_line_rules(
@@ -290,7 +290,7 @@ async def replace_report_line_rules_endpoint(
 async def archive_report_line_rule_endpoint(
     rule_id: str,
     request: Request,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await archive_report_line_rule(

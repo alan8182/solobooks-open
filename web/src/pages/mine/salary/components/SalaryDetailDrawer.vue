@@ -1,7 +1,7 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
 import { computed, onDeactivated } from 'vue'
-import { NDrawer, NDrawerContent, NTag, NInputNumber, NButton, NSpace } from 'naive-ui'
+import { NDrawer, NDrawerContent, NTag, NInput, NInputNumber, NButton, NSpace } from 'naive-ui'
 import type { SalaryRecord } from '@/api/salary'
 import { formatMoney } from '@/utils/format'
 
@@ -47,6 +47,13 @@ const personalTotal = computed(() => {
   return round2(
     Number(r.personal_social_insurance ?? 0) + Number(r.personal_housing_fund ?? 0),
   )
+})
+
+const remark = computed({
+  get: () => props.row?.remark ?? '',
+  set: (value: string) => {
+    if (props.row) props.row.remark = value
+  },
 })
 
 const companyTotal = computed(() => {
@@ -254,6 +261,24 @@ const companyTotal = computed(() => {
             </div>
           </div>
         </section>
+
+        <section class="detail-section">
+          <div class="section-head">
+            <span class="section-title">说明</span>
+            <span class="section-note">打印在导出的工资表 / 工资条上</span>
+          </div>
+          <NInput
+            v-if="isDraft"
+            v-model:value="remark"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            maxlength="200"
+            show-count
+            placeholder="例如：含全勤奖 300 元、缺勤 1 天扣 267 元"
+            @update:value="emit('change', false)"
+          />
+          <span v-else class="field-value remark-readonly">{{ row.remark || '—' }}</span>
+        </section>
       </div>
 
       <template #footer>
@@ -350,6 +375,12 @@ const companyTotal = computed(() => {
 }
 .field-value.muted {
   font-family: inherit;
+  font-weight: 400;
+  color: var(--solo-text-secondary);
+}
+.remark-readonly {
+  text-align: left;
+  white-space: pre-wrap;
   font-weight: 400;
   color: var(--solo-text-secondary);
 }

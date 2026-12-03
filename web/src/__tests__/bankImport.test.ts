@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import * as XLSX from 'xlsx'
 import {
+  bankFileRejection,
   buildBankRows,
   bankColumnDescriptionRole,
   detectBankColumnMapping,
@@ -13,9 +14,12 @@ import {
   formatBankTime,
   parseMoney,
   parseBankSheet,
+  parseBankWorkbookData,
   extractStatementCounterparty,
   isBankCounterpartySourceBlocked,
   normalizeBankReference,
+  detectOwnBankAccountFromRows,
+  matchBankAccountOption,
 } from '@/utils/bankImport'
 
 // 杭州银行交易明细报表的真实表头：日期信息只在「交易时间」列
@@ -521,6 +525,195 @@ describe('银行流水日期+时间合并', () => {
       map,
     )
     expect(rows[0].transaction_date).toBe('2026-05-20')
+  })
+})
+
+describe('中国银行交易附言与 CSV 编码解析', () => {
+  it('双语表头中「交易附言[ Remark ]」与「备注[ Remarks ]」均识别为附言而非摘要', () => {
+    expect(bankColumnDescriptionRole('摘要[ Reference ]')).toBe('摘要')
+    expect(bankColumnDescriptionRole('用途[ Purpose ]')).toBe('附言')
+    expect(bankColumnDescriptionRole('交易附言[ Remark ]')).toBe('附言')
+    expect(bankColumnDescriptionRole('备注[ Remarks ]')).toBe('附言')
+  })
+
+  it('无 BOM UTF-8 中国银行真实 3 笔 CSV：保留交易附言并屏蔽备注里的技术通道码', () => {
+    const bocCsv = [
+      ',,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"查询账号[ Inquirer account number ]",102122988872,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"总笔数[ Total number ]",3,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"借方发生总笔数[ Total Numbers of Debited Payments ]",2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"借方发生总额[ Total Debit Amount of Payments ]","1,404.50",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"贷方发生总笔数[ Total Numbers of Credited Payments ]",1,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"贷方发生总额[ Total Credit Amount of Payments ]","5,000.00",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"查询时间范围[ Time Range ]",20260401-20260430,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,',
+      '"交易类型[ Transaction Type ]","业务类型[ Business type ]","付款人开户行号[ Account holding bank number of payer ]","付款人开户行名[ Payer account bank ]","付款人账号[ Debit Account No. ]","付款人名称[ Payer\'s Name ]","收款人开户行行号[ Account holding bank number of beneficiary ]","收款人开户行名[ Beneficiary account bank ]","收款人账号[ Payee\'s Account Number ]","收款人名称[ Payee\'s Name ]","交易日期[ Transaction Date ]","交易时间[ Transaction time ]","交易货币[ Trade Currency ]","交易金额[ Trade Amount ]","交易后余额[ After-transaction balance ]","起息日期[ Value Date ]","汇率[ Exchange rate ]","交易流水号[ Transaction reference number ]","客户申请号[ Online Banking Transaction Ref.(Bank Ref.) ]","客户业务编号[ Customer Transaction Ref.(Customer Ref.) ]","凭证类型[ Voucher type ]","凭证号码[ Voucher number ]","记录标识号[ Record ID ]","摘要[ Reference ]","用途[ Purpose ]","交易附言[ Remark ]","备注[ Remarks ]","预留项1[ Reserve1 ]","预留项2[ Reserve2 ]","预留项3[ Reserve3 ]","名义付款人开户行行号[ Opening bank number of nominal payer ]","名义付款人开户行名[ Opening bank name of nominal payer ]","名义付款人账号[ Payment A/C No. ]","名义付款人名称[ Name of nominal payer ]","名义收款人开户行号[ Opening bank number of nominal payee ]","名义收款人开户行名[ Opening bank name of nominal payee ]","名义收款人账号[ Account number of nominal payee ]","名义收款人名称[ Name of nominal payee ]"',
+      '往账,收费,16194,中国银行西安高科智慧园支行,102122988872,陕西澜晞文化传媒有限责任公司,,,,,20260421,22:47:36,CNY,-4.5,"3,595.50",20260421,1.000000,288763107995,,,,,288763107999999995999999995,对公跨行转账汇款手续费,,,,,,,,,,,,,,',
+      '往账,网上支付,16194,中国银行西安高科智慧园支行,102122988872,陕西澜晞文化传媒有限责任公司,105100000017,中国建设银行总行,6236681710000118525,吴玉姬,20260421,22:47:36,CNY,-1400.0,"3,600.00",20260421,1.000000,288763107997,4091658272,000000000000,,,288763107999999997999999997,OBSS004091658272GIRO000000000000,报销,报销,ibps.101            C20002001S,,,,,,,,,,,',
+      '来账,网上支付,105100000017,中国建设银行股份有限公司仙桃永兴支行,6217002660015761623,谭杰,16194,中国银行西安高科智慧园支行,102122988872,陕西澜晞文化传媒有限责任公司,20260421,12:34:40,CNY,5000.0,"5,000.00",20260421,1.000000,186910710999,,,,,186910710999999999999999999,IBPS1051000000172026042115372678,,股东投资款,ibps.101            C20002001R,,,,,,,,,,,',
+    ].join('\n')
+
+    const rawRows = parseBankWorkbookData(new TextEncoder().encode(bocCsv))
+    expect(rawRows).toHaveLength(3)
+    const mapping = detectBankColumnMapping(Object.keys(rawRows[0]))
+    const { rows, skippedInvalidDate } = buildBankRows(rawRows, mapping)
+    expect(skippedInvalidDate).toBe(0)
+    expect(rows).toHaveLength(3)
+
+    expect(rows[0]).toMatchObject({
+      transaction_date: '2026-04-21 22:47:36',
+      amount: -4.5,
+      balance: 3595.5,
+      transaction_reference: '288763107995',
+      description: '收费 | 对公跨行转账汇款手续费',
+    })
+    expect(rows[1]).toMatchObject({
+      transaction_date: '2026-04-21 22:47:36',
+      amount: -1400,
+      balance: 3600,
+      transaction_reference: '288763107997',
+      description: '网上支付 | 附言: 报销 (对方: 吴玉姬)',
+    })
+    expect(rows[2]).toMatchObject({
+      transaction_date: '2026-04-21 12:34:40',
+      amount: 5000,
+      balance: 5000,
+      transaction_reference: '186910710999',
+      description: '网上支付 | 附言: 股东投资款 (对方: 谭杰)',
+    })
+  })
+
+  it('合并用途与交易附言，过滤技术报文号，保留有意义的中文备注，仅在无用途/附言时兜底技术码', () => {
+    const headers = [...BOC_HEADERS, '用途[ Purpose ]', '交易附言[ Remark ]', '备注[ Remarks ]']
+    const map = detectBankColumnMapping(headers)
+
+    const { rows: distinctRows } = buildBankRows(
+      [bocRow({
+        '业务类型[ Business type ]': '网上支付',
+        '摘要[ Reference ]': 'IBPS1051',
+        '用途[ Purpose ]': '货款',
+        '交易附言[ Remark ]': '4月服务费',
+        '备注[ Remarks ]': 'ibps.101            C20002001R',
+      })],
+      map,
+    )
+    expect(distinctRows[0].description).toBe('网上支付 | 附言: 货款；4月服务费')
+
+    const { rows: chineseNoteRows } = buildBankRows(
+      [bocRow({
+        '业务类型[ Business type ]': '网上支付',
+        '摘要[ Reference ]': 'IBPS1051',
+        '用途[ Purpose ]': '货款',
+        '交易附言[ Remark ]': '',
+        '备注[ Remarks ]': '项目二期款',
+      })],
+      map,
+    )
+    expect(chineseNoteRows[0].description).toBe('网上支付 | 附言: 货款；项目二期款')
+
+    const { rows: fallbackRows } = buildBankRows(
+      [bocRow({
+        '业务类型[ Business type ]': '网上支付',
+        '摘要[ Reference ]': 'IBPS1051',
+        '用途[ Purpose ]': '',
+        '交易附言[ Remark ]': '',
+        '备注[ Remarks ]': 'ibps.101            C20002001R',
+      })],
+      map,
+    )
+    expect(fallbackRows[0].description).toBe('网上支付 | 附言: ibps.101 C20002001R')
+
+    const { rows: summaryOnlyRows } = buildBankRows(
+      [bocRow({
+        '交易类型[ Transaction Type ]': '',
+        '业务类型[ Business type ]': '',
+        '摘要[ Reference ]': 'OBSS004091658272GIRO000000000000',
+        '用途[ Purpose ]': '',
+        '交易附言[ Remark ]': '',
+        '备注[ Remarks ]': '',
+      })],
+      map,
+    )
+    expect(summaryOnlyRows[0].description).toBe('OBSS004091658272GIRO000000000000')
+  })
+
+  it('parseBankWorkbookData 支持 GBK 无 BOM CSV 解码不乱码', () => {
+    // 交易日期,摘要,交易附言,交易金额,账户余额\n2026-04-21,网上支付,股东投资款,5000.00,5000.00\n
+    const gbkB64 = 'vbvS18jVxtos1arSqiy9u9LXuL3R1Cy9u9LXvfC27izVy7un0+C27goyMDI2LTA0LTIxLM34yc/Wp7i2LLnJtqvNttfKv+4sNTAwMC4wMCw1MDAwLjAwCg=='
+    const bytes = Uint8Array.from(atob(gbkB64), c => c.charCodeAt(0))
+    const rawRows = parseBankWorkbookData(bytes)
+    expect(rawRows).toHaveLength(1)
+    const map = detectBankColumnMapping(Object.keys(rawRows[0]))
+    const { rows } = buildBankRows(rawRows, map)
+    expect(rows[0]).toMatchObject({
+      transaction_date: '2026-04-21',
+      amount: 5000,
+      balance: 5000,
+      description: '网上支付 | 附言: 股东投资款',
+    })
+  })
+})
+
+describe('bankFileRejection 拦截发票文件误传银行流水', () => {
+  it('数电发票汇总表 CSV 传到银行流水时被明确拦截，且开票日期不映射到交易日期', () => {
+    const invoiceCsv = [
+      '序号,发票代码,发票号码,数电发票号码,销方识别号,销方名称,购方识别号,购买方名称,开票日期,税收分类编码,特定业务类型,货物或应税劳务名称,规格型号,单位,数量,单价,金额,税率,税额,价税合计,发票来源,发票票种,发票状态,是否正数发票,发票风险等级,开票人,备注',
+      '150,,,26612000000786964471,320586199305178815,张越峰,91610131MAK6LUW25Q,陕西澜晞文化传媒有限责任公司,2026-04-27 15:38:39,3040302000000000000,,*知识产权服务*知识产权服务*著作权,,,1,400,400,免税,0,400,电子发票服务平台,数电发票（普通发票）,正常,是,正常,张越峰,备注说明',
+    ].join('\n')
+    const rawRows = parseBankWorkbookData(new TextEncoder().encode(invoiceCsv))
+    expect(rawRows).toHaveLength(1)
+    const columns = Object.keys(rawRows[0])
+    expect(bankFileRejection(columns)).toContain('发票明细表')
+
+    const map = detectBankColumnMapping(columns)
+    expect(map['开票日期']).toBe('')
+  })
+
+  it('精简发票清单同样被拦截，真实银行流水不被误拦', () => {
+    const minimalInvoiceColumns = ['发票代码', '发票号码', '开票日期', '销售方', '购买方', '价税合计']
+    expect(bankFileRejection(minimalInvoiceColumns)).toContain('发票明细表')
+
+    expect(bankFileRejection([...BOC_HEADERS, '用途[ Purpose ]', '交易附言[ Remark ]', '备注[ Remarks ]'])).toBeNull()
+    expect(bankFileRejection(HZ_BANK_HEADERS)).toBeNull()
+    expect(bankFileRejection(['日期', '金额', '摘要'])).toBeNull()
+  })
+
+  it('parseBankSheet 在工作表 !ref 膨胀到百万行时先裁剪范围再解析', () => {
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['交易日期', '交易摘要', '交易金额', '账户余额'],
+      ['2026-10-08', '网银手续费', -5, 995],
+    ])
+    ws['!ref'] = 'A1:Z1048576'
+
+    const parsed = parseBankSheet(ws)
+    expect(parsed).toEqual([
+      {
+        交易日期: '2026-10-08',
+        交易摘要: '网银手续费',
+        交易金额: -5,
+        账户余额: 995,
+      },
+    ])
+  })
+
+  it('detectOwnBankAccountFromRows 识别己方银行账号与开户行并匹配账户档案', () => {
+    const rows = [
+      {
+        '己方银行账号': '3301 0410 6000 8541 793',
+        '己方开户行': '杭州银行余杭支行',
+        '对手方银行账号': '6212261202018366618',
+        '对手方开户名': '招商银行',
+      },
+    ]
+    const own = detectOwnBankAccountFromRows(rows)
+    expect(own).toEqual({
+      accountNo: '3301041060008541793',
+      bankName: '杭州银行余杭支行',
+    })
+    const candidates = [
+      { id: 'ba-1', name: '招商银行5719', bankName: '招商银行', accountNo: '5719', accountNoLast4: '5719' },
+      { id: 'ba-2', name: '杭州银行1793', bankName: '杭州银行', accountNo: '1793', accountNoLast4: '1793' },
+    ]
+    expect(matchBankAccountOption(candidates, own)?.id).toBe('ba-2')
   })
 })
 

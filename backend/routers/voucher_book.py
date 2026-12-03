@@ -16,7 +16,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from services.audit_service import log_action
 from services.attachment_storage_service import attachment_counts_by_entries
 from services.ledger_book_snapshot_service import (
@@ -136,7 +136,7 @@ async def get_voucher_book_pdf(
 @router.post("/snapshots")
 async def issue_voucher_book(
     payload: dict,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """签发正式凭证册：期间必须已关账；每次签发新册新号（重签发不受阻）。"""
     month = str(payload.get("month") or "")
@@ -200,7 +200,7 @@ async def render_snapshot_pdf_by_id(company_id: str, snapshot_id: str) -> dict:
 async def void_voucher_book(
     snapshot_id: str,
     payload: dict,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """作废凭证册：状态标记 + 审计留痕，册与归档件保留（A2）。"""
     try:

@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from core.errors import AccountingError
 from services import filing_deadline_service, tax_registration_service
 from services.llm import chat_vision_json
@@ -65,7 +65,7 @@ async def list_registrations(
 
 
 @router.post("")
-async def create_registration(payload: Dict[str, Any], ctx: AuthContext = Depends(require_auth)):
+async def create_registration(payload: Dict[str, Any], ctx: AuthContext = Depends(require_posting_role)):
     try:
         return await tax_registration_service.create_registration(ctx.company_id, ctx.user_id, payload)
     except ValueError as exc:
@@ -74,7 +74,7 @@ async def create_registration(payload: Dict[str, Any], ctx: AuthContext = Depend
 
 @router.put("/{registration_id}")
 async def update_registration(
-    registration_id: str, payload: Dict[str, Any], ctx: AuthContext = Depends(require_auth)
+    registration_id: str, payload: Dict[str, Any], ctx: AuthContext = Depends(require_posting_role)
 ):
     try:
         return await tax_registration_service.update_registration(
@@ -87,7 +87,7 @@ async def update_registration(
 
 
 @router.post("/{registration_id}/deactivate")
-async def deactivate_registration(registration_id: str, ctx: AuthContext = Depends(require_auth)):
+async def deactivate_registration(registration_id: str, ctx: AuthContext = Depends(require_posting_role)):
     try:
         return await tax_registration_service.deactivate_registration(
             ctx.company_id, ctx.user_id, registration_id
@@ -103,7 +103,7 @@ async def parse_rows(payload: ImportRequest, ctx: AuthContext = Depends(require_
 
 
 @router.post("/import")
-async def import_registrations(payload: ImportRequest, ctx: AuthContext = Depends(require_auth)):
+async def import_registrations(payload: ImportRequest, ctx: AuthContext = Depends(require_posting_role)):
     try:
         summary = await tax_registration_service.import_registrations(
             ctx.company_id,
@@ -147,13 +147,13 @@ async def diff(year: Optional[int] = None, ctx: AuthContext = Depends(require_au
 
 
 @router.post("/apply")
-async def apply(year: Optional[int] = None, ctx: AuthContext = Depends(require_auth)):
+async def apply(year: Optional[int] = None, ctx: AuthContext = Depends(require_posting_role)):
     """按当前认定表重算征期（幂等）。"""
     return await filing_deadline_service.refresh_deadlines(ctx.company_id, year or date.today().year)
 
 
 @router.post("/recognize")
-async def recognize(file: UploadFile = File(...), ctx: AuthContext = Depends(require_auth)):
+async def recognize(file: UploadFile = File(...), ctx: AuthContext = Depends(require_posting_role)):
     """上传税局认定表截图 → 多模态识别成行（仍需用户确认后导入）。"""
     content = await file.read()
     mime = resolve_receipt_image_mime(file.content_type, file.filename)

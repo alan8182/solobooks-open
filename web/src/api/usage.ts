@@ -61,6 +61,7 @@ export interface MyUsageSummary {
   byScene: UsageSceneRow[]
   daily: UsageDailyRow[]
   quota: QuotaState | null
+  isCompanyOwner?: boolean
 }
 
 export function fetchMyUsage(days = 30): Promise<MyUsageSummary> {

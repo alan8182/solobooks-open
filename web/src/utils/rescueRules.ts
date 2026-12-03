@@ -165,6 +165,32 @@ export const RESCUE_RULES: Record<string, RescueRule> = {
     ],
   },
 
+  OPENING_NEGATIVE_AMOUNT: {
+    code: 'OPENING_NEGATIVE_AMOUNT',
+    title: '期初金额不能为负数',
+    severity: 'blocker',
+    reason: (ctx) => {
+      const code = text(ctx.accountCode)
+      const name = text(ctx.accountName)
+      const label = name ? `${code}（${name}）` : code || '该科目'
+      const sideLabel = ctx.side === 'credit' ? '贷方' : '借方'
+      const oppLabel = ctx.oppositeSide === 'debit' ? '借方' : '贷方'
+      const amount = text(ctx.amount)
+      const absAmount = text(ctx.absAmount)
+      if (ctx.section === 'ytd') {
+        return `损益本年累计科目 ${label} 的${sideLabel}为负数（¥${amount}）。若是红字冲减（如利息收入冲减财务费用），请切到「损益本年累计」将该行${sideLabel}改为 0，并在${oppLabel}填入 ¥${absAmount}`
+      }
+      if (ctx.section === 'balance') {
+        return `资产负债期初科目 ${label} 的${sideLabel}为负数（¥${amount}）。请切到「资产负债期初余额」将该行${sideLabel}改为 0，并在${oppLabel}填入 ¥${absAmount}`
+      }
+      return `科目 ${label} 的${sideLabel}为负数（¥${amount}），请转为${oppLabel}正数 ¥${absAmount} 后重试`
+    },
+    actions: () => [
+      { label: '去期初设置', kind: 'primary', path: '/mine/opening' },
+      { label: '返回修改', kind: 'ghost' },
+    ],
+  },
+
   DUPLICATE_VOUCHER_NO: {
     code: 'DUPLICATE_VOUCHER_NO',
     title: '凭证号重复',

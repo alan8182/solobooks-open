@@ -17,7 +17,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_posting_role
 from services import audit_share_public, audit_share_service
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,7 @@ def _http_status_for_public_error(exc: Exception) -> HTTPException:
 
 
 @owner_router.post("")
-async def create_share(req: CreateShareRequest, ctx: AuthContext = Depends(require_auth)):
+async def create_share(req: CreateShareRequest, ctx: AuthContext = Depends(require_posting_role)):
     """生成体检快照并签发协审链接。明文 token 只在本次响应返回一次。"""
     try:
         overview, token = await audit_share_service.create_share(
@@ -80,7 +80,7 @@ async def create_share(req: CreateShareRequest, ctx: AuthContext = Depends(requi
 
 
 @owner_router.post("/preview")
-async def preview_share(req: PreviewShareRequest, ctx: AuthContext = Depends(require_auth)):
+async def preview_share(req: PreviewShareRequest, ctx: AuthContext = Depends(require_posting_role)):
     """生成前脱敏预览：统计 + 异常清单样例（所见即所得）。"""
     try:
         return await audit_share_service.preview_snapshot(
@@ -105,7 +105,7 @@ async def get_share(share_id: str, ctx: AuthContext = Depends(require_auth)):
 
 
 @owner_router.post("/{share_id}/revoke")
-async def revoke_share(share_id: str, ctx: AuthContext = Depends(require_auth)):
+async def revoke_share(share_id: str, ctx: AuthContext = Depends(require_posting_role)):
     overview = await audit_share_service.revoke_share(ctx.company_id, ctx.user_id, share_id)
     if overview is None:
         raise HTTPException(status_code=404, detail="协审链接不存在")
@@ -117,7 +117,7 @@ async def update_annotation_status(
     share_id: str,
     annotation_id: str,
     req: AnnotationStatusRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_posting_role),
 ):
     """老板处理批注：已知悉/已解决/忽略，状态回写。"""
     try:

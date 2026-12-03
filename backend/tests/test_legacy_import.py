@@ -268,3 +268,56 @@ async def test_confirm_vouchers_can_post():
             await session.execute(select(JournalEntry).where(JournalEntry.company_id == company_id))
         ).scalar_one()
     assert entry.status == "posted"
+
+
+@pytest.mark.asyncio
+async def test_parse_balance_rows_flips_negative_ytd_to_opposite_side():
+    """旧账导入解析余额表时，损益本年累计红字负数自动翻向为对向正数并给出提示。"""
+    company_id = "c-legacy-neg-ytd"
+    await _setup_company(company_id)
+
+    rows = [
+        {
+            "科目编码": "5603005",
+            "科目名称": "财务费用-利息收入",
+            "期末余额借方": "0.00",
+            "期末余额贷方": "0.00",
+            "本年累计借方": "-21.05",
+            "本年累计贷方": "0.00",
+        },
+    ]
+    result = await parse_balance_rows(company_id, rows)
+
+    assert len(result["valid"]) == 1
+    row = result["valid"][0]
+    assert row["ytdDebit"] == "0.00"
+    assert row["ytdCredit"] == "21.05"
+    assert any("红字负数" in w["reason"] for w in result["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_parse_balance_rows_routes_symmetric_red_interest_to_5603005():
+    """月结型余额表中 560302 利息 借/贷同为 -13.78 时，自动落点 5603005 利息收入并翻转为 13.78/13.78。"""
+    company_id = "c-legacy-sym-interest"
+    await _setup_company(company_id)
+
+    rows = [
+        {
+            "科目编码": "560302",
+            "科目名称": "利息",
+            "期末余额借方": "0.00",
+            "期末余额贷方": "0.00",
+            "本年累计借方": "-13.78",
+            "本年累计贷方": "-13.78",
+        },
+    ]
+    result = await parse_balance_rows(
+        company_id, rows, mapping_override={"560302": "5603001"}
+    )
+
+    assert len(result["valid"]) == 1
+    row = result["valid"][0]
+    assert row["accountCode"] == "5603005"
+    assert row["ytdDebit"] == "13.78"
+    assert row["ytdCredit"] == "13.78"
+    assert any("5603005" in w["reason"] for w in result["warnings"])

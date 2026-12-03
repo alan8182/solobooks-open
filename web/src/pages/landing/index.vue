@@ -582,7 +582,7 @@ const pricingTiers: PricingTier[] = [
                 </p>
                 <div class="stage-bullets">
                   <div class="stage-bullet"><i class="ri-checkbox-circle-line" /><span><b>① 硬规则直解</b>：税费、手续费等确定项硬确认，不走大模型</span></div>
-                  <div class="stage-bullet"><i class="ri-sparkling-line" /><span><b>② AI 语义推导</b>：按交易对手与备注推导分录，你点一点确认</span></div>
+                  <div class="stage-bullet"><i class="ri-cpu-line" /><span><b>② AI 语义推导</b>：按交易对手与备注推导分录，你点一点确认</span></div>
                   <div class="stage-bullet"><i class="ri-brain-line" /><span><b>③ 专属记忆沉淀</b>：纠正一次即沉淀为专属规则，越用越准</span></div>
                 </div>
               </div>
@@ -1018,7 +1018,7 @@ const pricingTiers: PricingTier[] = [
               <!-- 背书信赖胶囊条 -->
               <div class="story-badges-row">
                 <div class="s-badge-item">
-                  <i class="ri-sparkling-line text-emerald" />
+                  <i class="ri-compass-3-line text-emerald" />
                   <span>芥子星辰 · 消灭机械劳动</span>
                 </div>
                 <div class="s-badge-item">
@@ -1158,7 +1158,7 @@ const pricingTiers: PricingTier[] = [
             <!-- 推荐标签 -->
             <div v-if="tier.badge" class="pricing-badge" :class="`badge-${tier.badgeType}`">
               <i v-if="tier.popular" class="ri-fire-line" />
-              <i v-else-if="tier.badgeType === 'neutral'" class="ri-sparkling-2-line" />
+              <i v-else-if="tier.badgeType === 'neutral'" class="ri-award-line" />
               <i v-else class="ri-shield-star-line" />
               <span>{{ tier.badge }}</span>
             </div>

@@ -19,15 +19,41 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from services.alipay_client import sign_params  # noqa: E402
+from services.alipay_client import _load_private_key, _sign_content  # noqa: E402
+
+
+def _notify_sign(params: dict[str, Any]) -> str:
+    """通知口径 RSA2 签名（剔除 sign/sign_type）——与 verify_notify_signature 互逆。
+
+    2026-11-18 线上 invalid-signature 修复后，通知验签改为剔除 sign_type
+    （alipay_client._sign_content keep_sign_type=False）；此前本脚本误用请求
+    口径的 sign_params（签名内容含 sign_type），签名与验签口径不配对，模拟
+    通知一律「验签失败」，本地收款链路演练通道随之失效。与
+    tests/test_billing_orders.py 的 _notify_sign 同写法。
+    """
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    from config import ALIPAY_PRIVATE_KEY
+
+    key = _load_private_key(ALIPAY_PRIVATE_KEY)
+    return base64.b64encode(
+        key.sign(
+            _sign_content(params, keep_sign_type=False).encode("utf-8"),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+    ).decode("ascii")
 
 
 def main() -> int:
@@ -58,7 +84,7 @@ def main() -> int:
         "notify_type": "trade_status_sync",
         "notify_id": now.strftime("%Y%m%d%H%M%S%f"),
     }
-    params["sign"] = sign_params(params)
+    params["sign"] = _notify_sign(params)
     body = "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items())
 
     for i in range(max(args.repeat, 1)):

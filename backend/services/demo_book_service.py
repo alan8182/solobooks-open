@@ -858,16 +858,26 @@ async def _seed_demo_private_expenses(company_id: str, user_id: str) -> int:
         },
     ]
 
+    # v2 模型：record_type/platform/tax_deduct_expectation 必须按同一套推导写入。
+    # 之前裸 INSERT 漏了这三列，收入样例全部落到默认 'expense'，列表按
+    # record_type 反推 direction 后收入被显示成支出（2026-11-30 全量 pytest 实测）。
+    from services.private_expense_service import (
+        _infer_platform,
+        _infer_record_type,
+        _infer_tax_expectation,
+    )
+
     now = datetime.now(timezone.utc).isoformat()
     conn = await get_conn()
     try:
         for index, row in enumerate(rows):
+            record_type = _infer_record_type(None, row["direction"], row["category"], row["title"])
             await conn.execute(
                 "INSERT INTO private_expenses "
                 "(id, company_id, user_id, title, amount, direction, category, occur_date, payer, "
                 "owner_name, private_account, is_available, memo, invoice_status, substitute_entry_id, "
-                "substitute_memo, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?) "
+                "substitute_memo, record_type, platform, tax_deduct_expectation, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO NOTHING",
                 (
                     f"pe-demo-{company_id}-{index + 1}",
@@ -884,6 +894,9 @@ async def _seed_demo_private_expenses(company_id: str, user_id: str) -> int:
                     row["is_available"],
                     row["memo"],
                     row["invoice_status"],
+                    record_type,
+                    _infer_platform(None, row["title"], row["private_account"]),
+                    _infer_tax_expectation(None, record_type, row["invoice_status"], row["title"]),
                     now,
                     now,
                 ),

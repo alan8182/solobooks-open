@@ -101,4 +101,15 @@ describe('确认卡片的付款方三值', () => {
     expect(payerCardLabel('employee_personal:张三')).toBe('员工垫付 · 张三')
     expect(payerCardLabel('employee_personal')).toBe('员工垫付')
   })
+
+  it('其他股东垫付按人拆桶：shareholder_personal:<姓名> 双向可逆', () => {
+    expect(splitPayer('shareholder_personal:李四')).toEqual({
+      kind: 'shareholder_personal',
+      employeeName: '李四',
+    })
+    expect(joinPayer('shareholder_personal', '李四')).toBe('shareholder_personal:李四')
+    expect(payerCardLabel('shareholder_personal:李四')).toBe('股东垫付 · 李四')
+    // 老板本人仍走单值 boss_personal，不混入股东前缀
+    expect(splitPayer('boss_personal').kind).toBe('boss_personal')
+  })
 })

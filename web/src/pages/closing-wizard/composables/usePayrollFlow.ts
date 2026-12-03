@@ -14,7 +14,31 @@
 import { computed, ref, type Ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import apiClient from '@/api/client'
+import type { MissingEmployeesSignal } from '@/api/salary'
 import type { useEntryStore } from '@/stores/entry'
+
+const NO_EMP_WAIVED_PREFIX = 'solobooks:payroll_no_emp_waived:'
+
+function readWaivedMonth(m: string): boolean {
+  if (!m) return false
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(`${NO_EMP_WAIVED_PREFIX}${m}`) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeWaivedMonth(m: string, waived: boolean) {
+  if (!m) return
+  try {
+    if (typeof localStorage === 'undefined') return
+    const key = `${NO_EMP_WAIVED_PREFIX}${m}`
+    if (waived) localStorage.setItem(key, '1')
+    else localStorage.removeItem(key)
+  } catch {
+    // 无 localStorage 环境下仅保留内存态
+  }
+}
 
 export function usePayrollFlow(options: {
   month: Ref<string>
@@ -58,8 +82,34 @@ export function usePayrollFlow(options: {
   const payrollHasTax = computed(() =>
     employees.value.some((emp) => safeFloat(emp.personalTax) > 0),
   )
+  const missingEmployeesSignal = computed<MissingEmployeesSignal | null>(
+    () => salarySheet.value?.missingEmployeesSignal ?? null,
+  )
+  const waivedMonths = ref<Record<string, boolean>>({})
+  const missingEmployeesWaived = computed(() => {
+    const m = month.value
+    if (!m) return false
+    if (m in waivedMonths.value) return Boolean(waivedMonths.value[m])
+    return readWaivedMonth(m)
+  })
+
+  function waiveMissingEmployees() {
+    const m = month.value
+    if (!m) return
+    waivedMonths.value = { ...waivedMonths.value, [m]: true }
+    writeWaivedMonth(m, true)
+  }
+
+  function restoreMissingEmployees() {
+    const m = month.value
+    if (!m) return
+    waivedMonths.value = { ...waivedMonths.value, [m]: false }
+    writeWaivedMonth(m, false)
+  }
+
   const hasBlockingPayroll = computed(() =>
-    employees.value.length > 0 && (!payrollAccrued.value || payrollPendingReview.value),
+    (employees.value.length === 0 && Boolean(missingEmployeesSignal.value) && !missingEmployeesWaived.value)
+    || (employees.value.length > 0 && (!payrollAccrued.value || payrollPendingReview.value)),
   )
 
   const totalNetSalary = computed(() =>
@@ -270,6 +320,10 @@ export function usePayrollFlow(options: {
     applyingSalaryStatementId,
     payrollHasSocial,
     payrollHasTax,
+    missingEmployeesSignal,
+    missingEmployeesWaived,
+    waiveMissingEmployees,
+    restoreMissingEmployees,
     hasBlockingPayroll,
     totalNetSalary,
     totalCompanyCost,

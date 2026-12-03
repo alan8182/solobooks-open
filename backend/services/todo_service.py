@@ -134,7 +134,9 @@ NON_INVOICING_INCOME_CATEGORIES: Set[str] = {
 NON_INVOICING_ACCOUNT_PREFIXES = ("1012", "5603", "4001", "4002", "2241", "1221")
 NON_INVOICING_TITLE_RE = re.compile(r"提现到账|平台提现|银行结息|存款利息|股东投入|股东注资|退税")
 
-# 无发票义务的支出分类：税费、罚没、银行金融、薪酬社保、内部划转与营业外损失均不需要供应商发票
+# 无发票义务的支出分类：税费、罚没、银行利息/汇兑、薪酬社保、内部划转与营业外损失均不需要供应商发票。
+# 银行手续费不在此列：它属于增值税应税服务，银行可开具电子发票，须提醒用户补票（≥10 元，
+# 由 TODO_SMALL_AMOUNT_THRESHOLD 兜底静默小额尾差）。
 TAX_PAYMENT_EXPENSE_CATEGORIES: Set[str] = {"税费缴纳", "所得税费用"}
 PENALTY_EXPENSE_CATEGORIES: Set[str] = {"罚款支出", "税收滞纳金"}
 NON_OPERATING_LOSS_CATEGORIES: Set[str] = {
@@ -142,7 +144,7 @@ NON_OPERATING_LOSS_CATEGORIES: Set[str] = {
     "坏账损失", "存货毁损报废损失", "长期债券投资损失", "长期股权投资损失", "自然灾害损失",
 }
 BANK_FINANCE_EXPENSE_CATEGORIES: Set[str] = {
-    "银行手续费", "银行及金融手续费", "利息费用", "汇兑损益", "现金折扣",
+    "利息费用", "汇兑损益", "现金折扣",
 }
 PAYROLL_EXPENSE_CATEGORIES: Set[str] = {"工资薪金", "工资发放", "社保公积金", "住房公积金"}
 INTERNAL_TRANSFER_EXPENSE_CATEGORIES: Set[str] = {
@@ -166,9 +168,10 @@ _NON_INVOICE_EXPENSE_RULES: Tuple[Tuple[Set[str], Tuple[str, ...], str], ...] = 
         "属于营业外支出或公益捐赠/资产损失等非采购支出，凭银行回单或收据/批文留存即可，已自动豁免补票",
     ),
     (
+        # 仅豁免利息/汇兑/现金折扣；5603002 手续费不在内，需取得银行开具的增值税发票。
         BANK_FINANCE_EXPENSE_CATEGORIES,
-        ("5603",),
-        "属于银行扣收手续费或利息/汇兑费用，通常凭银行电子回单或利息清单入账，已自动豁免补票",
+        ("5603001", "5603003", "5603004"),
+        "属于银行借款利息/汇兑差额/现金折扣，通常凭银行结息单或回单入账，已自动豁免补票",
     ),
     (
         PAYROLL_EXPENSE_CATEGORIES,
@@ -225,7 +228,8 @@ def _silent_non_invoice_income_reason(entry: Dict[str, Any]) -> Optional[str]:
 
 
 def _silent_non_invoice_expense_reason(entry: Dict[str, Any]) -> Optional[str]:
-    """若该笔支出属于税费/罚款/银行费用/薪酬社保/内部划转等无需发票事项，返回豁免原因；否则返回 None。"""
+    """若该笔支出属于税费/罚款/银行利息或汇兑/薪酬社保/内部划转等无需发票事项，返回豁免原因；
+    银行手续费属于增值税应税服务，不豁免，需提醒补开银行发票。"""
     category = str(entry.get("category") or "").strip()
     account_code = str(entry.get("accountCode") or "").strip()
     source_type = str(entry.get("sourceType") or "").strip()
@@ -235,6 +239,8 @@ def _silent_non_invoice_expense_reason(entry: Dict[str, Any]) -> Optional[str]:
     # 后者仍需要合同/发票，所以这里只豁免工资模块的来源指纹。
     if source_type.startswith("salary_"):
         return "属于工资模块生成的计提/发放/社保公积金/个税凭证，凭工资表、申报记录与银行回单入账，无需供应商发票"
+    if source_type.startswith("annual_bonus_"):
+        return "属于年终奖模块生成的计提/发放/个税凭证，凭年终奖发放表、申报记录与银行回单入账，无需供应商发票"
     for categories, prefixes, reason in _NON_INVOICE_EXPENSE_RULES:
         if category in categories or account_code.startswith(prefixes):
             return reason
@@ -446,7 +452,12 @@ def _derive_entry_todos(
         # 垫付去向已确认（老板/员工垫付）的发票不再催付款——核销由公户打款给垫付人时完成，
         # 且结账向导「已确认入账去向」区已在跟踪，再催就是让用户重复确认同一件事
         payer_str = payer
-        advancement_confirmed = payer_str == "boss_personal" or payer_str.startswith("employee_personal")
+        advancement_confirmed = (
+            payer_str == "boss_personal"
+            or payer_str == "shareholder_personal"
+            or payer_str.startswith("employee_personal")
+            or payer_str.startswith("shareholder_personal")
+        )
         # 已过账的 archive-only 发票（如"发票先到"被确认过账、或平台手续费误归档后确认）
         # 是真实费用凭证，必须参与与无票支出的跨单据撮合——排除它会让付款侧"待补票据"
         # 无人认领（2026-10-31 实测：发票列表里有票、待办却永远报缺）。draft 底稿仍是
@@ -493,7 +504,7 @@ def _derive_entry_todos(
             t["meta"]["aiSuggestion"] = _default_ai_suggestion(t, entry)
             todos.append(t)
 
-        if (payer == "boss_personal"
+        if (payer in ("boss_personal", "shareholder_personal")
                 and source != "invoice_import"
                 and str(entry.get("billingStatus") or "") != "reconciled"
                 and category not in ("其他应收款", "其他应付款", "往来款")):

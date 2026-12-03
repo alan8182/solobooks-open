@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db_session
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import StrictRequestModel
 from services.accounting_core_service import get_idempotent_response, save_idempotent_response
 from services.invoice_prior_payment_service import find_prior_payment_candidates, link_prior_payment
@@ -48,7 +48,7 @@ async def get_prior_payment_candidates(
 @router.post("/link")
 async def link_invoice_prior_payment(
     req: PriorPaymentLinkRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
     session: AsyncSession = Depends(get_db_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):

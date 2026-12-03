@@ -10,6 +10,8 @@
 
 import * as XLSX from 'xlsx'
 import { buildBankStatementDescription } from '@/utils/bankStatementDescription'
+import { looksLikeInvoiceColumns, looksLikeStatementColumns } from '@/utils/invoiceImport'
+import { readWorkbookFromBytes, trimSheetRef } from '@/utils/workbookFile'
 
 export type BankColumnMapping = Record<string, string>
 
@@ -157,7 +159,9 @@ export function resolveBankRowTime(
  * 表头行之前的前置说明行一并丢弃。找不到结构化表头时退回整表对象数组。
  */
 export function parseBankSheet(sheet: XLSX.WorkSheet): Record<string, unknown>[] {
-  const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' }) as unknown[][]
+  const trimmedSheet = trimSheetRef(sheet)
+  if (!trimmedSheet || !trimmedSheet['!ref']) return []
+  const rawRows = XLSX.utils.sheet_to_json(trimmedSheet, { header: 1, defval: '' }) as unknown[][]
 
   let headerIndex = -1
   for (let i = 0; i < rawRows.length; i++) {
@@ -180,7 +184,7 @@ export function parseBankSheet(sheet: XLSX.WorkSheet): Record<string, unknown>[]
   }
 
   if (headerIndex === -1) {
-    return XLSX.utils.sheet_to_json(sheet, { defval: '' }) as Record<string, unknown>[]
+    return XLSX.utils.sheet_to_json(trimmedSheet, { defval: '' }) as Record<string, unknown>[]
   }
 
   const headers = rawRows[headerIndex].map(h => String(h ?? '').trim())
@@ -234,11 +238,22 @@ export function parseBankSheet(sheet: XLSX.WorkSheet): Record<string, unknown>[]
   return json
 }
 
-/** 解析上传文件的字节内容（xlsx/xls/csv 均可，SheetJS 自动嗅探），取第一个工作表 */
+/** 解析上传文件的字节内容（xlsx/xls/csv 均可，支持 UTF-8/GBK/UTF-16 文本解码），取第一个工作表 */
 export function parseBankWorkbookData(data: Uint8Array): Record<string, unknown>[] {
-  const workbook = XLSX.read(data, { type: 'array' })
+  const workbook = readWorkbookFromBytes(data)
   const sheet = workbook.Sheets[workbook.SheetNames[0]]
   return parseBankSheet(sheet)
+}
+
+/**
+ * 判断表格文件能否进入银行流水导入，返回拒绝原因；null 表示可以继续。
+ * 与 invoiceFileRejection 对称：拦截把数电/税务发票汇总表误传到银行流水入口。
+ */
+export function bankFileRejection(columns: string[]): string | null {
+  if (looksLikeInvoiceColumns(columns) && !looksLikeStatementColumns(columns)) {
+    return '这是发票明细表，不是银行流水。请到「发票」页面或结账向导「导入发票」上传。'
+  }
+  return null
 }
 
 /**
@@ -258,7 +273,7 @@ export function detectBankColumnMapping(columns: string[]): BankColumnMapping {
 
   const dateCandidates = columns.filter((col) => {
     const lc = col.toLowerCase()
-    return !/对方/.test(lc) && !isBankTimeOnlyColumn(col) && /交易日期|记账日期|入账日期|起息日期|日期|交易日|date/i.test(lc)
+    return !/对方|开票|发票/.test(lc) && !isBankTimeOnlyColumn(col) && /交易日期|记账日期|入账日期|起息日期|日期|交易日|date/i.test(lc)
   })
   const timeCandidates = columns.filter((col) => {
     const lc = col.toLowerCase()
@@ -330,9 +345,29 @@ export function bankColumnDescriptionRole(colName: string): string {
   if (/付款人|付款方|付款单位/i.test(name)) return '付款人'
   if (/对手方|对方|收付方|收\(付\)方|交易对手/i.test(name)) return '对方户名'
 
-  if (/交易摘要|摘要|描述|description|desc|remark/i.test(name)) return '摘要'
-  if (/附言|用途|备注|附加信息|备注信息|附加备注|comment|purpose/i.test(name)) return '附言'
+  // 先判附言/用途/备注，再判摘要：中行双语表头「交易附言[ Remark ]」「备注[ Remarks ]」
+  // 含英文 remark，放在摘要之后会被误判成摘要并被后续列覆盖。
+  if (/附言|用途|备注|附加信息|备注信息|附加备注|comment|purpose|remark/i.test(name)) return '附言'
+  if (/交易摘要|摘要|描述|description|desc/i.test(name)) return '摘要'
   return ''
+}
+
+function isPrimaryCommentColumn(colName: string): boolean {
+  return /附言|用途|comment|purpose/i.test(colName)
+}
+
+function isTechnicalBankChannelCode(text: string): boolean {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (!normalized || /[^\x20-\x7e]/.test(normalized)) return false
+  return /^(?:ibps|cnaps|hvps|beps|cips|obss|giro)(?:\d|[._-]|\s+\S*\d)/i.test(normalized)
+    || /^[a-z]{2,8}[._-]\d[\w.\-\s]*$/i.test(normalized)
+}
+
+function commentSemanticKey(text: string): string {
+  return text
+    .replace(/^\s*(?:附言|备注|用途)\s*[:：]\s*/i, '')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
 }
 
 /**
@@ -353,6 +388,10 @@ function collectDescriptionParts(row: Record<string, unknown>): DescriptionParts
     payeeName: '',
     payerName: '',
   }
+  const summaries: string[] = []
+  const primaryComments: string[] = []
+  const secondaryComments: string[] = []
+
   for (const [col, val] of Object.entries(row)) {
     const colName = String(col).trim()
     const strVal = String(val ?? '').trim()
@@ -362,10 +401,37 @@ function collectDescriptionParts(row: Record<string, unknown>): DescriptionParts
       case '对方户名': parts.counterpartyName = strVal; break
       case '收款人': parts.payeeName = strVal; break
       case '付款人': parts.payerName = strVal; break
-      case '摘要': parts.summaryText = strVal; break
-      case '附言': parts.commentText = strVal; break
+      case '摘要': summaries.push(strVal); break
+      case '附言':
+        if (isPrimaryCommentColumn(colName)) {
+          primaryComments.push(strVal)
+        } else {
+          secondaryComments.push(strVal)
+        }
+        break
     }
   }
+
+  parts.summaryText = summaries.join(' | ')
+
+  const mergedComments: string[] = []
+  const seen = new Set<string>()
+  const pushUniqueComment = (text: string) => {
+    const key = commentSemanticKey(text)
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    mergedComments.push(text)
+  }
+
+  for (const item of primaryComments) {
+    pushUniqueComment(item)
+  }
+  for (const item of secondaryComments) {
+    if (primaryComments.length > 0 && isTechnicalBankChannelCode(item)) continue
+    pushUniqueComment(item)
+  }
+
+  parts.commentText = mergedComments.join('；')
   return parts
 }
 
@@ -495,10 +561,21 @@ export function buildBankRows(
       resolvedCounterparty = effectiveCounterparty || effectivePayee || effectivePayer
     }
 
+    const effectiveType = mappedType || parts.typeName
+    const effectiveComment = mappedComment || parts.commentText
+    const rawSummary = parts.summaryText || out.description
+    const effectiveSummary = (effectiveType || effectiveComment)
+      ? rawSummary
+        .split(/[|｜]/)
+        .map(seg => seg.trim())
+        .filter(seg => seg && !isTechnicalBankChannelCode(seg))
+        .join(' | ')
+      : rawSummary
+
     out.description = buildBankStatementDescription({
-      typeName: mappedType || parts.typeName,
-      summaryText: parts.summaryText || out.description,
-      commentText: mappedComment || parts.commentText,
+      typeName: effectiveType,
+      summaryText: effectiveSummary,
+      commentText: effectiveComment,
       counterpartyName: resolvedCounterparty,
     })
 
@@ -510,4 +587,92 @@ export function buildBankRows(
   }
 
   return { rows, skippedInvalidDate }
+}
+
+export interface DetectedOwnBankInfo {
+  accountNo: string
+  bankName: string
+}
+
+/**
+ * 从网银导出的原始行中提取「己方银行账号 / 己方开户行」（用于多账户导入时自动匹配目标卡并防串卡）。
+ * 只认明确带「己方/本方」前缀的列，避免误把收款人/对方账号当成本方账号。
+ */
+export function detectOwnBankAccountFromRows(
+  rawRows: Record<string, unknown>[],
+): DetectedOwnBankInfo {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) {
+    return { accountNo: '', bankName: '' }
+  }
+  const sample = rawRows.slice(0, 20)
+  const columns = Object.keys(sample[0] || {})
+  const acctCol = columns.find(c =>
+    /(?:己方|本方).*(?:账号|卡号)|^(?:己方|本方)账户$/i.test(String(c).trim()),
+  )
+  const bankCol = columns.find(c =>
+    /(?:己方|本方).*开户行|(?:己方|本方)银行(?:名称)?$/i.test(String(c).trim()),
+  )
+
+  const pickFirstValue = (col?: string): string => {
+    if (!col) return ''
+    for (const row of sample) {
+      const val = String(row[col] ?? '').trim()
+      if (val && !/^[-\u2014]+$/.test(val)) return val
+    }
+    return ''
+  }
+
+  const rawNo = pickFirstValue(acctCol)
+  const accountNo = rawNo.replace(/[\s\-_]+/g, '').toUpperCase()
+  const bankName = pickFirstValue(bankCol)
+  return { accountNo, bankName }
+}
+
+export interface BankAccountMatchCandidate {
+  id: string
+  name: string
+  bankName?: string
+  accountNo?: string
+  accountNoLast4?: string
+  isActive?: boolean
+}
+
+/** 根据提取出的己方账号/开户行匹配启用的银行账户（与后端 match_bank_account_by_number 同口径）。 */
+export function matchBankAccountOption<T extends BankAccountMatchCandidate>(
+  accounts: T[],
+  info: DetectedOwnBankInfo,
+): T | null {
+  const active = accounts.filter(a => a.isActive !== false)
+  if (active.length === 0) return null
+  const normNo = String(info.accountNo || '').replace(/[\s\-_]+/g, '').toUpperCase()
+  const digits = normNo.replace(/\D/g, '')
+  const last4 = digits.length >= 4 ? digits.slice(-4) : (normNo.length >= 4 ? normNo.slice(-4) : normNo)
+  const bankName = String(info.bankName || '').trim()
+
+  if (normNo) {
+    for (const acct of active) {
+      const acctNo = String(acct.accountNo || '').replace(/[\s\-_]+/g, '').toUpperCase()
+      if (acctNo && (acctNo === normNo || (acctNo.length >= 6 && (acctNo.includes(normNo) || normNo.includes(acctNo))))) {
+        return acct
+      }
+    }
+  }
+  if (last4.length === 4) {
+    const hits = active.filter(acct => {
+      const aLast4 = acct.accountNoLast4 || String(acct.accountNo || '').replace(/\D/g, '').slice(-4)
+      return aLast4 === last4 || acct.name.includes(last4)
+    })
+    if (hits.length === 1) return hits[0]
+    if (hits.length > 1 && bankName) {
+      const narrowed = hits.filter(a => a.bankName && bankName.includes(a.bankName))
+      if (narrowed.length === 1) return narrowed[0]
+    }
+  }
+  if (bankName) {
+    const hits = active.filter(
+      a => (a.bankName && bankName.includes(a.bankName)) || (a.name && bankName.includes(a.name)),
+    )
+    if (hits.length === 1) return hits[0]
+  }
+  return null
 }

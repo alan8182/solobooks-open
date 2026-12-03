@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
-  NAlert, NButton, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSpace, useMessage,
+  NAlert, NButton, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSpace, NSwitch, useMessage,
 } from 'naive-ui'
 import dayjs from 'dayjs'
 import { correctRdUnallocated } from '@/api/rd'
@@ -64,6 +64,7 @@ watch(
         allocationMethod: 'direct',
         allocationBasis: '',
         notes: '',
+        isOverseas: false,
       },
     ]
   },
@@ -78,6 +79,7 @@ function addAllocation() {
     allocationMethod: 'other',
     allocationBasis: '',
     notes: '',
+    isOverseas: false,
   })
 }
 
@@ -86,6 +88,18 @@ function removeAllocation(index: number) {
     allocations.value.splice(index, 1)
   }
 }
+
+// 费用类别离开「委外研发费」时清掉境外标志（后端也会强制归一，UI 保持同源）
+watch(
+  () => allocations.value.map((item) => item.expenseType).join('|'),
+  () => {
+    for (const item of allocations.value) {
+      if (item.expenseType !== 'outsourced' && item.isOverseas) {
+        item.isOverseas = false
+      }
+    }
+  },
+)
 
 async function handleSubmit() {
   if (!props.target || !correctionReason.value.trim()) return
@@ -190,6 +204,16 @@ async function handleSubmit() {
                 :options="expenseTypeOptions"
                 placeholder="请选择类别"
               />
+            </NFormItem>
+            <NFormItem
+              v-if="allocation.expenseType === 'outsourced'"
+              label="委托境外研发"
+              :show-feedback="false"
+            >
+              <label class="overseas-switch">
+                <NSwitch v-model:value="allocation.isOverseas" size="small" />
+                <span>{{ allocation.isOverseas ? '境外' : '境内' }}</span>
+              </label>
             </NFormItem>
             <NFormItem label="分摊金额" :show-feedback="false">
               <NInputNumber
@@ -306,6 +330,15 @@ async function handleSubmit() {
 }
 .action-col {
   padding-bottom: 2px;
+}
+.overseas-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px;
+  font-size: 13px;
+  color: var(--solo-text-secondary);
+  cursor: pointer;
 }
 .balance-summary {
   margin-top: 14px;

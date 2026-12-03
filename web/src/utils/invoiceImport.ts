@@ -160,6 +160,7 @@ const INVOICE_HEADER_PATTERNS: RegExp[] = [
   /销方名称|销售方名称|销方识别号|销售方识别号/,
   /购买方名称|购方名称|购方识别号|购买方识别号/,
   /价税合计|不含税金额|税额|税率/,
+  /税收分类编码|货物或应税劳务|发票票种|发票状态/,
   /invoice.*(no|num|date|amount)|seller|buyer/i,
 ]
 
@@ -171,6 +172,12 @@ function normalizeColumns(columns: string[]): string[] {
 export function looksLikeStatementColumns(columns: string[]): boolean {
   const cols = normalizeColumns(columns)
   return STATEMENT_HEADER_PATTERNS.filter((pattern) => cols.some((column) => pattern.test(column))).length >= 2
+}
+
+/** 表头像发票明细（至少命中两条不同特征，避免银行流水偶含单个词误伤）。 */
+export function looksLikeInvoiceColumns(columns: string[]): boolean {
+  const cols = normalizeColumns(columns)
+  return INVOICE_HEADER_PATTERNS.filter((pattern) => cols.some((column) => pattern.test(column))).length >= 2
 }
 
 /** 表头里是否至少有一个发票字段。 */
@@ -196,4 +203,22 @@ export function invoiceFileRejection(
     return '表头里没有发票号码、开票日期、购销方等发票字段，这不像税务发票明细导出文件。'
   }
   return null
+}
+
+/**
+ * 发票台账行是否允许直接删除：
+ * 只有关联凭证仍处于待过账（draft / pending_review）时可删；
+ * 已过账凭证不可变，只能红冲。
+ */
+export function canDeleteInvoiceLedgerRow(row: {
+  entryId?: string | null
+  voucherStatus?: string | null
+  voucherRef?: string | null
+}): boolean {
+  if (!row.entryId) return false
+  const status = String(row.voucherStatus || '').trim()
+  if (status) {
+    return status === 'draft' || status === 'pending_review'
+  }
+  return !String(row.voucherRef || '').trim()
 }

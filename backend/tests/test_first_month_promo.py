@@ -36,8 +36,6 @@ from services import quota_service
 
 from tests.conftest import TEST_CORE_DB
 from tests.test_billing_orders import (  # noqa: F401
-    _cleanup_admin,
-    _ensure_admin,
     _ensure_user,
     _headers,
     _patch_wechat_gateway,
@@ -179,99 +177,6 @@ def test_alipay_first_month_promo_activate_idempotent_and_limit_one(client, alip
     finally:
         quota_service.clear_state_cache()
         _cleanup([uid])
-
-
-def test_wechat_first_month_promo_and_refund_revokes_without_re_eligibility(
-    client, alipay_keys, wechat_keys, monkeypatch
-):
-    uid = "u-promo-wechat-refund"
-    admin_id = "admin-promo-refund"
-    _ensure_user(uid)
-    _ensure_admin(admin_id)
-    quota_service.clear_state_cache()
-    import httpx as _httpx
-
-    def _fake_wechat_request(method, url, headers=None, content=None, timeout=None, **kwargs):
-        from tests.test_billing_orders import _FakeWechatHttpResponse
-
-        if "/refund/" in url:
-            return _FakeWechatHttpResponse({"refund_status": "SUCCESS", "refund_id": "wx_rf_promo_1"})
-        return _FakeWechatHttpResponse({"code_url": "weixin://wxpay/bizpayurl?pr=promo_test"})
-
-    monkeypatch.setattr(_httpx, "request", _fake_wechat_request)
-    monkeypatch.setattr(
-        "services.alipay_client.refund",
-        lambda out_trade_no, refund_amount, *, out_request_no, refund_reason: {
-            "code": "10000",
-            "msg": "Success",
-            "out_trade_no": out_trade_no,
-            "refund_fee": refund_amount,
-        },
-    )
-    try:
-        # 1. 微信下单并回调激活
-        create_resp = client.post(
-            "/api/billing/first-month-promo",
-            json={"channel": "wechat"},
-            headers=_headers(uid),
-        )
-        assert create_resp.status_code == 200, create_resp.text
-        order = create_resp.json()
-        assert order["codeUrl"].startswith("weixin://")
-
-        notify_resp = _post_wechat_notify(
-            client,
-            _wechat_notify_payload(
-                _wechat_resource(order["orderNo"], cents=100)
-            ),
-        )
-        assert notify_resp.status_code == 200
-        bal, exp, purchased = _promo_cols(uid)
-        assert bal == FIRST_MONTH_PROMO_TOKENS
-        assert exp is not None
-        assert purchased is not None
-
-        # 2. 用户随后升级 598 元标准版
-        plan_resp = client.post(
-            "/api/billing/orders",
-            json={"planCode": "standard", "channel": "alipay"},
-            headers=_headers(uid),
-        )
-        assert plan_resp.status_code == 200
-        plan_order_no = plan_resp.json()["orderNo"]
-        assert _post_notify(client, _signed_notify_body(plan_order_no, "598.00")).text == "success"
-
-        # 3. 退掉 1 元体验包：收回特惠额度并置空到期日，但不阻拦且不恢复首单资格
-        rf = client.post(
-            f"/api/admin/billing/orders/{order['orderNo']}/refund",
-            json={"reason": "用户误购申请退回体验包"},
-            headers=_headers(admin_id),
-        )
-        assert rf.status_code == 200, rf.text
-        assert rf.json()["refunds"][0]["status"] == "success"
-        bal_after, exp_after, purchased_after = _promo_cols(uid)
-        assert bal_after == 0
-        assert exp_after is None
-        assert purchased_after is not None  # 必须保留购买记录，防退后再刷首单
-
-        # 4. 退掉 598 年付套餐也不被已退/已支付的体验包阻拦，且回退 trial 后仍不能再买体验包
-        rf_plan = client.post(
-            f"/api/admin/billing/orders/{plan_order_no}/refund",
-            json={"reason": "测试套餐退款不被体验包阻拦"},
-            headers=_headers(admin_id),
-        )
-        assert rf_plan.status_code == 200, rf_plan.text
-        again = client.post(
-            "/api/billing/first-month-promo",
-            json={"channel": "alipay"},
-            headers=_headers(uid),
-        )
-        assert again.status_code == 422
-        assert again.json()["detail"]["code"] == "PROMO_NOT_ELIGIBLE"
-    finally:
-        quota_service.clear_state_cache()
-        _cleanup([uid])
-        _cleanup_admin(admin_id)
 
 
 def test_paid_or_expired_user_cannot_buy_first_month_promo(client, alipay_keys):

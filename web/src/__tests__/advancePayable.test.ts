@@ -8,7 +8,8 @@
  * - 认可入账必须保留 owner_transfer 方向（否则 2241 冲减会被记成费用）；
  * - 用户改选其他分类后不再展示冲减承诺。
  */
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { ref } from 'vue'
 
 vi.mock('naive-ui', () => ({
@@ -29,6 +30,12 @@ vi.mock('@/api/rd', () => ({
 
 import apiClient from '@/api/client'
 import { useReconciliationWorkspace } from '@/pages/closing-wizard/composables/useReconciliationWorkspace'
+// 9a477a4e 起 useReconciliationWorkspace 组装时读 workspace 视图 store：
+// 直接在用例外调用 composable 需要 active pinia（仓库惯例同 adminFramework）
+beforeEach(() => {
+  setActivePinia(createPinia())
+})
+
 
 function buildWorkspace() {
   return useReconciliationWorkspace({

@@ -1,14 +1,25 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { accountingErrorText } from '@/utils/errors'
 import { NButton, NCheckbox, NInput, NModal, NSelect, NTag, useMessage } from 'naive-ui'
 import { approveAgentAction, rejectAgentAction, type AgentActionItem } from '@/api/agent'
 import { getBackfillTarget } from '@/api/accounting'
 import { getAuxiliaryOptions, type AuxiliaryOptions } from '@/api/auxiliary'
 import { useAuthStore } from '@/stores/auth'
+import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { usePayeeEmployees } from '@/composables/usePayeeEmployees'
 import { guideStartDate } from '@/composables/startDateGuide'
+import { accountForCategory, getAccountMappingItems, loadAccountMapping } from '@/utils/accounting'
+import { categoryPlainHint, formatAccountPreviewLabel } from '@/utils/closingWizard'
+import {
+  buildBatchCategoryOptions,
+  formatBatchCardTitle,
+  formatBatchRowHeading,
+  resolveBatchClosingMonth,
+  type VoucherRowLike,
+} from '@/utils/agentActionCard'
 import {
   INCOME_PAYER_OPTIONS,
   PAYER_OPTIONS,
@@ -18,18 +29,7 @@ import {
   type PayerKind,
 } from '@/utils/fundsChannel'
 
-interface VoucherRow {
-  direction?: string
-  amount?: number
-  title?: string
-  category?: string
-  occurDate?: string
-  payer?: string
-  merchant?: string
-  note?: string
-  statementId?: string
-  sourceType?: string
-}
+interface VoucherRow extends VoucherRowLike {}
 
 const props = defineProps<{
   action: AgentActionItem
@@ -39,8 +39,28 @@ const emit = defineEmits<{
   (e: 'resolved'): void
 }>()
 
+function resolveRouter() {
+  try {
+    return useRouter()
+  } catch {
+    return null
+  }
+}
+
+function resolveViewStore() {
+  try {
+    return useWorkspaceViewStore()
+  } catch {
+    return null
+  }
+}
+
+const router = resolveRouter()
+const viewStore = resolveViewStore()
+const isBossView = computed(() => viewStore?.isBoss ?? true)
 const message = useMessage()
 const authStore = useAuthStore()
+const mappingReady = ref(false)
 const busy = reactive({ approving: false, rejecting: false })
 const local = reactive({
   status: props.action.status,
@@ -330,6 +350,58 @@ const includedIndexes = computed(() =>
   rows.map((r, i) => (r.include ? i : -1)).filter((i) => i >= 0),
 )
 
+onMounted(() => {
+  if (isBatch.value && local.status === 'pending') {
+    void loadAccountMapping().finally(() => {
+      mappingReady.value = true
+    })
+  }
+})
+
+function batchHeading(row: VoucherRow) {
+  return formatBatchRowHeading(row)
+}
+
+function batchDirectionTag(direction?: string): string {
+  if (direction === 'income') return '收入'
+  if (direction === 'owner_transfer') return '调拨'
+  return '支出'
+}
+
+function categoryOptionsFor(item: { row: VoucherRow; editedCategory: string }) {
+  void mappingReady.value
+  return buildBatchCategoryOptions(
+    getAccountMappingItems(),
+    item.row.direction,
+    item.editedCategory || item.row.category,
+  )
+}
+
+function rowAccountPreview(item: { row: VoucherRow; editedCategory: string }) {
+  void mappingReady.value
+  const cat = String(item.editedCategory || item.row.category || '').trim()
+  if (!cat) return { accountLabel: '', plainHint: '' }
+  const account = accountForCategory(cat)
+  return {
+    accountLabel: formatAccountPreviewLabel(cat, account),
+    plainHint: categoryPlainHint(cat),
+  }
+}
+
+const batchClosingMonth = computed(() =>
+  resolveBatchClosingMonth(
+    rows.map((r) => r.row),
+    closingBinding.value?.month,
+  ),
+)
+
+function goToClosingWizard() {
+  if (!router?.push) return
+  const query: Record<string, string> = { step: '2' }
+  if (batchClosingMonth.value) query.month = batchClosingMonth.value
+  void router.push({ path: '/closing-wizard', query })
+}
+
 async function doApprove(opts: Parameters<typeof approveAgentAction>[1] = {}) {
   busy.approving = true
   try {
@@ -553,7 +625,7 @@ const approveText = computed(() => {
   if (isMatch.value) return '确认对账'
   if (isAssetClosure.value) return '确认处理'
   if (isAccrual.value) return '确认计提'
-  if (isBatch.value) return `确认记录（${includedIndexes.value.length} 笔）`
+  if (isBatch.value) return rows.length === 1 ? '确认入账' : `确认记录（${includedIndexes.value.length} 笔）`
   return '确认记录'
 })
 </script>
@@ -572,7 +644,7 @@ const approveText = computed(() => {
               : isAccrual
                 ? `${accrualKindText}（${accrualData.month}）`
                   : isBatch
-                    ? `批量记账（${(payload.items as VoucherRow[]).length} 笔）`
+                    ? formatBatchCardTitle((payload.items as VoucherRow[]).length, isBankStatementBatch)
                     : action.title || '记账草稿'
         }}
       </span>
@@ -833,23 +905,46 @@ const approveText = computed(() => {
       <div v-for="(r, i) in rows" :key="i" class="batch-row">
         <div class="row-head">
           <NCheckbox
-            v-if="local.status === 'pending'"
+            v-if="local.status === 'pending' && rows.length > 1"
             v-model:checked="r.include"
             size="small"
           />
           <span v-else class="row-dot" :class="rowDotStatus(i)" />
-          <span class="row-title">{{ r.row.title }}</span>
+          <span
+            class="row-dir-tag"
+            :class="
+              r.row.direction === 'income'
+                ? 'is-income'
+                : r.row.direction === 'owner_transfer'
+                  ? 'is-transfer'
+                  : 'is-expense'
+            "
+          >
+            {{ batchDirectionTag(r.row.direction) }}
+          </span>
+          <span
+            class="row-title-wrap"
+            :title="batchHeading(r.row).rawTooltip || batchHeading(r.row).primary"
+          >
+            <span class="row-title">{{ batchHeading(r.row).primary }}</span>
+            <span v-if="batchHeading(r.row).secondary" class="row-subtitle">
+              · {{ batchHeading(r.row).secondary }}
+            </span>
+          </span>
           <span class="row-amount" :class="r.row.direction === 'income' ? 'is-income' : ''">
             {{ rowAmount(r.row) }}
           </span>
         </div>
-        <div class="row-fields">
-          <NInput
+        <div class="row-fields" :class="{ 'no-checkbox': !(local.status === 'pending' && rows.length > 1) }">
+          <NSelect
             v-if="local.status === 'pending'"
             v-model:value="r.editedCategory"
+            :options="categoryOptionsFor(r)"
+            filterable
+            tag
             size="tiny"
-            placeholder="分类"
-            class="row-category-input"
+            placeholder="选择分类"
+            class="row-category-select"
           />
           <span v-else class="row-field">
             {{ (batchResults?.[i]?.category as string) || r.row.category }}
@@ -859,6 +954,26 @@ const approveText = computed(() => {
           <span class="row-result" v-if="batchResults && batchResults[i]">
             {{ resultLine(batchResults[i]) }}
           </span>
+        </div>
+        <div
+          v-if="
+            rowAccountPreview(r).accountLabel ||
+            (isBossView && rowAccountPreview(r).plainHint) ||
+            r.row.note
+          "
+          class="row-preview"
+          :class="{ 'no-checkbox': !(local.status === 'pending' && rows.length > 1) }"
+        >
+          <span
+            v-if="isBossView && rowAccountPreview(r).plainHint"
+            class="row-preview-plain"
+          >
+            {{ rowAccountPreview(r).plainHint }}
+          </span>
+          <span v-if="rowAccountPreview(r).accountLabel" class="row-preview-acct">
+            {{ isBossView ? '科目：' : '映射科目：' }}{{ rowAccountPreview(r).accountLabel }}
+          </span>
+          <span v-if="r.row.note" class="row-preview-note">{{ r.row.note }}</span>
         </div>
       </div>
     </div>
@@ -961,17 +1076,31 @@ const approveText = computed(() => {
     </div>
 
     <div class="card-actions" v-if="local.status === 'pending'">
-      <NButton size="small" quaternary :disabled="busy.approving" @click="reject">
-        放弃
-      </NButton>
-      <NButton
-        size="small"
-        type="primary"
-        :loading="busy.approving"
-        @click="isBatch ? approveBatch() : approveSingle()"
-      >
-        {{ approveText }}
-      </NButton>
+      <div class="card-actions-left">
+        <NButton
+          v-if="isBankStatementBatch && router"
+          size="small"
+          text
+          type="primary"
+          @click="goToClosingWizard"
+        >
+          去月度结账核对
+          <template #icon><i class="ri-arrow-right-line" /></template>
+        </NButton>
+      </div>
+      <div class="card-actions-right">
+        <NButton size="small" quaternary :disabled="busy.approving" @click="reject">
+          放弃
+        </NButton>
+        <NButton
+          size="small"
+          type="primary"
+          :loading="busy.approving"
+          @click="isBatch ? approveBatch() : approveSingle()"
+        >
+          {{ approveText }}
+        </NButton>
+      </div>
     </div>
 
     <NModal
@@ -1120,12 +1249,46 @@ const approveText = computed(() => {
 .row-dot.failed {
   background: var(--solo-expense, #bd3d3d);
 }
-.row-title {
+.row-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
   flex: 1;
-  color: var(--solo-text-primary, #182230);
+  min-width: 0;
+  overflow: hidden;
+}
+.row-title {
+  color: var(--solo-text-primary);
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.row-subtitle {
+  color: var(--solo-text-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-dir-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--solo-radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+}
+.row-dir-tag.is-income {
+  background: var(--solo-income-bg);
+  color: var(--solo-income);
+}
+.row-dir-tag.is-expense {
+  background: var(--solo-expense-bg);
+  color: var(--solo-expense);
+}
+.row-dir-tag.is-transfer {
+  background: var(--solo-bg-blue-soft);
+  color: var(--solo-primary);
 }
 .row-amount {
   font-weight: 600;
@@ -1136,12 +1299,39 @@ const approveText = computed(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 6px;
   padding-left: 24px;
   flex-wrap: wrap;
 }
-.row-category-input {
-  width: 130px;
+.row-fields.no-checkbox {
+  padding-left: 16px;
+}
+.row-category-select {
+  width: 170px;
+}
+.row-preview {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 5px;
+  padding-left: 24px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--solo-text-secondary);
+}
+.row-preview.no-checkbox {
+  padding-left: 16px;
+}
+.row-preview-plain {
+  color: var(--solo-text-secondary);
+}
+.row-preview-acct {
+  color: var(--solo-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.row-preview-note {
+  color: var(--solo-text-muted);
 }
 .row-field {
   font-size: 12px;
@@ -1170,9 +1360,16 @@ const approveText = computed(() => {
 }
 .card-actions {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
   margin-top: 10px;
+}
+.card-actions-left,
+.card-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* 对账建议 */

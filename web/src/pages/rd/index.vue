@@ -7,7 +7,9 @@ import {
 } from 'naive-ui'
 import dayjs from 'dayjs'
 import { usePageRefresh } from '@/composables/usePageRefresh'
+import { useAuthStore } from '@/stores/auth'
 import {
+  exportRdAuditPapers, exportRdOfficialAuxiliary,
   getRdEvidence, getRdEvidenceTypes, getRdExpenseTypes, getRdLedger,
   getRdProjects, getRdReconciliationSummary, getRdUnallocated,
 } from '@/api/rd'
@@ -17,6 +19,7 @@ import type {
 import type { RdExpenseTypeOption, RdProject } from '@/api/types'
 import { formatMoney } from '@/utils/format'
 import { saveWorkbook } from '@/utils/export'
+import { saveBlobFile } from '@/utils/download'
 
 import RdLedgerTab from './components/RdLedgerTab.vue'
 import RdProjectsTab from './components/RdProjectsTab.vue'
@@ -29,6 +32,7 @@ import RdEvidenceModal from './components/RdEvidenceModal.vue'
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const authStore = useAuthStore()
 
 type TabKey = 'ledger' | 'projects' | 'unallocated' | 'reconciliation'
 
@@ -157,6 +161,55 @@ function viewProjectLedger(projectId: string) {
 }
 
 // Excel 导出
+const exportingOfficial = ref(false)
+const exportingPapers = ref(false)
+
+const companyName = computed(
+  () => authStore.companies.find((co) => co.company_id === authStore.currentCompanyId)?.name ?? '',
+)
+
+function exportFileName(prefix: string) {
+  const start = dayjs(period.value[0]).format('YYYYMMDD')
+  const end = dayjs(period.value[1]).format('YYYYMMDD')
+  const name = companyName.value ? `${companyName.value}_` : ''
+  return `${prefix}_${name}${start}_${end}.xlsx`
+}
+
+/** 官方 12 列多项目辅助账：后端生成（一项目×年度一 sheet），前端只负责落盘。 */
+async function exportOfficialAuxiliary() {
+  exportingOfficial.value = true
+  try {
+    const blob = await exportRdOfficialAuxiliary({
+      startDate: dayjs(period.value[0]).format('YYYY-MM-DD'),
+      endDate: dayjs(period.value[1]).format('YYYY-MM-DD'),
+      projectId: selectedProject.value || undefined,
+    })
+    saveBlobFile(blob, exportFileName('研发支出辅助账'))
+    message.success('官方辅助账已生成')
+  } catch {
+    message.error('官方辅助账导出失败（所选期间可能没有研发归集明细）')
+  } finally {
+    exportingOfficial.value = false
+  }
+}
+
+/** 研发费用审计底稿：汇总审定表 + 按费用类别审定表/科目检查表。 */
+async function exportAuditPapers() {
+  exportingPapers.value = true
+  try {
+    const blob = await exportRdAuditPapers({
+      startDate: dayjs(period.value[0]).format('YYYY-MM-DD'),
+      endDate: dayjs(period.value[1]).format('YYYY-MM-DD'),
+    })
+    saveBlobFile(blob, exportFileName('研发费用审计底稿'))
+    message.success('审计底稿已生成')
+  } catch {
+    message.error('审计底稿导出失败')
+  } finally {
+    exportingPapers.value = false
+  }
+}
+
 async function exportLedger() {
   if (!ledgerItems.value.length && !unallocatedItems.value.length) {
     message.warning('当前没有可导出的研发费用数据')
@@ -436,12 +489,16 @@ usePageRefresh(load)
       :period="period"
       :application-region="applicationRegion"
       :application-batch="applicationBatch"
+      :exporting-official="exportingOfficial"
+      :exporting-papers="exportingPapers"
       @update:selected-project="selectedProject = $event"
       @update:period="period = $event"
       @update:application-region="applicationRegion = $event"
       @update:application-batch="applicationBatch = $event"
       @search="load"
       @export="exportLedger"
+      @export-official="exportOfficialAuxiliary"
+      @export-papers="exportAuditPapers"
     />
 
     <RdProjectsTab

@@ -2,7 +2,7 @@
 # Licensed under the SoloBooks License v2.0.
 
 from fastapi import APIRouter, Depends, HTTPException
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import CategoryCreate, CategoryUpdate, CategoryResponse
 from services.category_service import (
     list_categories, create_category, update_category, delete_category,
@@ -25,7 +25,7 @@ async def get_categories(ctx: AuthContext = Depends(require_auth)):
 
 
 @router.post("", response_model=CategoryResponse)
-async def add_category(req: CategoryCreate, ctx: AuthContext = Depends(require_auth)):
+async def add_category(req: CategoryCreate, ctx: AuthContext = Depends(require_write_role)):
     """Create a custom category."""
     cat = await create_category(
         ctx.company_id, req.name, req.direction,
@@ -35,7 +35,7 @@ async def add_category(req: CategoryCreate, ctx: AuthContext = Depends(require_a
 
 
 @router.put("/{category_id}", response_model=CategoryResponse)
-async def edit_category(category_id: str, req: CategoryUpdate, ctx: AuthContext = Depends(require_auth)):
+async def edit_category(category_id: str, req: CategoryUpdate, ctx: AuthContext = Depends(require_write_role)):
     """Update a category."""
     updates = req.dict(exclude_unset=True, exclude_none=True)
     if not updates:
@@ -47,7 +47,7 @@ async def edit_category(category_id: str, req: CategoryUpdate, ctx: AuthContext 
 
 
 @router.delete("/{category_id}")
-async def remove_category(category_id: str, ctx: AuthContext = Depends(require_auth)):
+async def remove_category(category_id: str, ctx: AuthContext = Depends(require_write_role)):
     """Delete a custom category (system categories cannot be deleted)."""
     ok = await delete_category(ctx.company_id, category_id)
     if not ok:

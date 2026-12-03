@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from agent import actions as agent_actions
 from agent.loop import LoopContext, run_agent_stream
 
@@ -69,6 +69,7 @@ async def agent_chat(req: AgentChatRequest, ctx: AuthContext = Depends(require_a
         company_id=ctx.company_id,
         conversation_id=req.conversationId or uuid.uuid4().hex[:12],
         workspace_view=req.workspaceView,
+        role=ctx.role,
     )
 
     async def event_stream():
@@ -108,7 +109,7 @@ async def get_action(action_id: str, ctx: AuthContext = Depends(require_auth)):
 async def approve_action(
     action_id: str,
     req: Optional[AgentActionApproveRequest] = None,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     return await agent_actions.approve_action(
         action_id,
@@ -126,7 +127,7 @@ async def approve_action(
 async def reject_action(
     action_id: str,
     req: Optional[AgentActionRejectRequest] = None,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     reason = req.reason if req else None
     return await agent_actions.reject_action(

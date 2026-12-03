@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from calendar import monthrange
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
@@ -20,6 +20,16 @@ from db.session import session_scope
 from services import company_entity_service
 
 logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    # datetime.utcnow() 已弃用（Python 3.12+）；统一用 aware UTC，
+    # 落库走 DateTime(timezone=True)，前端 new Date() 也能正确按 UTC 解析。
+    return datetime.now(timezone.utc)
+
+
+def _iso_now() -> str:
+    return _utcnow().isoformat()
 
 # 仅有限责任公司适用的税种：个人独资企业/个体工商户不缴企业所得税
 CORPORATE_INCOME_TAX_KINDS = frozenset({"cit", "cit_annual"})
@@ -399,7 +409,7 @@ async def _waive_inapplicable_income_tax(company_id: str) -> int:
             row.filed_evidence = {
                 "reason": "entity_type_not_applicable",
                 "auto": True,
-                "waivedAt": datetime.utcnow().isoformat(),
+                "waivedAt": _iso_now(),
             }
         return len(rows)
 
@@ -425,7 +435,7 @@ async def _waive_inapplicable_iit(company_id: str) -> int:
             row.filed_evidence = {
                 "reason": "entity_type_not_applicable",
                 "auto": True,
-                "waivedAt": datetime.utcnow().isoformat(),
+                "waivedAt": _iso_now(),
             }
         return len(rows)
 
@@ -535,7 +545,7 @@ def _reconcile_rows(
         row.filed_evidence = {
             "reason": row_reason,
             "auto": True,
-            "waivedAt": datetime.utcnow().isoformat(),
+            "waivedAt": _iso_now(),
         }
         changed += 1
     return changed
@@ -708,7 +718,7 @@ async def refresh_deadlines(company_id: str, year: Optional[int] = None) -> Dict
                     row.filed_evidence = {
                         "reason": "pre_onboarding",
                         "auto": True,
-                        "waivedAt": datetime.utcnow().isoformat(),
+                        "waivedAt": _iso_now(),
                     }
                     auto_waived += 1
                 continue
@@ -865,7 +875,7 @@ async def mark_filed(
         if row is None:
             raise ValueError("征期记录不存在")
         row.status = "filed"
-        row.filed_at = datetime.utcnow()
+        row.filed_at = _utcnow()
         row.filed_evidence = evidence or {}
         result = {
             "id": row.id,
@@ -904,7 +914,7 @@ async def waive_deadline(
         row.filed_evidence = {
             "reason": reason or "manual",
             "via": "tax-filing-page",
-            "waivedAt": datetime.utcnow().isoformat(),
+            "waivedAt": _iso_now(),
         }
         result = {
             "id": row.id,

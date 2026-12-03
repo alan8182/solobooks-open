@@ -4,9 +4,9 @@
 // readWorkbookFromFile 编码矩阵回归：SheetJS 对 CSV 字节按 latin1 解码，
 // GBK / 无 BOM UTF-8 的中文表头全部乱码（体检上传真实导出直接失败）。
 // D-024 之后新增的统一入口必须对齐四种输入形态。
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as XLSX from 'xlsx'
-import { readWorkbookFromFile } from '@/utils/workbookFile'
+import { readFileAsArrayBuffer, readWorkbookFromFile, trimSheetRef } from '@/utils/workbookFile'
 
 const CSV_BODY = '科目编码,科目名称,期末余额-借方,期末余额-贷方\n1001,库存现金,50.00,\n1002,银行存款,,1234.56\n'
 // Python base64 预生成：TextEncoder 只支持 UTF-8，浏览器端无法编码 GBK/UTF-16
@@ -50,5 +50,74 @@ describe('readWorkbookFromFile 编码矩阵（真实导出回归）', () => {
     expect(firstDataCellText(await readWorkbookFromFile(fileFromBytes(bomBytes, 'a.csv')))).toBe('科目编码')
     const utf16 = Uint8Array.from(atob(UTF16LE_B64), c => c.charCodeAt(0))
     expect(firstDataCellText(await readWorkbookFromFile(fileFromBytes(utf16, 'a.csv')))).toBe('科目编码')
+  })
+})
+
+describe('readFileAsArrayBuffer 与 trimSheetRef 防护', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('回退到 FileReader 时遇到 onerror / onabort 会 reject 而不永久挂起', async () => {
+    const fileWithoutArrayBuffer = { name: 'broken.xlsx' } as File
+
+    class ErrorFileReader {
+      error: Error | null = new Error('NotReadableError')
+      onload: ((ev: ProgressEvent<FileReader>) => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      readAsArrayBuffer() {
+        queueMicrotask(() => this.onerror?.())
+      }
+    }
+    vi.stubGlobal('FileReader', ErrorFileReader)
+    await expect(readFileAsArrayBuffer(fileWithoutArrayBuffer)).rejects.toThrow('NotReadableError')
+
+    class AbortFileReader {
+      error: Error | null = null
+      onload: ((ev: ProgressEvent<FileReader>) => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      readAsArrayBuffer() {
+        queueMicrotask(() => this.onabort?.())
+      }
+    }
+    vi.stubGlobal('FileReader', AbortFileReader)
+    await expect(readFileAsArrayBuffer(fileWithoutArrayBuffer)).rejects.toThrow('文件读取已取消')
+  })
+
+  it('NotReadableError 时从 arrayBuffer 与 FileReader 两条路径均转为明确中文引导', async () => {
+    const nativeErr = Object.assign(
+      new Error('The requested file could not be read, typically due to permission problems that have occurred after a reference to a file was acquired.'),
+      { name: 'NotReadableError' },
+    )
+    const arrayBufferFile = {
+      name: 'locked.xlsx',
+      arrayBuffer: () => Promise.reject(nativeErr),
+    } as unknown as File
+    await expect(readFileAsArrayBuffer(arrayBufferFile)).rejects.toThrow('无法读取该文件（可能被 Excel/WPS 占用')
+
+    class NotReadableFileReader {
+      error: Error | null = new Error('The requested file could not be read, typically due to permission problems')
+      onload: ((ev: ProgressEvent<FileReader>) => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      readAsArrayBuffer() {
+        queueMicrotask(() => this.onerror?.())
+      }
+    }
+    vi.stubGlobal('FileReader', NotReadableFileReader)
+    await expect(readFileAsArrayBuffer({ name: 'locked.csv' } as File)).rejects.toThrow('无法读取该文件（可能被 Excel/WPS 占用')
+  })
+
+  it('trimSheetRef 将膨胀的 !ref 裁剪到实际有值范围且不修改原对象', () => {
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['日期', '摘要', '金额'],
+      ['2026-10-01', '服务费', '100.00'],
+    ])
+    ws['!ref'] = 'A1:Z1048576'
+    const trimmed = trimSheetRef(ws)
+    expect(trimmed?.['!ref']).toBe('A1:C2')
+    expect(ws['!ref']).toBe('A1:Z1048576')
   })
 })

@@ -556,6 +556,12 @@ CATEGORY_TO_ACCOUNT = {
         "accountType": "资产",
         "defaultCounterparty": "1002"
     },
+    "自有账户互转": {
+        "accountCode": "1012003",
+        "accountName": "银行互转在途",
+        "accountType": "资产",
+        "defaultCounterparty": "1002"
+    },
     "平台提现结算": {
         "accountCode": "1012",
         "accountName": "其他货币资金",
@@ -570,6 +576,7 @@ COUNTERPARTY_ACCOUNTS = {
     "1012": {"accountName": "其他货币资金", "accountType": "资产"},
     "1012001": {"accountName": "微信支付待结算", "accountType": "资产"},
     "1012002": {"accountName": "支付宝待结算", "accountType": "资产"},
+    "1012003": {"accountName": "银行互转在途", "accountType": "资产"},
     "1012099": {"accountName": "其他平台待结算", "accountType": "资产"},
     "1001": {"accountName": "库存现金", "accountType": "资产"},
     "1122": {"accountName": "应收账款", "accountType": "资产"},
@@ -914,6 +921,21 @@ def lookup(category: str) -> Optional[dict]:
 PAYER_COMPANY = "company_account"
 PAYER_BOSS = "boss_personal"
 EMPLOYEE_PAYER_PREFIX = "employee_personal"
+SHAREHOLDER_PAYER_PREFIX = "shareholder_personal"
+
+
+def is_shareholder_payer(payer: Any) -> bool:
+    """是否股东（非老板）个人垫付口径：``shareholder_personal`` 或 ``shareholder_personal:姓名``。"""
+    raw = str(payer or "").strip()
+    return raw == SHAREHOLDER_PAYER_PREFIX or raw.startswith(f"{SHAREHOLDER_PAYER_PREFIX}:")
+
+
+def payer_person_name(payer: Any, *, prefix: str) -> str:
+    """取带姓名 payer 串（``<prefix>:姓名``）里的姓名；裸前缀或无姓名返回空串。"""
+    raw = str(payer or "").strip()
+    if not raw.startswith(f"{prefix}:"):
+        return ""
+    return raw.split(":", 1)[1].strip()
 
 
 def normalize_payer(payer: Any) -> str:
@@ -944,7 +966,49 @@ def normalize_payer(payer: Any) -> str:
     if raw.startswith(f"{EMPLOYEE_PAYER_PREFIX}:"):
         name = raw.split(":", 1)[1].strip()
         return f"{EMPLOYEE_PAYER_PREFIX}:{name}" if name else EMPLOYEE_PAYER_PREFIX
+    if raw == SHAREHOLDER_PAYER_PREFIX:
+        return SHAREHOLDER_PAYER_PREFIX
+    if raw.startswith(f"{SHAREHOLDER_PAYER_PREFIX}:"):
+        name = raw.split(":", 1)[1].strip()
+        return f"{SHAREHOLDER_PAYER_PREFIX}:{name}" if name else SHAREHOLDER_PAYER_PREFIX
     return PAYER_COMPANY
+
+
+def _normalize_category_alias(direction: str, category: str) -> str:
+    """将口语化/历史分类别名规范为标准分类名。"""
+    cat = str(category or "").strip()
+    if cat == "老板投入":
+        return "股东投入"
+    if cat == "老板垫付":
+        return "股东垫付"
+    if cat == "老板垫付报销":
+        return "股东垫付报销"
+    if cat == "老板取现":
+        return "老板取现"
+    if cat == "税费支出":
+        return "税费缴纳"
+    if cat == "往来款" and direction != "expense":
+        # 支出方向保留「往来款」→ 122199 待收款项；收入方向按暂收落 2241
+        return "其他应付款"
+    # 报销结算分类只用于付款冲销。若旧客户端误将其用于费用确认，
+    # 至少落入通用费用科目，避免生成 2241 借贷互抵、费用漏记的凭证。
+    if direction == "expense" and cat in ("股东垫付报销", "员工垫付报销"):
+        return "其他支出"
+    return cat
+
+
+def is_custom_account_override(direction: str, category: str, account_code: Any) -> bool:
+    """判断是否显式选择了常见映射以外的会计科目（或不同于分类默认映射的科目）。"""
+    explicit_code = str(account_code or "").strip()
+    if not explicit_code:
+        return False
+    normalized = _normalize_category_alias(direction, category)
+    if normalized == "研发支出-费用化支出":
+        return False
+    mapped = CATEGORY_TO_ACCOUNT.get(normalized)
+    if mapped is None:
+        return True
+    return str(mapped.get("accountCode") or "") != explicit_code
 
 
 def get_voucher_hint(
@@ -956,6 +1020,8 @@ def get_voucher_hint(
     vat_rate: Any = None,
     vat_amount: Any = None,
     payment_status: Any = None,
+    account_code: Any = None,
+    account_name: Any = None,
 ) -> dict:
     """
     生成借贷提示（凭证草稿原始数据）
@@ -971,38 +1037,28 @@ def get_voucher_hint(
     """
     amount = money(amount)
     payer = normalize_payer(payer)
-    # 兼容口语化老数据
-    if category == "老板投入":
-        category = "股东投入"
-    elif category == "老板垫付":
-        category = "股东垫付"
-    elif category == "老板垫付报销":
-        category = "股东垫付报销"
-    elif category == "老板取现":
-        category = "老板取现"
-    elif category == "税费支出":
-        category = "税费缴纳"
-    elif category == "往来款":
-        # 支出方向保留「往来款」→ 122199 待收款项；收入方向按暂收落 2241
-        if direction != "expense":
-            category = "其他应付款"
+    category = _normalize_category_alias(direction, category)
 
-    # 报销结算分类只用于付款冲销。若旧客户端误将其用于费用确认，
-    # 至少落入通用费用科目，避免生成 2241 借贷互抵、费用漏记的凭证。
-    if direction == "expense" and category in ("股东垫付报销", "员工垫付报销"):
-        category = "其他支出"
-
-    acct = CATEGORY_TO_ACCOUNT.get(category)
-    if direction == "income":
-        # 收入方向若未命中或命中了支出/费用类科目（如分类名写成了"咨询费"、"服务费"），纠正为收入科目。
-        # 利息收入是例外：贷记财务费用-利息收入（5603005）冲减财务费用是合法处理，不得纠正。
-        if acct is None or (
-            category != "利息收入"
-            and (acct.get("accountType") == "损益-费用" or str(acct.get("accountCode", "")).startswith(("54", "56", "66")))
-        ):
-            acct = INCOME_FALLBACK_ACCOUNT
-    elif acct is None:
-        acct = EXPENSE_FALLBACK_ACCOUNT
+    if is_custom_account_override(direction, category, account_code):
+        explicit_code = str(account_code).strip()
+        explicit_name = str(account_name or "").strip() or category or explicit_code
+        acct = {
+            "accountCode": explicit_code,
+            "accountName": explicit_name,
+            "defaultCounterparty": "1002",
+        }
+    else:
+        acct = CATEGORY_TO_ACCOUNT.get(category)
+        if direction == "income":
+            # 收入方向若未命中或命中了支出/费用类科目（如分类名写成了"咨询费"、"服务费"），纠正为收入科目。
+            # 利息收入是例外：贷记财务费用-利息收入（5603005）冲减财务费用是合法处理，不得纠正。
+            if acct is None or (
+                category != "利息收入"
+                and (acct.get("accountType") == "损益-费用" or str(acct.get("accountCode", "")).startswith(("54", "56", "66")))
+            ):
+                acct = INCOME_FALLBACK_ACCOUNT
+        elif acct is None:
+            acct = EXPENSE_FALLBACK_ACCOUNT
     acct_code = acct.get("accountCode", "5602999")
     acct_name = acct.get("accountName", "管理费用-其他")
     counterparty = acct.get("defaultCounterparty", "1002")
@@ -1038,6 +1094,18 @@ def get_voucher_hint(
         elif direction == "income":
             counterparty = "122103"
             payable_name = "其他应收款-员工往来"
+        else:
+            counterparty = "2241"
+            payable_name = "其他应付款"
+    elif payer == SHAREHOLDER_PAYER_PREFIX or payer.startswith(f"{SHAREHOLDER_PAYER_PREFIX}:"):
+        # 非老板股东的个人垫付/代收：与老板同一科目族（2241/122102），
+        # 具体是谁落在行辅助核算（resolve_entry_person 按姓名建档案）
+        if direction == "expense":
+            counterparty = "2241"
+            payable_name = "其他应付款"
+        elif direction == "income":
+            counterparty = "122102"
+            payable_name = "其他应收款-股东"
         else:
             counterparty = "2241"
             payable_name = "其他应付款"

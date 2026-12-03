@@ -3,9 +3,16 @@
  * Licensed under the SoloBooks License v2.0.
  */
 
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { mount } from '@vue/test-utils'
 import EmployeeModal from '@/pages/mine/salary/components/EmployeeModal.vue'
+// 9a477a4e 起 useReconciliationWorkspace 组装时读 workspace 视图 store：
+// 直接在用例外调用 composable 需要 active pinia（仓库惯例同 adminFramework）
+beforeEach(() => {
+  setActivePinia(createPinia())
+})
+
 
 vi.mock('naive-ui', async (importOriginal) => ({
   ...await importOriginal<typeof import('naive-ui')>(),
@@ -17,12 +24,6 @@ function mountModal() {
     attachTo: document.body,
     props: { show: true, employee: null, departmentOptions: [] },
   })
-  return document.body.textContent || ''
-}
-
-async function expandAdvanced() {
-  document.querySelector<HTMLButtonElement>('.advanced-toggle-btn')!.click()
-  await new Promise((resolve) => setTimeout(resolve, 0))
   return document.body.textContent || ''
 }
 
@@ -48,23 +49,22 @@ describe('入职日期', () => {
 
     expect(text).toContain('入职日期')
     expect(text).toContain('影响个税累计减除费用的起算月份；不填按首个工资月计算')
-    expect(text).toContain('更多选填项（个税专项附加 / 业主标记）')
-    expect(text).not.toContain('更多选填项（个税专项附加 / 入职日期 / 业主标记）')
-    // 选填项折叠时，专项附加的说明不该出现（说明它确实还在折叠区里）
-    expect(text).not.toContain('员工在「个人所得税 App」自己填报')
+    // 9a477a4e 起「更多选填项」折叠区取消：专项附加与老板标记直接平铺在表单里
+    expect(text).not.toContain('更多选填项')
+    expect(text).toContain('专项附加扣除（元/月）')
+    // 大白话标题：这个开关同时是系统识别「还老板垫付款」的老板身份来源
+    expect(text).toContain('是否是老板')
 
     document.body.innerHTML = ''
   })
 })
 
 describe('专项附加说明', () => {
-  it('写给老板看：员工在个税 App 自己填，这里只用于估算', async () => {
-    mountModal()
-    const text = await expandAdvanced()
+  it('写给老板看：员工在个税 App 自己填，这里只用于估算', () => {
+    const text = mountModal()
 
-    expect(text).toContain('就是「专项附加扣除」，员工在「个人所得税 App」自己填报')
-    expect(text).toContain('只用来估算要代扣多少工资个税')
-    expect(text).toContain('实际申报以税务系统自动带出的为准')
+    expect(text).toContain('员工在「个人所得税 App」填报的子女教育、房贷/房租、赡养老人等月度合计')
+    expect(text).toContain('用于估算个税；没有留 0，申报以税务系统为准')
     // 扣除金额会随政策和地区变化，不在表单里写死
     expect(text).not.toContain('子女教育 2000')
     expect(text).not.toContain('赡养老人 3000')

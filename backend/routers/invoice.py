@@ -5,7 +5,7 @@
 import asyncio
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from pydantic import BaseModel
 from services.invoice_service import parse_invoice_rows, classify_invoice, import_invoices
 from services.invoice_llm_prompts import INVOICE_COLUMN_MAPPING_PROMPT
@@ -30,7 +30,7 @@ class ParseColumnsRequest(BaseModel):
 
 
 @router.post("/parse")
-async def parse_invoice(req: ParseRowsRequest, ctx: AuthContext = Depends(require_auth)):
+async def parse_invoice(req: ParseRowsRequest, ctx: AuthContext = Depends(require_write_role)):
     """Parse and validate invoice rows."""
     await require_migration_opening_ready(ctx.company_id)
     result = await parse_invoice_rows(req.rows, company_id=ctx.company_id)
@@ -40,7 +40,7 @@ async def parse_invoice(req: ParseRowsRequest, ctx: AuthContext = Depends(requir
 @router.post("/import")
 async def import_invoice(
     req: ImportRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     """Import invoices as accounting entries."""
     await require_migration_opening_ready(ctx.company_id)
@@ -51,7 +51,7 @@ async def import_invoice(
 
 
 @router.post("/parse-columns")
-async def parse_invoice_columns(req: ParseColumnsRequest, ctx: AuthContext = Depends(require_auth)):
+async def parse_invoice_columns(req: ParseColumnsRequest, ctx: AuthContext = Depends(require_write_role)):
     """LLM column mapping for invoice Excel."""
     await require_migration_opening_ready(ctx.company_id)
     prompt = INVOICE_COLUMN_MAPPING_PROMPT.format(columns=", ".join(req.columns))
@@ -77,7 +77,7 @@ class ClassifyEntryRequest(BaseModel):
 async def classify_entry_invoice(
     entry_id: str,
     req: Optional[ClassifyEntryRequest] = None,
-    ctx: AuthContext = Depends(require_auth)
+    ctx: AuthContext = Depends(require_write_role)
 ):
     """Use AI to suggest classification for an existing invoice entry."""
     from services.entry_service import get_entry

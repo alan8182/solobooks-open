@@ -6,7 +6,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildAgencyRequestCopy,
+  buildOpeningNextStepPlan,
   isGeneralTaxpayerVatCode,
+  isTaxRegistrationDone,
   shouldShowOpeningBalanceRow,
 } from '@/utils/openingView'
 
@@ -53,5 +55,90 @@ describe('openingView helpers', () => {
     expect(handoverCopy).toContain('2026-01 ～ 2026-09')
     expect(handoverCopy).toContain('科目余额表')
     expect(handoverCopy).toContain('电子税务局')
+  })
+
+  it('detects tax registration completion from setup readiness payload', () => {
+    expect(isTaxRegistrationDone(null)).toBe(false)
+    expect(isTaxRegistrationDone({ items: [{ key: 'tax_registration', status: 'todo' }] })).toBe(false)
+    expect(isTaxRegistrationDone({ items: [{ key: 'tax_registration', status: 'done' }] })).toBe(true)
+  })
+
+  it('guides to tax registration first with monthly closing fallback when tax registration is not done', () => {
+    const plan = buildOpeningNextStepPlan({
+      taxRegistrationDone: false,
+      startPeriod: '2026-06',
+      mode: 'posted',
+      voucherNo: '记-0001',
+    })
+    expect(plan.modalTitle).toContain('过账锁定')
+    expect(plan.modalSummary).toContain('记-0001')
+    expect(plan.primary.key).toBe('tax_registration')
+    expect(plan.primary.to).toEqual({ path: '/tax-registration' })
+    expect(plan.secondary.key).toBe('closing_wizard')
+    expect(plan.secondary.to).toEqual({
+      path: '/closing-wizard',
+      query: { step: '1', month: '2026-06' },
+    })
+  })
+
+  it('guides directly to monthly closing with startPeriod when tax registration is already done', () => {
+    const plan = buildOpeningNextStepPlan({
+      taxRegistrationDone: true,
+      startPeriod: '2026-06',
+      mode: 'zero_start',
+    })
+    expect(plan.modalTitle).toContain('从零起账')
+    expect(plan.primary.key).toBe('closing_wizard')
+    expect(plan.primary.to).toEqual({
+      path: '/closing-wizard',
+      query: { step: '1', month: '2026-06' },
+    })
+    expect(plan.secondary.key).toBe('dashboard')
+    expect(plan.secondary.to).toEqual({ path: '/' })
+  })
+
+  it('omits month query when startPeriod is invalid', () => {
+    const plan = buildOpeningNextStepPlan({
+      taxRegistrationDone: true,
+      startPeriod: '2026-13',
+      mode: 'posted',
+    })
+    expect(plan.primary.to).toEqual({
+      path: '/closing-wizard',
+      query: { step: '1' },
+    })
+  })
+
+  it('uses plain business wording in boss view while keeping accounting wording in accounting view', () => {
+    const bossPlan = buildOpeningNextStepPlan({
+      taxRegistrationDone: false,
+      startPeriod: '2026-06',
+      mode: 'posted',
+      voucherNo: '记-0001',
+      isBoss: true,
+    })
+    expect(bossPlan.modalTitle).toBe('初始余额已锁定')
+    expect(bossPlan.modalSummary).toContain('记账起点')
+
+    const accPlan = buildOpeningNextStepPlan({
+      taxRegistrationDone: false,
+      startPeriod: '2026-06',
+      mode: 'posted',
+      voucherNo: '记-0001',
+      isBoss: false,
+    })
+    expect(accPlan.modalTitle).toBe('期初余额已过账锁定')
+    expect(accPlan.modalSummary).toContain('记-0001')
+    expect(accPlan.payrollHint).toBeUndefined()
+  })
+
+  it('adds payroll setup hint when opening balances contain 2211* or 2221012', () => {
+    const plan = buildOpeningNextStepPlan({
+      taxRegistrationDone: false,
+      startPeriod: '2026-10',
+      mode: 'posted',
+      hasOpeningPayroll: true,
+    })
+    expect(plan.payrollHint).toContain('录入员工与社保公积金基数')
   })
 })

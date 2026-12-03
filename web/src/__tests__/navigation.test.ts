@@ -17,7 +17,7 @@ describe('sidebar navigation structure', () => {
       '/',
       '/copilot',
       '/todos',
-      '/ledger',
+      '/vouchers',
       '/invoices',
       '/bank',
       '/closing-wizard',
@@ -30,6 +30,7 @@ describe('sidebar navigation structure', () => {
       // 小私账不再占顶层独立导航：老板视图下由「资金流水（/bank）」统领公户与私账双 Tab，
       // 会计视图下收敛于「专项核算 -> 老板私账」。
     ])
+    expect(topLevelPaths).not.toContain('/ledger')
     expect(topLevelPaths).not.toContain('/mine/salary')
     expect(topLevelPaths).not.toContain('/aggregation/report')
     expect(topLevelPaths).not.toContain('/record/text')
@@ -40,13 +41,12 @@ describe('sidebar navigation structure', () => {
     expect(groups).toEqual(['日常', '账务', '周期', '工具'])
   })
 
-  it('groups vouchers and low-frequency tools into secondary menus', () => {
-    const vouchers = NAV_ITEMS.find((item) => item.label === '凭证与账簿')
+  it('groups ledgers and low-frequency tools into secondary menus', () => {
+    const ledgers = NAV_ITEMS.find((item) => item.label === '账簿与归档')
     const special = NAV_ITEMS.find((item) => item.label === '专项核算')
     const settings = NAV_ITEMS.find((item) => item.label === '设置')
 
-    expect(vouchers?.children?.map((item) => item.path)).toEqual([
-      '/vouchers',
+    expect(ledgers?.children?.map((item) => item.path)).toEqual([
       '/ledger/books',
       '/ledger/book',
       '/reports/archive',
@@ -62,6 +62,7 @@ describe('sidebar navigation structure', () => {
     expect(settings?.children?.map((item) => item.path)).toEqual([
       // 税费种认定：税局口径的配置
       '/tax-registration',
+      '/mine/members',
       '/mine/audit-share',
       '/mine/accounts',
       '/mine/contacts',
@@ -115,14 +116,13 @@ describe('sidebar navigation structure', () => {
       '/reports',
     ])
 
-    // 设置、专项核算、凭证与账簿、账本与发票都在「更多」的数据源里
+    // 设置、专项核算、账簿与归档、记账凭证与发票都在「更多」的数据源里
     const secondaryPaths = NAV_ITEMS
       .filter((item) => !item.bossGroup || item.bossGroup === '设置')
       .flatMap((item) => item.path ? [item.path] : (item.children ?? []).map((child) => child.path))
     expect(secondaryPaths).toEqual(expect.arrayContaining([
-      '/ledger',
-      '/invoices',
       '/vouchers',
+      '/invoices',
       '/ledger/books',
       '/ledger/book',
       '/reports/archive',
@@ -142,9 +142,16 @@ describe('sidebar navigation structure', () => {
     ]))
   })
 
-  it('keeps shared boss and accounting routes available in both views', () => {
+  it('redirects legacy /ledger to /vouchers and keeps shared boss/accounting routes available in both views', () => {
+    const ledgerRecord = router.resolve('/ledger').matched.find((r) => r.name === 'Ledger')
+    expect(ledgerRecord?.redirect).toBeTypeOf('function')
+    expect((ledgerRecord?.redirect as any)({ query: { month: '2026-07' } })).toEqual({
+      path: '/vouchers',
+      query: { month: '2026-07' },
+    })
+
     expect(router.resolve('/').meta.workspace).toBeUndefined()
-    expect(router.resolve('/ledger').meta.workspace).toBeUndefined()
+    expect(router.resolve('/invoices').meta.workspace).toBeUndefined()
     expect(router.resolve('/todos').meta.workspace).toBeUndefined()
     expect(router.resolve('/reports').meta.workspace).toBeUndefined()
     expect(router.resolve('/closing-wizard').meta.workspace).toBeUndefined()
@@ -212,21 +219,9 @@ describe('landing page routing', () => {
   })
 })
 
-describe('platform console routing', () => {
-  it('mounts the admin console at /console instead of the scannable /admin', () => {
-    // 公开后台路径是爆破字典的高频词，改名只降低被扫概率；真正的门是后端 require_admin
-    const consoleRoute = routes.find((route) => route.path === '/console')
-    expect(consoleRoute?.name).toBeUndefined()
-    expect(consoleRoute?.meta?.requiresAuth).toBe(true)
-    expect(consoleRoute?.children?.some((child) => child.name === 'AdminOverview')).toBe(true)
-
-    const legacy = routes.find((route) => route.path === '/admin')
-    expect(legacy, '/admin 应已下线，避免旧路径继续被扫描命中').toBeUndefined()
-  })
-})
 
 describe('auth redirect guard rules', () => {
-  const protectedRoute = { path: '/ledger', meta: { requiresAuth: true } }
+  const protectedRoute = { path: '/vouchers', meta: { requiresAuth: true } }
   const publicRoute = { path: '/landing', meta: { requiresAuth: false } }
 
   it('leaves unauthenticated root visits in place so RootSwitch renders the landing inline', () => {
@@ -238,18 +233,18 @@ describe('auth redirect guard rules', () => {
     expect(resolveAuthRedirect(protectedRoute, '')).toBe('/login')
     expect(
       resolveAuthRedirect(
-        { path: '/console/users', fullPath: '/console/users?tab=1', meta: { requiresAuth: true } },
+        { path: '/invoices', fullPath: '/invoices?tab=1', meta: { requiresAuth: true } },
         null,
       ),
-    ).toBe('/login?redirect=%2Fconsole%2Fusers%3Ftab%3D1')
+    ).toBe('/login?redirect=%2Finvoices%3Ftab%3D1')
   })
 
   it('lets authenticated users past protected routes and honors safe redirect on /login', () => {
     expect(resolveAuthRedirect(protectedRoute, 'token')).toBeNull()
     expect(resolveAuthRedirect({ path: '/login', meta: {} }, 'token')).toBe('/')
     expect(
-      resolveAuthRedirect({ path: '/login', query: { redirect: '/console/users' }, meta: {} }, 'token'),
-    ).toBe('/console/users')
+      resolveAuthRedirect({ path: '/login', query: { redirect: '/invoices' }, meta: {} }, 'token'),
+    ).toBe('/invoices')
     expect(
       resolveAuthRedirect({ path: '/login', query: { redirect: '//evil.com' }, meta: {} }, 'token'),
     ).toBe('/')

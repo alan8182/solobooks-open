@@ -10,7 +10,7 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
 
 from services.token_service import decode_access_token
 
@@ -25,6 +25,7 @@ class AuthContext:
 
     user_id: str
     company_id: str
+    role: str = "owner"
 
 
 def _normalize_token(raw: str) -> str:
@@ -65,7 +66,7 @@ def _dev_fallback_enabled() -> bool:
     return os.getenv("AUTH_DEV_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _parse_identity(authorization: Optional[str]) -> AuthContext:
+def _parse_identity(authorization: Optional[str], *, require_company: bool = True) -> AuthContext:
     """从 Authorization 头解析登录身份（JWT 或开发兜底），失败抛 401。"""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="未登录或缺少 Authorization")
@@ -85,29 +86,28 @@ def _parse_identity(authorization: Optional[str]) -> AuthContext:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     user_id = payload.get("sub")
-    company_id = payload.get("company_id")
-    if not user_id or not company_id:
+    company_id = payload.get("company_id") or ""
+    if not user_id or (require_company and not company_id):
         raise HTTPException(status_code=401, detail="token 缺少用户上下文")
     return AuthContext(user_id=user_id, company_id=company_id)
 
 
 async def _load_auth_state(
     user_id: str, company_id: str
-) -> tuple[Optional[tuple[bool, bool]], Optional[bool]]:
-    """查询用户的 (is_platform_admin, is_disabled) 与对公司归属（单会话两次查询）。
+) -> tuple[Optional[tuple[bool, bool]], Optional[str]]:
+    """查询用户的 (is_platform_admin, is_disabled) 与对公司角色（单会话两次查询）。
 
     - 用户不存在时 flags 返回 None（兜底身份可能无库记录），成员校验一并跳过：
       此处 fail-open，禁用/成员拦截只对真实存在的用户行生效。
-    - has_access 与 ensure_tenant / PAT 校验（has_company_access）严格同口径：
-      成员行存在须 status == 'active'，行缺失时 owner 放行；None 表示查询失败
-      降级为不拦截。
+    - role 与 ensure_tenant / PAT 校验（get_company_role）严格同口径：
+      成员行存在须 status == 'active'，行缺失时 owner 返回 'owner'；None 表示无权或查询失败。
     """
     global _column_check_warned
     from sqlalchemy import select
 
     from db.models import AuthUser
     from db.session import session_scope
-    from services.mcp_token_service import has_company_access
+    from services.mcp_token_service import get_company_role
 
     try:
         async with session_scope() as session:
@@ -120,8 +120,10 @@ async def _load_auth_state(
             ).first()
             if row is None:
                 return None, None
-            has_access = await has_company_access(
-                session=session, user_id=user_id, company_id=company_id
+            role = (
+                await get_company_role(session=session, user_id=user_id, company_id=company_id)
+                if company_id
+                else None
             )
     except Exception as exc:  # noqa: BLE001
         if not _column_check_warned:
@@ -131,7 +133,32 @@ async def _load_auth_state(
                 exc,
             )
         return None, None
-    return (row[0], row[1]), has_access
+    return (row[0], row[1]), role
+
+
+async def require_user_auth(authorization: Optional[str] = Header(default=None)) -> AuthContext:
+    """用户级登录校验：仅校验有效身份且未被平台禁用，不要求当前 company_id 仍有效。
+
+    专用于 /api/auth/me、/api/auth/switch-company、接受企业邀请等接口，
+    避免成员被某家公司移出后在原有 JWT 期间陷入 403 死循环。
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="未登录或缺少 Authorization")
+
+    raw_token = _normalize_token(authorization.split(" ", 1)[1])
+    if raw_token.startswith("sbk_"):
+        from services.mcp_token_service import validate_token
+        pat = await validate_token(raw_token)
+        if not pat:
+            raise HTTPException(status_code=401, detail="PAT 令牌无效或已过期")
+        return pat.context
+
+    ctx = _parse_identity(authorization, require_company=False)
+    flags, role = await _load_auth_state(ctx.user_id, ctx.company_id)
+    if flags and flags[1]:
+        raise HTTPException(status_code=401, detail="账号已被禁用，请联系管理员")
+    ctx.role = role or ("owner" if flags is None else "")
+    return ctx
 
 
 async def require_auth(authorization: Optional[str] = Header(default=None)) -> AuthContext:
@@ -155,12 +182,30 @@ async def require_auth(authorization: Optional[str] = Header(default=None)) -> A
         return pat.context
 
     ctx = _parse_identity(authorization)
-    flags, has_access = await _load_auth_state(ctx.user_id, ctx.company_id)
+    flags, role = await _load_auth_state(ctx.user_id, ctx.company_id)
     if flags and flags[1]:
         raise HTTPException(status_code=401, detail="账号已被禁用，请联系管理员")
-    if flags is not None and has_access is False:
+    if flags is not None and role is None:
         raise HTTPException(status_code=403, detail="无权访问该企业账套")
+    ctx.role = role or "owner"
     return ctx
+
+
+def require_roles(*allowed: str):
+    """声明式角色权限依赖：按当前企业在公司内的有效角色拦截越权请求。"""
+    allowed_set = frozenset(allowed)
+
+    async def _dependency(ctx: AuthContext = Depends(require_auth)) -> AuthContext:
+        if ctx.role not in allowed_set:
+            raise HTTPException(status_code=403, detail="当前角色无权执行此操作")
+        return ctx
+
+    return _dependency
+
+
+require_write_role = require_roles("owner", "accountant", "preparer")
+require_posting_role = require_roles("owner", "accountant")
+require_owner_role = require_roles("owner")
 
 
 async def require_admin(authorization: Optional[str] = Header(default=None)) -> AuthContext:

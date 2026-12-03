@@ -3,7 +3,7 @@
 import { computed } from 'vue'
 import { NButton, NTag, NAlert } from 'naive-ui'
 import { formatMoney } from '@/utils/format'
-import type { CarryForwardMeta } from '@/api/salary'
+import type { CarryForwardMeta, MissingEmployeesSignal } from '@/api/salary'
 
 interface PayrollEmployeeItem {
   id: string
@@ -30,7 +30,16 @@ const props = defineProps<{
   totalCompanyCost: number
   payrollAllSettled: boolean
   carryForward?: CarryForwardMeta | null
+  missingEmployeesSignal?: MissingEmployeesSignal | null
+  missingEmployeesWaived?: boolean
 }>()
+
+const showMissingEmployeesWarning = computed(
+  () => props.employees.length === 0 && Boolean(props.missingEmployeesSignal) && !props.missingEmployeesWaived,
+)
+const showMissingEmployeesWaivedStrip = computed(
+  () => props.employees.length === 0 && Boolean(props.missingEmployeesSignal) && Boolean(props.missingEmployeesWaived),
+)
 
 const hasCarryForward = computed(() => Boolean(props.carryForward?.hasPreviousSheet))
 const primaryAccrueLabel = computed(() => {
@@ -44,6 +53,8 @@ const emit = defineEmits<{
   (e: 'update:show-salary-table', value: boolean): void
   (e: 'go-edit'): void
   (e: 'accrue'): void
+  (e: 'waive-no-employees'): void
+  (e: 'restore-no-employees'): void
 }>()
 
 function personalWithheld(emp: PayrollEmployeeItem): number {
@@ -52,18 +63,67 @@ function personalWithheld(emp: PayrollEmployeeItem): number {
 </script>
 
 <template>
-  <div class="payroll-card" :class="{ 'is-settled': payrollAllSettled }">
-    <!-- 1) 无员工空态 -->
-    <div v-if="employees.length === 0" class="compact-strip">
-      <div class="strip-left">
-        <i class="ri-user-star-line strip-icon muted" aria-hidden="true" />
-        <span class="strip-title">员工薪酬核对</span>
-        <span class="strip-meta">本月无在职员工（轻资产/一人企业无需计提）</span>
+  <div
+    class="payroll-card"
+    :class="{
+      'is-settled': payrollAllSettled,
+      'is-missing-warning': showMissingEmployeesWarning,
+    }"
+  >
+    <!-- 1) 无员工空态：若检测到旧账/流水含薪酬痕迹，醒目警告阻断；支持显式确认无员工豁免 -->
+    <template v-if="employees.length === 0">
+      <template v-if="showMissingEmployeesWarning">
+        <div class="card-head">
+          <div class="head-left">
+            <i class="ri-error-warning-line strip-icon warning" aria-hidden="true" />
+            <span class="strip-title">员工薪酬核对</span>
+            <NTag size="small" type="warning" :bordered="false">
+              待录入员工与社保公积金
+            </NTag>
+          </div>
+        </div>
+        <p class="missing-employees-summary">
+          {{ missingEmployeesSignal?.summary }}
+        </p>
+        <div class="blocking-footer">
+          <span class="footer-note">
+            配置员工与社保公积金基数后，本月工资表会自动关联核销对应银行流水
+          </span>
+          <div class="footer-actions">
+            <NButton size="small" quaternary @click="emit('waive-no-employees')">
+              本月确无在职员工，跳过
+            </NButton>
+            <NButton type="primary" size="small" @click="emit('go-edit')">
+              <template #icon><i class="ri-user-add-line" /></template>
+              去录入员工与社保公积金
+            </NButton>
+          </div>
+        </div>
+      </template>
+
+      <div v-else-if="showMissingEmployeesWaivedStrip" class="compact-strip">
+        <div class="strip-left">
+          <i class="ri-user-star-line strip-icon muted" aria-hidden="true" />
+          <span class="strip-title">员工薪酬核对</span>
+          <span class="strip-meta">已确认本月无在职员工（跳过薪酬计提）</span>
+        </div>
+        <div class="strip-actions">
+          <NButton size="small" quaternary @click="emit('restore-no-employees')">重新检查</NButton>
+          <NButton size="small" quaternary @click="emit('go-edit')">去配置</NButton>
+        </div>
       </div>
-      <div class="strip-actions">
-        <NButton size="small" quaternary @click="emit('go-edit')">去配置</NButton>
+
+      <div v-else class="compact-strip">
+        <div class="strip-left">
+          <i class="ri-user-star-line strip-icon muted" aria-hidden="true" />
+          <span class="strip-title">员工薪酬核对</span>
+          <span class="strip-meta">本月无在职员工（轻资产/一人企业无需计提）</span>
+        </div>
+        <div class="strip-actions">
+          <NButton size="small" quaternary @click="emit('go-edit')">去配置</NButton>
+        </div>
       </div>
-    </div>
+    </template>
 
     <!-- 2) 形态 A：未计提或计提待复核（阻断本月关账，默认展开） -->
     <template v-else-if="!payrollAccrued || payrollPendingReview">
@@ -239,6 +299,11 @@ function personalWithheld(emp: PayrollEmployeeItem): number {
   background: color-mix(in oklch, var(--solo-bg-card) 96%, var(--solo-income) 4%);
   border-color: color-mix(in oklch, var(--solo-border-light) 70%, var(--solo-income) 30%);
 }
+.payroll-card.is-missing-warning {
+  background: var(--solo-warning-bg);
+  border-color: var(--solo-border);
+  border-left: 3px solid var(--solo-warning);
+}
 
 .compact-strip,
 .card-head {
@@ -264,7 +329,15 @@ function personalWithheld(emp: PayrollEmployeeItem): number {
 }
 .strip-icon.primary { color: var(--solo-primary); }
 .strip-icon.income { color: var(--solo-income); }
+.strip-icon.warning { color: var(--solo-warning); }
 .strip-icon.muted { color: var(--solo-text-muted); }
+
+.missing-employees-summary {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--solo-text-primary);
+}
 
 .strip-title {
   font-size: 14px;

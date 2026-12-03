@@ -30,6 +30,10 @@ describe('往来科目前缀与后端 chart_policy 同口径', () => {
     expect(isPartnerAccountCode('2202')).toBe(true)
     expect(partnerFromAccountName('应付账款-杭州白鹭文化传媒有限公司'))
       .toBe('杭州白鹭文化传媒有限公司')
+    expect(partnerFromAccountName('预付账款_中国人寿财产保险股份有限公司海南省分公司'))
+      .toBe('中国人寿财产保险股份有限公司海南省分公司')
+    expect(partnerFromAccountName('应收账款＿测试客户')).toBe('测试客户')
+    expect(partnerFromAccountName('其他应收款_个人社保')).toBe('')
   })
 })
 
@@ -1085,5 +1089,200 @@ describe('同族末级精确同名匹配（3位子码 vs 2位子码）', () => {
     const codes = (result.unmatchedRows || []).map(r => r.originalCode)
     expect(codes).toContain('2211002')
     expect(codes).toContain('5301012')
+  })
+
+  it('normalizes negative ending balances to positive opposite-side balances and keeps totals balanced', () => {
+    const accounts = [
+      { account_code: '1123', account_name: '预付账款' },
+      { account_code: '2202', account_name: '应付账款' },
+      { account_code: '3001', account_name: '实收资本' },
+    ]
+    const rows = [
+      // 正借 + 负贷（如 1123 借 84,475.61 / 贷 -50,000.00 → 借 134,475.61 / 贷 0）
+      { '科目编码': '1123', '科目名称': '预付账款', '期末余额借方': '84,475.61', '期末余额贷方': '-50,000.00' },
+      // 单边贷方负数（借 0 / 贷 -9,277.35 → 借 9,277.35 / 贷 0）
+      { '科目编码': '2202', '科目名称': '应付账款', '期末余额借方': '0', '期末余额贷方': '-9,277.35' },
+      // 权益平衡项：134475.61 + 9277.35 = 143752.96
+      { '科目编码': '3001', '科目名称': '实收资本', '期末余额借方': '0', '期末余额贷方': '143,752.96' },
+    ]
+
+    const result = parseOpeningRows(rows, accounts)
+    const item1123 = result.items.find(i => i.account_code === '1123')
+    const item2202 = result.items.find(i => i.account_code === '2202')
+    expect(item1123?.debit_balance).toBe(134475.61)
+    expect(item1123?.credit_balance).toBe(0)
+    expect(item2202?.debit_balance).toBe(9277.35)
+    expect(item2202?.credit_balance).toBe(0)
+    expect(result.totalDebit).toBe(143752.96)
+    expect(result.totalCredit).toBe(143752.96)
+    expect(result.isBalanced).toBe(true)
+  })
+
+  it('splits underscore partner rows so opposite-side partners stay separate and balanced', () => {
+    const accounts = [
+      { account_code: '1001', account_name: '库存现金' },
+      { account_code: '1123', account_name: '预付账款' },
+    ]
+    const rows = [
+      { '科目编码': '1001', '科目名称': '库存现金', '期末余额借方': '250.01', '期末余额贷方': '' },
+      { '科目编码': '1123', '科目名称': '预付账款', '期末余额借方': '-250.01', '期末余额贷方': '' },
+      { '科目编码': '1123_08', '科目名称': '预付账款_中国人寿财产保险股份有限公司海南省分公司', '期末余额借方': '300.00', '期末余额贷方': '' },
+      { '科目编码': '1123_09', '科目名称': '预付账款_海南衍宏物业管理有限公司', '期末余额借方': '-550.01', '期末余额贷方': '' },
+    ]
+
+    const result = parseOpeningRows(rows, accounts)
+    const plain1123 = result.items.find(i => i.account_code === '1123' && !i.partner_name)
+    const partnerRows = result.items.filter(i => i.account_code === '1123' && i.partner_name)
+    expect(plain1123?.debit_balance).toBe(0)
+    expect(plain1123?.credit_balance).toBe(0)
+    expect(partnerRows).toHaveLength(2)
+    expect(partnerRows.find(i => i.partner_name === '中国人寿财产保险股份有限公司海南省分公司')).toMatchObject({
+      debit_balance: 300,
+      credit_balance: 0,
+    })
+    expect(partnerRows.find(i => i.partner_name === '海南衍宏物业管理有限公司')).toMatchObject({
+      debit_balance: 0,
+      credit_balance: 550.01,
+    })
+    expect(result.items.some(i => i.debit_balance > 0 && i.credit_balance > 0)).toBe(false)
+    expect(result.totalDebit).toBe(550.01)
+    expect(result.totalCredit).toBe(550.01)
+    expect(result.isBalanced).toBe(true)
+  })
+
+  it('nets simultaneous debit and credit after multi-row aggregation into a single non-partner account', () => {
+    const accounts = [
+      { account_code: '1001', account_name: '库存现金' },
+      { account_code: '1002', account_name: '银行存款' },
+    ]
+    const rows = [
+      { '科目编码': '1001', '科目名称': '库存现金', '期末余额借方': '250.01', '期末余额贷方': '' },
+      { '科目编码': '1002.01', '科目名称': '银行存款-中行', '期末余额借方': '300.00', '期末余额贷方': '' },
+      { '科目编码': '1002.02', '科目名称': '银行存款-工行', '期末余额借方': '-550.01', '期末余额贷方': '' },
+    ]
+
+    const result = parseOpeningRows(rows, accounts)
+    const item1002 = result.items.find(i => i.account_code === '1002')
+    expect(item1002?.debit_balance).toBe(0)
+    expect(item1002?.credit_balance).toBe(250.01)
+    expect(result.items.some(i => i.debit_balance > 0 && i.credit_balance > 0)).toBe(false)
+    expect(result.totalDebit).toBe(250.01)
+    expect(result.totalCredit).toBe(250.01)
+    expect(result.isBalanced).toBe(true)
+  })
+
+  it('extracts multiple detectedBankAccounts from 1002 sub-accounts while preserving 1002 total', () => {
+    const accounts = [
+      { account_code: '1002', account_name: '银行存款' },
+      { account_code: '3001', account_name: '实收资本' },
+    ]
+    const rows = [
+      { '科目编码': '1002', '科目名称': '银行存款', '期末余额借方': '80000.00', '期末余额贷方': '0' },
+      { '科目编码': '1002001', '科目名称': '银行存款-招商银行5719', '期末余额借方': '50000.00', '期末余额贷方': '0' },
+      { '科目编码': '1002002', '科目名称': '银行存款-工商银行8831', '期末余额借方': '30000.00', '期末余额贷方': '0' },
+      { '科目编码': '3001', '科目名称': '实收资本', '期末余额借方': '0', '期末余额贷方': '80000.00' },
+    ]
+
+    const result = parseOpeningRows(rows, accounts)
+    expect(result.items.find(i => i.account_code === '1002')?.debit_balance).toBe(80000)
+    expect(result.detectedBankAccounts).toEqual([
+      {
+        name: '招商银行5719',
+        bank_name: '招商银行',
+        account_no: '5719',
+        account_type: 'basic',
+        opening_balance: 50000,
+        original_code: '1002001',
+      },
+      {
+        name: '工商银行8831',
+        bank_name: '工商银行',
+        account_no: '8831',
+        account_type: 'general',
+        opening_balance: 30000,
+        original_code: '1002002',
+      },
+    ])
+  })
+
+  it('flips red-ink negative YTD debit into opposite-side credit while keeping dual-positive YTD intact', () => {
+    const accounts = [
+      { account_code: '5603005', account_name: '财务费用-利息收入' },
+      { account_code: '5602004', account_name: '管理费用-办公费' },
+    ]
+    const rows = [
+      {
+        '科目编码': '5603005',
+        '科目名称': '财务费用-利息收入',
+        '期末余额借方': '0',
+        '期末余额贷方': '0',
+        '本年累计发生额借方': '-21.05',
+        '本年累计发生额贷方': '0',
+      },
+      {
+        '科目编码': '5602004',
+        '科目名称': '管理费用-办公费',
+        '期末余额借方': '0',
+        '期末余额贷方': '0',
+        '本年累计发生额借方': '500.00',
+        '本年累计发生额贷方': '500.00',
+      },
+    ]
+
+    const result = parseOpeningRows(rows, accounts)
+    const interest = result.ytdItems.find(i => i.account_code === '5603005')
+    expect(interest?.debit_balance).toBe(0)
+    expect(interest?.credit_balance).toBe(21.05)
+    expect(result.warnings.some(w => w.includes('5603005') && w.includes('红字负数'))).toBe(true)
+
+    const office = result.ytdItems.find(i => i.account_code === '5602004')
+    expect(office?.debit_balance).toBe(500)
+    expect(office?.credit_balance).toBe(500)
+  })
+
+  it('auto-routes symmetric red-ink 560302 利息 (-13.78 / -13.78) to 5603005 利息收入 while keeping 5603002 手续费 intact', () => {
+    const accounts = [
+      { account_code: '5603001', account_name: '利息费用' },
+      { account_code: '5603002', account_name: '手续费' },
+      { account_code: '5603005', account_name: '财务费用-利息收入' },
+    ]
+    expect(suggestMappingTarget('560302', '利息', accounts, 'credit')).toBe('5603005')
+    expect(suggestMappingTarget('560302', '利息', accounts, 'debit')).toBe('5603001')
+    expect(suggestMappingTarget('560302', '利息', accounts)).toBeUndefined()
+
+    const rows = [
+      {
+        '科目编码': '560302',
+        '科目名称': '利息',
+        '期末余额借方': '0.00',
+        '期末余额贷方': '0.00',
+        '本年累计发生额借方': '-13.78',
+        '本年累计发生额贷方': '-13.78',
+      },
+      {
+        '科目编码': '560303',
+        '科目名称': '手续费',
+        '期末余额借方': '0.00',
+        '期末余额贷方': '0.00',
+        '本年累计发生额借方': '299.00',
+        '本年累计发生额贷方': '299.00',
+      },
+    ]
+
+    // 复现用户之前在映射弹窗将 560302 选成 5603001 的持久化映射，红字负数仍应自动改落至 5603005
+    const result = parseOpeningRows(rows, accounts, { '560302': '5603001' })
+    const interestIncome = result.ytdItems.find(i => i.account_code === '5603005')
+    expect(interestIncome?.debit_balance).toBe(13.78)
+    expect(interestIncome?.credit_balance).toBe(13.78)
+    expect(result.ytdItems.find(i => i.account_code === '5603001')?.debit_balance).toBe(0)
+    expect(result.ytdItems.find(i => i.account_code === '5603001')?.credit_balance).toBe(0)
+
+    const fee = result.ytdItems.find(i => i.account_code === '5603002')
+    expect(fee?.debit_balance).toBe(299)
+    expect(fee?.credit_balance).toBe(299)
+
+    const previewInterest = result.previewRows?.find(r => r.original_code === '560302')
+    expect(previewInterest?.target_code).toBe('5603005')
+    expect(result.warnings.some(w => w.includes('5603005'))).toBe(true)
   })
 })

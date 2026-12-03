@@ -47,26 +47,42 @@ describe('Private Expenses Page & Calculations', () => {
     vi.clearAllMocks()
   })
 
-  it('normalizes summary metrics and handles company-owes-owner status (< 0)', async () => {
+  it('renders 4-dimension KPI cards, platform pills, and transfer action', async () => {
     vi.spyOn(privateExpenseApi, 'getExpenseSummary').mockResolvedValue({
-      count: 5,
-      total_amount: 15000,
-      income_amount: 5000,
-      expense_amount: 15000,
+      count: 6,
+      open_count: 5,
+      open_expense_amount: 1888.9,
+      pending_invoice_expense_amount: 350,
+      permanent_no_invoice_expense_amount: 1538.9,
+      open_income_gross_amount: 500,
+      open_platform_deduction_amount: 110,
+      open_net_income_amount: 390,
+      open_deposit_amount: 1000,
+      returned_deposit_amount: 0,
+      transferred_count: 1,
+      transferred_amount: 600,
+      platforms: [
+        {
+          platform: '视频号小店',
+          count: 3,
+          income_amount: 500,
+          deduction_amount: 110,
+          net_income_amount: 390,
+          expense_amount: 0,
+          deposit_amount: 0,
+          transferred_count: 0,
+        },
+      ],
+      available_owners: ['沈剑'],
+      available_platforms: ['视频号小店', '海外订阅'],
+      total_amount: 1888.9,
+      income_amount: 500,
+      expense_amount: 1888.9,
       deposit_amount: 1000,
-      available_income_amount: 4000,
-      offset_amount: 4000,
-      balance_amount: -11000,
-      owners: [{
-        owner_name: '张三',
-        count: 5,
-        income_amount: 5000,
-        expense_amount: 15000,
-        deposit_amount: 1000,
-        available_income_amount: 4000,
-        offset_amount: 4000,
-        balance_amount: -11000,
-      }],
+      available_income_amount: 500,
+      offset_amount: 500,
+      balance_amount: -1388.9,
+      owners: [],
     })
 
     vi.spyOn(privateExpenseApi, 'getExpenses').mockResolvedValue({
@@ -75,19 +91,23 @@ describe('Private Expenses Page & Calculations', () => {
           id: 'pe-1',
           company_id: 'test-co',
           user_id: 'u-1',
-          title: '服务器采购垫付',
-          amount: 11000,
+          title: 'claude max 12月',
+          amount: 1538.9,
           direction: 'expense',
-          category: '小额采购',
-          occur_date: '2026-03-15',
-          payer: 'wechat',
-          owner_name: '张三',
-          private_account: '个人微信',
+          record_type: 'expense',
+          platform: '海外订阅',
+          category: 'AI/软件订阅',
+          occur_date: '2026-11-30',
+          payer: '',
+          owner_name: '沈剑',
+          private_account: '个人银行卡',
           is_available: true,
-          memo: '垫付阿里云',
-          invoice_status: 'has_invoice',
-          created_at: '2026-03-15T10:00:00Z',
-          updated_at: '2026-03-15T10:00:00Z',
+          memo: '',
+          invoice_status: 'no_invoice',
+          tax_deduct_expectation: 'permanent_no_invoice',
+          settlement_status: 'open',
+          created_at: '2026-11-30T10:00:00Z',
+          updated_at: '2026-11-30T10:00:00Z',
         },
       ],
       total: 1,
@@ -100,36 +120,40 @@ describe('Private Expenses Page & Calculations', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     await nextTick()
 
-    // Header check
-    expect(wrapper.text()).toContain('小私账')
-    expect(wrapper.text()).toContain('老板个人对账')
-    expect(wrapper.text()).toContain('银行授信与投资人尽调')
+    expect(wrapper.text()).toContain('老板私账')
+    expect(wrapper.text()).toContain('体外账与平台中转')
 
-    // 4-stat cards check
-    expect(wrapper.text()).toContain('私账垫付')
-    expect(wrapper.text()).toContain('私户代收')
-    expect(wrapper.text()).toContain('可收回押金')
-    expect(wrapper.text()).toContain('公司应偿付老板')
-    expect(wrapper.text()).toContain('待报销冲抵')
+    // 4-stat cards
+    expect(wrapper.text()).toContain('待处理体外支出')
+    expect(wrapper.text()).toContain('体外/平台净收款')
+    expect(wrapper.text()).toContain('在途押金保证金')
+    expect(wrapper.text()).toContain('已转入公账')
+    expect(wrapper.text()).toContain('1 笔闭环')
 
-    // Filter toolbar exists
-    expect(wrapper.find('.filter-bar').exists()).toBe(true)
+    // Platform summary pill
+    expect(wrapper.text()).toContain('视频号小店')
 
-    // Table item check
-    expect(wrapper.text()).toContain('服务器采购垫付')
+    // Table item & action
+    expect(wrapper.text()).toContain('claude max 12月')
+    expect(wrapper.text()).toContain('永久无票')
+    expect(wrapper.text()).toContain('转公账')
   })
 
-  it('renders owner-owes-company conclusion when balance > 0', async () => {
+  it('renders empty state when no records match', async () => {
     vi.spyOn(privateExpenseApi, 'getExpenseSummary').mockResolvedValue({
-      count: 3,
-      total_amount: 2000,
-      income_amount: 8000,
-      expense_amount: 2000,
-      deposit_amount: 0,
-      available_income_amount: 8000,
-      offset_amount: 2000,
-      balance_amount: 6000,
+      count: 0,
+      open_expense_amount: 0,
+      open_net_income_amount: 0,
+      open_deposit_amount: 0,
+      transferred_count: 0,
+      transferred_amount: 0,
+      total_amount: 0,
+      income_amount: 0,
+      expense_amount: 0,
+      offset_amount: 0,
+      balance_amount: 0,
       owners: [],
+      platforms: [],
     })
 
     vi.spyOn(privateExpenseApi, 'getExpenses').mockResolvedValue({
@@ -144,9 +168,6 @@ describe('Private Expenses Page & Calculations', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     await nextTick()
 
-    expect(wrapper.text()).toContain('老板应归还公司')
-    expect(wrapper.text()).toContain('代收沉淀')
-    // Empty state should be visible since items is empty
     expect(wrapper.text()).toContain('暂无私账记录')
   })
 
@@ -157,28 +178,21 @@ describe('Private Expenses Page & Calculations', () => {
       page: 1,
       page_size: 20,
     })
-    vi.spyOn(privateExpenseApi, 'getExpenseSummary').mockResolvedValue({
-      count: 0,
-      total_amount: 0,
-      income_amount: 0,
-      expense_amount: 0,
-      offset_amount: 0,
-      balance_amount: 0,
+
+    await privateExpenseApi.getExpenses(2, 50, '沈剑', {
+      recordType: 'platform_deduction',
+      platform: '视频号小店',
+      settlementStatus: 'open',
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
     })
 
-    // Call API with custom filters directly
-    await privateExpenseApi.getExpenses(2, 50, '李四', {
-      direction: 'expense',
-      invoiceStatus: 'has_invoice',
-      startDate: '2026-03-01',
-      endDate: '2026-03-31',
-    })
-
-    expect(getExpensesSpy).toHaveBeenCalledWith(2, 50, '李四', {
-      direction: 'expense',
-      invoiceStatus: 'has_invoice',
-      startDate: '2026-03-01',
-      endDate: '2026-03-31',
+    expect(getExpensesSpy).toHaveBeenCalledWith(2, 50, '沈剑', {
+      recordType: 'platform_deduction',
+      platform: '视频号小店',
+      settlementStatus: 'open',
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
     })
   })
 
@@ -189,19 +203,22 @@ describe('Private Expenses Page & Calculations', () => {
         id: 'pe-2',
         company_id: 'test-co',
         user_id: 'u-1',
-        title: '客户现金代收',
-        amount: 3000,
+        title: '小红书货款',
+        amount: 150,
         direction: 'income',
-        category: '私下收款',
-        occur_date: '2026-03-10',
-        payer: 'cash',
-        owner_name: '王五',
-        private_account: '现金',
+        record_type: 'income',
+        platform: '小红书',
+        category: '平台货款',
+        occur_date: '2026-10-08',
+        payer: '',
+        owner_name: '沈剑',
+        private_account: '平台余额',
         is_available: true,
-        memo: '代收尾款',
+        memo: '',
         invoice_status: 'no_invoice',
-        created_at: '2026-03-10T10:00:00Z',
-        updated_at: '2026-03-10T10:00:00Z',
+        settlement_status: 'open',
+        created_at: '2026-10-08T10:00:00Z',
+        updated_at: '2026-10-08T10:00:00Z',
       },
     ])
 
@@ -210,7 +227,6 @@ describe('Private Expenses Page & Calculations', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     await nextTick()
 
-    // Find export button
     const exportBtn = wrapper.findAll('button').find((b) => b.text().includes('导出对账单'))
     expect(exportBtn).toBeDefined()
     if (exportBtn) {

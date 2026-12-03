@@ -9,6 +9,7 @@ import {
   getPayrollRates, updatePayrollRates, parsePayrollRatesScreenshot,
   type PayrollRates, type ParsedTaxRatesResult,
 } from '@/api/salary'
+import GuideTrigger from '@/components/business/GuideTrigger.vue'
 
 const props = defineProps<{
   show: boolean
@@ -249,6 +250,11 @@ async function handleSave() {
         </NSpin>
       </div>
 
+      <!-- 已有缴纳记录的单位：去哪里查这张截图 -->
+      <div class="ocr-guide-entry">
+        <GuideTrigger guide="social-rates-screenshot" label="已有缴过社保？看截图怎么找" />
+      </div>
+
       <!-- 识别成功提示卡片 -->
       <div v-if="recognizedInfo" class="recognized-banner">
         <div class="recognized-header">
@@ -376,6 +382,11 @@ async function handleSave() {
 .dropzone-desc strong {
   color: var(--solo-primary);
   font-weight: 600;
+}
+.ocr-guide-entry {
+  margin-top: 8px;
+  padding: 0 2px;
+  font-size: 12px;
 }
 .recognized-banner {
   margin-top: 10px;

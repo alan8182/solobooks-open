@@ -119,17 +119,16 @@ export const NAV_ITEMS: NavItem[] = [
   { path: '/todos', label: '待办', bossGroup: '每天', icon: 'ri-checkbox-circle-line', group: '日常' },
 
   // 账务处理（原始单据 → 流水 → 凭证 → 账簿）
-  { path: '/ledger', label: '经营账本', icon: 'ri-book-open-line', group: '账务', workspace: ['accounting'] },
+  { path: '/vouchers', label: '记账凭证', icon: 'ri-file-list-3-line', group: '账务', workspace: ['accounting'] },
   { path: '/invoices', label: '发票台账', icon: 'ri-receipt-line', group: '账务', workspace: ['accounting'] },
   { path: '/bank', label: '银行流水', bossLabel: '资金流水', bossGroup: '每天', icon: 'ri-bank-line', group: '账务' },
   {
-    label: '凭证与账簿',
-    icon: 'ri-file-list-3-line',
+    label: '账簿与归档',
+    icon: 'ri-book-3-line',
     group: '账务',
     workspace: ['accounting'],
     children: [
-      { path: '/vouchers', label: '记账凭证', icon: 'ri-file-list-3-line' },
-      // 会计账簿＝查数工作台（五本账共用左侧导航）；电子账簿＝整册签发与打印。两者是「查」和「出」的分工
+      // 会计账簿＝查数工作台（七本账共用左侧导航）；电子账簿＝整册签发与打印。两者是「查」和「出」的分工
       { path: '/ledger/books', label: '会计账簿', icon: 'ri-book-3-line' },
       { path: '/ledger/book', label: '电子账簿', icon: 'ri-book-2-line' },
       { path: '/reports/archive', label: '单据归档', icon: 'ri-archive-line' },
@@ -167,6 +166,7 @@ export const NAV_ITEMS: NavItem[] = [
     bossGroup: '设置',
     children: [
       { path: '/tax-registration', label: '税费种认定', icon: 'ri-government-line' },
+      { path: '/mine/members', label: '成员与权限', icon: 'ri-team-line' },
       { path: '/mine/audit-share', label: '专家协审', icon: 'ri-shield-check-line' },
       { path: '/mine/accounts', label: '会计科目', icon: 'ri-node-tree', workspace: ['accounting'] },
       { path: '/mine/contacts', label: '辅助核算档案', icon: 'ri-contacts-book-line', workspace: ['accounting'] },

@@ -43,10 +43,78 @@ function decodeText(bytes: Uint8Array): string {
   }
 }
 
-export async function readWorkbookFromFile(file: File): Promise<XLSX.WorkBook> {
-  const bytes = new Uint8Array(await file.arrayBuffer())
+function normalizeFileReadError(err: unknown): Error {
+  const name = (err as { name?: string } | undefined)?.name
+  const msg = String((err as { message?: unknown } | undefined)?.message ?? '')
+  if (name === 'NotReadableError' || msg.includes('The requested file could not be read')) {
+    return new Error(
+      '无法读取该文件（可能被 Excel/WPS 占用、云盘文件未下载到本地，或当前浏览器无读取权限），请保存到本地并关闭占用程序后重新点击选择。',
+    )
+  }
+  return err instanceof Error ? err : new Error('文件读取失败')
+}
+
+export async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === 'function') {
+    try {
+      return await file.arrayBuffer()
+    } catch (err) {
+      throw normalizeFileReadError(err)
+    }
+  }
+  return await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = (ev) => resolve(ev.target?.result as ArrayBuffer)
+    reader.onerror = () => reject(normalizeFileReadError(reader.error))
+    reader.onabort = () => reject(new Error('文件读取已取消'))
+    try {
+      reader.readAsArrayBuffer(file)
+    } catch (err) {
+      reject(normalizeFileReadError(err))
+    }
+  })
+}
+
+/**
+ * 裁剪工作表的 `!ref` 到真实有值单元格范围：
+ * 某些银行导出或 WPS 保存的 Excel 会给整列设样式导致 `!ref` 膨胀到 `A1:Z1048576`，
+ * 直接 `sheet_to_json` 会把 JS 主线程卡死。
+ */
+export function trimSheetRef(sheet: XLSX.WorkSheet | undefined): XLSX.WorkSheet | undefined {
+  if (!sheet || !sheet['!ref']) return sheet
+
+  let minR = Infinity
+  let maxR = -1
+  let minC = Infinity
+  let maxC = -1
+
+  for (const key of Object.keys(sheet)) {
+    if (!/^[A-Z]+\d+$/.test(key)) continue
+    const cell = sheet[key] as XLSX.CellObject | undefined
+    if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null || cell.v === '') continue
+    const pos = XLSX.utils.decode_cell(key)
+    if (pos.r < minR) minR = pos.r
+    if (pos.r > maxR) maxR = pos.r
+    if (pos.c < minC) minC = pos.c
+    if (pos.c > maxC) maxC = pos.c
+  }
+
+  const cloned: XLSX.WorkSheet = { ...sheet }
+  if (maxR < 0 || maxC < 0) {
+    delete cloned['!ref']
+    return cloned
+  }
+  cloned['!ref'] = XLSX.utils.encode_range({ s: { r: minR, c: minC }, e: { r: maxR, c: maxC } })
+  return cloned
+}
+
+export function readWorkbookFromBytes(bytes: Uint8Array): XLSX.WorkBook {
   if (hasBinarySignature(bytes)) {
     return XLSX.read(bytes, { type: 'array' })
   }
   return XLSX.read(decodeText(bytes), { type: 'string' })
+}
+
+export async function readWorkbookFromFile(file: File): Promise<XLSX.WorkBook> {
+  return readWorkbookFromBytes(new Uint8Array(await readFileAsArrayBuffer(file)))
 }

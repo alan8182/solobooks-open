@@ -25,6 +25,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { useUsageStore } from '@/stores/usage'
 import { aiSceneLabel } from '@/utils/constants'
+import { ROLE_LABELS, ROLE_TAG_TYPES } from '@/utils/permissions'
 import { setPassword, updateProfile } from '@/api/auth'
 
 // ponytail: simplified settings page - removed redundant MCP & audit-share stub cards (already in nav),
@@ -281,6 +282,14 @@ onMounted(async () => {
             <NTag size="tiny" type="info" :bordered="false">
               {{ authStore.companies.length ? `${authStore.companies.length} 个主体账套` : '未绑定主体' }}
             </NTag>
+            <NTag
+              v-if="authStore.currentCompanyId"
+              size="tiny"
+              :type="ROLE_TAG_TYPES[authStore.currentRole]"
+              :bordered="false"
+            >
+              当前角色：{{ ROLE_LABELS[authStore.currentRole] }}
+            </NTag>
           </div>
           <div class="user-meta-line">
             <span class="user-phone">登录手机：{{ user?.phone ? maskPhone(user.phone) : '未绑定' }}</span>
@@ -298,9 +307,39 @@ onMounted(async () => {
       </div>
     </NCard>
 
+    <!-- 企业协作与成员 -->
+    <NCard :bordered="false" class="settings-card mb-4">
+      <div class="card-section-title">团队协作</div>
+      <div class="setting-item-row">
+        <div class="item-icon-box">
+          <i class="ri-team-line" />
+        </div>
+        <div class="item-info">
+          <div class="item-title">
+            <span>成员与权限</span>
+            <NTag v-if="authStore.currentPostingPolicy === 'maker_checker'" size="tiny" type="success" :bordered="false">
+              双人复核已开启
+            </NTag>
+          </div>
+          <div class="item-desc">
+            {{
+              authStore.canManageMembers
+                ? '邀请兼职会计、制单员或合伙人加入当前企业账套，管理角色边界与凭证双人复核'
+                : '查看当前企业成员列表与凭证复核策略'
+            }}
+          </div>
+        </div>
+        <NButton secondary size="small" class="action-btn" @click="router.push('/mine/members')">
+          进入管理
+        </NButton>
+      </div>
+    </NCard>
+
     <!-- 套餐订阅 -->
     <NCard :bordered="false" class="settings-card mb-4">
-      <div class="card-section-title">我的套餐</div>
+      <div class="card-section-title">
+        {{ authStore.canManageBilling ? '我的套餐' : '当前企业额度与个人套餐' }}
+      </div>
       <div class="setting-item-row">
         <div class="item-icon-box">
           <i class="ri-vip-crown-line" />
@@ -314,13 +353,22 @@ onMounted(async () => {
           </div>
           <div class="item-desc">
             {{
-              planInfo?.planExpiresAt
-                ? '年付 1000 万 Token 额度 · 最多 3 个账套，到期后自动回落免费体验版'
-                : '免费体验版 · 首月 20 万 Token（新人可 ¥1 扩容至 100 万），次月起每月 10 万 Token、最多 3 个账套，升级标准版年享 1000 万 Token'
+              !authStore.canManageBilling
+                ? '您当前正在协助管理他人企业，AI 用量优先消耗该企业所有者的套餐与额度'
+                : planInfo?.planExpiresAt
+                  ? '年付 1000 万 Token 额度 · 最多 3 个账套，到期后自动回落免费体验版'
+                  : '免费体验版 · 首月 20 万 Token（新人可 ¥1 扩容至 100 万），次月起每月 10 万 Token、最多 3 个账套，升级标准版年享 1000 万 Token'
             }}
           </div>
         </div>
-        <NButton type="primary" secondary size="small" class="action-btn" @click="goPlanPage()">
+        <NButton
+          v-if="authStore.canManageBilling"
+          type="primary"
+          secondary
+          size="small"
+          class="action-btn"
+          @click="goPlanPage()"
+        >
           套餐与订阅
         </NButton>
       </div>
@@ -387,7 +435,9 @@ onMounted(async () => {
           <span>
             AI 点数余额 <strong>{{ formatTokens(tokenBalance) }}</strong> 点（永久有效，套餐用尽后自动扣减）
           </span>
-          <NButton text type="primary" size="tiny" @click="goPlanPage()">去充值</NButton>
+          <NButton v-if="authStore.canManageBilling" text type="primary" size="tiny" @click="goPlanPage()">
+            去充值
+          </NButton>
         </div>
 
         <div v-if="usageScenes.length" class="usage-scenes">

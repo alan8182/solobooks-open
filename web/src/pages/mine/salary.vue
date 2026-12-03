@@ -7,17 +7,21 @@ import { NButton, NTabs, NTab, NSpin, useMessage } from 'naive-ui'
 import dayjs from 'dayjs'
 import { formatMoney } from '@/utils/format'
 import {
-  getEmployees, getSalarySheet, getSalaryPaymentSuggestions, getPayrollLiabilitySuggestions,
+  getEmployees, getEmployee, getSalarySheet, getSalaryPaymentSuggestions, getPayrollLiabilitySuggestions,
   getRdSalaryAllocations, getPayrollRates, getDepartments,
   type Employee, type SalaryRecord, type SalarySheet, type RdSalaryAllocation,
   type SalaryPaymentSuggestion, type PayrollLiabilitySuggestion, type PayrollRates, type DepartmentItem,
 } from '@/api/salary'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
+import { useAuthStore } from '@/stores/auth'
 import { getRdProjects } from '@/api/rd'
 import type { RdProject } from '@/api/types'
 import SalarySheetTab from './salary/components/SalarySheetTab.vue'
+import AnnualBonusTab from './salary/components/AnnualBonusTab.vue'
 import EmployeeRosterTab from './salary/components/EmployeeRosterTab.vue'
+import ShareholderTab from './salary/components/ShareholderTab.vue'
 import EmployeeModal from './salary/components/EmployeeModal.vue'
+import EmployeeImportDrawer from './salary/components/EmployeeImportDrawer.vue'
 import DepartmentModal from './salary/components/DepartmentModal.vue'
 import PayrollRatesModal from './salary/components/PayrollRatesModal.vue'
 import TaxCalcModal from './salary/components/TaxCalcModal.vue'
@@ -26,10 +30,28 @@ import RdAllocationModal from './salary/components/RdAllocationModal.vue'
 const route = useRoute()
 const message = useMessage()
 const viewStore = useWorkspaceViewStore()
+const authStore = useAuthStore()
 
-const activeTab = ref<'sheet' | 'roster'>('sheet')
+const activeTab = ref<'sheet' | 'annual-bonus' | 'roster' | 'shareholders'>('sheet')
+const bonusTabRef = ref<InstanceType<typeof AnnualBonusTab> | null>(null)
+const shareholderTabRef = ref<InstanceType<typeof ShareholderTab> | null>(null)
+
+// 股东 / 年终奖 Tab 常驻挂载：员工或凭证变动后切回来时刷新
+watch(activeTab, (tab) => {
+  if (tab === 'shareholders') shareholderTabRef.value?.reload?.()
+  else if (tab === 'annual-bonus') bonusTabRef.value?.reload?.()
+})
 const loading = ref(false)
-const selectedMonth = ref(dayjs().format('YYYY-MM'))
+// 本月工资要到下个月才做（发薪/计提），默认展示上月，避免一进来看到的是空的本月表。
+const selectedMonth = ref(dayjs().subtract(1, 'month').format('YYYY-MM'))
+
+// 账套启用月是工资业务的记账下限：启用前没有本账套的工资（应在期初设置里带入），
+// 月份选择器不能选到更早的月份，深链带进来的更早月份也回落到启用月。
+const bookStartMonth = computed(() => {
+  const company = authStore.companies.find((item) => item.company_id === authStore.currentCompanyId)
+  const start = String(company?.startDate || '').slice(0, 7)
+  return /^\d{4}-\d{2}$/.test(start) ? start : ''
+})
 
 const employees = ref<Employee[]>([])
 const departments = ref<DepartmentItem[]>([])
@@ -45,6 +67,7 @@ const sheetTabRef = ref<InstanceType<typeof SalarySheetTab> | null>(null)
 
 // 弹窗状态
 const showEmployee = ref(false)
+const showEmployeeImport = ref(false)
 const editingEmployee = ref<Employee | null>(null)
 const showDept = ref(false)
 const showRates = ref(false)
@@ -140,14 +163,24 @@ function openAddEmployee() {
   showEmployee.value = true
 }
 
-function openEditEmployee(emp: Employee) {
-  editingEmployee.value = emp
+async function openEditEmployee(emp: Employee) {
+  // 列表接口不含 PII，编辑前先取详情；取不到就退回列表行，PII 字段留空且未触碰不会提交。
+  let detail = emp
+  if (emp.id) {
+    try {
+      detail = await getEmployee(emp.id)
+    } catch {
+      detail = emp
+    }
+  }
+  editingEmployee.value = detail
   showEmployee.value = true
 }
 
-// 员工变动后，花名册与（未锁定的）当月草稿工资表一并刷新
+// 员工变动后，花名册、月度工资表与年终奖草稿一并刷新
 async function onEmployeeChanged() {
   await Promise.all([fetchEmployees(), fetchSalarySheet()])
+  bonusTabRef.value?.reload?.()
 }
 
 function onRatesSaved(rates: PayrollRates, recalculate: boolean) {
@@ -186,6 +219,8 @@ watch(selectedMonth, () => {
 function applyMonthQuery(): boolean {
   const value = route.query.month
   if (typeof value === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(value) && value !== selectedMonth.value) {
+    // 启用月之前的工资表不在本账套范围内，深链也不跳过去
+    if (bookStartMonth.value && value < bookStartMonth.value) return false
     selectedMonth.value = value
     return true
   }
@@ -193,12 +228,26 @@ function applyMonthQuery(): boolean {
 }
 watch(() => route.query.month, applyMonthQuery)
 
+// 登录态异步恢复后才能拿到启用日期：拿到后把越界的月份拉回启用月
+watch(bookStartMonth, (start) => {
+  if (start && selectedMonth.value < start) selectedMonth.value = start
+}, { immediate: true })
+
+function applyTabQuery(): void {
+  const tab = route.query.tab
+  if (tab === 'sheet' || tab === 'annual-bonus' || tab === 'roster' || tab === 'shareholders') {
+    activeTab.value = tab
+  }
+}
+watch(() => route.query.tab, applyTabQuery, { immediate: true })
+
 watch(activeTab, (tab) => {
   if (tab === 'roster') fetchEmployees()
-  else fetchSalarySheet()
+  else if (tab === 'sheet') fetchSalarySheet()
 })
 
 onMounted(() => {
+  applyTabQuery()
   // 深链改了月份时由 selectedMonth 的 watch 负责加载，避免重复请求
   if (!applyMonthQuery()) {
     fetchSalarySheet()
@@ -207,7 +256,7 @@ onMounted(() => {
 })
 
 // 从别的标签切回来时静默重拉，避免对着旧数字干活
-usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions()]))
+usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions(), bonusTabRef.value?.reload?.()]))
 </script>
 
 <template>
@@ -234,6 +283,8 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions()]
       <NTabs v-model:value="activeTab" type="segment" class="salary-tabs">
         <NTab name="sheet">月度工资表</NTab>
         <NTab name="roster">员工花名册 · {{ employees.length }}</NTab>
+        <NTab name="shareholders">股东</NTab>
+        <NTab name="annual-bonus">年终奖</NTab>
       </NTabs>
     </div>
 
@@ -242,6 +293,7 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions()]
         v-show="activeTab === 'sheet'"
         ref="sheetTabRef"
         v-model:selected-month="selectedMonth"
+        :min-month="bookStartMonth"
         :sheet="sheet"
         :records="records"
         :employees="employees"
@@ -259,17 +311,39 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions()]
         @open-tax="(row) => { taxTarget = row; showTax = true }"
         @goto-roster="activeTab = 'roster'"
         @add-employee="openAddEmployee"
+        @open-rates="showRates = true"
       />
       <EmployeeRosterTab
         v-show="activeTab === 'roster'"
         :employees="employees"
         :departments="departments"
+        :can-import="authStore.canPost"
         @add="openAddEmployee"
         @edit="openEditEmployee"
+        @import="showEmployeeImport = true"
         @archived="onEmployeeChanged"
+      />
+      <ShareholderTab
+        ref="shareholderTabRef"
+        v-show="activeTab === 'shareholders'"
+        :employee-names="employees.filter((e: any) => Number(e.is_active ?? 1) === 1).map((e: any) => e.name)"
+        @changed="onEmployeeChanged"
+      />
+      <AnnualBonusTab
+        v-show="activeTab === 'annual-bonus'"
+        ref="bonusTabRef"
+        :employees="employees"
+        :departments="departments"
+        :min-month="bookStartMonth"
+        @goto-roster="activeTab = 'roster'"
+        @add-employee="openAddEmployee"
       />
     </NSpin>
 
+    <EmployeeImportDrawer
+      v-model:show="showEmployeeImport"
+      @imported="onEmployeeChanged"
+    />
     <EmployeeModal
       v-model:show="showEmployee"
       :employee="editingEmployee"
@@ -278,6 +352,7 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions()]
       :is-draft-sheet="sheet?.status === 'draft'"
       :payroll-rates="payrollRates"
       @saved="onEmployeeChanged"
+      @open-rates="showRates = true"
     />
     <DepartmentModal v-model:show="showDept" :departments="departments" @updated="(d) => (departments = d)" />
     <PayrollRatesModal v-model:show="showRates" :selected-month="selectedMonth" :payroll-rates="payrollRates" @saved="onRatesSaved" />
@@ -344,7 +419,7 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions()]
   flex-wrap: wrap;
 }
 .salary-tabs {
-  max-width: 360px;
+  max-width: 460px;
 }
 
 @media (max-width: 768px) {

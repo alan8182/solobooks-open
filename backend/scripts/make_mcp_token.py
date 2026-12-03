@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -42,7 +42,8 @@ async def _list_tokens(user_id: str) -> None:
             print("（无令牌）")
             return
         for row in rows:
-            status = "已吊销" if row.revoked_at else ("已过期" if row.expires_at and row.expires_at.replace(tzinfo=None) < datetime.utcnow() else "有效")
+            # datetime.utcnow() 已弃用；now(timezone.utc) 剥掉 tzinfo 保持与库读值同口径（naive UTC）
+            status = "已吊销" if row.revoked_at else ("已过期" if row.expires_at and row.expires_at.replace(tzinfo=None) < datetime.now(timezone.utc).replace(tzinfo=None) else "有效")
             print(f"{row.id}  {status}  {row.name}  scopes={row.scopes}  company={row.company_id}  创建于 {row.created_at}")
 
 

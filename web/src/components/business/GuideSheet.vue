@@ -65,7 +65,7 @@ const { entry } = useGuideEntry(props.guideId)
       <GuideSteps :steps="guide.steps" dense />
     </template>
 
-    <template v-if="guide" #footer>
+    <template v-if="guide?.sourceUrl" #footer>
       <a
         class="guide-sheet-source"
         :href="guide.sourceUrl"

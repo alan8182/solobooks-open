@@ -10,14 +10,18 @@ import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
 import { SoloEmpty } from '@/components/ui'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   employees: Employee[]
   departments: DepartmentItem[]
-}>()
+  canImport?: boolean
+}>(), {
+  canImport: true,
+})
 
 const emit = defineEmits<{
   (e: 'add'): void
   (e: 'edit', emp: Employee): void
+  (e: 'import'): void
   (e: 'archived'): void
 }>()
 
@@ -88,6 +92,10 @@ function handleArchive(emp: Employee) {
       </div>
       <div class="toolbar-right">
         <GuideTrigger guide="social-enrollment" label="员工参保/停保怎么办理？" />
+        <NButton v-if="canImport" size="small" secondary @click="emit('import')">
+          <template #icon><i class="ri-file-excel-2-line" /></template>
+          批量导入
+        </NButton>
         <NButton type="primary" size="small" @click="emit('add')">
           <template #icon><i class="ri-user-add-line" /></template>
           录入员工
@@ -171,10 +179,16 @@ function handleArchive(emp: Employee) {
         description="录入员工的基本工资与社保基数后，系统每个月将自动为您预填工资结算表与社保分摊。"
       />
       <div class="empty-action">
-        <NButton type="primary" size="medium" @click="emit('add')">
-          <template #icon><i class="ri-user-add-line" /></template>
-          录入首位在职员工
-        </NButton>
+        <NSpace justify="center">
+          <NButton type="primary" size="medium" @click="emit('add')">
+            <template #icon><i class="ri-user-add-line" /></template>
+            录入首位在职员工
+          </NButton>
+          <NButton v-if="canImport" size="medium" secondary @click="emit('import')">
+            <template #icon><i class="ri-file-excel-2-line" /></template>
+            批量导入
+          </NButton>
+        </NSpace>
       </div>
     </div>
   </div>

@@ -57,11 +57,18 @@ app = FastAPI(title="梭罗记账 API", version="3.0.0", lifespan=lifespan)
 
 
 from core.errors import AccountingError
+from core.money import MoneyError
 
 
 @app.exception_handler(AccountingError)
 async def accounting_error_handler(_request: Request, exc: AccountingError):
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail()})
+
+
+@app.exception_handler(MoneyError)
+async def money_error_handler(_request: Request, exc: MoneyError):
+    err = AccountingError("INVALID_MONEY", str(exc) or "金额格式无效，请检查后重试", 422)
+    return JSONResponse(status_code=422, content={"detail": err.detail()})
 
 app.add_middleware(
     CORSMiddleware,
@@ -77,6 +84,7 @@ from routers.ledger import router as ledger_router
 from routers.report import router as report_router
 from routers.voucher import router as voucher_router
 from routers.auth import router as auth_router
+from routers.members import router as members_router
 from routers.asset import router as asset_router
 from routers.intangible import router as intangible_router
 from routers.todo import router as todo_router
@@ -92,11 +100,13 @@ from routers.invoice_prior_payment import router as invoice_prior_payment_router
 from routers.voucher_book import router as voucher_book_router
 from routers.voucher_attachments import router as voucher_attachments_router
 from routers.auxiliary import router as auxiliary_router
+from routers.shareholders import router as shareholders_router
 from routers.legacy_import import router as legacy_import_router
 from routers.backup import router as backup_router
 from routers.audit import router as audit_router
 from routers.private_expense import router as private_expense_router
 from routers.salary import router as salary_router
+from routers.annual_bonus import router as annual_bonus_router
 from routers.tax_report import router as tax_report_router
 from routers.wechat_bill import router as wechat_bill_router
 from routers.platform_bill import router as platform_bill_router
@@ -106,7 +116,6 @@ from routers.aggregation import router as aggregation_router
 from routers.agent import router as agent_router
 from routers.tax_filing import router as tax_filing_router
 from routers.tax_registration import router as tax_registration_router
-from routers.admin import router as admin_router
 from routers.mcp_tokens import router as mcp_tokens_router
 from routers.usage import router as usage_router
 from routers.setup import router as setup_router
@@ -125,6 +134,7 @@ app.include_router(ledger_router)
 app.include_router(report_router)
 app.include_router(voucher_router)
 app.include_router(auth_router)
+app.include_router(members_router)
 app.include_router(asset_router)
 app.include_router(intangible_router)
 app.include_router(todo_router)
@@ -140,11 +150,13 @@ app.include_router(invoice_prior_payment_router)
 app.include_router(voucher_book_router)
 app.include_router(voucher_attachments_router)
 app.include_router(auxiliary_router)
+app.include_router(shareholders_router)
 app.include_router(legacy_import_router)
 app.include_router(backup_router)
 app.include_router(audit_router)
 app.include_router(private_expense_router)
 app.include_router(salary_router)
+app.include_router(annual_bonus_router)
 app.include_router(tax_report_router)
 app.include_router(wechat_bill_router)
 app.include_router(platform_bill_router)
@@ -154,7 +166,6 @@ app.include_router(aggregation_router)
 app.include_router(agent_router)
 app.include_router(tax_filing_router)
 app.include_router(tax_registration_router)
-app.include_router(admin_router)
 app.include_router(mcp_tokens_router)
 app.include_router(usage_router)
 # 上手引导：必须注册在 app.mount("/", mcp_asgi_app) 之前，否则会被 MCP 兜底吞掉

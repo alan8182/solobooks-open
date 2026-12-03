@@ -7,6 +7,7 @@
 // them to numbers for display-only view models; authoritative calculations
 // remain on the server.
 import type { VoucherLinesLike } from '@/utils/fundsChannel'
+import type { CompanyRole, PostingPolicy } from '@/utils/permissions'
 
 export type Money = number
 export type MoneyInput = string | number
@@ -17,6 +18,7 @@ export interface WechatLoginRequest {
   privacy_accepted_at: string
   tos_version?: string
   privacy_version?: string
+  invite_token?: string
 }
 
 export interface AuthResponse {
@@ -65,6 +67,7 @@ export interface WechatWebBindPhoneRequest {
   phone: string
   code: string
   biz_id?: string
+  invite_token?: string
 }
 
 export interface PhoneSendCodeRequest {
@@ -80,11 +83,13 @@ export interface PhoneLoginRequest {
   phone: string
   code: string
   biz_id?: string
+  invite_token?: string
 }
 
 export interface PasswordLoginRequest {
   phone: string
   password: string
+  invite_token?: string
 }
 
 export interface SetPasswordRequest {
@@ -112,6 +117,8 @@ export interface UserProfile {
   has_password?: boolean
   companies: CompanyInfo[]
   current_company_id: string
+  current_role?: CompanyRole | null
+  current_posting_policy?: PostingPolicy
   /** 从其他代账转入且尚未完成期初建账时为 true，后端据此拦截业务数据导入与记账 */
   opening_balance_required?: boolean
   opening_balance_reason?: string | null
@@ -121,6 +128,10 @@ export interface UserProfile {
 export interface CompanyInfo {
   company_id: string
   name: string
+  role?: CompanyRole
+  is_owner?: boolean
+  postingPolicy?: PostingPolicy
+  posting_policy?: PostingPolicy
   onboardingType?: 'new' | 'migration'
   type?: string
   taxpayerType?: string
@@ -300,6 +311,8 @@ export interface ConfirmRequest {
   rdAllocationMethod?: 'direct' | 'timesheet' | 'usage' | 'area' | 'quantity' | 'other'
   rdAllocationBasis?: string
   rdNotes?: string
+  /** 委托研发境内/境外拆分（申报口径）；仅 rdExpenseType=outsourced 时有意义 */
+  rdIsOverseas?: boolean
 }
 
 export type RdExpenseType = 'personnel' | 'direct_input' | 'depreciation_amortization' | 'design' | 'testing' | 'outsourced' | 'other'
@@ -417,6 +430,7 @@ export interface EntryUpdateRequest {
   rdAllocationMethod?: 'direct' | 'timesheet' | 'usage' | 'area' | 'quantity' | 'other'
   rdAllocationBasis?: string
   rdNotes?: string
+  rdIsOverseas?: boolean
   /** 分录已被人工调整过时，改方向/分类/付款方式/金额会重算分录；确认覆盖后置 true */
   confirmRegenerateVoucher?: boolean
   /** 已过账凭证一键改付款去向时，由后端自动红冲原凭证并按新去向重记过账 */
@@ -427,12 +441,15 @@ export interface VoucherPreviewRequest {
   payer?: string
   paymentStatus?: 'paid' | 'unpaid'
   category?: string
+  accountCode?: string
+  accountName?: string
   /** 研发归集明细：分类为「研发支出-费用化支出」时必须一并传入，预览才不会被后端拒绝。 */
   rdProjectId?: string
   rdExpenseType?: RdExpenseType
   rdOriginalAmount?: MoneyInput
   rdAllocationMethod?: 'direct' | 'timesheet' | 'usage' | 'area' | 'quantity' | 'other'
   rdAllocationBasis?: string
+  rdIsOverseas?: boolean
 }
 
 export interface VoucherPreviewLine {

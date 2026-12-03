@@ -18,6 +18,7 @@ import {
   type DataTableColumns,
 } from 'naive-ui'
 import { useUsageStore } from '@/stores/usage'
+import { useAuthStore } from '@/stores/auth'
 import {
   createBillingOrder,
   createFirstMonthPromoOrder,
@@ -37,6 +38,7 @@ import WechatPayQrModal from './WechatPayQrModal.vue'
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const authStore = useAuthStore()
 const usageStore = useUsageStore()
 
 const pricing = ref<PricingCatalog | null>(null)
@@ -518,6 +520,15 @@ onMounted(() => {
         我的订单
       </NButton>
     </div>
+
+    <NAlert
+      v-if="!authStore.canManageBilling"
+      type="info"
+      :bordered="false"
+      class="mb-4"
+    >
+      您当前所在的企业账套为受邀协作身份，该企业的 AI 额度由企业所有者账户承担，仅企业所有者可购买或升级企业套餐。
+    </NAlert>
 
     <NAlert v-if="pollingOrderNo" type="info" :bordered="false" class="mb-4">
       正在确认订单 <strong>{{ pollingOrderNo }}</strong> 的支付结果，请稍候…

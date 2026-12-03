@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from services.auxiliary_service import (
     create_master,
     deactivate_master,
@@ -69,7 +69,7 @@ for _path, _kind in _ROUTES:
     def _create_endpoint(kind: str = _kind):
         async def endpoint(
             payload: dict[str, Any] = Body(default_factory=dict),
-            ctx: AuthContext = Depends(require_auth),
+            ctx: AuthContext = Depends(require_write_role),
         ) -> dict[str, Any]:
             return await create_master(ctx.company_id, kind, payload, user_id=ctx.user_id)
 
@@ -79,7 +79,7 @@ for _path, _kind in _ROUTES:
         async def endpoint(
             item_id: str,
             payload: dict[str, Any] = Body(default_factory=dict),
-            ctx: AuthContext = Depends(require_auth),
+            ctx: AuthContext = Depends(require_write_role),
         ) -> dict[str, Any]:
             return await update_master(
                 ctx.company_id, kind, item_id, payload, user_id=ctx.user_id
@@ -88,13 +88,13 @@ for _path, _kind in _ROUTES:
         return endpoint
 
     def _deactivate_endpoint(kind: str = _kind):
-        async def endpoint(item_id: str, ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        async def endpoint(item_id: str, ctx: AuthContext = Depends(require_write_role)) -> dict[str, Any]:
             return await deactivate_master(ctx.company_id, kind, item_id, user_id=ctx.user_id)
 
         return endpoint
 
     def _delete_endpoint(kind: str = _kind):
-        async def endpoint(item_id: str, ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        async def endpoint(item_id: str, ctx: AuthContext = Depends(require_write_role)) -> dict[str, Any]:
             return await delete_master(ctx.company_id, kind, item_id, user_id=ctx.user_id)
 
         return endpoint

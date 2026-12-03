@@ -12,7 +12,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from deps.auth import AuthContext, require_auth
+from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import StrictRequestModel
 from services.audit_service import log_action
 from services.attachment_storage_service import AttachmentError, set_invoice_verify
@@ -66,7 +66,7 @@ async def get_invoice_summary(
 
 
 @router.post("/backfill")
-async def run_backfill(ctx: AuthContext = Depends(require_auth)):
+async def run_backfill(ctx: AuthContext = Depends(require_write_role)):
     """把存量 payload 里的发票回填进台账（幂等，可重复执行）。"""
     result = await backfill_invoices(ctx.company_id, force=True)
     await log_action(ctx.company_id, ctx.user_id, "backfill", "invoice", None, result)
@@ -77,7 +77,7 @@ async def run_backfill(ctx: AuthContext = Depends(require_auth)):
 async def verify_invoice(
     invoice_id: str,
     payload: VerifyRequest,
-    ctx: AuthContext = Depends(require_auth),
+    ctx: AuthContext = Depends(require_write_role),
 ):
     """查验状态标记：用户在电子税务局查验后的人工声明（财会〔2020〕6号第三条）。"""
     try:

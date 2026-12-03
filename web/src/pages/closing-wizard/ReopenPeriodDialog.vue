@@ -8,19 +8,21 @@
  * 从 closing-wizard/index.vue 拆出：状态/请求/文案全部自包含，
  * 成功后 emit('reopened') 由父页做数据刷新（entries + close-checks）。
  */
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { NButton, NInput, NModal, useMessage } from 'naive-ui'
 import { reopenPeriod } from '@/api/accounting'
 import { requestStepUp } from '@/api/auth'
-import { sendVerificationCode } from '@/utils/verificationCode'
+import { useAuthStore } from '@/stores/auth'
+import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
 
 const props = defineProps<{ month: string }>()
 const emit = defineEmits<{ reopened: [] }>()
 const show = defineModel<boolean>('show', { default: false })
 
 const message = useMessage()
+const authStore = useAuthStore()
 const reason = ref('')
-const phone = ref('')
+const boundPhone = computed(() => String(authStore.user?.phone || '').trim())
 const code = ref('')
 const bizId = ref('')
 const sending = ref(false)
@@ -29,7 +31,11 @@ const submitting = ref(false)
 async function sendCode() {
   sending.value = true
   try {
-    const outcome = await sendVerificationCode(message, phone.value, '请输入账号绑定的手机号')
+    const outcome = await sendVerificationCode(
+      message,
+      boundPhone.value,
+      '当前账号尚未绑定手机号，请先前往个人设置绑定',
+    )
     if (outcome.ok) bizId.value = outcome.bizId
   } finally {
     sending.value = false
@@ -41,16 +47,20 @@ async function submit() {
     message.warning('请填写反结账原因（将留痕）')
     return
   }
-  if (!phone.value || !code.value) {
-    message.warning('请输入手机号和短信验证码完成安全验证')
+  if (!boundPhone.value) {
+    message.warning('当前账号尚未绑定手机号，请先前往个人设置绑定')
+    return
+  }
+  if (!code.value.trim()) {
+    message.warning('请输入短信验证码完成安全验证')
     return
   }
   submitting.value = true
   try {
     const stepUp = await requestStepUp({
       action: 'reopen_period',
-      phone: phone.value,
-      code: code.value,
+      phone: boundPhone.value,
+      code: code.value.trim(),
       bizId: bizId.value || undefined,
     })
     await reopenPeriod(props.month, reason.value.trim(), stepUp.stepUpToken)
@@ -94,16 +104,24 @@ async function submit() {
 
       <div class="reopen-field">
         <label>安全验证（仅账套所有者可反结账）</label>
+        <div v-if="boundPhone" class="reopen-bound-phone">
+          <i class="ri-smartphone-line" aria-hidden="true" />
+          <span>验证码将发送至已绑定手机号：<strong>{{ maskPhone(boundPhone) }}</strong></span>
+        </div>
+        <div v-else class="reopen-bound-missing">
+          当前账号尚未绑定手机号，请先前往「我的」绑定手机号后再操作。
+        </div>
         <div class="reopen-verify">
-          <NInput v-model:value="phone" placeholder="绑定手机号" />
-          <NInput v-model:value="code" placeholder="短信验证码" />
-          <NButton size="small" :loading="sending" @click="sendCode">发送验证码</NButton>
+          <NInput v-model:value="code" placeholder="短信验证码" :disabled="!boundPhone" />
+          <NButton size="small" :loading="sending" :disabled="!boundPhone || sending" @click="sendCode">
+            发送验证码
+          </NButton>
         </div>
       </div>
 
       <div class="reopen-actions">
         <NButton size="small" @click="show = false">取消</NButton>
-        <NButton size="small" type="warning" :loading="submitting" @click="submit">
+        <NButton size="small" type="warning" :loading="submitting" :disabled="!boundPhone" @click="submit">
           确认反结账
         </NButton>
       </div>
@@ -177,9 +195,35 @@ async function submit() {
   color: var(--solo-text-primary);
   margin-bottom: 6px;
 }
+.reopen-bound-phone {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--solo-radius-control);
+  border: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-soft);
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+}
+.reopen-bound-phone i {
+  color: var(--solo-primary);
+  font-size: 14px;
+}
+.reopen-bound-phone strong {
+  color: var(--solo-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.reopen-bound-missing {
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  color: var(--solo-expense);
+  line-height: 1.5;
+}
 .reopen-verify {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: 1fr auto;
   gap: 8px;
   align-items: center;
 }

@@ -214,6 +214,19 @@ def wechat_pay_enabled() -> bool:
     )
 
 
+# ── 企业微信群机器人推送（运营事件：新用户注册 / 订单待支付 / 收款到账）──
+# 群机器人 Webhook 地址（企业微信群 → 群设置 → 群机器人 → 添加机器人）。
+# 未配置时推送整体静默（wecom_webhook_enabled() 为 False），注册、下单、
+# 支付主流程零感知。真实地址含密钥，只放 backend/.env / 服务器 env
+# （已被 gitignore），一切进 git 的文件只留占位说明。
+WECOM_WEBHOOK_URL = os.getenv("WECOM_WEBHOOK_URL", "").strip()
+
+
+def wecom_webhook_enabled() -> bool:
+    """配置了群机器人 Webhook 地址时运营事件推送可用。"""
+    return bool(WECOM_WEBHOOK_URL)
+
+
 # ── 邮件单据通道（专属收件地址，catch-all 邮箱 IMAP 拉取）────────────────
 # 邮箱侧是中转站：拉取入库后即删信，长期存储在本地 data/inbox/。
 # 换邮箱服务商只需改这里的 IMAP 配置与 DNS MX 指向，地址码与前端零改动。

@@ -263,3 +263,102 @@ async def test_classify_invoice_with_business_context_bypasses_item_rule_and_cal
     assert "测试服务费" in captured["prompt"]
     assert res["category"] == "信息技术服务费"
     assert "体验软件测试工具" in res["reason"]
+
+
+def test_tax_filing_and_bookkeeping_agency_match_consulting_rule():
+    """纳税申报代办、代理记账等明确财税代理品名直接走咨询费规则，无需调 LLM。"""
+    assert match_category_by_item("*纳税申报代办*纳税申报代办", "expense") == "咨询费"
+    assert match_category_by_item("*现代服务*代理记账服务费", "expense") == "咨询费"
+
+
+async def _import_many(monkeypatch, rows: list[dict]) -> tuple[list[dict], dict]:
+    saved: list[dict] = []
+
+    async def fake_get_company_name(company_id, input_rows):
+        return ""
+
+    async def fake_save_entry(entry, **kwargs):
+        saved.append(entry)
+        return {**entry, "id": f"entry-{len(saved)}"}
+
+    async def fake_record_invoices_bulk(company_id, records):
+        return 0
+
+    async def fake_ensure_partners(company_id, user_id, input_rows):
+        return [None] * len(input_rows)
+
+    monkeypatch.setattr(invoice_service, "get_real_company_name", fake_get_company_name)
+    monkeypatch.setattr(invoice_service, "save_entry", fake_save_entry)
+    monkeypatch.setattr(
+        "services.invoice_ledger_service.record_invoices_bulk", fake_record_invoices_bulk
+    )
+    monkeypatch.setattr(
+        "services.auxiliary_service.ensure_partners_for_invoice_rows", fake_ensure_partners
+    )
+    result = await import_invoices("c1", "u1", rows, classify=True)
+    assert result["imported"] == len(rows), result
+    return saved, result
+
+
+async def test_import_deduplicates_llm_calls_for_same_item_and_agent_remark(monkeypatch):
+    """同批多张同品名代开发票（销方不同、仅完税凭证号不同）只调用一次 LLM 分类。"""
+    calls = 0
+
+    def fake_llm(system_prompt: str, user_prompt: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {
+            "direction": "expense",
+            "category": "咨询费",
+            "reason": "个人著作权/知识产权创作服务按咨询/专业服务归类",
+        }
+
+    monkeypatch.setattr(invoice_service, "safe_chat_text_json", fake_llm)
+    base_remark = (
+        "购买方应在次月15日前代扣代缴销售方个人所得税。"
+        " 代开发票税务机构代码:16101980000 完税凭证号码:"
+    )
+    rows = [
+        _expense_row(
+            seller_name="张越峰",
+            item_name="*知识产权服务*知识产权服务*著作权",
+            remark=f"{base_remark}-",
+        ),
+        _expense_row(
+            seller_name="周燕钰",
+            item_name="*知识产权服务*知识产权服务*著作权",
+            remark=f"{base_remark}-",
+        ),
+        _expense_row(
+            seller_name="穆丛丛",
+            item_name="*知识产权服务*知识产权服务*著作权",
+            remark=f"{base_remark}361016260400291414",
+        ),
+    ]
+
+    saved, _ = await _import_many(monkeypatch, rows)
+    assert calls == 1
+    assert [entry["category"] for entry in saved] == ["咨询费", "咨询费", "咨询费"]
+    assert all(entry["categorySource"] == "llm" for entry in saved)
+
+
+async def test_import_keeps_distinct_llm_calls_when_business_remark_differs(monkeypatch):
+    """同品名但业务备注不同时不得误合并，仍分别调 LLM。"""
+    calls = 0
+
+    def fake_llm(system_prompt: str, user_prompt: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        if "微信认证年审" in user_prompt:
+            return {"direction": "expense", "category": "办公费", "reason": "认证年费"}
+        return {"direction": "expense", "category": "广告费", "reason": "广告推广"}
+
+    monkeypatch.setattr(invoice_service, "safe_chat_text_json", fake_llm)
+    rows = [
+        _expense_row(item_name="*生产生活服务*微信平台服务", remark="微信认证年审"),
+        _expense_row(item_name="*生产生活服务*微信平台服务", remark="公众号广告投放"),
+    ]
+
+    saved, _ = await _import_many(monkeypatch, rows)
+    assert calls == 2
+    assert {entry["category"] for entry in saved} == {"办公费", "广告费"}

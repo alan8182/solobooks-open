@@ -353,7 +353,8 @@ def test_list_todos_excludes_unmatched_bank_statements():
 
 
 def test_non_invoice_expenses_silently_exempt_from_missing_document_todo():
-    """税费、罚款/滞纳金、银行手续费、社保与工资模块凭证不生成「补充票据」待办；手工人力成本仍要凭证。"""
+    """税费、罚款/滞纳金、银行利息/汇兑、社保与工资模块凭证不生成「补充票据」待办；
+    银行手续费属于增值税应税服务，需凭银行开具的发票扣除，≥10 元时必须提醒补票。"""
     from services.todo_service import derive_silent_resolved_items
 
     entries = [
@@ -387,6 +388,14 @@ def test_non_invoice_expenses_silently_exempt_from_missing_document_todo():
             category="银行手续费",
             accountCode="5603002",
             amount="80.00",
+            billingStatus="reconciled",
+        ),
+        _entry(
+            id="exp-bank-interest",
+            title="银行贷款利息",
+            category="利息费用",
+            accountCode="5603001",
+            amount="500.00",
             billingStatus="reconciled",
         ),
         _entry(
@@ -431,17 +440,19 @@ def test_non_invoice_expenses_silently_exempt_from_missing_document_todo():
     missing_doc_ids = {
         t["meta"]["entryId"] for t in todos if t["meta"]["ruleId"] == "missing_document"
     }
-    assert missing_doc_ids == {"exp-office", "exp-labor-manual"}
+    # 银行手续费（5603002）不再静默豁免：25/80 元这类金额必须提醒补开银行发票。
+    assert missing_doc_ids == {"exp-bank-fee", "exp-office", "exp-labor-manual"}
 
     silent_items = derive_silent_resolved_items(entries)
     by_id = {item["entryId"]: item for item in silent_items}
     assert set(by_id) == {
-        "exp-tax", "exp-fine", "exp-late", "exp-bank-fee", "exp-ss", "exp-salary-accrual",
+        "exp-tax", "exp-fine", "exp-late", "exp-bank-interest", "exp-ss", "exp-salary-accrual",
     }
     assert all(item["categoryLabel"] == "自动免补票核验" for item in silent_items)
     assert "回单" in by_id["exp-tax"]["reason"]
     assert "罚款" in by_id["exp-fine"]["reason"]
     assert "工资模块" in by_id["exp-salary-accrual"]["reason"]
+    assert "利息" in by_id["exp-bank-interest"]["reason"]
 
 
 def test_deterministic_todos_skip_llm_advice():

@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AccountingError, ENTRY_POSTED_IMMUTABLE
-from core.money import ZERO, money, money_text
+from core.money import ZERO, MoneyError, money, money_text
 from db.models import ChartAccount, Company, CompanyProfile, JournalEntry, JournalLine
 from db.session import session_scope
 from services.account_classification import is_profit_loss_code
@@ -695,6 +695,78 @@ async def _resolve_opening_partners(
     return resolved
 
 
+_OPENING_SECTION_LABELS = {
+    "balance": "资产负债期初",
+    "ytd": "损益本年累计",
+    "year_start": "年初余额",
+}
+
+
+def _parse_opening_amount(
+    raw_value: Any,
+    *,
+    section: str,
+    code: str,
+    name: str,
+    side: str,
+) -> Decimal:
+    """Parse an opening balance/YTD amount and raise an actionable 422 AccountingError on bad or negative inputs."""
+    section_label = _OPENING_SECTION_LABELS.get(section, "期初")
+    side_label = "借方" if side == "debit" else "贷方"
+    opposite_side = "credit" if side == "debit" else "debit"
+    opposite_label = "贷方" if side == "debit" else "借方"
+    label = f"{code}（{name}）" if name else (code or "未命名科目")
+
+    try:
+        val = money(ZERO if raw_value is None or raw_value == "" else raw_value)
+    except MoneyError as exc:
+        raise AccountingError(
+            "OPENING_INVALID_AMOUNT",
+            f"{section_label}科目 {label} 的{side_label}金额格式无效，请检查后重试",
+            422,
+            {
+                "section": section,
+                "accountCode": code,
+                "accountName": name,
+                "side": side,
+            },
+        ) from exc
+
+    if val < ZERO:
+        amount_text = money_text(val)
+        abs_text = money_text(-val)
+        if section == "ytd":
+            msg = (
+                f"损益本年累计科目 {label} 的{side_label}发生额不能为负数（{amount_text}）。"
+                f"若是红字冲减（如利息收入冲减财务费用），请将该行{side_label}改为 0，并在{opposite_label}填入 {abs_text} 后重试"
+            )
+        elif section == "balance":
+            msg = (
+                f"资产负债期初科目 {label} 的{side_label}余额不能为负数（{amount_text}）。"
+                f"请将该行{side_label}改为 0，并在{opposite_label}填入 {abs_text} 后重试"
+            )
+        else:
+            msg = (
+                f"年初余额科目 {label} 的{side_label}不能为负数（{amount_text}），"
+                f"请转为{opposite_label}正数 {abs_text} 后重试"
+            )
+        raise AccountingError(
+            "OPENING_NEGATIVE_AMOUNT",
+            msg,
+            422,
+            {
+                "section": section,
+                "accountCode": code,
+                "accountName": name,
+                "side": side,
+                "oppositeSide": opposite_side,
+                "amount": amount_text,
+                "absAmount": abs_text,
+            },
+        )
+    return val
+
+
 async def save_opening_balances(
     company_id: str,
     fiscal_year: int,
@@ -732,7 +804,7 @@ async def save_opening_balances(
                 trial_balance_columns=trial_balance_columns,
                 session=owned_session,
             )
-    await require_role(session, company_id, user_id, {"owner"})
+    await require_role(session, company_id, user_id, POSTING_ROLES)
     await consume_step_up_token(
         session,
         step_up_token,
@@ -824,9 +896,22 @@ async def save_opening_balances(
     total_debit = ZERO
     total_credit = ZERO
     for item in items:
-        debit = money(item.get("debit_balance") or ZERO, allow_negative=False)
-        credit = money(item.get("credit_balance") or ZERO, allow_negative=False)
         code = str(item.get("account_code") or "").strip()
+        name = str(item.get("account_name") or "").strip()
+        debit = _parse_opening_amount(
+            item.get("debit_balance"),
+            section="balance",
+            code=code,
+            name=name,
+            side="debit",
+        )
+        credit = _parse_opening_amount(
+            item.get("credit_balance"),
+            section="balance",
+            code=code,
+            name=name,
+            side="credit",
+        )
         if debit > ZERO and credit > ZERO:
             raise AccountingError(
                 "OPENING_SIDE_CONFLICT",
@@ -834,7 +919,7 @@ async def save_opening_balances(
                 422,
                 {
                     "accountCode": code,
-                    "accountName": str(item.get("account_name") or "").strip(),
+                    "accountName": name,
                     "debit": money_text(debit),
                     "credit": money_text(credit),
                 },
@@ -843,7 +928,7 @@ async def save_opening_balances(
             _validate_opening_account(account_map, code)
         base = {
             "accountCode": code,
-            "accountName": str(item.get("account_name") or "").strip(),
+            "accountName": name,
         }
         partner = str(item.get("partner_name") or "").strip()
         if partner:
@@ -892,21 +977,69 @@ async def save_opening_balances(
 
     # 年初（1 月 1 日）快照：只用于报表「年初余额」列，不进分录、不参与试算平衡。
     # 随期初凭证一起落库，冲销重设换新一代凭证时由重导覆盖，不会留下两份数据。
-    year_start_payload = [
-        {
-            "accountCode": str(item.get("account_code") or "").strip(),
-            "accountName": str(item.get("account_name") or "").strip(),
-            "partnerName": str(item.get("partner_name") or "").strip(),
-            "debit": money_text(money(item.get("debit_balance") or ZERO, allow_negative=False)),
-            "credit": money_text(money(item.get("credit_balance") or ZERO, allow_negative=False)),
-        }
-        for item in (year_start_items or [])
-        if str(item.get("account_code") or "").strip()
-        and (
-            money(item.get("debit_balance") or ZERO) != ZERO
-            or money(item.get("credit_balance") or ZERO) != ZERO
+    year_start_payload: list[dict[str, Any]] = []
+    for item in year_start_items or []:
+        ys_code = str(item.get("account_code") or "").strip()
+        if not ys_code:
+            continue
+        ys_name = str(item.get("account_name") or "").strip()
+        ys_debit = _parse_opening_amount(
+            item.get("debit_balance"),
+            section="year_start",
+            code=ys_code,
+            name=ys_name,
+            side="debit",
         )
-    ]
+        ys_credit = _parse_opening_amount(
+            item.get("credit_balance"),
+            section="year_start",
+            code=ys_code,
+            name=ys_name,
+            side="credit",
+        )
+        if ys_debit != ZERO or ys_credit != ZERO:
+            year_start_payload.append(
+                {
+                    "accountCode": ys_code,
+                    "accountName": ys_name,
+                    "partnerName": str(item.get("partner_name") or "").strip(),
+                    "debit": money_text(ys_debit),
+                    "credit": money_text(ys_credit),
+                }
+            )
+
+    # 损益本年累计（年中建账）：提前在创建主期初凭证前完成金额与科目校验，
+    # 避免主凭证已落库或报错前多余写入。
+    ytd_debits: list[dict[str, Any]] = []
+    ytd_credits: list[dict[str, Any]] = []
+    sum_ytd_debit = ZERO
+    sum_ytd_credit = ZERO
+    if pmonth > 1 and ytd_items:
+        for yi in ytd_items:
+            acode = str(yi.get("account_code") or "").strip()
+            aname = str(yi.get("account_name") or "").strip()
+            d = _parse_opening_amount(
+                yi.get("debit_balance"),
+                section="ytd",
+                code=acode,
+                name=aname,
+                side="debit",
+            )
+            c = _parse_opening_amount(
+                yi.get("credit_balance"),
+                section="ytd",
+                code=acode,
+                name=aname,
+                side="credit",
+            )
+            if d > ZERO or c > ZERO:
+                _validate_opening_account(account_map, acode)
+            if d > ZERO:
+                ytd_debits.append({"accountCode": acode, "accountName": aname, "amount": d})
+                sum_ytd_debit += d
+            if c > ZERO:
+                ytd_credits.append({"accountCode": acode, "accountName": aname, "amount": c})
+                sum_ytd_credit += c
 
     # 导入原表快照：只读核对用，不参与分录；缺列（None）必须保持 None，
     # 不能落成 "0.00" 让界面把「原表没有这列」误读成零余额。
@@ -966,72 +1099,52 @@ async def save_opening_balances(
     # 3. 年中建账：若 pmonth > 1 且录入了损益累计发生额，生成 YTD 过渡凭证
     # ponytail: 差额直接计入 3103 本年利润，使 YTD 凭证借贷严格平衡且无缝衔接后续利润表本年累计
     ytd_entry = None
-    if pmonth > 1 and ytd_items:
-        ytd_debits: list[dict[str, Any]] = []
-        ytd_credits: list[dict[str, Any]] = []
-        sum_ytd_debit = ZERO
-        sum_ytd_credit = ZERO
-
-        for yi in ytd_items:
-            d = money(yi.get("debit_balance") or ZERO, allow_negative=False)
-            c = money(yi.get("credit_balance") or ZERO, allow_negative=False)
-            acode = str(yi.get("account_code") or "").strip()
-            aname = str(yi.get("account_name") or "").strip()
-            if d > ZERO or c > ZERO:
-                _validate_opening_account(account_map, acode)
-            if d > ZERO:
-                ytd_debits.append({"accountCode": acode, "accountName": aname, "amount": d})
-                sum_ytd_debit += d
-            if c > ZERO:
-                ytd_credits.append({"accountCode": acode, "accountName": aname, "amount": c})
-                sum_ytd_credit += c
-
-        if sum_ytd_debit > ZERO or sum_ytd_credit > ZERO:
-            # 动态查找当前账套有效的本年利润/未分配利润末级科目（《小企业会计准则》为 3103）
-            profit_acc = (
-                await session.execute(
-                    select(ChartAccount).where(
-                        ChartAccount.company_id == company_id,
-                        ChartAccount.is_active.is_(True),
-                        ChartAccount.is_leaf.is_(True),
-                        ChartAccount.code.in_(("3103", "3104006")),
-                    )
+    if pmonth > 1 and (sum_ytd_debit > ZERO or sum_ytd_credit > ZERO):
+        # 动态查找当前账套有效的本年利润/未分配利润末级科目（《小企业会计准则》为 3103）
+        profit_acc = (
+            await session.execute(
+                select(ChartAccount).where(
+                    ChartAccount.company_id == company_id,
+                    ChartAccount.is_active.is_(True),
+                    ChartAccount.is_leaf.is_(True),
+                    ChartAccount.code.in_(("3103", "3104006")),
                 )
-            ).scalars().first()
-            p_code = profit_acc.code if profit_acc else "3103"
-            p_name = profit_acc.name if profit_acc else "本年利润"
-
-            if sum_ytd_credit > sum_ytd_debit:
-                # 贷方(收入)大于借方(费用)，借方补入本年利润差额配平
-                diff = sum_ytd_credit - sum_ytd_debit
-                ytd_debits.append({"accountCode": p_code, "accountName": p_name, "amount": diff})
-            elif sum_ytd_debit > sum_ytd_credit:
-                # 借方(费用)大于贷方(收入)，贷方补入本年利润差额配平
-                diff = sum_ytd_debit - sum_ytd_credit
-                ytd_credits.append({"accountCode": p_code, "accountName": p_name, "amount": diff})
-
-            ytd_occur_date = occur_date - timedelta(days=1)
-            balanced_ytd_amount = max(sum_ytd_debit, sum_ytd_credit)
-            ytd_entry = await create_entry(
-                session,
-                {
-                    "id": _ytd_entry_id(company_id, fiscal_year, generation),
-                    "direction": "owner_transfer",
-                    "amount": balanced_ytd_amount,
-                    "title": f"{pyear} 年 {_month_range_text(ytd_start_month, pmonth - 1)}损益累计发生额",
-                    "category": "期初余额",
-                    "occurDate": ytd_occur_date.isoformat(),
-                    "sourceType": "opening_balance_ytd",
-                    "dedupFingerprint": f"opening_ytd:{company_id}:{fiscal_year}:{generation}",
-                    "entryType": "opening",
-                    "voucherAuthority": "system",
-                    "voucherLines": {"debit": ytd_debits, "credit": ytd_credits},
-                },
-                company_id=company_id,
-                user_id=user_id,
-                request_id=f"{request_id}:ytd",
-                confirm=True,
             )
+        ).scalars().first()
+        p_code = profit_acc.code if profit_acc else "3103"
+        p_name = profit_acc.name if profit_acc else "本年利润"
+
+        if sum_ytd_credit > sum_ytd_debit:
+            # 贷方(收入)大于借方(费用)，借方补入本年利润差额配平
+            diff = sum_ytd_credit - sum_ytd_debit
+            ytd_debits.append({"accountCode": p_code, "accountName": p_name, "amount": diff})
+        elif sum_ytd_debit > sum_ytd_credit:
+            # 借方(费用)大于贷方(收入)，贷方补入本年利润差额配平
+            diff = sum_ytd_debit - sum_ytd_credit
+            ytd_credits.append({"accountCode": p_code, "accountName": p_name, "amount": diff})
+
+        ytd_occur_date = occur_date - timedelta(days=1)
+        balanced_ytd_amount = max(sum_ytd_debit, sum_ytd_credit)
+        ytd_entry = await create_entry(
+            session,
+            {
+                "id": _ytd_entry_id(company_id, fiscal_year, generation),
+                "direction": "owner_transfer",
+                "amount": balanced_ytd_amount,
+                "title": f"{pyear} 年 {_month_range_text(ytd_start_month, pmonth - 1)}损益累计发生额",
+                "category": "期初余额",
+                "occurDate": ytd_occur_date.isoformat(),
+                "sourceType": "opening_balance_ytd",
+                "dedupFingerprint": f"opening_ytd:{company_id}:{fiscal_year}:{generation}",
+                "entryType": "opening",
+                "voucherAuthority": "system",
+                "voucherLines": {"debit": ytd_debits, "credit": ytd_credits},
+            },
+            company_id=company_id,
+            user_id=user_id,
+            request_id=f"{request_id}:ytd",
+            confirm=True,
+        )
 
     # 4. 持久化税务备忘与建账起始期（未传 tax_memory 时保留已配置的亏损/预缴基数，只同步 startPeriod）
     if tax_memory is not None or period_str:
@@ -1193,7 +1306,7 @@ async def reset_opening_balances(
                 reason=reason,
                 session=owned_session,
             )
-    await require_role(session, company_id, user_id, {"owner"})
+    await require_role(session, company_id, user_id, POSTING_ROLES)
     await consume_step_up_token(
         session,
         step_up_token,

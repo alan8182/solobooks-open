@@ -5,8 +5,10 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  canDeleteInvoiceLedgerRow,
   hasInvoiceColumns,
   invoiceFileRejection,
+  looksLikeInvoiceColumns,
   looksLikeStatementColumns,
 } from '@/utils/invoiceImport'
 
@@ -27,12 +29,15 @@ const OTHER_INVOICE_COLUMNS = ['发票代码', '发票号码', '开票日期', '
 describe('发票导入文件识别', () => {
   it('银行流水表头被识别为流水', () => {
     expect(looksLikeStatementColumns(BANK_COLUMNS)).toBe(true)
+    expect(looksLikeInvoiceColumns(BANK_COLUMNS)).toBe(false)
     expect(hasInvoiceColumns(BANK_COLUMNS)).toBe(false)
     expect(invoiceFileRejection(BANK_COLUMNS)).toContain('银行流水')
   })
 
   it('税务发票导出和普通发票清单都能通过', () => {
     expect(looksLikeStatementColumns(TAX_BUREAU_COLUMNS)).toBe(false)
+    expect(looksLikeInvoiceColumns(TAX_BUREAU_COLUMNS)).toBe(true)
+    expect(looksLikeInvoiceColumns(OTHER_INVOICE_COLUMNS)).toBe(true)
     expect(hasInvoiceColumns(TAX_BUREAU_COLUMNS)).toBe(true)
     expect(invoiceFileRejection(TAX_BUREAU_COLUMNS)).toBeNull()
 
@@ -43,5 +48,21 @@ describe('发票导入文件识别', () => {
     const generic = ['项目', '金额', '备注']
     expect(invoiceFileRejection(generic)).toContain('不像税务发票明细')
     expect(invoiceFileRejection(generic, { allowManualMapping: true })).toBeNull()
+  })
+})
+
+describe('canDeleteInvoiceLedgerRow 发票台账可删状态判断', () => {
+  it('待过账草稿与待复核允许删除，已过账/已冲销/无关联凭证不可删除', () => {
+    expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherStatus: 'draft', voucherRef: '' })).toBe(true)
+    expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherStatus: 'pending_review', voucherRef: '' })).toBe(true)
+    expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherStatus: 'posted', voucherRef: '记-001' })).toBe(false)
+    expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherStatus: 'reversed', voucherRef: '记-001' })).toBe(false)
+    expect(canDeleteInvoiceLedgerRow({ entryId: null, voucherStatus: 'draft', voucherRef: '' })).toBe(false)
+    expect(canDeleteInvoiceLedgerRow({ entryId: '', voucherStatus: '', voucherRef: '' })).toBe(false)
+  })
+
+  it('缺少 voucherStatus 时按 voucherRef 兜底区分待过账与已过账', () => {
+    expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherRef: '' })).toBe(true)
+    expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherRef: '记-002' })).toBe(false)
   })
 })

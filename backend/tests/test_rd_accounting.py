@@ -465,3 +465,67 @@ def test_posting_same_rd_detail_again_does_not_reverse_twice(client, auth_header
     reversals = [item for item in chain if item.get("entryType") == "reversal"]
     assert len(reversals) == 1, [item["id"] for item in reversals]
     assert len(chain) == 3, [item["id"] for item in chain]
+
+
+def test_confirm_rd_overseas_flag_roundtrip(client, auth_headers):
+    """委托境内/境外标志：confirm 透传落库，账面回读一致（导出按它拆列）。"""
+    project = _active_project(client, auth_headers)
+    confirmed = client.post(
+        "/api/record/confirm",
+        headers={**auth_headers, "Idempotency-Key": f"rd-overseas-{uuid4()}"},
+        json={
+            "direction": "expense",
+            "amount": "900.00",
+            "title": "委托境外机构研发",
+            "category": "研发支出-费用化支出",
+            "occurDate": "2026-06-15",
+            "payer": "company_account",
+            "rdProjectId": project["id"],
+            "rdExpenseType": "outsourced",
+            "rdOriginalAmount": "900.00",
+            "rdAllocationMethod": "direct",
+            "rdIsOverseas": True,
+        },
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    rd_line = confirmed.json()["entry"]["voucherLines"]["debit"][0]
+    assert rd_line["rdDetail"]["isOverseas"] is True
+
+    ledger = client.get(
+        "/api/rd/ledger?startDate=2026-04-01&endDate=2026-06-30",
+        headers=auth_headers,
+    )
+    assert ledger.status_code == 200, ledger.text
+    item = next(
+        item for item in ledger.json()["items"] if item["projectCode"] == project["code"]
+    )
+    assert item["isOverseas"] is True
+
+    # 非委外类别误传境外标志：必须被强制归一为 False
+    normalized = client.post(
+        "/api/record/confirm",
+        headers={**auth_headers, "Idempotency-Key": f"rd-overseas-{uuid4()}"},
+        json={
+            "direction": "expense",
+            "amount": "400.00",
+            "title": "研发材料",
+            "category": "研发支出-费用化支出",
+            "occurDate": "2026-06-16",
+            "payer": "company_account",
+            "rdProjectId": project["id"],
+            "rdExpenseType": "direct_input",
+            "rdOriginalAmount": "400.00",
+            "rdAllocationMethod": "direct",
+            "rdIsOverseas": True,
+        },
+    )
+    assert normalized.status_code == 200, normalized.text
+    ledger_again = client.get(
+        "/api/rd/ledger?startDate=2026-04-01&endDate=2026-06-30",
+        headers=auth_headers,
+    )
+    item_again = next(
+        item for item in ledger_again.json()["items"]
+        if item["projectCode"] == project["code"] and item["expenseType"] == "direct_input"
+    )
+    assert item_again["isOverseas"] is False

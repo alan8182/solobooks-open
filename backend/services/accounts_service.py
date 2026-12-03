@@ -227,9 +227,44 @@ async def get_account_tree(company_id: str) -> List[Dict[str, Any]]:
 
 async def create_account(company_id: str, code: str, name: str, parent_code: Optional[str] = None,
                          level: int = 1, category: Optional[str] = None, type_: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    code = str(code or "").strip()
+    name = str(name or "").strip()
+    parent_code = str(parent_code).strip() if parent_code is not None else None
+    if parent_code == "":
+        parent_code = None
+
+    if not code or not name:
+        raise ValueError("请填写科目代码和名称")
+    if not (code.isascii() and code.isdigit()):
+        raise ValueError("科目代码必须为纯数字")
+    if level == 1 and len(code) != 4:
+        raise ValueError("一级科目代码必须为 4 位数字")
+    if level == 2:
+        if not parent_code or len(parent_code) != 4 or not (parent_code.isascii() and parent_code.isdigit()):
+            raise ValueError("二级科目必须指定有效的 4 位一级父科目代码")
+        if not code.startswith(parent_code):
+            raise ValueError(f"二级科目代码必须以父科目代码 {parent_code} 开头")
+
     await _ensure_db_ready(company_id)
     conn = await get_conn()
     try:
+        if level == 2 and parent_code:
+            cursor = await conn.execute(
+                "SELECT code FROM chart_accounts WHERE company_id = ? AND parent_code = ? AND is_active = TRUE",
+                (company_id, parent_code),
+            )
+            siblings = [str(r["code"]) for r in await cursor.fetchall()]
+            sibling_lengths = {len(s) for s in siblings if s.startswith(parent_code) and len(s) in (6, 7)}
+            if len(sibling_lengths) == 1:
+                expected_len = next(iter(sibling_lengths))
+                if len(code) != expected_len:
+                    raise ValueError(f"二级科目代码必须为 {expected_len} 位数字（与同级科目一致）")
+            elif len(code) not in (6, 7):
+                raise ValueError("二级科目代码必须为 6 或 7 位数字")
+            for s in siblings:
+                if s != code and (s.startswith(code) or code.startswith(s)):
+                    raise ValueError(f"科目代码 {code} 与已有同级科目 {s} 存在前缀冲突")
+
         # Check duplicate
         cursor = await conn.execute(
             "SELECT id FROM chart_accounts WHERE company_id = ? AND code = ?", (company_id, code)
@@ -331,7 +366,7 @@ async def ensure_sub_account(company_id: str, parent_code: str, name: str) -> Op
     conn = await get_conn()
     try:
         cursor = await conn.execute(
-            "SELECT * FROM chart_accounts WHERE company_id = ? AND code = ? AND is_active = 1",
+            "SELECT * FROM chart_accounts WHERE company_id = ? AND code = ? AND is_active = TRUE",
             (company_id, parent_code),
         )
         parent = await cursor.fetchone()

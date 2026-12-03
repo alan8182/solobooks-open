@@ -14,7 +14,7 @@ import {
   recognizeCompanyLicense,
   requestStepUp,
 } from '@/api/auth'
-import { sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
 import { listTaxRegistrations, type TaxRegistrationRow } from '@/api/tax-registration'
 import { reportErrorToast, errorSummary } from '@/utils/errorPresenter'
 import { restrictedIndustryFor, filterIndustryGroups } from '@/utils/industryTax'
@@ -30,6 +30,7 @@ import {
 } from '@/api/industryTemplates'
 import type { CompanyInfo } from '@/api/types'
 import { SoloEmpty } from '@/components/ui'
+import { ROLE_LABELS, ROLE_TAG_TYPES, normalizeRole } from '@/utils/permissions'
 
 const message = useMessage()
 const route = useRoute()
@@ -40,8 +41,12 @@ const usageStore = useUsageStore()
 
 const companies = ref<CompanyInfo[]>([])
 const maxCompanies = computed(() => usageStore.summary?.quota?.maxCompanies ?? null)
+// 仅统计自己名下创建的企业，受邀协作的企业不占用创建上限
+const ownedCompaniesCount = computed(
+  () => companies.value.filter((c) => c.is_owner !== false && normalizeRole(c.role) === 'owner').length,
+)
 const companyLimitReached = computed(
-  () => maxCompanies.value !== null && companies.value.length >= maxCompanies.value,
+  () => maxCompanies.value !== null && ownedCompaniesCount.value >= maxCompanies.value,
 )
 // Create dialog
 function defaultCreateForm() {
@@ -627,7 +632,7 @@ const deleteStep = ref(1)
 const deleteNameInput = ref('')
 const deleting = ref(false)
 // 永久删除不可恢复：名称确认之外再加一道短信二次认证（action=delete_company）。
-const deletePhone = ref('')
+const boundPhone = computed(() => String(authStore.user?.phone || '').trim())
 const deleteCode = ref('')
 const deleteBizId = ref('')
 const deleteSending = ref(false)
@@ -636,7 +641,7 @@ const deleteNameMatches = computed(
   () => (deleteTarget.value?.name || '').trim() === deleteNameInput.value.trim(),
 )
 const deleteStepUpReady = computed(
-  () => Boolean(deletePhone.value.trim() && deleteCode.value.trim()),
+  () => Boolean(boundPhone.value && deleteCode.value.trim()),
 )
 
 function openDelete(co: CompanyInfo) {
@@ -647,7 +652,6 @@ function openDelete(co: CompanyInfo) {
   deleteTarget.value = co
   deleteStep.value = 1
   deleteNameInput.value = ''
-  deletePhone.value = ''
   deleteCode.value = ''
   deleteBizId.value = ''
   showDelete.value = true
@@ -658,8 +662,8 @@ async function sendDeleteCode() {
   try {
     const outcome = await sendVerificationCode(
       message,
-      deletePhone.value,
-      '请输入账号绑定的手机号',
+      boundPhone.value,
+      '当前账号尚未绑定手机号，请先前往个人设置绑定',
     )
     if (outcome.ok) deleteBizId.value = outcome.bizId
   } finally {
@@ -670,8 +674,12 @@ async function sendDeleteCode() {
 async function confirmDelete() {
   const target = deleteTarget.value
   if (!target) return
-  if (!deleteStepUpReady.value) {
-    message.warning('请输入手机号和短信验证码完成安全验证')
+  if (!boundPhone.value) {
+    message.warning('当前账号尚未绑定手机号，请先前往个人设置绑定')
+    return
+  }
+  if (!deleteCode.value.trim()) {
+    message.warning('请输入短信验证码完成安全验证')
     return
   }
   deleting.value = true
@@ -679,7 +687,7 @@ async function confirmDelete() {
     const stepUp = await requestStepUp({
       action: 'delete_company',
       companyId: target.company_id,
-      phone: deletePhone.value.trim(),
+      phone: boundPhone.value,
       code: deleteCode.value.trim(),
       bizId: deleteBizId.value || undefined,
     })
@@ -711,7 +719,7 @@ async function confirmDelete() {
         <p class="text-muted">
           管理您的所有公司及纳税人身份
           <template v-if="maxCompanies !== null">
-            · 当前 {{ companies.length }} / {{ maxCompanies }} 个账套
+            · 自建账套 {{ ownedCompaniesCount }} / {{ maxCompanies }} 个（受邀协作不占上限）
           </template>
         </p>
       </div>
@@ -737,7 +745,7 @@ async function confirmDelete() {
       >
         <div class="company-card">
           <div class="card-actions" @click.stop>
-            <NTooltip v-if="!co.isDemo" trigger="hover">
+            <NTooltip v-if="!co.isDemo && co.is_owner !== false && normalizeRole(co.role) === 'owner'" trigger="hover">
               <template #trigger>
                 <span class="icon-wrap">
                   <NButton
@@ -758,7 +766,7 @@ async function confirmDelete() {
               编辑主体
             </NTooltip>
 
-            <NTooltip trigger="hover">
+            <NTooltip v-if="co.is_owner !== false && normalizeRole(co.role) === 'owner'" trigger="hover">
               <template #trigger>
                 <span class="icon-wrap">
                   <NButton
@@ -787,6 +795,10 @@ async function confirmDelete() {
             <div class="info">
               <h3 class="company-name">{{ co.name }}</h3>
               <div class="tags">
+                <NTag size="small" :type="ROLE_TAG_TYPES[normalizeRole(co.role)]" :bordered="false">
+                  {{ ROLE_LABELS[normalizeRole(co.role)] }}
+                </NTag>
+                <NTag v-if="co.is_owner === false" size="small" :bordered="false">受邀协作</NTag>
                 <NTag size="small" :bordered="false">{{ co.type || '有限责任公司' }}</NTag>
                 <NTag v-if="co.industry" size="small" :bordered="false">{{ co.industry }}</NTag>
                 <NTag size="small" type="info" :bordered="false">{{ co.taxpayerType || '小规模纳税人' }}</NTag>
@@ -852,22 +864,24 @@ async function confirmDelete() {
           <div class="delete-stepup">
             <p class="delete-warning">短信二次验证（验证码发送至账号绑定手机号）</p>
             <NSpace vertical :size="12">
-              <NInput
-                v-model:value="deletePhone"
-                placeholder="账号绑定手机号"
-                :maxlength="11"
-                :disabled="deleting"
-              />
+              <div v-if="boundPhone" class="bound-phone-pill">
+                <i class="ri-smartphone-line" aria-hidden="true" />
+                <span class="bound-phone-num">{{ maskPhone(boundPhone) }}</span>
+                <span class="bound-phone-tag">当前账号自动带入</span>
+              </div>
+              <div v-else class="bound-phone-missing">
+                当前账号尚未绑定手机号，请先前往「我的」绑定手机号后再操作。
+              </div>
               <NSpace>
                 <NInput
                   v-model:value="deleteCode"
                   placeholder="6 位短信验证码"
                   :maxlength="6"
-                  :disabled="deleting"
+                  :disabled="deleting || !boundPhone"
                 />
                 <NButton
                   :loading="deleteSending"
-                  :disabled="deleteSending || deleting"
+                  :disabled="deleteSending || deleting || !boundPhone"
                   @click="sendDeleteCode"
                 >
                   发送验证码
@@ -2049,5 +2063,35 @@ async function confirmDelete() {
 .success-modal-footer {
   display: flex;
   justify-content: flex-end;
+}
+.bound-phone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 12px;
+  border-radius: var(--solo-radius-control);
+  border: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-soft);
+  color: var(--solo-text-primary);
+  font-size: 13.5px;
+}
+.bound-phone-pill i {
+  color: var(--solo-primary);
+  font-size: 15px;
+}
+.bound-phone-num {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.bound-phone-tag {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
+}
+.bound-phone-missing {
+  font-size: 12.5px;
+  color: var(--solo-expense);
+  line-height: 1.5;
 }
 </style>

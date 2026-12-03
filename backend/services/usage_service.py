@@ -6,7 +6,7 @@
 口径与 services/llm.py 埋点一致：一行 = 一次逻辑调用（含文本推理与多模态视觉识别）；
 失败调用 token 为 0，计入调用次数不计入 token。
 月度边界按 UTC 自然月（与管理端 routers/admin.py 的统计口径一致）；
-多维度管理统计见 /api/admin/usage/*，本服务仅提供用户本人的汇总视图。
+本服务提供用户本人的 token 用量汇总视图。
 """
 from __future__ import annotations
 
@@ -41,13 +41,14 @@ def _add(bucket: dict, *, prompt: int, completion: int, calls: int = 1) -> None:
     bucket["totalTokens"] += int(prompt) + int(completion)
 
 
-async def my_usage_summary(user_id: str, days: int = 30) -> dict:
+async def my_usage_summary(user_id: str, days: int = 30, *, company_id: str | None = None) -> dict:
     """本人用量汇总：本月/上月 tokens、本月分场景、近 N 天日序列（缺日补 0）。
 
     本月/上月聚合取近两个月窗口的行在应用层按 UTC 月归属——个人量级行数很小，
     且避免使用 date_trunc 等 PG 专有函数（测试环境跑 SQLite）。
     """
     from services.quota_service import quota_state as _quota_state
+    from services.quota_service import resolve_billing_user_id_async
 
     today = datetime.now(timezone.utc).date()
     this_month_first = _month_start(today)
@@ -134,6 +135,7 @@ async def my_usage_summary(user_id: str, days: int = 30) -> dict:
             }
         )
 
+    billing_user_id = await resolve_billing_user_id_async(user_id, company_id)
     return {
         "month": _month_key(today),
         "currentMonth": {**current, "month": _month_key(today)},
@@ -147,7 +149,7 @@ async def my_usage_summary(user_id: str, days: int = 30) -> dict:
             reverse=True,
         ),
         "daily": series,
-        # 配额状态（core/plans.py 额度未设限时 limitTokens/remainingTokens 为 null；
-        # 用户行缺失时为 None）。前端仅在 limitTokens 非空时渲染额度进度。
-        "quota": await _quota_state(user_id),
+        # 配额状态（按当前企业所有者账号聚合；用户行缺失时为 None）。
+        "quota": await _quota_state(billing_user_id or user_id),
+        "isCompanyOwner": (billing_user_id or user_id) == user_id,
     }

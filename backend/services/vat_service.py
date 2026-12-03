@@ -143,7 +143,7 @@ def is_vat_sales_entry(category: Any, account_code: Any = None) -> bool:
     if code:
         if code.startswith("5001") or code.startswith("5051"):
             return True
-        if code.startswith("5301") or code.startswith("5603") or code.startswith("1") or code.startswith("2") or code.startswith("3"):
+        if code.startswith(("5111", "5301", "5603", "1", "2", "3")):
             return False
 
     try:

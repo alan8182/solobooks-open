@@ -196,6 +196,40 @@ class CompanyMember(Base):
     )
 
 
+class CompanyInvitation(Base):
+    """企业成员一次性邀请凭证。
+
+    明文 token 只在创建时返回给发起人；数据库仅保存 SHA-256 摘要（token_hash）。
+    """
+
+    __tablename__ = "company_invitations"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    invitee_phone: Mapped[str] = mapped_column(String(32), nullable=False, default="", server_default="")
+    note: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending")
+    invited_by: Mapped[str] = mapped_column(String(128), ForeignKey("auth_users.user_id"), nullable=False)
+    accepted_by: Mapped[str | None] = mapped_column(String(128), ForeignKey("auth_users.user_id"), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint("role IN ('accountant','preparer','viewer')", name="ck_invitation_role"),
+        CheckConstraint("status IN ('pending','accepted','revoked','expired')", name="ck_invitation_status"),
+        Index("ix_company_invitations_company_status", "company_id", "status"),
+        Index("ix_company_invitations_expires", "expires_at"),
+    )
+
+
 class ChartAccount(Base):
     __tablename__ = "chart_accounts"
 
@@ -422,6 +456,9 @@ class RdJournalLineDetail(Base):
     allocation_method: Mapped[str] = mapped_column(String(64), nullable=False, default="direct")
     allocation_basis: Mapped[str | None] = mapped_column(Text)
     notes: Mapped[str | None] = mapped_column(Text)
+    # 委托研发的境内/境外拆分只体现在申报口径（加计比例与限额不同），
+    # 科目层保持 430100106 单科目；非委外类别一律 False（落库时强制归一）。
+    is_overseas: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -1302,6 +1339,9 @@ class Employee(Base):
         MONEY, nullable=False, default=Decimal("0.00"), server_default="0.0"
     )
     is_active: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    # 选填 PII：仅在编辑弹窗按需返回，列表接口不输出；空串归一化为 NULL
+    id_card_no: Mapped[str | None] = mapped_column(Text, nullable=True)
+    bank_account_no: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: Mapped[str] = mapped_column(Text, nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -1314,6 +1354,111 @@ class Employee(Base):
             unique=True,
             sqlite_where=text("code != ''"),
             postgresql_where=text("code != ''"),
+        ),
+        Index(
+            "uq_employees_company_idcard_nonempty",
+            "company_id",
+            "id_card_no",
+            unique=True,
+            sqlite_where=text("id_card_no IS NOT NULL AND id_card_no != ''"),
+            postgresql_where=text("id_card_no IS NOT NULL AND id_card_no != ''"),
+        ),
+    )
+
+
+class Shareholder(Base):
+    """股东档案：认缴/实缴出资、出资比例与「经营者（老板）」标记的权威主数据。
+
+    与 employees.is_owner（税务业主，B 表业主工资调增）两域分设：
+    本表的 is_controller 管「垫付往来识别」——结算/建议层据此认出
+    「还老板垫付款」；老板单一，由 (company_id) WHERE is_controller
+    部分唯一索引兜底。历史 payer=boss_personal 凭证不受影响。
+    """
+
+    __tablename__ = "shareholders"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(16), nullable=False, default="natural", server_default="natural")
+    subscribed_capital: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    capital_ratio: Mapped[str] = mapped_column(String(32), nullable=False, default="", server_default="")
+    tax_id: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    is_controller: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    partner_id: Mapped[str | None] = mapped_column(String(128), ForeignKey("partners.id"), nullable=True)
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("entity_type IN ('natural','corporate')", name="ck_shareholder_entity_type"),
+        Index("ix_shareholder_company_name", "company_id", "name"),
+        Index(
+            "uq_shareholders_company_name_active",
+            "company_id",
+            "name",
+            unique=True,
+            sqlite_where=text("is_active"),
+            postgresql_where=text("is_active"),
+        ),
+        Index(
+            "uq_shareholders_company_controller",
+            "company_id",
+            unique=True,
+            sqlite_where=text("is_controller"),
+            postgresql_where=text("is_controller"),
+        ),
+    )
+
+
+class BankAccount(Base):
+    """对公银行账户档案（人民币基本户/一般户）。
+
+    MVP 口径：流水层按 bank_account_id 独立隔离、独立校验余额连续性，
+    总账层仍汇聚在 1002 银行存款；opening_balance 用于期中建账衔接与
+    当月无流水的沉睡户期末余额兜底。未来 V2 可直接作为 journal_lines.auxiliary
+    的 bank_account 辅助核算主数据复用。
+    """
+
+    __tablename__ = "bank_accounts"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=lambda: f"ba-{uuid4().hex[:12]}")
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    bank_name: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    account_no: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    account_type: Mapped[str] = mapped_column(String(16), nullable=False, default="general", server_default="general")
+    opening_balance: Mapped[Decimal] = mapped_column(
+        MONEY, nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("account_type IN ('basic','general')", name="ck_bank_account_type"),
+        Index("ix_bank_account_company_active", "company_id", "is_active"),
+        Index(
+            "uq_bank_accounts_company_name_active",
+            "company_id",
+            "name",
+            unique=True,
+            sqlite_where=text("is_active"),
+            postgresql_where=text("is_active"),
+        ),
+        Index(
+            "uq_bank_accounts_company_default",
+            "company_id",
+            unique=True,
+            sqlite_where=text("is_default"),
+            postgresql_where=text("is_default"),
         ),
     )
 

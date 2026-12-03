@@ -214,6 +214,31 @@ class TestGetVoucherHint:
         # 未知值回退公司账户，绝不静默落进个人往来
         assert normalize_payer("随便写的") == "company_account"
 
+    def test_normalize_shareholder_payer(self):
+        """非老板股东垫付口径：带姓名保留（和员工侧对称），裸前缀不丢。"""
+        from services.account_mapper import (
+            is_shareholder_payer,
+            normalize_payer,
+            payer_person_name,
+        )
+
+        assert normalize_payer("shareholder_personal: 李四 ") == "shareholder_personal:李四"
+        assert normalize_payer("shareholder_personal:") == "shareholder_personal"
+        assert is_shareholder_payer("shareholder_personal:李四") is True
+        assert is_shareholder_payer("shareholder_personal") is True
+        assert is_shareholder_payer("employee_personal:李四") is False
+        assert payer_person_name("shareholder_personal:李四", prefix="shareholder_personal") == "李四"
+        assert payer_person_name("shareholder_personal", prefix="shareholder_personal") == ""
+
+    def test_shareholder_payer_voucher_hint(self):
+        """其他股东垫付/代收：支出由 2241 挂账、收入借 122102（姓名落行辅助核算）。"""
+        expense = get_voucher_hint("expense", "办公费", 300, payer="shareholder_personal:李四")
+        assert expense["debit"][0]["accountCode"].startswith("5602")
+        assert expense["credit"][0]["accountCode"] == "2241"
+
+        income = get_voucher_hint("income", "主营业务收入", 300, payer="shareholder_personal:李四")
+        assert income["debit"][0]["accountCode"] == "122102"
+
     def test_expense_reimbursement_category_falls_back_to_an_expense_account(self):
         hint = get_voucher_hint(
             "expense", "员工垫付报销", 300, payer="employee_personal:杨云飞",

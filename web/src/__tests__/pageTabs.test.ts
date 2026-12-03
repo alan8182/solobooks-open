@@ -20,6 +20,7 @@ function openPage(store: ReturnType<typeof useTabsStore>, path: string, name = p
 describe('tab page registry', () => {
   it('只在工作类页面上开标签，详情页与设置页不占位', () => {
     expect(matchTabPath('/vouchers')).toBe('/vouchers')
+    expect(matchTabPath('/ledger')).toBeNull()
     expect(matchTabPath('/ledger/book')).toBe('/ledger/book')
     expect(matchTabPath('/vouchers/VOU-202610-000001')).toBeNull()
     expect(matchTabPath('/mine/accounts')).toBeNull()
@@ -27,8 +28,9 @@ describe('tab page registry', () => {
 
   it('详情页高亮最近的父级标签，且精确命中最优先', () => {
     expect(resolveActiveTab('/vouchers/VOU-202610-000001')).toBe('/vouchers')
+    expect(resolveActiveTab('/ledger/ENT-1')).toBe('/vouchers')
     expect(resolveActiveTab('/ledger/book')).toBe('/ledger/book')
-    expect(resolveActiveTab('/ledger')).toBe('/ledger')
+    expect(resolveActiveTab('/ledger/books')).toBe('/ledger/books')
     expect(resolveActiveTab('/intangibles/INT-202610-000001')).toBe('/assets')
     expect(resolveActiveTab('/mine/accounts')).toBeNull()
   })
@@ -82,8 +84,8 @@ describe('tabs store', () => {
 
   it('到上限后挤掉最久没用的非固定标签，并保留首页', () => {
     const pages = [
-      '/copilot', '/todos', '/ledger', '/invoices', '/bank',
-      '/vouchers', '/ledger/book', '/closing-wizard', '/tax-filing',
+      '/copilot', '/todos', '/invoices', '/bank', '/vouchers',
+      '/ledger/books', '/ledger/book', '/closing-wizard', '/tax-filing',
     ]
     pages.forEach((path) => openPage(store, path))
     expect(store.tabs).toHaveLength(MAX_TABS)

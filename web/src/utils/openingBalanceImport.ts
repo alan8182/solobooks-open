@@ -57,6 +57,21 @@ export interface YearStartBalanceItem {
   credit_balance: number
 }
 
+export interface DetectedBankAccount {
+  /** 从余额表提取的账户显示名（如「招商银行5719」） */
+  name: string
+  /** 提取的开户行名称（如「招商银行」），未能识别为空串 */
+  bank_name: string
+  /** 提取的账号/尾号（如「5719」），未能识别为空串 */
+  account_no: string
+  /** basic（基本户）/ general（一般户） */
+  account_type: 'basic' | 'general'
+  /** 期初余额净值（借方为正，人民币元） */
+  opening_balance: number
+  /** 原表科目编码，便于用户核对 */
+  original_code: string
+}
+
 export interface ParseOpeningResult {
   items: MatchedOpeningItem[]
   ytdItems: MatchedOpeningItem[]
@@ -87,6 +102,28 @@ export interface ParseOpeningResult {
   previewRows?: TrialBalanceRow[]
   /** 实际命中的表头列，供界面说明「系统认成了哪几列」 */
   columns?: TrialBalanceColumns
+  /** 从旧代账 1002* 明细行识别出的对公银行账户清单（不改变 1002 总账凭证，用于同步多户档案） */
+  detectedBankAccounts?: DetectedBankAccount[]
+}
+
+/** 从旧代账 1002 子科目名称（如「银行存款-招商银行5719」）提取账户展示名、银行名、尾号与类型 */
+export function parseBankAccountLabel(rawName: string): {
+  name: string
+  bank_name: string
+  account_no: string
+  is_basic_hint: boolean
+} {
+  const cleaned = String(rawName || '')
+    .trim()
+    .replace(/^银行存款[\s\-—_·/：:]*/u, '')
+    .trim()
+  const name = cleaned || String(rawName || '').trim()
+  const bankMatch = name.match(/([\u4e00-\u9fa5]{2,12}(?:银行|信用社|农商行))/u)
+  const bank_name = bankMatch ? bankMatch[1] : ''
+  const noMatches = name.match(/\d{4,}/g)
+  const account_no = noMatches && noMatches.length > 0 ? noMatches[noMatches.length - 1] : ''
+  const is_basic_hint = /基本户|基本存款|主账户/i.test(name)
+  return { name, bank_name, account_no, is_basic_hint }
 }
 
 /**
@@ -138,8 +175,8 @@ const NON_PARTNER_SUFFIX_KEYWORDS = [
 export function partnerFromAccountName(name: string): string {
   const text = String(name || '').trim()
   if (!text) return ''
-  // 分隔符：半角连字符 / 全角连字符 / 长破折号
-  const idx = text.search(/[-－—]/)
+  // 分隔符：半角连字符 / 全角连字符 / 长破折号 / 半角与全角下划线
+  const idx = text.search(/[-－—_＿]/)
   if (idx < 0) return ''
   const suffix = text.slice(idx + 1).trim()
   if (!suffix) return ''
@@ -618,14 +655,16 @@ export function parseOpeningRows(
     // 计算借贷数值：优先取借贷分列，单列金额+方向、损益累计列为备选口径
     let { debit, credit } = rowDebitCredit(row, rawCode)
 
-    // 冲抵同一科目同时填写借贷的情况（损益科目保留借贷两侧的累计发生额，不冲抵）
-    if (debit > 0 && credit > 0 && !isProfitLossCode(rawCode)) {
-      if (debit >= credit) {
-        debit = Math.round((debit - credit) * 100) / 100
+    // 冲抵同一科目同时填写借贷或含负数余额的情况（如红字/反方向余额写为负数）：
+    // 损益科目保留借贷两侧的累计发生额，不冲抵。
+    if (!isProfitLossCode(rawCode) && (debit < 0 || credit < 0 || (debit > 0 && credit > 0))) {
+      const net = round2(debit - credit)
+      if (net >= 0) {
+        debit = net
         credit = 0
       } else {
-        credit = Math.round((credit - debit) * 100) / 100
         debit = 0
+        credit = -net
       }
     }
 
@@ -673,6 +712,24 @@ export function parseOpeningRows(
       }
       if (!target) {
         target = findUniqueFamilyLeafMatch(rawCode, rawName)
+      }
+    }
+
+    // 第三方余额表常将银行利息收入记在「财务费用-利息」借方红字（如 560302 利息 借 -13.78）；
+    // 即使旧映射指向了 5603001/5603，也应自动落点到 5603005 财务费用-利息收入，避免被误算成利息费用。
+    if (
+      target
+      && target.account_code.startsWith('5603')
+      && target.account_code !== '5603005'
+      && debit < 0
+      && (target.account_code === '5603001' || target.account_code === '5603' || rawName.includes('利息'))
+    ) {
+      const interestIncomeAcc = codeMap.get('5603005')
+      if (interestIncomeAcc) {
+        target = interestIncomeAcc
+        warnings.push(
+          `原表科目 [${rawCode || '-'}] ${rawName || '-'} 本年累计借方为红字负数（${debit}），已按利息收入自动落点至 5603005（${interestIncomeAcc.account_name || '财务费用-利息收入'}）`,
+        )
       }
     }
 
@@ -786,6 +843,41 @@ export function parseOpeningRows(
   const items = allItems.filter(i => !i.is_expense_revenue)
   const ytdItems = allItems.filter(i => i.is_expense_revenue)
 
+  // 多行归并到同一资产负债科目（或同一客商）后若同时出现借贷余额（或含负数），
+  // 按净额归正到单边非负，避免主表同行双边填数触发后端 OPENING_SIDE_CONFLICT。
+  for (const item of items) {
+    if (
+      item.debit_balance < 0
+      || item.credit_balance < 0
+      || (item.debit_balance > 0 && item.credit_balance > 0)
+    ) {
+      const net = round2(item.debit_balance - item.credit_balance)
+      item.debit_balance = net > 0 ? net : 0
+      item.credit_balance = net < 0 ? -net : 0
+    }
+  }
+
+  // 损益本年累计发生额：部分财务软件将利息收入等冲减项记为「借方负数」（红字），
+  // 需翻转为对向正数（借方 -x → 贷方 +x）；若双边均非负则保留原发生额不合并。
+  for (const item of ytdItems) {
+    if (item.debit_balance < 0 || item.credit_balance < 0) {
+      const rawDebit = item.debit_balance
+      const rawCredit = item.credit_balance
+      item.debit_balance = round2((rawDebit > 0 ? rawDebit : 0) + (rawCredit < 0 ? -rawCredit : 0))
+      item.credit_balance = round2((rawCredit > 0 ? rawCredit : 0) + (rawDebit < 0 ? -rawDebit : 0))
+      const label = item.account_name ? `${item.account_code}（${item.account_name}）` : item.account_code
+      if (rawDebit < 0 && rawCredit < 0 && !item.account_code.startsWith('5603005')) {
+        warnings.push(
+          `损益科目 ${label} 本年累计借贷双边均为红字负数（借 ${rawDebit} / 贷 ${rawCredit}），已转为正数（借 ${item.debit_balance} / 贷 ${item.credit_balance}），请核对是否应改落至贷方冲减或收入类科目`,
+        )
+      } else {
+        warnings.push(
+          `损益科目 ${label} 本年累计存在红字负数（借 ${rawDebit} / 贷 ${rawCredit}），已自动转为对向正数（借 ${item.debit_balance} / 贷 ${item.credit_balance}）`,
+        )
+      }
+    }
+  }
+
   // 年初余额（只给报表「年初余额」列用，不进凭证）：按科目汇总，与期末同一套
   // 去重口径；合计行被清零的科目只保留客商行那部分。
   const yearStartItems: YearStartBalanceItem[] = []
@@ -814,6 +906,36 @@ export function parseOpeningRows(
   const difference = Math.round(Math.abs(totalDebit - totalCredit) * 100) / 100
   const isBalanced = difference === 0 && totalDebit > 0
 
+  // 从旧代账余额表的 1002* 末级子行提取对公银行账户档案（仅作建账辅助，不改变 1002 总账入账口径）。
+  // 例：1002001 银行存款-招商银行5719 (50,000)、1002002 银行存款-工商银行8831 (30,000)。
+  const bankSubCodes = Array.from(fileCodeSet).filter(c => c.length > 4 && c.startsWith('1002'))
+  const leafBankSubCodes = bankSubCodes.filter(
+    c => !bankSubCodes.some(other => other.length > c.length && other.startsWith(c)),
+  )
+  const detectedBankAccounts: DetectedBankAccount[] = []
+  const seenBankNames = new Set<string>()
+  for (let i = 0; i < rows.length; i++) {
+    const rawCode = rowCodes[i]
+    if (!rawCode || !leafBankSubCodes.includes(rawCode)) continue
+    const { debit, credit } = rowDebitCredit(rows[i], rawCode)
+    const net = round2(debit - credit)
+    if (debit === 0 && credit === 0) continue
+    const parsed = parseBankAccountLabel(rowNames[i] || rawCode)
+    if (!parsed.name || parsed.name === '银行存款' || seenBankNames.has(parsed.name)) continue
+    seenBankNames.add(parsed.name)
+    detectedBankAccounts.push({
+      name: parsed.name,
+      bank_name: parsed.bank_name,
+      account_no: parsed.account_no,
+      account_type: parsed.is_basic_hint ? 'basic' : 'general',
+      opening_balance: net,
+      original_code: rawCode,
+    })
+  }
+  if (detectedBankAccounts.length > 0 && !detectedBankAccounts.some(a => a.account_type === 'basic')) {
+    detectedBankAccounts[0].account_type = 'basic'
+  }
+
   return {
     items,
     ytdItems,
@@ -833,6 +955,7 @@ export function parseOpeningRows(
       : null,
     previewRows,
     columns,
+    ...(detectedBankAccounts.length > 0 ? { detectedBankAccounts } : {}),
   }
 }
 
@@ -875,6 +998,11 @@ export function suggestMappingTarget(
     return (scoped || hits[0]).account_code
   }
 
+  // 银行存款二级子户（如 1002001 招行、1002002 工行）：总账汇总映射至 1002，明细户由 detectedBankAccounts 建档
+  if (sourceCode.replace(/[.\-_]/g, '').startsWith('1002') && allAccounts.some(a => a.account_code === '1002')) {
+    return '1002'
+  }
+
   // 增值税明细：名称带方向线索优先，其次按余额方向语义（借=进项 / 贷=销项）
   if (/进项/.test(name) && !/(转出|待抵扣|待认证|留抵)/.test(name)) return findByNameToken('进项税额')
   if (/销项/.test(name) && !/待转/.test(name)) return findByNameToken('销项税额')
@@ -898,6 +1026,12 @@ export function suggestMappingTarget(
   if (/福利/.test(name)) return findByNameToken('福利费')
   if (/技术服务/.test(name)) return findByNameToken('信息技术服务费')
   if (/工资|薪酬/.test(name)) return findByNameToken('工资')
+  if (/利息收入/.test(name)) return findByNameToken('利息收入')
+  if (/利息费用|利息支出/.test(name)) return findByNameToken('利息费用')
+  if (/利息/.test(name) && sourceCode.startsWith('5603')) {
+    if (direction === 'credit') return findByNameToken('利息收入')
+    if (direction === 'debit') return findByNameToken('利息费用')
+  }
   return undefined
 }
 

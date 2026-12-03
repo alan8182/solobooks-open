@@ -43,7 +43,7 @@ export interface AdvanceBalanceEntryLike {
 
 export interface AdvanceBalancePersonLike {
   payer: string
-  kind: 'boss' | 'employee'
+  kind: 'boss' | 'employee' | 'shareholder'
   name: string
   opening: string | number
   advance: string | number
@@ -73,6 +73,8 @@ export interface BossLedgerSummary {
   companyOwesBossAndEmp: number
   bossOnly: number
   empOnly: number
+  /** 非老板股东垫付未报销（单一老板决策后，其他股东按人拆桶） */
+  shareholderOnly: number
   advanceOpening: number
   advanceMonthOccurred: number
   advanceMonthReimbursed: number
@@ -362,7 +364,7 @@ export function isNonBankSettledEntry(entry?: ClosingWizardEntryLike | null): bo
   const payer = String((entry as any).payer || '')
   const paymentStatus = String((entry as any).paymentStatus || '')
   if (paymentStatus === 'unpaid') return true
-  if (payer === 'boss_personal' || payer.startsWith('employee_personal')) return true
+  if (payer === 'boss_personal' || payer.startsWith('employee_personal') || payer.startsWith('shareholder_personal')) return true
   if (['prepaid_deduct', 'platform_balance', 'advance_offset'].includes(payer)) return true
   return false
 }
@@ -390,7 +392,11 @@ export function isUnreimbursedPersonalAdvanceEntry(
   if (entry.direction !== 'expense') return false
   if (String(entry.paymentStatus || '') === 'unpaid') return false
   const payer = String(entry.payer || '')
-  if (payer !== 'boss_personal' && !payer.startsWith('employee_personal')) return false
+  if (
+    payer !== 'boss_personal'
+    && !payer.startsWith('employee_personal')
+    && !payer.startsWith('shareholder_personal')
+  ) return false
   return !isSettledAsOfMonth(entry, targetMonth)
 }
 
@@ -410,6 +416,7 @@ export function computeBossLedgerSummary(
   let supplierCount = 0
   let bossCents = 0
   let empCents = 0
+  let shareholderCents = 0
 
   for (const item of confirmedEntries) {
     const amtCents = Math.round(Math.abs(Number(item.amount) || 0) * 100)
@@ -436,6 +443,8 @@ export function computeBossLedgerSummary(
       const closingCents = Math.max(0, Math.round((Number(person.closing) || 0) * 100))
       if (person.kind === 'boss') {
         bossCents += closingCents
+      } else if (person.kind === 'shareholder') {
+        shareholderCents += closingCents
       } else {
         empCents += closingCents
       }
@@ -459,8 +468,11 @@ export function computeBossLedgerSummary(
         && isUnreimbursedPersonalAdvanceEntry(item, targetMonth)
       ) {
         const amtCents = Math.round(Math.abs(Number(item.amount) || 0) * 100)
-        if (String(item.payer || '') === 'boss_personal') {
+        const payerStr = String(item.payer || '')
+        if (payerStr === 'boss_personal') {
           bossCents += amtCents
+        } else if (payerStr.startsWith('shareholder_personal')) {
+          shareholderCents += amtCents
         } else {
           empCents += amtCents
         }
@@ -470,8 +482,11 @@ export function computeBossLedgerSummary(
     for (const item of confirmedEntries) {
       if (!isUnreimbursedPersonalAdvanceEntry(item, targetMonth)) continue
       const amtCents = Math.round(Math.abs(Number(item.amount) || 0) * 100)
-      if (String(item.payer || '') === 'boss_personal') {
+      const payerStr = String(item.payer || '')
+      if (payerStr === 'boss_personal') {
         bossCents += amtCents
+      } else if (payerStr.startsWith('shareholder_personal')) {
+        shareholderCents += amtCents
       } else {
         empCents += amtCents
       }
@@ -482,7 +497,8 @@ export function computeBossLedgerSummary(
   const companyOwesSupplier = supplierOwesCents / 100
   const bossOnly = bossCents / 100
   const empOnly = empCents / 100
-  const companyOwesBossAndEmp = (bossCents + empCents) / 100
+  const shareholderOnly = shareholderCents / 100
+  const companyOwesBossAndEmp = (bossCents + empCents + shareholderCents) / 100
 
   return {
     customerOwes,
@@ -492,6 +508,7 @@ export function computeBossLedgerSummary(
     companyOwesBossAndEmp,
     bossOnly,
     empOnly,
+    shareholderOnly,
     advanceOpening,
     advanceMonthOccurred,
     advanceMonthReimbursed,
@@ -523,6 +540,17 @@ export function canResetEntryDisposition(entry?: ClosingWizardEntryLike | null):
   const entryId = String(entry.id || '')
   if (entryId.startsWith('reim-') || entry.source === 'bank_import') return false
   return true
+}
+
+/**
+ * 已过账发票的垫付报销建议（invoiceReimbursement.entryPosted）不能在银行页
+ * 直接「按垫付报销入账（两步）」确认——原地改 payer 会被确认层 409 拒绝；
+ * 应到结账向导改垫付去向（自动红冲重记）后再两步入账。
+ */
+export function isInvoiceReimbursementPosted(sug?: unknown): boolean {
+  const payload = (sug as { invoiceReimbursement?: { entryPosted?: boolean } | null } | null | undefined)
+    ?.invoiceReimbursement
+  return Boolean(payload?.entryPosted)
 }
 
 /** 冲销凭证与被冲销原凭证都不再是「活」的发票行，只在历史链路里展示。 */
@@ -596,6 +624,7 @@ export function invoiceRowStatus(row?: Record<string, any> | null): InvoiceRowSt
     && (
       payer === 'boss_personal'
       || payer.startsWith('employee_personal')
+      || payer.startsWith('shareholder_personal')
       || ['prepaid_deduct', 'platform_balance', 'advance_offset'].includes(payer)
     )
   )
@@ -1165,4 +1194,206 @@ export function formatMatchAccountLabel(sug: any, liveEntry?: any): string {
 export function isFallbackInvoiceCategory(category?: string | null): boolean {
   const normalized = String(category || '').trim()
   return !normalized || normalized === '其他支出' || normalized === '管理费用-其他'
+}
+
+export interface OpeningPayrollSettlementLike {
+  kind?: string
+  accountCode?: string
+  allocations?: Array<{ accountCode?: string }>
+}
+
+/**
+ * 建账前期初薪酬/社保/个税应付结清按钮文案：
+ * - 会计视图：保留「冲销期初应付（科目码）」便于核对分录科目
+ * - 老板视图：隐藏科目码，按业务项显示「结清建账前工资 / 社保 / 公积金 / 个税 / 应付」
+ */
+export function openingPayrollActionLabel(
+  payroll: OpeningPayrollSettlementLike | null | undefined,
+  isBoss: boolean,
+): string {
+  if (!payroll) return isBoss ? '结清建账前应付' : '冲销期初应付'
+  if (!isBoss) {
+    const codes =
+      payroll.allocations && payroll.allocations.length > 1
+        ? payroll.allocations.map((a) => a.accountCode || '').filter(Boolean).join('+')
+        : (payroll.accountCode || '')
+    return codes ? `冲销期初应付（${codes}）` : '冲销期初应付'
+  }
+  const kind = String(payroll.kind || '').trim()
+  const code = String(payroll.accountCode || '').trim()
+  if (kind === 'social_security' || code === '221102') return '结清建账前社保'
+  if (kind === 'housing_fund' || code === '221105') return '结清建账前公积金'
+  if (kind === 'iit' || kind === 'individual_income_tax' || code === '2221012') return '结清建账前个税'
+  if (payroll.allocations && payroll.allocations.length > 1) return '结清建账前应付'
+  if (kind === 'salary' || code === '221101') return '结清建账前工资'
+  return '结清建账前应付'
+}
+
+/**
+ * 待确认款项单据是否被禁止参与「批量确认去向」，返回原因；null 表示可批量。
+ * 疑似流水匹配、前期已付款、研发费用、系统专用或未分类单据需要单独核对，不得被全选扫走。
+ */
+export function batchDispositionBlockReason(
+  entry: { category?: string | null },
+  opts: { hasStatementCandidate?: boolean; hasPriorPaidSuggestion?: boolean } = {},
+): string | null {
+  if (opts.hasStatementCandidate) return '疑似匹配当月公户流水，请单独核对'
+  if (opts.hasPriorPaidSuggestion) return '疑似前期已付款，请单独核对挂接'
+  const category = String(entry?.category || '').trim()
+  if (!category) return '尚未分类，请单独选择用途'
+  if (category === RD_EXPENSE_CATEGORY) return '研发支出需单独指定项目与类别'
+  if (DISPOSITION_EXCLUDED_CATEGORIES.has(category)) return '系统专用分类需单独处理'
+  return null
+}
+
+/** 按单据用途分类统计待确认单据数量，数量多者靠前，供筛选胶囊与批量确认汇总共用。 */
+export function pendingEntryCategoryBuckets(
+  entries: Array<{ category?: string | null }>,
+): Array<{ key: string; label: string; count: number }> {
+  const counts = new Map<string, number>()
+  for (const entry of entries) {
+    const key = String(entry?.category || '').trim() || '未分类'
+    counts.set(key, (counts.get(key) || 0) + 1)
+  }
+  return Array.from(counts.entries())
+    .map(([key, count]) => ({ key, label: key, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'zh-CN'))
+}
+
+/** 汇总批量待确认单据的笔数、合计金额（按分整数累加）与分类分布文案。 */
+export function summarizeBatchDisposition(
+  entries: Array<{ amount?: number | string | null; category?: string | null }>,
+): { count: number; totalAmount: number; categorySummary: string } {
+  let cents = 0
+  for (const entry of entries) {
+    cents += Math.round(Math.abs(Number(entry?.amount) || 0) * 100)
+  }
+  const categorySummary = pendingEntryCategoryBuckets(entries)
+    .map((bucket) => `${bucket.label} ${bucket.count} 笔`)
+    .join(' · ')
+  return {
+    count: entries.length,
+    totalAmount: cents / 100,
+    categorySummary,
+  }
+}
+
+export interface ChartAccountOptionInput {
+  code: string
+  name: string
+  type?: string
+  parentCode?: string | null
+  isLeaf?: boolean
+}
+
+const CONTAINER_CHART_CODES = new Set(['1221', '2211', '2221'])
+const NON_SELECTABLE_CHART_CODES = new Set(['1002', '3103'])
+
+/** 与后端 _display_account_name 同口径：子科目自带父级前缀时不重复拼接。 */
+export function formatChartAccountFullName(
+  account: ChartAccountOptionInput,
+  byCode: ReadonlyMap<string, ChartAccountOptionInput>,
+): string {
+  const name = String(account?.name || '').trim()
+  const parentCode = String(account?.parentCode || '').trim()
+  const parent = parentCode ? byCode.get(parentCode) : undefined
+  const parentName = String(parent?.name || '').trim()
+  if (parentName && !name.startsWith(`${parentName}-`)) {
+    return `${parentName}-${name}`
+  }
+  return name || account.code
+}
+
+/** 判断会计科目是否允许在第二步收支分类弹窗中被用户直接选中。 */
+export function isSelectableChartAccountForEntry(account: ChartAccountOptionInput): boolean {
+  const code = String(account?.code || '').trim()
+  if (!code || account.isLeaf === false) return false
+  if (CONTAINER_CHART_CODES.has(code) || NON_SELECTABLE_CHART_CODES.has(code)) return false
+  return !code.startsWith('3104') && !code.startsWith('4301001')
+}
+
+/** 校验全部科目搜索时的收支方向兼容性（与后端 account_allowed_for_direction 同口径）。 */
+export function isChartAccountAllowedForDirection(code: string, isPayment: boolean): boolean {
+  const value = String(code || '').trim()
+  if (!value) return false
+  if (isPayment) {
+    return !/^(50|51|53|30|31)/.test(value)
+  }
+  if (value === '5603005') return true
+  return !/^(54|56|57|58|40|41|43|44)/.test(value)
+}
+
+/**
+ * 常见分类优先 + 搜索全科目：
+ * - 无搜索词：保持精简常见分类；若当前已选中非常见科目，仅在末尾附「── 当前科目 ──」保证回显。
+ * - 有搜索词：在常见分类下方追加去重且方向兼容的「── 全部会计科目 ──」。
+ */
+export function mergeSearchableCategoryOptions(params: {
+  baseOptions: any[]
+  coaAccounts: ChartAccountOptionInput[]
+  isPayment: boolean | null
+  searchQuery: string
+  selectedValue?: string
+}): any[] {
+  const { baseOptions, coaAccounts, isPayment, searchQuery, selectedValue } = params
+  const baseCodes = new Set<string>()
+  const baseValues = new Set<string>()
+  for (const opt of baseOptions) {
+    if (opt?.disabled) continue
+    const val = String(opt?.value || '')
+    if (val) baseValues.add(val)
+    const code = val.split('|')[2]
+    if (code) baseCodes.add(code)
+  }
+
+  const byCode = new Map<string, ChartAccountOptionInput>()
+  for (const acct of coaAccounts || []) {
+    if (acct?.code) byCode.set(String(acct.code), acct)
+  }
+
+  const extraOptions: any[] = []
+  for (const acct of coaAccounts || []) {
+    if (!isSelectableChartAccountForEntry(acct)) continue
+    if (baseCodes.has(acct.code)) continue
+    if (isPayment !== null && !isChartAccountAllowedForDirection(acct.code, isPayment)) continue
+    const fullName = formatChartAccountFullName(acct, byCode)
+    const dir = isPayment === true
+      ? 'expense'
+      : isPayment === false
+        ? 'income'
+        : (/^(50|51|53)/.test(acct.code) || acct.code === '5603005') ? 'income' : 'expense'
+    extraOptions.push({
+      label: fullName,
+      value: `${dir}|${fullName}|${acct.code}|${fullName}`,
+    })
+  }
+
+  const hasQuery = Boolean(String(searchQuery || '').trim())
+  if (hasQuery) {
+    if (!extraOptions.length) return baseOptions
+    return [
+      ...baseOptions,
+      { label: '── 全部会计科目 ──', value: '__header_all_coa__', disabled: true },
+      ...extraOptions,
+    ]
+  }
+
+  const selected = String(selectedValue || '').trim()
+  if (selected && !selected.startsWith('__') && !baseValues.has(selected)) {
+    const parts = selected.split('|')
+    const selectedCode = parts[2] || ''
+    const matchedExtra = extraOptions.find((opt) => opt.value === selected)
+      || (selectedCode ? extraOptions.find((opt) => String(opt.value).split('|')[2] === selectedCode) : undefined)
+    const fallbackLabel = parts[1] || parts[3] || selectedCode || selected
+    const selectedOpt = matchedExtra
+      ? { ...matchedExtra, value: selected }
+      : { label: fallbackLabel, value: selected }
+    return [
+      ...baseOptions,
+      { label: '── 当前科目 ──', value: '__header_selected_coa__', disabled: true },
+      selectedOpt,
+    ]
+  }
+
+  return baseOptions
 }

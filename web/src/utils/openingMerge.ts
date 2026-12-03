@@ -92,7 +92,7 @@ export function mergeOpeningRows<T extends OpeningRowLike>(
       }
       return { ...item, debit_balance: 0, credit_balance: 0 }
     }
-    if (hit && (hit.debit_balance > 0 || hit.credit_balance > 0)) {
+    if (hit && (hit.debit_balance !== 0 || hit.credit_balance !== 0)) {
       return {
         ...item,
         debit_balance: hit.debit_balance,
@@ -175,12 +175,18 @@ export function mergeYtdRows<T extends OpeningRowLike>(
   let matchedCount = 0
   const merged: T[] = existing.map((item) => {
     const hit = byCode.get(item.account_code)
-    if (hit && (hit.debit_balance > 0 || hit.credit_balance > 0)) {
+    if (hit && (hit.debit_balance !== 0 || hit.credit_balance !== 0)) {
       matchedCount++
+      const debit = hit.debit_balance < 0 || hit.credit_balance < 0
+        ? Math.round(((hit.debit_balance > 0 ? hit.debit_balance : 0) + (hit.credit_balance < 0 ? -hit.credit_balance : 0)) * 100) / 100
+        : hit.debit_balance
+      const credit = hit.debit_balance < 0 || hit.credit_balance < 0
+        ? Math.round(((hit.credit_balance > 0 ? hit.credit_balance : 0) + (hit.debit_balance < 0 ? -hit.debit_balance : 0)) * 100) / 100
+        : hit.credit_balance
       return {
         ...item,
-        debit_balance: hit.debit_balance,
-        credit_balance: hit.credit_balance,
+        debit_balance: debit,
+        credit_balance: credit,
         originalCode: hit.originalCode || '',
       }
     }

@@ -11,7 +11,7 @@ import * as privateExpenseApi from '@/api/private-expense'
 
 vi.mock('@/api/client', () => ({
   default: {
-    get: vi.fn().mockResolvedValue({ entries: [] }),
+    get: vi.fn().mockResolvedValue([]),
     post: vi.fn(),
     put: vi.fn(),
     delete: vi.fn(),
@@ -37,7 +37,7 @@ describe('PrivateExpenseDrawer Component', () => {
     localStorage.clear()
   })
 
-  it('renders correctly with default values for new expense', async () => {
+  it('renders 4-type selector and presets for new record', async () => {
     vi.spyOn(privateExpenseApi, 'getExpenseSummary').mockResolvedValue({
       count: 0,
       total_amount: 0,
@@ -45,7 +45,9 @@ describe('PrivateExpenseDrawer Component', () => {
       expense_amount: 0,
       offset_amount: 0,
       balance_amount: 0,
-      owners: [{ owner_name: '张三', count: 1, income_amount: 0, expense_amount: 100, offset_amount: 0, balance_amount: -100, deposit_amount: 0, available_income_amount: 0 }],
+      available_owners: ['沈剑'],
+      available_platforms: ['视频号小店'],
+      owners: [],
     })
 
     const wrapper = mount(PrivateExpenseDrawer, {
@@ -68,9 +70,12 @@ describe('PrivateExpenseDrawer Component', () => {
     await nextTick()
     await new Promise((resolve) => setTimeout(resolve, 50))
 
-    expect(wrapper.text()).toContain('新增私账记录')
-    expect(wrapper.text()).toContain('支出（个人垫付）')
-    expect(wrapper.text()).toContain('收入（私户代收）')
+    expect(wrapper.text()).toContain('记一笔私账')
+    expect(wrapper.text()).toContain('无票支出')
+    expect(wrapper.text()).toContain('平台/私收')
+    expect(wrapper.text()).toContain('退货/佣金')
+    expect(wrapper.text()).toContain('押金保证金')
+    expect(wrapper.text()).toContain('Claude 订阅')
     expect(wrapper.text()).toContain('GPT 订阅')
   })
 
@@ -79,19 +84,22 @@ describe('PrivateExpenseDrawer Component', () => {
       id: 'pe-999',
       company_id: 'test-co',
       user_id: 'u-1',
-      title: '购买设计资产包',
-      amount: 299,
+      title: '视频号小店退货',
+      amount: 10,
       direction: 'expense',
-      category: '设计/技术服务',
-      occur_date: '2026-04-01',
-      payer: 'alipay',
-      owner_name: '李四',
-      private_account: '个人支付宝',
+      record_type: 'platform_deduction',
+      platform: '视频号小店',
+      category: '平台退货退款',
+      occur_date: '2026-11-28',
+      payer: '',
+      owner_name: '沈剑',
+      private_account: '个人微信',
       is_available: true,
-      memo: '用于主视觉改版',
-      invoice_status: 'has_invoice',
-      created_at: '2026-04-01T10:00:00Z',
-      updated_at: '2026-04-01T10:00:00Z',
+      memo: '',
+      invoice_status: 'no_invoice',
+      settlement_status: 'open',
+      created_at: '2026-11-28T10:00:00Z',
+      updated_at: '2026-11-28T10:00:00Z',
     })
 
     const wrapper = mount(PrivateExpenseDrawer, {

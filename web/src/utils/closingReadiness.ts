@@ -10,6 +10,8 @@ export interface PeriodCloseCheck {
   name: string
   status: string
   uiStatus?: CloseCheckStatus
+  /** 后端标记：该项未完成的唯一原因是「关账时自动过账的草稿」 */
+  pendingPostOnly?: boolean
   [key: string]: unknown
 }
 
@@ -158,7 +160,9 @@ function detailFor(check: PeriodCloseCheck, fallback: string): string {
     const reasons = [draft ? `${draft} 笔待过账` : '', review ? `${review} 笔待复核` : '', orphan ? `${orphan} 笔缺少有效来源` : ''].filter(Boolean)
     if (reasons.length) return `${reasons.join('；')}。`
   }
-  if (check.blockedByPendingCount && check.status !== 'blocking') return `尚有 ${check.blockedByPendingCount} 笔凭证未过账，完成后重新核验。`
+  if (check.pendingPostOnly && check.blockedByPendingCount && check.status !== 'blocking') {
+    return `尚有 ${check.blockedByPendingCount} 笔凭证未过账，完成后重新核验。`
+  }
   if (check.code === 'BOOK_TO_ACTUAL') {
     const pending = Number(check.unreconciledBankCount || 0)
     const issues = check.issues as Array<{ reason?: string }> | undefined
@@ -213,7 +217,10 @@ export function canBatchPostDrafts(checksData: PeriodCloseChecks | null | undefi
 
   return checks.every(check => {
     if (check.code === 'VOUCHER_TO_SOURCE') return true
-    if (check.status === 'passed' || (check.status === 'needs_review' && Number(check.blockedByPendingCount) > 0)) return true
+    if (check.status === 'passed') return true
+    // 只把「后端明确标记为仅等过账」的检查算作可自动过账；真正需要复核的
+    // needs_review（如减值迹象）也可能带 blockedByPendingCount，不能一并放行。
+    if (check.status === 'needs_review' && check.pendingPostOnly && Number(check.blockedByPendingCount) > 0) return true
     if (check.code === 'BOOK_TO_ACTUAL' && Number(check.unreconciledBankCount || 0) === 0) {
       const issues = (check.issues as any[]) || []
       const projDiff = (check.balanceReconciliation as any)?.projected_book_difference
@@ -250,7 +257,11 @@ export function getClosingReadiness(checks: PeriodCloseChecks | null | undefined
         const count = Number(check.autoPostAtCloseCount ?? check.draftCount ?? 0)
         status = 'complete'
         detail = `本月有 ${count} 笔草稿凭证将在关账时自动编号过账。`
-      } else if (status === 'needs_review' || (status === 'blocked' && check.code === 'BOOK_TO_ACTUAL' && Number(check.unreconciledBankCount || 0) === 0)) {
+      } else if (status !== 'complete' && status !== 'not_required') {
+        // canBatchPostDrafts 已确认：其余检查要么已通过，要么只因「待过账草稿」而挂起，
+        // 关账时自动过账会一并核验。后端对这类检查同时给 status=needs_review、
+        // uiStatus=incomplete，若按 uiStatus 判定就会一直显示「尚未完成」，
+        // 让用户在结账前看到 3 项假的待处理（2026-11-27 实测）。
         status = 'complete'
         detail = '已就绪（将在结账自动过账后一并核验归档）。'
       }
@@ -266,7 +277,7 @@ export function getClosingReadiness(checks: PeriodCloseChecks | null | undefined
           detail = `尚有 ${voucherUnposted} 笔凭证未过账，过账后将自动完成银行流水与余额核对。`
           waitingForPosting = true
         }
-      } else if (status === 'incomplete' && Number(check.blockedByPendingCount || 0) > 0) {
+      } else if (status === 'incomplete' && check.pendingPostOnly && Number(check.blockedByPendingCount || 0) > 0) {
         waitingForPosting = true
       }
     }

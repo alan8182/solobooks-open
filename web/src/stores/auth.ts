@@ -7,6 +7,17 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { UserProfile } from '@/api/types'
 import { getAuthMe, switchCompany as apiSwitchCompany } from '@/api/auth'
+import {
+  canManageBilling as checkCanManageBilling,
+  canManageCompany as checkCanManageCompany,
+  canManageMembers as checkCanManageMembers,
+  canPost as checkCanPost,
+  canWrite as checkCanWrite,
+  isReadOnly as checkIsReadOnly,
+  normalizeRole,
+  type CompanyRole,
+  type PostingPolicy,
+} from '@/utils/permissions'
 
 export const useAuthStore = defineStore(
   'auth',
@@ -27,6 +38,25 @@ export const useAuthStore = defineStore(
     const isAuthenticated = computed(() => !!token.value)
     const currentCompanyId = computed(() => user.value?.current_company_id ?? null)
     const companies = computed(() => user.value?.companies ?? [])
+    const currentCompany = computed(
+      () => companies.value.find((c) => c.company_id === currentCompanyId.value) ?? null,
+    )
+    const currentRole = computed<CompanyRole>(() =>
+      normalizeRole(user.value?.current_role ?? currentCompany.value?.role),
+    )
+    const currentPostingPolicy = computed<PostingPolicy>(
+      () =>
+        user.value?.current_posting_policy ??
+        currentCompany.value?.postingPolicy ??
+        currentCompany.value?.posting_policy ??
+        'owner_self_post',
+    )
+    const isReadOnly = computed(() => checkIsReadOnly(currentRole.value))
+    const canWrite = computed(() => checkCanWrite(currentRole.value))
+    const canPost = computed(() => checkCanPost(currentRole.value))
+    const canManageMembers = computed(() => checkCanManageMembers(currentRole.value))
+    const canManageCompany = computed(() => checkCanManageCompany(currentRole.value))
+    const canManageBilling = computed(() => checkCanManageBilling(currentRole.value))
     const openingBalanceRequired = computed(() => Boolean(user.value?.opening_balance_required))
     const openingBalanceReason = computed(() => user.value?.opening_balance_reason ?? null)
 
@@ -67,6 +97,15 @@ export const useAuthStore = defineStore(
       user,
       isAuthenticated,
       currentCompanyId,
+      currentCompany,
+      currentRole,
+      currentPostingPolicy,
+      isReadOnly,
+      canWrite,
+      canPost,
+      canManageMembers,
+      canManageCompany,
+      canManageBilling,
       companies,
       openingBalanceRequired,
       openingBalanceReason,

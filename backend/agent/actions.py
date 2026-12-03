@@ -248,6 +248,26 @@ async def approve_action(
     stale_action_snapshot: Dict[str, Any] | None = None
     result: Dict[str, Any] = {}
 
+    # 先在独立的短事务里校验角色/确保租户存在，提交释放 SQLite 写锁；
+    # 否则后续 propose_company_setup 调用 create_company()（独立 aiosqlite 连接）会自死锁。
+    async with session_scope() as perm_session:
+        pre_row = (
+            await perm_session.execute(
+                select(AgentAction).where(
+                    AgentAction.id == action_id, AgentAction.company_id == company_id
+                )
+            )
+        ).scalar_one_or_none()
+        if pre_row is not None and pre_row.status == "pending":
+            from services.accounting_core_service import POSTING_ROLES, WRITE_ROLES, require_role
+
+            needed_roles = (
+                POSTING_ROLES
+                if pre_row.action_type in ("propose_match", "propose_accrual")
+                else WRITE_ROLES
+            )
+            await require_role(perm_session, company_id, user_id, needed_roles)
+
     async with session_scope() as session:
         row = (
             await session.execute(
@@ -530,6 +550,11 @@ async def reject_action(
             raise HTTPException(status_code=404, detail="动作不存在")
         if row.status != "pending":
             raise HTTPException(status_code=409, detail=f"动作已处理（{row.status}）")
+
+        from services.accounting_core_service import POSTING_ROLES, WRITE_ROLES, require_role
+
+        needed_roles = POSTING_ROLES if row.action_type in ("propose_match", "propose_accrual") else WRITE_ROLES
+        await require_role(session, company_id, user_id, needed_roles)
         row.status = "rejected"
         row.resolved_at = _now()
         row.resolved_by = user_id
