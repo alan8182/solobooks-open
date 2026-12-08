@@ -80,6 +80,7 @@ function navigateToVoucher(entryId: string) {
             <NDatePicker
               :value="period"
               type="daterange"
+              fast-month-select
               :clearable="false"
               style="width: 260px;"
               @update:value="emit('update:period', $event)"
@@ -174,6 +175,7 @@ function navigateToVoucher(entryId: string) {
                 <th style="width: 220px;">研发项目</th>
                 <th>摘要</th>
                 <th style="width: 110px;">费用类别</th>
+                <th style="width: 90px;">支出类型</th>
                 <th style="width: 110px;">科目编码</th>
                 <th style="width: 180px;">分摊方法与依据</th>
                 <th style="width: 130px;" class="amount">研发金额</th>
@@ -204,6 +206,15 @@ function navigateToVoucher(entryId: string) {
                 <td>
                   <NTag size="small" :bordered="false" type="info">
                     {{ item.expenseTypeLabel }}
+                  </NTag>
+                </td>
+                <td>
+                  <NTag
+                    size="small"
+                    :bordered="false"
+                    :type="item.stage === 'capitalized' ? 'warning' : 'default'"
+                  >
+                    {{ item.stage === 'capitalized' ? '资本化' : '费用化' }}
                   </NTag>
                 </td>
                 <td class="font-mono">{{ item.accountCode }}</td>

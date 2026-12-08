@@ -14,9 +14,10 @@ import { NCheckbox } from 'naive-ui'
  * - message 只接受「同源 + 来自本次出码 iframe」，否则恶意页面可以顶替扫码结果；
  * - 消息里没有 ticket，exchange 失败时绝不写 token；
  * - 首次登录返回 phoneRequired 时不能落登录态（不创建账号）；
- * - 默认已勾选协议，切到微信 tab 立即自动出码（无需再手动点击勾选）；
+ * - 默认不勾选协议：桌面双栏进页不出码且显示「请先同意下方协议」，勾选后立即出码；
+ * - 未勾选协议时点击验证码/密码登录均被拦截提示；
  * - 取消勾选协议则清码且不出码（后端 authorize-url 强制校验 privacy_accepted_at）；
- * - 二维码按需现做：切到微信 tab 才调 authorize-url，可手动刷新；
+ * - 二维码按需现做，可手动刷新；切到密码登录收起双栏，切回恢复；
  * - 回调页在 iframe 内只 postMessage 给 parent，不自行跳转。
  */
 
@@ -187,20 +188,22 @@ async function mountLogin(options: { wide?: boolean; coarse?: boolean; enabled?:
   return wrapper
 }
 
-function tabLabels(wrapper: VueWrapper) {
-  return wrapper.findAll('.n-tabs-tab').map((tab) => tab.text())
+function hasWechatSection(wrapper: VueWrapper) {
+  return wrapper.find('.wechat-col').exists()
 }
 
-async function switchToWechatTab(wrapper: VueWrapper) {
-  const tab = wrapper.findAll('.n-tabs-tab').find((item) => item.text().includes('微信扫码登录'))
-  expect(tab, '微信扫码登录 tab 应该存在').toBeTruthy()
-  await tab!.trigger('click')
-  await flushPromises()
+function hasPhoneSection(wrapper: VueWrapper) {
+  return wrapper.find('.phone-col').exists()
 }
 
 async function setAgreement(wrapper: VueWrapper, checked: boolean) {
   wrapper.findComponent(NCheckbox).vm.$emit('update:checked', checked)
   await flushPromises()
+}
+
+async function enableWechatQr(wrapper: VueWrapper) {
+  expect(hasWechatSection(wrapper), '微信扫码登录栏应该存在').toBe(true)
+  await setAgreement(wrapper, true)
 }
 
 beforeEach(() => {
@@ -225,37 +228,44 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('登录页 · 微信扫码入口', () => {
-  it('桌面宽度且后端开启时显示微信 tab', async () => {
+describe('登录页 · 微信扫码入口与协议前置', () => {
+  it('桌面宽度且后端开启时并排显示微信扫码与手机号登录', async () => {
     const wrapper = await mountLogin()
-    expect(tabLabels(wrapper)).toContain('微信扫码登录')
+    expect(hasWechatSection(wrapper)).toBe(true)
+    expect(hasPhoneSection(wrapper)).toBe(true)
+    expect(wrapper.text()).toContain('微信扫码登录')
+    expect(wrapper.text()).toContain('手机号码登录')
     wrapper.unmount()
   })
 
-  it('窄屏与触屏设备隐藏微信 tab（手机浏览器走短信验证码）', async () => {
+  it('窄屏与触屏设备隐藏微信扫码栏（手机浏览器走短信验证码）', async () => {
     const narrow = await mountLogin({ wide: false })
-    expect(tabLabels(narrow)).not.toContain('微信扫码登录')
+    expect(hasWechatSection(narrow)).toBe(false)
+    expect(hasPhoneSection(narrow)).toBe(true)
     narrow.unmount()
 
     const touch = await mountLogin({ wide: true, coarse: true })
-    expect(tabLabels(touch)).not.toContain('微信扫码登录')
+    expect(hasWechatSection(touch)).toBe(false)
+    expect(hasPhoneSection(touch)).toBe(true)
     touch.unmount()
   })
 
-  it('后端 enabled=false 时隐藏入口，不影响手机号登录', async () => {
+  it('后端 enabled=false 时隐藏微信入口，不影响手机号登录', async () => {
     const wrapper = await mountLogin({ enabled: false })
-    expect(tabLabels(wrapper)).not.toContain('微信扫码登录')
-    expect(tabLabels(wrapper)).toContain('验证码登录')
+    expect(hasWechatSection(wrapper)).toBe(false)
+    expect(hasPhoneSection(wrapper)).toBe(true)
     wrapper.unmount()
   })
 
-  it('默认已勾选协议，切到微信 tab 即自动出码（iframe 内嵌），携带 redirect 与隐私版本', async () => {
+  it('默认不勾选协议：展示遮罩且不出码；勾选后立即出码（iframe 内嵌），携带 redirect 与隐私版本', async () => {
     mocks.route.query = { redirect: '/bank', plan: 'trial' }
     const wrapper = await mountLogin()
-    // 仍在验证码 tab 时不提前调授权接口
-    expect(mocks.getWechatWebAuthorizeUrl).not.toHaveBeenCalled()
 
-    await switchToWechatTab(wrapper)
+    expect(mocks.getWechatWebAuthorizeUrl).not.toHaveBeenCalled()
+    expect(wrapper.find('iframe.wechat-qr-frame').exists()).toBe(false)
+    expect(wrapper.text()).toContain('请先同意下方协议')
+
+    await enableWechatQr(wrapper)
 
     expect(mocks.getWechatWebAuthorizeUrl).toHaveBeenCalledTimes(1)
     const payload = mocks.getWechatWebAuthorizeUrl.mock.calls[0][0]
@@ -270,13 +280,14 @@ describe('登录页 · 微信扫码入口', () => {
     wrapper.unmount()
   })
 
-  it('主动取消勾选协议时清码不出码，重新勾选后恢复出码', async () => {
+  it('主动取消勾选协议时清码不出码并恢复遮罩，重新勾选后恢复出码', async () => {
     const wrapper = await mountLogin()
-    await switchToWechatTab(wrapper)
+    await enableWechatQr(wrapper)
     expect(wrapper.find('iframe.wechat-qr-frame').exists()).toBe(true)
 
     await setAgreement(wrapper, false)
     expect(wrapper.find('iframe.wechat-qr-frame').exists()).toBe(false)
+    expect(wrapper.text()).toContain('请先同意下方协议')
 
     await setAgreement(wrapper, true)
     expect(mocks.getWechatWebAuthorizeUrl).toHaveBeenCalledTimes(2)
@@ -289,7 +300,7 @@ describe('登录页 · 微信扫码入口', () => {
       .mockResolvedValueOnce({ url: 'https://open.weixin.qq.com/qr?state=old' })
       .mockResolvedValueOnce({ url: 'https://open.weixin.qq.com/qr?state=new' })
     const wrapper = await mountLogin()
-    await switchToWechatTab(wrapper)
+    await enableWechatQr(wrapper)
 
     const refresh = wrapper.findAll('a').find((link) => link.text().includes('刷新二维码'))
     expect(refresh).toBeTruthy()
@@ -302,13 +313,62 @@ describe('登录页 · 微信扫码入口', () => {
     )
     wrapper.unmount()
   })
+
+  it('未勾选协议时提交手机验证码或密码登录会被拦截并提示', async () => {
+    const wrapper = await mountLogin()
+
+    await wrapper.find('input[aria-label="手机号"]').setValue('13800138000')
+    await wrapper.find('input[aria-label="验证码"]').setValue('123456')
+    await wrapper.find('form.auth-form').trigger('submit')
+    await flushPromises()
+
+    expect(mocks.loginByPhoneCode).not.toHaveBeenCalled()
+    expect(mocks.message.warning).toHaveBeenCalledWith('请先阅读并同意《服务协议》和《隐私政策》')
+
+    mocks.message.warning.mockClear()
+    const pwSwitch = wrapper.findAll('button').find((b) => b.text() === '密码登录')
+    expect(pwSwitch).toBeTruthy()
+    await pwSwitch!.trigger('click')
+    await flushPromises()
+
+    await wrapper.find('input[aria-label="手机号"]').setValue('13800138000')
+    await wrapper.find('input[aria-label="密码"]').setValue('secret123')
+    await wrapper.find('form.auth-form').trigger('submit')
+    await flushPromises()
+
+    expect(mocks.loginByPassword).not.toHaveBeenCalled()
+    expect(mocks.message.warning).toHaveBeenCalledWith('请先阅读并同意《服务协议》和《隐私政策》')
+    wrapper.unmount()
+  })
+
+  it('切到密码登录收起微信双栏，切回微信扫码登录恢复双栏（已勾选时自动出码）', async () => {
+    const wrapper = await mountLogin()
+    await setAgreement(wrapper, true)
+    expect(hasWechatSection(wrapper)).toBe(true)
+
+    const pwSwitch = wrapper.findAll('button').find((b) => b.text() === '密码登录')
+    await pwSwitch!.trigger('click')
+    await flushPromises()
+
+    expect(hasWechatSection(wrapper)).toBe(false)
+    expect(wrapper.find('.password-col').exists()).toBe(true)
+
+    const qrSwitch = wrapper.findAll('button').find((b) => b.text() === '微信扫码登录')
+    expect(qrSwitch).toBeTruthy()
+    await qrSwitch!.trigger('click')
+    await flushPromises()
+
+    expect(hasWechatSection(wrapper)).toBe(true)
+    expect(wrapper.find('iframe.wechat-qr-frame').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })
 
 describe('登录页 · 出码 iframe message 校验', () => {
   async function openQrFlow(query: Record<string, string> = {}) {
     mocks.route.query = query
     const wrapper = await mountLogin()
-    await switchToWechatTab(wrapper)
+    await enableWechatQr(wrapper)
     return wrapper
   }
 
@@ -436,7 +496,7 @@ describe('登录页 · 出码 iframe message 校验', () => {
 describe('登录页 · 绑定手机号', () => {
   async function openBindModal(wrapper: VueWrapper) {
     mocks.exchangeWechatWebTicket.mockResolvedValue({ phoneRequired: true })
-    await switchToWechatTab(wrapper)
+    await enableWechatQr(wrapper)
     dispatchWechatMessage(
       { type: 'solo-wechat-login', status: 'ready' },
       { origin: ORIGIN, source: qrIframeWindow(wrapper) },

@@ -723,12 +723,14 @@ async def health_score(
     except Exception:
         todos = None
 
+    entity_type = await company_entity_service.get_company_entity_type(ctx.company_id)
     score_result = calculate_health_score(
         entries=entries,
         all_entries=all_entries,
         target_month=target_month,
         checks=checks,
         todos=todos,
+        entity_type=entity_type,
     )
 
     if req.includeDiagnosis:

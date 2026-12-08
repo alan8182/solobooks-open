@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { NAV_ITEMS, type BossGroup, type NavChildItem, type NavGroup, type NavItem } from '@/utils/constants'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { useAuthStore } from '@/stores/auth'
+import { useTodoBadgeStore } from '@/stores/todoBadge'
 import { itemVisible } from '@/utils/workspace'
 import { canAuditShare, canManageMcpTokens } from '@/utils/permissions'
 import { useClosingStatus } from '@/composables/useClosingStatus'
@@ -18,6 +19,7 @@ const route = useRoute()
 const router = useRouter()
 const viewStore = useWorkspaceViewStore()
 const authStore = useAuthStore()
+const todoBadgeStore = useTodoBadgeStore()
 const closingStatus = useClosingStatus()
 const expandedMenu = ref<string | null>(null)
 
@@ -114,7 +116,15 @@ function onDocKeydown(e: KeyboardEvent) {
 onMounted(() => {
   document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onDocKeydown)
+  todoBadgeStore.ensureLoaded()
 })
+
+watch(
+  () => authStore.currentCompanyId,
+  (id) => {
+    if (id) todoBadgeStore.ensureLoaded(true)
+  },
+)
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick)
   document.removeEventListener('keydown', onDocKeydown)
@@ -262,7 +272,9 @@ watch(
             }"
             :title="item.path === '/closing-wizard'
               ? closingStatus.badgeTitle.value
-              : collapsed ? itemDisplayLabel(item) : undefined"
+              : item.path === '/todos' && todoBadgeStore.badgeTitle
+                ? todoBadgeStore.badgeTitle
+                : collapsed ? itemDisplayLabel(item) : undefined"
             @click="navigate(item.path)"
           >
             <span class="nav-item-inner">
@@ -282,6 +294,21 @@ watch(
                 v-else
                 class="closing-dot"
                 :class="closingStatus.badgeType.value"
+              />
+            </template>
+            <template v-else-if="item.path === '/todos' && todoBadgeStore.hasPending">
+              <span
+                v-if="!collapsed"
+                class="todo-badge"
+                :class="todoBadgeStore.badgeType"
+                :title="todoBadgeStore.badgeTitle"
+              >
+                {{ todoBadgeStore.badgeText }}
+              </span>
+              <span
+                v-else
+                class="todo-dot"
+                :class="todoBadgeStore.badgeType"
               />
             </template>
           </button>
@@ -785,6 +812,51 @@ watch(
 }
 .closing-dot.success {
   background-color: #10b981;
+}
+
+.todo-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--solo-radius-pill);
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+.todo-badge.neutral {
+  color: var(--solo-neutral);
+  background: var(--solo-neutral-bg);
+  border: 1px solid var(--solo-border);
+}
+.nav-item.active .todo-badge.neutral {
+  color: var(--solo-primary);
+  background: var(--solo-bg-card);
+}
+.todo-badge.warning {
+  color: var(--solo-warning);
+  background: var(--solo-warning-bg);
+  border: 1px solid color-mix(in srgb, var(--solo-warning) 28%, transparent);
+}
+.todo-dot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--solo-bg-sidebar);
+}
+.todo-dot.neutral {
+  background-color: var(--solo-primary);
+}
+.todo-dot.warning {
+  background-color: var(--solo-warning);
 }
 .nav-icon {
   font-size: 18px;

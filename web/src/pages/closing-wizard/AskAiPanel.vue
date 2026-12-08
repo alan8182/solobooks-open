@@ -10,8 +10,10 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NInput, NModal, useMessage } from 'naive-ui'
-import { chatAgentStream, type AgentStreamEvent } from '@/api/agent'
+import { chatAgentStream, type AgentStreamEvent, type QuotaExceededContext } from '@/api/agent'
+import QuotaExceededNotice from '@/components/business/QuotaExceededNotice.vue'
 import { renderMarkdown } from '@/utils/markdown'
+import { isQuotaExceededCode } from '@/utils/quotaNotice'
 import { createMarkdownMemo, createStreamRenderThrottle } from '@/utils/streamRender'
 import { formatMoney } from '@/utils/format'
 
@@ -38,6 +40,8 @@ interface AskAiMessage {
   content: string
   /** 正在流式承接 token 的占位消息（结束后翻 false，渲染切回完整直渲） */
   streaming?: boolean
+  /** 额度耗尽时展示明确提示，而不是 ⚠ 系统故障 */
+  quotaExceeded?: QuotaExceededContext
 }
 
 // 首条为随问题发给 AI 的上下文（模板渲染成卡片，不显示为气泡）
@@ -124,7 +128,15 @@ function onEvent(ev: AgentStreamEvent) {
       }
       break
     case 'error':
-      messages.value.push({ role: 'assistant', content: `⚠ ${ev.message || 'AI 处理失败'}` })
+      if (isQuotaExceededCode(ev.code)) {
+        messages.value.push({
+          role: 'assistant',
+          content: '',
+          quotaExceeded: ev.context ?? {},
+        })
+      } else {
+        messages.value.push({ role: 'assistant', content: `⚠ ${ev.message || 'AI 处理失败'}` })
+      }
       break
   }
 }
@@ -247,6 +259,16 @@ function accept() {
           :class="msg.role"
         >
           <div v-if="msg.role === 'user' && msg.content" class="ask-ai-bubble">{{ msg.content }}</div>
+          <div
+            v-else-if="msg.role === 'assistant' && msg.quotaExceeded"
+            class="ask-ai-bubble is-quota"
+          >
+            <QuotaExceededNotice
+              :context="msg.quotaExceeded"
+              :show-actions="false"
+              compact
+            />
+          </div>
           <div
             v-else-if="msg.role === 'assistant' && msg.content"
             class="ask-ai-bubble ask-ai-md"
@@ -488,6 +510,12 @@ function accept() {
 .ask-ai-msg.assistant .ask-ai-bubble {
   background: rgba(0, 0, 0, 0.03);
   color: var(--solo-text-primary);
+}
+
+/* 额度提示自带边框和底色，气泡壳让位 */
+.ask-ai-msg.assistant .ask-ai-bubble.is-quota {
+  padding: 0;
+  background: transparent;
 }
 
 /* AI 回复是 markdown 块级排版，取消 pre-wrap */

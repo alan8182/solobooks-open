@@ -473,3 +473,163 @@ async def test_cross_month_internal_transfer_balances_both_months_closing(tmp_pa
             assert by_acct[ba_icbc]["bank_closing_balance"] == Decimal("50000.00")
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_personal_biz_bank_account_allowed_only_for_non_ltd(tmp_path):
+    """个人专用经营卡（personal_biz）仅个体户/个独可用，有限责任公司严格拒绝。"""
+    from db.models import Company
+
+    engine, Session = await _make_session(tmp_path)
+    try:
+        async with Session() as session:
+            for cid, ctype in (
+                ("c-ba-ind", "个体工商户"),
+                ("c-ba-sole", "个人独资企业"),
+                ("c-ba-ltd", "有限责任公司"),
+            ):
+                await ensure_tenant(session, cid, "u-1")
+                comp = await session.get(Company, cid)
+                assert comp is not None
+                comp.payload = {"type": ctype}
+            await session.commit()
+
+            # 个体户 / 个独可创建和更新为 personal_biz
+            ind_acct = await create_bank_account(
+                "c-ba-ind",
+                name="招行个人经营卡8812",
+                bank_name="招商银行",
+                account_no="6214830012348812",
+                account_type="personal_biz",
+                session=session,
+            )
+            assert ind_acct["accountType"] == "personal_biz"
+
+            sole_acct = await create_bank_account(
+                "c-ba-sole",
+                name="工行基本户",
+                account_type="basic",
+                session=session,
+            )
+            sole_updated = await update_bank_account(
+                "c-ba-sole",
+                sole_acct["id"],
+                account_type="personal_biz",
+                session=session,
+            )
+            assert sole_updated["accountType"] == "personal_biz"
+
+            # 有限责任公司创建或修改为 personal_biz 必须被拒
+            with pytest.raises(ValueError, match="有限责任公司"):
+                await create_bank_account(
+                    "c-ba-ltd",
+                    name="私卡",
+                    account_type="personal_biz",
+                    session=session,
+                )
+            ltd_acct = await create_bank_account(
+                "c-ba-ltd",
+                name="招行基本户",
+                account_type="basic",
+                session=session,
+            )
+            with pytest.raises(ValueError, match="有限责任公司"):
+                await update_bank_account(
+                    "c-ba-ltd",
+                    ltd_acct["id"],
+                    account_type="personal_biz",
+                    session=session,
+                )
+
+            # 存量个体户改回有限公司后：允许编辑存量 personal_biz 账户的名称/备注，但不得把其他账户新改为 personal_biz
+            row_ind = await session.get(Company, "c-ba-ind")
+            row_ind.payload = {**(row_ind.payload or {}), "type": "有限责任公司"}
+            await session.flush()
+            legacy_edited = await update_bank_account(
+                "c-ba-ind",
+                ind_acct["id"],
+                name="招行个人经营卡8812（存量）",
+                account_type="personal_biz",
+                note="历史存量专卡",
+                session=session,
+            )
+            assert legacy_edited["accountType"] == "personal_biz"
+            assert legacy_edited["note"] == "历史存量专卡"
+    finally:
+        await engine.dispose()
+
+
+def test_alembic_bank_account_personal_biz_upgrade_downgrade(monkeypatch):
+    """Alembic 迁移演练：f7a2c8e1b5d3 建表 → e9b2d4a6c8f1 升级（含幂等）→ downgrade → 再 upgrade。"""
+    import importlib.util
+    from pathlib import Path
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.pool import StaticPool
+
+    versions_dir = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+
+    def _load(filename: str):
+        spec = importlib.util.spec_from_file_location(f"mig_{filename}", versions_dir / filename)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _exec(conn, mod, method: str) -> None:
+        monkeypatch.setattr(mod, "op", Operations(MigrationContext.configure(conn)))
+        getattr(mod, method)()
+        conn.commit()
+
+    engine = sa.create_engine("sqlite://", poolclass=StaticPool)
+    conn = engine.connect()
+    try:
+        conn.execute(sa.text("CREATE TABLE auth_companies (company_id VARCHAR(128) PRIMARY KEY)"))
+        conn.execute(sa.text("INSERT INTO auth_companies (company_id) VALUES ('c1')"))
+        conn.commit()
+
+        m_base = _load("f7a2c8e1b5d3_multi_bank_accounts.py")
+        m_new = _load("e9b2d4a6c8f1_bank_account_personal_biz.py")
+
+        _exec(conn, m_base, "upgrade")
+
+        # 旧约束下插入 personal_biz 必须失败
+        with pytest.raises(IntegrityError):
+            conn.execute(
+                sa.text("INSERT INTO bank_accounts (id, company_id, name, account_type) VALUES ('ba1','c1','私卡','personal_biz')")
+            )
+        conn.rollback()
+
+        # 升级后允许 personal_biz（且重复升级幂等、3 条索引完好）
+        _exec(conn, m_new, "upgrade")
+        _exec(conn, m_new, "upgrade")
+        conn.execute(
+            sa.text(
+                "INSERT INTO bank_accounts (id, company_id, name, account_type, is_default, is_active) "
+                "VALUES ('ba1','c1','经营专卡','personal_biz', 1, 1)"
+            )
+        )
+        conn.commit()
+        indexes = {row[1] for row in conn.execute(sa.text("PRAGMA index_list('bank_accounts')")).fetchall()}
+        assert {"ix_bank_account_company_active", "uq_bank_accounts_company_name_active", "uq_bank_accounts_company_default"} <= indexes
+
+        # 回滚：personal_biz 自动归一为 general 并恢复旧约束
+        _exec(conn, m_new, "downgrade")
+        row = conn.execute(sa.text("SELECT account_type FROM bank_accounts WHERE id='ba1'")).fetchone()
+        assert row == ("general",)
+        with pytest.raises(IntegrityError):
+            conn.execute(
+                sa.text(
+                    "INSERT INTO bank_accounts (id, company_id, name, account_type, is_default, is_active) "
+                    "VALUES ('ba2','c1','私卡2','personal_biz', 0, 1)"
+                )
+            )
+        conn.rollback()
+
+        # 再次升级依然正常
+        _exec(conn, m_new, "upgrade")
+    finally:
+        conn.close()
+        engine.dispose()

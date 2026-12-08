@@ -28,8 +28,7 @@ import { aiSceneLabel } from '@/utils/constants'
 import { ROLE_LABELS, ROLE_TAG_TYPES } from '@/utils/permissions'
 import { setPassword, updateProfile } from '@/api/auth'
 
-// ponytail: simplified settings page - removed redundant MCP & audit-share stub cards (already in nav),
-// fortified password reset with confirmation check, added workspace view & table density preferences.
+// 个人设置页按「身份卡 → 账号与安全 → 套餐与 AI 用量 → 偏好 → 退出登录」分组，去除冗余与无效项。
 
 use([CanvasRenderer, LineChart, GridComponent, TooltipComponent])
 
@@ -135,7 +134,7 @@ function openProfileModal() {
 async function handleSaveProfile() {
   const nickname = nicknameInput.value.trim()
   if (nickname.length > 20) {
-    message.warning('昵称不能超过 20 个字')
+    message.warning('姓名不能超过 20 个字')
     return
   }
   profileSaving.value = true
@@ -199,6 +198,12 @@ async function handleSavePassword() {
   }
 }
 
+// ── 当前企业名 ──
+const currentCompanyName = computed(() => {
+  if (!authStore.currentCompanyId) return ''
+  return authStore.companies.find((c) => c.company_id === authStore.currentCompanyId)?.name ?? ''
+})
+
 // ── 工作台偏好 ──
 const currentWorkspaceMode = computed({
   get: () => workspaceViewStore.mode,
@@ -207,20 +212,6 @@ const currentWorkspaceMode = computed({
     message.success(val === 'boss' ? '已切换至老板模式' : '已切换至会计模式')
   },
 })
-
-// ── 表格密度偏好 ──
-const DENSITY_STORAGE_KEY = 'solo:table-density'
-const tableDensity = ref(localStorage.getItem(DENSITY_STORAGE_KEY) || 'default')
-
-function handleDensityChange(val: string) {
-  tableDensity.value = val
-  try {
-    localStorage.setItem(DENSITY_STORAGE_KEY, val)
-    message.success(val === 'compact' ? '已设为紧凑密度' : '已设为标准密度')
-  } catch {
-    // ignore
-  }
-}
 
 function maskPhone(phone?: string) {
   if (!phone) return ''
@@ -267,201 +258,50 @@ onMounted(async () => {
     <div class="page-header">
       <div class="title-section">
         <h2>个人设置</h2>
-        <p class="subtitle">管理您的个人资料、账号安全与工作台交互偏好</p>
+        <p class="subtitle">个人资料、账号安全、套餐用量与使用偏好</p>
       </div>
     </div>
 
-    <!-- 个人基本资料 -->
+    <!-- 身份卡 -->
     <NCard :bordered="false" class="settings-card mb-4">
-      <div class="card-section-title">基本资料</div>
       <div class="user-info-row">
         <div class="user-avatar">{{ user?.nickname?.[0] || '?' }}</div>
         <div class="user-detail">
           <div class="user-name-line">
-            <span class="user-name">{{ user?.nickname || '未设置昵称' }}</span>
-            <NTag size="tiny" type="info" :bordered="false">
+            <span class="user-name">{{ user?.nickname || '未设置姓名' }}</span>
+            <NTag size="tiny" :bordered="false">
               {{ authStore.companies.length ? `${authStore.companies.length} 个主体账套` : '未绑定主体' }}
-            </NTag>
-            <NTag
-              v-if="authStore.currentCompanyId"
-              size="tiny"
-              :type="ROLE_TAG_TYPES[authStore.currentRole]"
-              :bordered="false"
-            >
-              当前角色：{{ ROLE_LABELS[authStore.currentRole] }}
             </NTag>
           </div>
           <div class="user-meta-line">
-            <span class="user-phone">登录手机：{{ user?.phone ? maskPhone(user.phone) : '未绑定' }}</span>
-            <span v-if="user?.user_id" class="user-id">UID: {{ user.user_id.slice(0, 10) }}...</span>
-          </div>
-        </div>
-        <NButton secondary size="small" class="action-btn" @click="openProfileModal">
-          <template #icon><i class="ri-edit-line" /></template>
-          修改昵称
-        </NButton>
-      </div>
-      <div class="profile-tip">
-        <i class="ri-information-line" />
-        凭证署名（制单人/审核人/记账人）优先显示此昵称；未设置时显示掩码手机号。
-      </div>
-    </NCard>
-
-    <!-- 企业协作与成员 -->
-    <NCard :bordered="false" class="settings-card mb-4">
-      <div class="card-section-title">团队协作</div>
-      <div class="setting-item-row">
-        <div class="item-icon-box">
-          <i class="ri-team-line" />
-        </div>
-        <div class="item-info">
-          <div class="item-title">
-            <span>成员与权限</span>
-            <NTag v-if="authStore.currentPostingPolicy === 'maker_checker'" size="tiny" type="success" :bordered="false">
-              双人复核已开启
-            </NTag>
-          </div>
-          <div class="item-desc">
-            {{
-              authStore.canManageMembers
-                ? '邀请兼职会计、制单员或合伙人加入当前企业账套，管理角色边界与凭证双人复核'
-                : '查看当前企业成员列表与凭证复核策略'
-            }}
-          </div>
-        </div>
-        <NButton secondary size="small" class="action-btn" @click="router.push('/mine/members')">
-          进入管理
-        </NButton>
-      </div>
-    </NCard>
-
-    <!-- 套餐订阅 -->
-    <NCard :bordered="false" class="settings-card mb-4">
-      <div class="card-section-title">
-        {{ authStore.canManageBilling ? '我的套餐' : '当前企业额度与个人套餐' }}
-      </div>
-      <div class="setting-item-row">
-        <div class="item-icon-box">
-          <i class="ri-vip-crown-line" />
-        </div>
-        <div class="item-info">
-          <div class="item-title">
-            <span>{{ planInfo?.planName || '免费体验版' }}</span>
-            <NTag v-if="planInfo?.planExpiresAt" size="tiny" type="info" :bordered="false">
-              {{ planInfo.planExpiresAt }} 到期
-            </NTag>
-          </div>
-          <div class="item-desc">
-            {{
-              !authStore.canManageBilling
-                ? '您当前正在协助管理他人企业，AI 用量优先消耗该企业所有者的套餐与额度'
-                : planInfo?.planExpiresAt
-                  ? '年付 1000 万 Token 额度 · 最多 3 个账套，到期后自动回落免费体验版'
-                  : '免费体验版 · 首月 20 万 Token（新人可 ¥1 扩容至 100 万），次月起每月 10 万 Token、最多 3 个账套，升级标准版年享 1000 万 Token'
-            }}
+            <span class="user-phone">{{ user?.phone ? maskPhone(user.phone) : '未绑定手机' }}</span>
+            <template v-if="currentCompanyName">
+              <span class="meta-dot">·</span>
+              <span class="user-company">{{ currentCompanyName }}</span>
+            </template>
+            <template v-if="authStore.currentCompanyId">
+              <span class="meta-dot">·</span>
+              <NTag
+                size="tiny"
+                :type="ROLE_TAG_TYPES[authStore.currentRole]"
+                :bordered="false"
+              >
+                {{ ROLE_LABELS[authStore.currentRole] }}
+              </NTag>
+            </template>
           </div>
         </div>
         <NButton
-          v-if="authStore.canManageBilling"
-          type="primary"
+          :type="user?.nickname ? 'default' : 'primary'"
           secondary
           size="small"
           class="action-btn"
-          @click="goPlanPage()"
+          @click="openProfileModal"
         >
-          套餐与订阅
+          <template #icon><i class="ri-edit-line" /></template>
+          {{ user?.nickname ? '修改姓名' : '设置姓名' }}
         </NButton>
       </div>
-    </NCard>
-
-    <!-- AI 用量 -->
-    <NCard id="ai-usage" :bordered="false" class="settings-card mb-4">
-      <div class="card-section-title">AI 用量</div>
-      <NSpin :show="usageLoading" size="small">
-        <div class="usage-summary">
-          <div class="usage-stat">
-            <div class="usage-stat-label">本月消耗</div>
-            <div class="usage-stat-value">
-              {{ formatTokens(currentMonth.totalTokens) }}
-              <span class="usage-stat-unit">tokens</span>
-            </div>
-            <div class="usage-stat-sub">
-              {{ currentMonth.calls }} 次调用 · 上月 {{ formatTokens(previousMonth.totalTokens) }}
-            </div>
-          </div>
-          <div class="usage-chart">
-            <VChart
-              v-if="usageDaily.length"
-              :option="usageChartOption"
-              autoresize
-              class="usage-chart-canvas"
-            />
-          </div>
-        </div>
-
-        <div v-if="quotaInfo" class="usage-quota">
-          <div class="quota-line">
-            <span class="quota-plan">{{ quotaInfo.planName }}</span>
-            <span class="quota-period">{{ quotaInfo.periodStart }} ~ {{ quotaInfo.periodEnd }}</span>
-            <span class="quota-usage">
-              已用 {{ formatTokens(quotaInfo.usedTokens) }} / {{ formatTokens(quotaInfo.limitTokens ?? 0) }}
-            </span>
-          </div>
-          <NProgress
-            type="line"
-            :percentage="quotaPercent"
-            :show-indicator="false"
-            :height="8"
-            border-radius="4px"
-            :status="quotaPercent >= 100 ? 'error' : 'default'"
-          />
-          <div class="quota-remaining">
-            <template v-if="quotaPercent >= 100">
-              {{
-                (quotaInfo?.promoTokenBalance ?? 0) > 0
-                  ? `套餐额度已用完，优先从新人体验包扣减（剩余 ${formatTokens(quotaInfo?.promoTokenBalance ?? 0)} 点）`
-                  : tokenBalance > 0
-                    ? `套餐额度已用完，后续自动从 AI 点数余额扣减（当前 ${formatTokens(tokenBalance)} 点）`
-                    : '本期额度已用完，升级套餐或等待下期恢复'
-              }}
-            </template>
-            <template v-else>
-              本期套餐剩余 {{ formatTokens(planRemainingTokens ?? 0) }} tokens
-            </template>
-          </div>
-        </div>
-
-        <div v-if="tokenBalance !== 0" class="quota-token-balance">
-          <span>
-            AI 点数余额 <strong>{{ formatTokens(tokenBalance) }}</strong> 点（永久有效，套餐用尽后自动扣减）
-          </span>
-          <NButton v-if="authStore.canManageBilling" text type="primary" size="tiny" @click="goPlanPage()">
-            去充值
-          </NButton>
-        </div>
-
-        <div v-if="usageScenes.length" class="usage-scenes">
-          <div v-for="row in usageScenes" :key="row.scene" class="usage-scene-row">
-            <span class="scene-name">{{ aiSceneLabel(row.scene) }}</span>
-            <NProgress
-              class="scene-bar"
-              type="line"
-              :percentage="Math.round((row.totalTokens / maxSceneTokens) * 100)"
-              :show-indicator="false"
-              :height="6"
-              border-radius="3px"
-            />
-            <span class="scene-tokens">{{ formatTokens(row.totalTokens) }}</span>
-          </div>
-        </div>
-        <div v-else class="usage-empty">本月还没有 AI 使用记录，去「AI 财务官」试试连续记账吧。</div>
-
-        <div class="profile-tip">
-          <i class="ri-information-line" />
-          统计口径：当前周期内本人全部 AI 功能（AI 财务官对话、智能记账、多模态票据识别、报表洞察等）的
-          token 消耗，跨账套合并计算。
-        </div>
-      </NSpin>
     </NCard>
 
     <!-- 账号与安全 -->
@@ -509,70 +349,166 @@ onMounted(async () => {
 
       <div class="item-divider" />
 
-      <!-- 微信账号 -->
+      <!-- 微信 -->
       <div class="setting-item-row">
         <div class="item-icon-box wechat-icon">
           <i class="ri-wechat-fill" />
         </div>
         <div class="item-info">
           <div class="item-title">
-            <span>微信互联</span>
+            <span>微信</span>
             <NTag size="tiny" :type="user?.wechat_bound ? 'success' : 'default'" :bordered="false">
-              {{ user?.wechat_bound ? '已绑定' : '未绑定' }}
+              小程序 {{ user?.wechat_bound ? '已绑定' : '未绑定' }}
             </NTag>
-          </div>
-          <div class="item-desc">
-            {{
-              user?.wechat_bound
-                ? '已关联微信账号，支持与移动端/小程序免密快捷同步'
-                : '绑定微信后可在微信小程序同步登录并接收重要待办通知'
-            }}
-          </div>
-        </div>
-      </div>
-
-      <div class="item-divider" />
-
-      <!-- 微信（网页）：开放平台网站应用扫码登录，与小程序 wechat_bound 分开统计 -->
-      <div class="setting-item-row">
-        <div class="item-icon-box wechat-icon">
-          <i class="ri-wechat-line" />
-        </div>
-        <div class="item-info">
-          <div class="item-title">
-            <span>微信（网页）</span>
             <NTag
               size="tiny"
               :type="user?.wechat_web_bound ? 'success' : 'default'"
               :bordered="false"
             >
-              {{ user?.wechat_web_bound ? '已绑定' : '未绑定' }}
+              网页扫码 {{ user?.wechat_web_bound ? '已绑定' : '未绑定' }}
             </NTag>
           </div>
           <div class="item-desc">
-            {{
-              user?.wechat_web_bound
-                ? '已关联微信开放平台账号，可在电脑登录页微信扫码免密登录'
-                : '在电脑登录页使用微信扫码登录后将自动关联（首次需绑定手机号）'
-            }}
+            小程序绑定后可在微信同步登录并接收待办通知；网页扫码在电脑登录页微信扫码后自动关联
           </div>
         </div>
       </div>
     </NCard>
 
-    <!-- 工作台与偏好设置 -->
-    <NCard :bordered="false" class="settings-card mb-4">
-      <div class="card-section-title">工作台偏好</div>
+    <!-- 套餐与 AI 用量 -->
+    <NCard id="ai-usage" :bordered="false" class="settings-card mb-4">
+      <div class="card-section-title">
+        {{ authStore.canManageBilling ? '套餐与 AI 用量' : '当前企业额度与 AI 用量' }}
+      </div>
+      <div class="setting-item-row">
+        <div class="item-icon-box">
+          <i class="ri-vip-crown-line" />
+        </div>
+        <div class="item-info">
+          <div class="item-title">
+            <span>{{ planInfo?.planName || '免费体验版' }}</span>
+            <NTag v-if="planInfo?.planExpiresAt" size="tiny" type="info" :bordered="false">
+              {{ planInfo.planExpiresAt }} 到期
+            </NTag>
+          </div>
+          <div class="item-desc">
+            {{
+              !authStore.canManageBilling
+                ? '您当前正在协助管理他人企业，AI 用量优先消耗该企业所有者的套餐与额度'
+                : planInfo?.planExpiresAt
+                  ? '年付 1000 万 Token 额度 · 最多 3 个账套，到期后自动回落免费体验版'
+                  : '免费体验版 · 首月 20 万 Token（新人可 ¥1 扩容至 100 万），次月起每月 10 万 Token、最多 3 个账套，升级标准版年享 1000 万 Token'
+            }}
+          </div>
+        </div>
+        <NButton
+          v-if="authStore.canManageBilling"
+          type="primary"
+          secondary
+          size="small"
+          class="action-btn"
+          @click="goPlanPage()"
+        >
+          套餐与订阅
+        </NButton>
+      </div>
 
-      <!-- 默认工作台模式 -->
+      <div class="item-divider" />
+
+      <NSpin :show="usageLoading" size="small">
+        <div v-if="quotaInfo" class="usage-quota">
+          <div class="quota-line">
+            <span class="quota-period">{{ quotaInfo.periodStart }} ~ {{ quotaInfo.periodEnd }}</span>
+            <span class="quota-usage">
+              已用 {{ formatTokens(quotaInfo.usedTokens) }} / {{ formatTokens(quotaInfo.limitTokens ?? 0) }}
+            </span>
+          </div>
+          <NProgress
+            type="line"
+            :percentage="quotaPercent"
+            :show-indicator="false"
+            :height="8"
+            border-radius="4px"
+            :status="quotaPercent >= 100 ? 'error' : 'default'"
+          />
+          <div class="quota-remaining">
+            <template v-if="quotaPercent >= 100">
+              {{
+                (quotaInfo?.promoTokenBalance ?? 0) > 0
+                  ? `套餐额度已用完，优先从新人体验包扣减（剩余 ${formatTokens(quotaInfo?.promoTokenBalance ?? 0)} 点）`
+                  : tokenBalance > 0
+                    ? `套餐额度已用完，后续自动从 AI 点数余额扣减（当前 ${formatTokens(tokenBalance)} 点）`
+                    : '本期额度已用完，升级套餐或等待下期恢复'
+              }}
+            </template>
+            <template v-else>
+              本期套餐剩余 {{ formatTokens(planRemainingTokens ?? 0) }} tokens
+            </template>
+          </div>
+        </div>
+
+        <div v-if="tokenBalance !== 0" class="quota-token-balance">
+          <span>
+            AI 点数余额 <strong>{{ formatTokens(tokenBalance) }}</strong> 点（永久有效，套餐用尽后自动扣减）
+          </span>
+        </div>
+
+        <div class="usage-summary">
+          <div class="usage-stat">
+            <div class="usage-stat-label">本月消耗</div>
+            <div class="usage-stat-value">
+              {{ formatTokens(currentMonth.totalTokens) }}
+              <span class="usage-stat-unit">tokens</span>
+            </div>
+            <div class="usage-stat-sub">
+              {{ currentMonth.calls }} 次调用 · 上月 {{ formatTokens(previousMonth.totalTokens) }}
+            </div>
+          </div>
+          <div class="usage-chart">
+            <VChart
+              v-if="usageDaily.length"
+              :option="usageChartOption"
+              autoresize
+              class="usage-chart-canvas"
+            />
+          </div>
+        </div>
+
+        <div v-if="usageScenes.length" class="usage-scenes">
+          <div v-for="row in usageScenes" :key="row.scene" class="usage-scene-row">
+            <span class="scene-name">{{ aiSceneLabel(row.scene) }}</span>
+            <NProgress
+              class="scene-bar"
+              type="line"
+              :percentage="Math.round((row.totalTokens / maxSceneTokens) * 100)"
+              :show-indicator="false"
+              :height="6"
+              border-radius="3px"
+            />
+            <span class="scene-tokens">{{ formatTokens(row.totalTokens) }}</span>
+          </div>
+        </div>
+        <div v-else class="usage-empty">本月还没有 AI 使用记录，去「AI 财务官」试试连续记账吧。</div>
+
+        <div class="profile-tip">
+          <i class="ri-information-line" />
+          统计口径：当前周期内本人全部 AI 功能（AI 财务官对话、智能记账、多模态票据识别、报表洞察等）的
+          token 消耗，跨账套合并计算。
+        </div>
+      </NSpin>
+    </NCard>
+
+    <!-- 偏好 -->
+    <NCard :bordered="false" class="settings-card mb-4">
+      <div class="card-section-title">偏好</div>
       <div class="setting-item-row">
         <div class="item-icon-box">
           <i class="ri-dashboard-line" />
         </div>
         <div class="item-info">
-          <div class="item-title">默认工作台模式</div>
+          <div class="item-title">工作台视图</div>
           <div class="item-desc">
-            设定当前主体账套的导航与工作台模式，老板模式聚焦经营待办，会计模式完整展现科目分录与建账
+            仅对当前账套生效：老板模式聚焦经营待办，会计模式完整展现科目分录与建账
           </div>
         </div>
         <NRadioGroup v-model:value="currentWorkspaceMode" size="small">
@@ -583,21 +519,19 @@ onMounted(async () => {
 
       <div class="item-divider" />
 
-      <!-- 表格行高密度 -->
       <div class="setting-item-row">
         <div class="item-icon-box">
-          <i class="ri-table-line" />
+          <i class="ri-notification-3-line" />
         </div>
         <div class="item-info">
-          <div class="item-title">数据表格显示密度</div>
+          <div class="item-title">消息提醒</div>
           <div class="item-desc">
-            调整凭证列表、明细账簿与报表等表格的紧凑程度，紧凑模式一屏展现更多行
+            配置企业微信 / 飞书 / 钉钉群机器人 Webhook 接收报税、待办提醒
           </div>
         </div>
-        <NRadioGroup :value="tableDensity" size="small" @update:value="handleDensityChange">
-          <NRadioButton value="default">标准</NRadioButton>
-          <NRadioButton value="compact">紧凑</NRadioButton>
-        </NRadioGroup>
+        <NButton secondary size="small" class="action-btn" @click="router.push('/mine/notifications')">
+          去配置
+        </NButton>
       </div>
     </NCard>
 
@@ -662,26 +596,26 @@ onMounted(async () => {
       </template>
     </NModal>
 
-    <!-- 弹窗：修改昵称 -->
+    <!-- 弹窗：设置姓名（凭证署名） -->
     <NModal
       v-model:show="profileVisible"
       preset="card"
-      title="修改昵称"
+      title="设置姓名（凭证署名）"
       style="max-width: 400px; border-radius: var(--solo-radius-lg);"
     >
       <NForm style="margin-top: 8px;">
-        <NFormItem label="昵称">
+        <NFormItem label="真实姓名 / 凭证署名">
           <NInput
             v-model:value="nicknameInput"
             maxlength="20"
             show-count
-            placeholder="如：杨会计"
+            placeholder="建议填真实姓名，如：张明、杨会计"
           />
         </NFormItem>
       </NForm>
       <div class="profile-hint">
         <i class="ri-information-line" />
-        凭证署名（制单人/审核人/记账人）优先显示昵称；未设置时显示掩码手机号。
+        用于记账凭证的制单、复核、记账署名（打印存档时展示）；未设置时默认显示掩码手机号。
       </div>
       <template #footer>
         <div style="display: flex; justify-content: flex-end; gap: 8px;">
@@ -758,6 +692,7 @@ onMounted(async () => {
 .user-name-line {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .user-name {
@@ -768,17 +703,21 @@ onMounted(async () => {
 .user-meta-line {
   display: flex;
   align-items: center;
-  gap: 16px;
-  margin-top: 4px;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
 }
 .user-phone {
   font-size: 12.5px;
   color: var(--solo-text-muted);
 }
-.user-id {
+.meta-dot {
   font-size: 12px;
   color: var(--solo-text-muted);
-  font-family: var(--solo-font-mono, monospace);
+}
+.user-company {
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
 }
 .profile-tip {
   display: flex;
@@ -848,6 +787,7 @@ onMounted(async () => {
   display: flex;
   align-items: stretch;
   gap: 20px;
+  margin-top: 14px;
 }
 .usage-stat {
   flex-shrink: 0;
@@ -922,7 +862,6 @@ onMounted(async () => {
 
 /* 配额块：套餐设限后才出现（额度数值待定期间整块隐藏） */
 .usage-quota {
-  margin-top: 14px;
   padding: 12px;
   background: var(--solo-bg-soft);
   border-radius: var(--solo-radius);
@@ -933,11 +872,6 @@ onMounted(async () => {
   gap: 10px;
   margin-bottom: 8px;
   flex-wrap: wrap;
-}
-.quota-plan {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--solo-text-primary);
 }
 .quota-period {
   font-size: 11.5px;

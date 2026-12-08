@@ -124,11 +124,12 @@ const columns = [
       </template>
     </NDataTable>
 
-    <div class="pagination-wrap" v-if="total > limit">
+    <div class="pagination-wrap" v-if="total > 0">
       <NPagination
         :page="Math.floor(offset / limit) + 1"
         :page-size="limit"
         :item-count="total"
+        :prefix="({ itemCount }) => `共 ${itemCount ?? 0} 条`"
         @update:page="handlePageChange"
       />
     </div>

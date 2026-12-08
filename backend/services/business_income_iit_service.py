@@ -127,12 +127,105 @@ def tax_payable(
     return BusinessIncomeTaxResult(taxable, tax, money(full_tax - tax), rate, label, True)
 
 
+def _extract_filed_tax_amount(evidence: Any) -> Decimal:
+    """从申报回执 JSON 中提取实缴税额（reportedMetrics.actualTaxPayable → reconciliation.reportedTaxAmount → reportedAmount）。"""
+    if not isinstance(evidence, dict):
+        return ZERO
+    candidates = (
+        (evidence.get("reportedMetrics") or {}).get("actualTaxPayable")
+        if isinstance(evidence.get("reportedMetrics"), dict)
+        else None,
+        (evidence.get("reconciliation") or {}).get("reportedTaxAmount")
+        if isinstance(evidence.get("reconciliation"), dict)
+        else None,
+        evidence.get("reportedAmount"),
+    )
+    for raw in candidates:
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            return max(ZERO, money(raw))
+        except Exception:  # noqa: BLE001 —— 异常脏数据按 0 兜底
+            continue
+    return ZERO
+
+
+async def _sum_prepaid_business_iit(
+    company_id: str,
+    fiscal_year: int,
+    *,
+    before_date: date | None = None,
+    period_end: date | None = None,
+) -> tuple[Decimal, str]:
+    """汇总本年度经营所得已预缴税额（往期已申报 A 表回执 + 同年度期初备忘 prepaidCitTax）。"""
+    from sqlalchemy import select
+    from db.models import FilingDeadline
+    from db.session import session_scope
+    from services.cit_tax_opening import get_tax_opening_memo, tax_opening_fiscal_year
+    from services.tax_filing_export_service import parse_period
+
+    receipts_total = ZERO
+    try:
+        async with session_scope() as session:
+            rows = (
+                await session.execute(
+                    select(FilingDeadline).where(
+                        FilingDeadline.company_id == company_id,
+                        FilingDeadline.tax_kind == "business_income_iit_prepay",
+                        FilingDeadline.status == "filed",
+                        FilingDeadline.period.like(f"{fiscal_year}-%"),
+                    )
+                )
+            ).scalars().all()
+        for row in rows:
+            if before_date is not None:
+                p = str(row.period or "")
+                ptype = "quarter" if "Q" in p.upper() else "month"
+                try:
+                    if parse_period(p, ptype).end >= before_date:
+                        continue
+                except ValueError:
+                    continue
+            receipts_total = money(receipts_total + _extract_filed_tax_amount(row.filed_evidence))
+    except Exception:  # noqa: BLE001 —— 无征期表或查询异常时降级为 0
+        receipts_total = ZERO
+
+    opening_prepaid = ZERO
+    memo = await get_tax_opening_memo(company_id)
+    if memo and tax_opening_fiscal_year(memo) == fiscal_year:
+        include_opening = True
+        start_period = str(memo.get("startPeriod") or "").strip()
+        if period_end is not None and len(start_period) >= 7:
+            try:
+                opening_start = parse_period(start_period[:7], "month").start
+                if period_end < opening_start:
+                    include_opening = False
+            except ValueError:
+                include_opening = True
+        if include_opening:
+            try:
+                opening_prepaid = max(money(memo.get("prepaidCitTax") or 0), ZERO)
+            except Exception:  # noqa: BLE001
+                opening_prepaid = ZERO
+
+    total = money(receipts_total + opening_prepaid)
+    if receipts_total > ZERO and opening_prepaid > ZERO:
+        source = "filed_receipts+opening_memo"
+    elif receipts_total > ZERO:
+        source = "filed_receipts"
+    elif opening_prepaid > ZERO:
+        source = "opening_memo"
+    else:
+        source = "none"
+    return total, source
+
+
 async def build_prepayment_assist(user_id: str, company_id: str, period: str) -> dict[str, Any]:
     """经营所得 A 表预缴作业包（累计口径）。
 
     period 支持 ``YYYY-MM``（月报）与 ``YYYY-Qn``（季报）——两种口径的
     ``profit_ytd`` 都是「年初至本期末」的累计数，符合 46 号公告的
-    累计预缴法。已预缴税额 P1 无数据源，由用户按上期申报回执确认。
+    累计预缴法。已预缴税额自动汇总本年往期已申报回执与同年度期初备忘。
     """
     from services.tax_filing_export_service import build_statement_data, parse_period
 
@@ -154,6 +247,20 @@ async def build_prepayment_assist(user_id: str, company_id: str, period: str) ->
     # 不为负（亏损时可结转弥补，预缴不退税）
     taxable = max(Decimal("0"), profit_total)
     result = tax_payable(taxable, entity_type, period_range.end)
+    previously_paid, prepaid_source = await _sum_prepaid_business_iit(
+        company_id,
+        period_range.start.year,
+        before_date=period_range.start,
+        period_end=period_range.end,
+    )
+    suggested_payable = money(max(Decimal("0"), result.tax - previously_paid))
+
+    notes = _notes(entity_type, taxable)
+    if previously_paid > ZERO:
+        notes.append(
+            f"已自动汇总本年往期已申报回执/期初已预缴 {previously_paid} 元并抵减应缴税额；"
+            "如与自然人电子税务局实际已预缴数不一致，请以税局为准。"
+        )
 
     cycle = "quarter" if period_type == "quarter" else "month"
     return {
@@ -167,9 +274,10 @@ async def build_prepayment_assist(user_id: str, company_id: str, period: str) ->
         "profitTotal": profit_total,
         "netProfit": net_profit,
         **result.as_dict(),
-        "previouslyPaid": ZERO,
-        "suggestedPayable": money(max(Decimal("0"), result.tax)),
-        "notes": _notes(entity_type, taxable),
+        "previouslyPaid": previously_paid,
+        "previouslyPaidSource": prepaid_source,
+        "suggestedPayable": suggested_payable,
+        "notes": notes,
     }
 
 
@@ -217,6 +325,7 @@ async def _annual_expense_scan(
     entity_type: str = "individual_business",
     exclude_salary: Decimal = ZERO,
     pre_deductions: Decimal = ZERO,
+    prior_year_loss: Decimal = ZERO,
 ) -> dict[str, Any]:
     """年度费用扫描：复用 CIT 确定性调增引擎，并统计全年人力成本发放基数。
 
@@ -280,6 +389,7 @@ async def _annual_expense_scan(
         entity_type=entity_type,
         exclude_salary=exclude_salary,
         pre_deductions=pre_deductions,
+        prior_year_loss=prior_year_loss,
         carryforward_ledger=ledger,
     )
     undocumented_item = next(
@@ -314,13 +424,15 @@ async def build_annual_settlement_assist(
     special_deductions: Decimal = ZERO,
     special_additional_deductions: Decimal = ZERO,
     other_deductions: Decimal = ZERO,
-    prepaid_total: Decimal = ZERO,
+    prepaid_total: Decimal | None = None,
+    prior_year_loss: Decimal | None = None,
 ) -> dict[str, Any]:
     """经营所得 B 表汇算清缴作业包（年度口径）。
 
     应纳税所得额 = 利润总额 + 纳税调增（业主工资不得扣除、招待费 60%/5‰ 超限额、
     广宣费 15% 超限额、三项经费 14%/2%/2.5% 超限额、公益性捐赠 30% 超限额、
-    罚款滞纳金、无票支出）− 扣除（减除费用 6 万/年、专项扣除、专项附加扣除、其他）。
+    罚款滞纳金、无票支出）− 扣除（减除费用 6 万/年、专项扣除、专项附加扣除、其他）
+    − 弥补以前年度亏损（5 年内有效）。
 
     业主工资来源（自动优先、手工兜底）：
     - ``owner_salary`` 显式传入 → 手工确认口径（ownerSalarySource=manual）；
@@ -328,6 +440,7 @@ async def build_annual_settlement_assist(
       （ownerSalarySource=auto）；名册未标记业主时为 0，卡片提示去标记。
     """
     from services.account_service import get_company
+    from services.cit_tax_opening import get_tax_opening_memo, tax_opening_fiscal_year
     from services.tax_filing_export_service import build_statement_data
 
     entity_type = normalize_entity_type((await get_company(company_id) or {}).get("type"))
@@ -353,6 +466,18 @@ async def build_annual_settlement_assist(
         + max(Decimal("0"), other_deductions or ZERO)
     )
 
+    tax_memo = await get_tax_opening_memo(company_id)
+    if prior_year_loss is None:
+        if tax_memo and tax_opening_fiscal_year(tax_memo) == fiscal_year:
+            prior_loss_available = max(money(tax_memo.get("priorYearLoss") or 0), ZERO)
+            prior_loss_source = "auto" if prior_loss_available > ZERO else "none"
+        else:
+            prior_loss_available = ZERO
+            prior_loss_source = "none"
+    else:
+        prior_loss_available = money(max(Decimal("0"), prior_year_loss or ZERO))
+        prior_loss_source = "manual"
+
     scan = await _annual_expense_scan(
         company_id,
         fiscal_year,
@@ -360,6 +485,7 @@ async def build_annual_settlement_assist(
         entity_type=entity_type,
         exclude_salary=owner_salary,
         pre_deductions=deductions,
+        prior_year_loss=prior_loss_available,
     )
     undocumented = money(scan.get("undocumented") or ZERO)
     undocumented_detail = list(scan.get("undocumentedDetail") or [])
@@ -374,6 +500,7 @@ async def build_annual_settlement_assist(
     education_excess = adj_by_code.get("A105000-04", ZERO)
     donation_excess = adj_by_code.get("A105000-17", ZERO)
     fines_and_penalties = adj_by_code.get("A105000-19", ZERO)
+    mixed_use_excess = adj_by_code.get("IIT-MIXED-40", ZERO)
     salary_base = money(cit_adjustments.get("salaryBase") or ZERO)
     carryforward_decrease = money(cit_adjustments.get("totalDecrease") or ZERO)
     carryforward_ledger = list(cit_adjustments.get("carryforwardLedger") or [])
@@ -383,9 +510,16 @@ async def build_annual_settlement_assist(
         net_adj = cit_adjustments.get("totalIncrease") or ZERO
     addbacks = money(owner_salary + money(net_adj))
 
-    taxable = max(Decimal("0"), money(profit_total + addbacks - deductions))
+    # 法定 B 表顺序：第 41 栏纳税调整后所得 → 第 42 栏弥补以前年度亏损 → 第 43-46 栏减除费用及专项扣除
+    adjusted_income = money(profit_total + addbacks)
+    loss_deducted = min(prior_loss_available, max(Decimal("0"), adjusted_income))
+    taxable = max(Decimal("0"), money(adjusted_income - loss_deducted - deductions))
     result = tax_payable(taxable, entity_type, date(fiscal_year, 12, 31))
-    prepaid = money(max(Decimal("0"), prepaid_total or ZERO))
+    if prepaid_total is None:
+        prepaid, prepaid_source = await _sum_prepaid_business_iit(company_id, fiscal_year)
+    else:
+        prepaid = money(max(Decimal("0"), prepaid_total or ZERO))
+        prepaid_source = "manual"
     balance = money(result.tax - prepaid)
 
     notes = [
@@ -434,6 +568,10 @@ async def build_annual_settlement_assist(
         notes.append(
             f"年度无票支出 {undocumented} 元已全额调增，取得合规凭证后可调减。"
         )
+    if mixed_use_excess > ZERO:
+        notes.append(
+            f"生产经营与家庭混用费用不可扣除部分（60%）已调增 {mixed_use_excess} 元（依据 35 号令第 16 条，40% 准予扣除）。"
+        )
     if carryforward_decrease > ZERO:
         notes.append(
             f"本年已自动抵减以前年度跨年结转费用 {carryforward_decrease} 元（含广宣费/职工教育经费结转，已计入纳税调减）。"
@@ -441,6 +579,15 @@ async def build_annual_settlement_assist(
     if profit_total < ZERO:
         notes.append(
             "账面亏损：经营所得可按规定结转以后年度弥补（最长 5 年），本年度预缴部分可申请退税。"
+        )
+    if loss_deducted > ZERO:
+        notes.append(
+            f"已按 B 表顺序先用纳税调整后所得弥补以前年度亏损 {loss_deducted} 元（5 年内有效），"
+            "再扣减减除费用与专项（附加）扣除。"
+        )
+    if prepaid > ZERO and prepaid_source != "manual":
+        notes.append(
+            f"已自动汇总本年度已申报预缴/期初已预缴 {prepaid} 元，如与自然人电子税务局实际数不一致请手工修改。"
         )
     if owner_salary_source == "auto":
         if owner_salary > ZERO:
@@ -474,6 +621,7 @@ async def build_annual_settlement_assist(
             "donationExcess": donation_excess,
             "salaryBase": salary_base,
             "finesAndPenalties": fines_and_penalties,
+            "mixedUseExcess": mixed_use_excess,
             "carryforwardDecrease": carryforward_decrease,
             "carryforwardLedger": carryforward_ledger,
             "items": adj_items,
@@ -487,8 +635,12 @@ async def build_annual_settlement_assist(
             "total": deductions,
         },
         "taxableIncome": taxable,
+        "priorYearLoss": prior_loss_available,
+        "priorYearLossDeducted": loss_deducted,
+        "priorYearLossSource": prior_loss_source,
         **result.as_dict(),
         "prepaidTotal": prepaid,
+        "prepaidSource": prepaid_source,
         "finalPayable": max(Decimal("0"), balance),
         "finalRefund": max(Decimal("0"), -balance),
         "notes": notes,

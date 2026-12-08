@@ -7,6 +7,8 @@ import {
 } from '@/api/shareholders'
 import { SoloEmpty } from '@/components/ui'
 import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
+import { useAuthStore } from '@/stores/auth'
+import { getEntityTerms } from '@/utils/entityTerms'
 import ShareholderModal from './ShareholderModal.vue'
 
 const props = defineProps<{
@@ -19,6 +21,9 @@ const emit = defineEmits<{
 
 const message = useMessage()
 const { confirmDelete } = useDeleteConfirm()
+const authStore = useAuthStore()
+const entityTerms = computed(() => getEntityTerms(authStore.currentCompany?.type))
+const ownerLabel = computed(() => entityTerms.value.ownerRole)
 
 const loading = ref(false)
 const shareholders = ref<Shareholder[]>([])
@@ -88,13 +93,13 @@ function onSaved() {
 function handleDeactivate(row: Shareholder) {
   if (!row.id) return
   confirmDelete({
-    title: '停用股东',
-    content: `确定停用股东「${row.name}」吗？停用后不再出现在录账下拉里，历史凭证不受影响。`,
+    title: `停用${ownerLabel.value}`,
+    content: `确定停用${ownerLabel.value}「${row.name}」吗？停用后不再出现在录账下拉里，历史凭证不受影响。`,
     positiveText: '确认停用',
     onConfirm: async () => {
       try {
         await deactivateShareholder(row.id!)
-        message.success(`股东「${row.name}」已停用`)
+        message.success(`${ownerLabel.value}「${row.name}」已停用`)
         onSaved()
       } catch (err: any) {
         message.error(err?.response?.data?.detail?.message || '停用失败')
@@ -111,7 +116,7 @@ defineExpose({ reload: load })
   <div class="shareholder-tab">
     <div v-if="shareholders.length > 0" class="sh-summary">
       <div class="summary-item">
-        <span class="summary-label">股东</span>
+        <span class="summary-label">{{ ownerLabel }}</span>
         <strong class="summary-val">{{ shareholders.length }} 位</strong>
       </div>
       <div class="summary-divider" />
@@ -130,7 +135,7 @@ defineExpose({ reload: load })
 
     <div class="sh-toolbar">
       <span class="sh-toolbar-hint">
-        股东垫付往来、实收资本辅助核算都以这里为准；「是否是老板」用于识别还给老板的垫付款。
+        {{ entityTerms.ownerAdvance }}往来、{{ entityTerms.paidInCapital }}辅助核算都以这里为准；「是否是老板」用于识别还给老板的垫付款。
       </span>
       <div class="sh-toolbar-actions">
         <NButton size="small" secondary :loading="importing" @click="handleImportOwners">
@@ -139,15 +144,15 @@ defineExpose({ reload: load })
         </NButton>
         <NButton size="small" type="primary" @click="openAdd">
           <template #icon><i class="ri-add-line" /></template>
-          新增股东
+          新增{{ ownerLabel }}
         </NButton>
       </div>
     </div>
 
     <div v-if="shareholders.length === 0 && !loading" class="sh-empty">
       <SoloEmpty
-        title="还没有股东档案"
-        description="录入股东后，归还股东垫付款时会自动建议冲减本人往来，不再需要手工辨认。"
+        :title="`还没有${entityTerms.ownerTitle}`"
+        :description="`录入${ownerLabel}后，归还${ownerLabel}垫付款时会自动建议冲减本人往来，不再需要手工辨认。`"
       />
     </div>
 

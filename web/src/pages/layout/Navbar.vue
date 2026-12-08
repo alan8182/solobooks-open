@@ -6,6 +6,7 @@ import { NDropdown, NTooltip, useMessage } from 'naive-ui'
 import type { DropdownOption } from 'naive-ui'
 import { useAuthStore } from '@/stores/auth'
 import { useUsageStore } from '@/stores/usage'
+import { useTodoBadgeStore } from '@/stores/todoBadge'
 import { SoloStatusBadge } from '@/components/ui'
 import WorkspaceViewSwitch from '@/components/layout/WorkspaceViewSwitch.vue'
 import { ROLE_LABELS, normalizeRole } from '@/utils/permissions'
@@ -16,6 +17,7 @@ const router = useRouter()
 const message = useMessage()
 const authStore = useAuthStore()
 const usageStore = useUsageStore()
+const todoBadgeStore = useTodoBadgeStore()
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 
 // 导航栏摘要只读缓存；个人设置页会强制刷新
@@ -112,6 +114,7 @@ function handleUserAction(key: string) {
   if (key === 'logout') {
     authStore.logout()
     usageStore.reset()
+    todoBadgeStore.reset()
     router.push('/login')
   } else if (key === 'usage') {
     router.push('/mine')
@@ -122,6 +125,10 @@ function handleUserAction(key: string) {
   } else if (key === 'companies') {
     router.push('/mine/companies')
   }
+}
+
+function openBetaContact() {
+  window.dispatchEvent(new CustomEvent('solo:open-beta-contact'))
 }
 </script>
 
@@ -190,6 +197,17 @@ function handleUserAction(key: string) {
     </div>
 
     <div class="navbar-right">
+      <button
+        type="button"
+        class="beta-entry no-print"
+        aria-label="查看公测群联系方式"
+        @click="openBetaContact"
+      >
+        <span class="beta-entry-dot" aria-hidden="true" />
+        <span class="beta-entry-text">公测中</span>
+        <span class="beta-entry-action">加群反馈</span>
+      </button>
+
       <NDropdown :options="userOptions" @select="handleUserAction">
         <div class="user-profile-btn">
           <div class="avatar-wrapper">
@@ -351,6 +369,48 @@ function handleUserAction(key: string) {
   gap: 12px;
   flex-shrink: 0;
 }
+
+.beta-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(15, 115, 84, 0.18);
+  border-radius: 999px;
+  background: var(--solo-bg-card);
+  color: var(--solo-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.beta-entry:hover {
+  background: var(--solo-income-bg, #eaf7f1);
+  border-color: rgba(15, 115, 84, 0.32);
+}
+
+.beta-entry-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--solo-income, #0f7354);
+  box-shadow: 0 0 0 3px rgba(15, 115, 84, 0.12);
+}
+
+.beta-entry-action {
+  color: var(--solo-text-muted);
+  font-weight: 500;
+}
+
+.beta-entry-action::before {
+  content: '·';
+  margin-right: 5px;
+  color: var(--solo-text-muted);
+}
 .user-profile-btn {
   display: flex;
   align-items: center;
@@ -425,6 +485,9 @@ function handleUserAction(key: string) {
 @media (max-width: 560px) {
   .company-name {
     max-width: 120px;
+  }
+  .beta-entry-action {
+    display: none;
   }
 }
 </style>

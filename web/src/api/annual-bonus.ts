@@ -27,6 +27,8 @@ export interface AnnualBonusRecord {
   tax_overridden: number
   net_amount: number | string
   blindSpot?: AnnualBonusBlindSpot | null
+  ownerIitExempt?: boolean
+  ownerIitNotice?: string
   rdProjectCount?: number
   rdAllocationRate?: string
 }
@@ -69,6 +71,8 @@ export interface AnnualBonusTaxPreview {
   separateAlreadyUsed: boolean
   recommendedMode: AnnualBonusTaxMode
   taxSaving: string
+  ownerIitExempt?: boolean
+  ownerIitNotice?: string
   separate: {
     tax: string
     rate: string

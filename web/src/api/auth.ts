@@ -136,12 +136,21 @@ export function recognizeCompanyLicense(file: File): Promise<LicenseOcrResult> {
   })
 }
 
+export interface DeleteCompanyResponse {
+  deleted: boolean
+  companyId: string
+  companyName: string
+  nextCompanyId?: string | null
+  nextCompanyName?: string | null
+  accessToken?: string | null
+}
+
 /** 永久删除主体及其全部业务数据（不可恢复，需名称确认 + 短信二次认证）。 */
 export function deleteCompany(
   companyId: string,
   confirmName: string,
   stepUpToken: string,
-): Promise<{ deleted: boolean; companyId: string; companyName: string }> {
+): Promise<DeleteCompanyResponse> {
   return apiClient.delete(`/api/auth/companies/${companyId}`, {
     data: { confirmName, stepUpToken },
   })

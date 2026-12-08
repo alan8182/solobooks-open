@@ -77,6 +77,15 @@ function navigateToVoucher(entryId: string) {
                 <td>
                   <span class="font-mono text-code">{{ item.accountCode }}</span>
                   <span class="account-name">{{ item.accountName }}</span>
+                  <NTag
+                    v-if="item.stage === 'capitalized'"
+                    size="tiny"
+                    type="warning"
+                    :bordered="false"
+                    style="margin-left: 6px;"
+                  >
+                    资本化
+                  </NTag>
                 </td>
                 <td>
                   <NTag

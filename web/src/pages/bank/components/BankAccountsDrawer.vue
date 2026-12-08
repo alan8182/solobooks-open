@@ -23,6 +23,8 @@ import {
   type BankAccountItem,
 } from '@/api/bankAccounts'
 import { accountingErrorText } from '@/utils/errors'
+import { isNonLtdEntityType } from '@/utils/entityTerms'
+import { useAuthStore } from '@/stores/auth'
 import { SoloDrawer, SoloEmpty } from '@/components/ui'
 
 const props = defineProps<{ show: boolean }>()
@@ -33,6 +35,8 @@ const emit = defineEmits<{
 
 const message = useMessage()
 const dialog = useDialog()
+const authStore = useAuthStore()
+const isNonLtdEntity = computed(() => isNonLtdEntityType(authStore.currentCompany?.type))
 
 const loading = ref(false)
 const saving = ref(false)
@@ -45,16 +49,36 @@ const form = ref({
   name: '',
   bank_name: '',
   account_no: '',
-  account_type: 'general' as 'basic' | 'general',
+  account_type: 'general' as 'basic' | 'general' | 'personal_biz',
   opening_balance: 0,
   is_default: false,
   note: '',
 })
 
-const accountTypeOptions = [
-  { label: '基本户（基本存款账户）', value: 'basic' },
-  { label: '一般户（一般存款账户）', value: 'general' },
-]
+const accountTypeOptions = computed(() => {
+  const base = [
+    { label: '基本户（基本存款账户）', value: 'basic' },
+    { label: '一般户（一般存款账户）', value: 'general' },
+  ]
+  if (isNonLtdEntity.value) {
+    base.push({ label: '经营专用个人卡（无公户个体/个独专用）', value: 'personal_biz' })
+  } else if (editingId.value && form.value.account_type === 'personal_biz') {
+    base.push({ label: '经营专用个人卡（存量，建议改为基本户/一般户）', value: 'personal_biz' })
+  }
+  return base
+})
+
+function accountTypeLabel(t: string): string {
+  if (t === 'basic') return '基本户'
+  if (t === 'personal_biz') return '经营专卡'
+  return '一般户'
+}
+
+function accountTypeTag(t: string): 'info' | 'warning' | 'default' {
+  if (t === 'basic') return 'info'
+  if (t === 'personal_biz') return 'warning'
+  return 'default'
+}
 
 const visibleAccounts = computed(() =>
   showInactive.value ? accounts.value : accounts.value.filter(a => a.isActive),
@@ -227,8 +251,8 @@ function confirmDeactivate(item: BankAccountItem) {
           <div class="ba-card-head">
             <div class="ba-card-title">
               <span class="ba-name">{{ item.name }}</span>
-              <NTag size="small" :bordered="false" :type="item.accountType === 'basic' ? 'info' : 'default'">
-                {{ item.accountType === 'basic' ? '基本户' : '一般户' }}
+              <NTag size="small" :bordered="false" :type="accountTypeTag(item.accountType)">
+                {{ accountTypeLabel(item.accountType) }}
               </NTag>
               <NTag v-if="item.isDefault" size="small" :bordered="false" type="success">
                 默认

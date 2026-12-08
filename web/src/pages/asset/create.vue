@@ -382,6 +382,7 @@ async function handleSubmit() {
                   v-model:formatted-value="form.acquisitionDate"
                   value-format="yyyy-MM-dd"
                   type="date"
+                  fast-month-select
                   style="width: 100%;"
                   placeholder="购置日/竣工日/投入使用日"
                   @update:formatted-value="handleAcquisitionDateChange"
@@ -395,6 +396,7 @@ async function handleSubmit() {
                   v-model:formatted-value="form.availableForUseDate"
                   value-format="yyyy-MM-dd"
                   type="date"
+                  fast-month-select
                   style="width: 100%;"
                   placeholder="默认与取得日期一致"
                 />

@@ -12,10 +12,12 @@ from typing import Any, Dict, List, Optional
 
 from core.money import ZERO, money, money_text
 from db.session import database_url
+from services.company_entity_service import get_company_entity_type, pays_corporate_income_tax
 from services.database import get_conn
 from services.entry_service import save_entry
 from services.llm import _uid
 from services.salary_iit_service import (
+    OWNER_BUSINESS_INCOME_IIT_NOTICE,
     detect_annual_bonus_blind_spot,
     has_used_separate_annual_bonus,
 )
@@ -255,10 +257,13 @@ async def _enrich_annual_bonus_sheet(
     tax_status = statuses.get(tax_id) if tax_id else None
 
     cursor_emp = await conn.execute(
-        "SELECT id, department FROM employees WHERE company_id = ?",
+        "SELECT id, department, is_owner FROM employees WHERE company_id = ?",
         (company_id,),
     )
-    dept_by_emp = {str(r["id"]): str(r["department"] or "") for r in await cursor_emp.fetchall()}
+    emp_rows = await cursor_emp.fetchall()
+    dept_by_emp = {str(r["id"]): str(r["department"] or "") for r in emp_rows}
+    owner_by_emp = {str(r["id"]): bool(r["is_owner"]) for r in emp_rows}
+    is_non_ltd = not pays_corporate_income_tax(await get_company_entity_type(company_id))
 
     rd_by_emp: dict[str, list[dict[str, Any]]] = {}
     if include_rd and sheet.get("accrual_month"):
@@ -284,9 +289,10 @@ async def _enrich_annual_bonus_sheet(
         emp_id = str(rec["employee_id"])
         emp_allocs = rd_by_emp.get(emp_id, [])
         rd_rate_sum = sum((Decimal(str(a["allocationRate"])) for a in emp_allocs), Decimal("0"))
+        owner_exempt = is_non_ltd and owner_by_emp.get(emp_id, False)
         blind_spot = (
             detect_annual_bonus_blind_spot(bonus)
-            if tax_mode == "separate" and bonus > ZERO
+            if (not owner_exempt) and tax_mode == "separate" and bonus > ZERO
             else None
         )
         serialized_records.append({
@@ -301,6 +307,8 @@ async def _enrich_annual_bonus_sheet(
             "tax_overridden": int(rec.get("tax_overridden") or 0),
             "net_amount": money_text(net),
             "blindSpot": blind_spot,
+            "ownerIitExempt": owner_exempt,
+            "ownerIitNotice": OWNER_BUSINESS_INCOME_IIT_NOTICE if owner_exempt else "",
             "rdProjectCount": len(emp_allocs),
             "rdAllocationRate": str(rd_rate_sum) if emp_allocs else "0",
             "created_at": rec.get("created_at"),
@@ -525,6 +533,7 @@ async def create_annual_bonus_sheet(
 
 async def get_annual_bonus_sheet(company_id: str, sheet_id: str) -> Dict[str, Any]:
     await _ensure_schema()
+    is_non_ltd = not pays_corporate_income_tax(await get_company_entity_type(company_id))
     conn = await get_conn()
     try:
         cursor = await conn.execute(
@@ -550,6 +559,7 @@ async def update_annual_bonus_sheet(
     records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     await _ensure_schema()
+    is_non_ltd = not pays_corporate_income_tax(await get_company_entity_type(company_id))
     conn = await get_conn()
     try:
         cursor = await conn.execute(
@@ -588,12 +598,29 @@ async def update_annual_bonus_sheet(
             )
 
         if records is not None:
+            rec_emp_map: dict[str, str] = {}
+            owner_emp_ids: set[str] = set()
+            if is_non_ltd:
+                cursor_re = await conn.execute(
+                    "SELECT id, employee_id FROM annual_bonus_records WHERE sheet_id = ?",
+                    (sheet_id,),
+                )
+                rec_emp_map = {str(r["id"]): str(r["employee_id"]) for r in await cursor_re.fetchall()}
+                cursor_owners = await conn.execute(
+                    "SELECT id FROM employees WHERE company_id = ? AND is_owner = 1",
+                    (company_id,),
+                )
+                owner_emp_ids = {str(r["id"]) for r in await cursor_owners.fetchall()}
             for item in records:
                 rec_id = str(item.get("id") or "")
                 if not rec_id:
                     continue
                 bonus = money(item.get("bonus_amount") or ZERO, allow_negative=False)
                 tax = money(item.get("personal_tax") or ZERO, allow_negative=False)
+                if is_non_ltd and rec_emp_map.get(rec_id, "") in owner_emp_ids and tax > ZERO:
+                    raise ValueError(
+                        "个体工商户/个人独资企业业主年终奖不适用综合所得代扣个税，请将业主个税保持为 0（并入经营所得年度汇算）"
+                    )
                 tax_mode = str(item.get("tax_mode") or "separate")
                 if tax_mode not in VALID_TAX_MODES:
                     raise ValueError("计税方式必须是 separate（单独计税）或 combined（并入综合所得）")

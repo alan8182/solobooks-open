@@ -9,7 +9,9 @@ import { SoloEmpty, SoloMonthPicker } from '@/components/ui'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
 import SalaryDetailDrawer from './SalaryDetailDrawer.vue'
 import { useEntryStore } from '@/stores/entry'
+import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
+import { isNonLtdEntityType } from '@/utils/entityTerms'
 import type { RdProject } from '@/api/types'
 import {
   updateSalaryRecords, accrueSalarySheet, unaccrueSalarySheet, paySalarySheet,
@@ -17,9 +19,10 @@ import {
   exportSalarySheet, exportSalaryPayslip,
   paySalarySocial, paySalaryHousingFund, paySalaryTax,
   previewSalaryTaxBatch, previewSalaryTax, syncSalarySheetFromPrevious,
+  previewSalaryRosterSync, syncSalarySheetRoster,
   type Employee, type SalaryRecord, type SalarySheet, type RdSalaryAllocation,
   type SalaryPaymentSuggestion, type PayrollLiabilitySuggestion, type PayrollRates,
-  type DepartmentItem,
+  type DepartmentItem, type RosterSyncPreview,
 } from '@/api/salary'
 
 const props = defineProps<{
@@ -54,7 +57,14 @@ const emit = defineEmits<{
 const router = useRouter()
 const message = useMessage()
 const entryStore = useEntryStore()
+const authStore = useAuthStore()
 const viewStore = useWorkspaceViewStore()
+
+const isNonLtdEntity = computed(() => isNonLtdEntityType(authStore.currentCompany?.type))
+const ownerExemptIds = computed(() => {
+  if (!isNonLtdEntity.value) return new Set<string>()
+  return new Set((props.employees || []).filter((e) => Boolean(e.is_owner)).map((e) => e.id))
+})
 
 const busy = ref(false)
 const exporting = ref(false)
@@ -403,6 +413,40 @@ const unaccrueReason = ref('工资数据核对有误，撤销重算')
 const unaccruing = ref(false)
 const syncingPrevious = ref(false)
 
+const showRosterSync = ref(false)
+const rosterSyncPreviewing = ref(false)
+const rosterSyncing = ref(false)
+const rosterSyncPreview = ref<RosterSyncPreview | null>(null)
+
+async function openRosterSync() {
+  showRosterSync.value = true
+  rosterSyncPreviewing.value = true
+  rosterSyncPreview.value = null
+  try {
+    rosterSyncPreview.value = await previewSalaryRosterSync(props.selectedMonth)
+  } catch (error: any) {
+    showRosterSync.value = false
+    message.error(errMsg(error, '读取花名册差异失败'))
+  } finally {
+    rosterSyncPreviewing.value = false
+  }
+}
+
+async function applyRosterSync() {
+  rosterSyncing.value = true
+  try {
+    const data = await syncSalarySheetRoster(props.selectedMonth)
+    emit('sheet-updated', data)
+    emit('reload-rd')
+    showRosterSync.value = false
+    message.success('已按最新花名册刷新本月草稿工资表')
+  } catch (error: any) {
+    message.error(errMsg(error, '按花名册刷新失败'))
+  } finally {
+    rosterSyncing.value = false
+  }
+}
+
 async function syncFromPrevious() {
   if (!isDraft.value) return
   clearAutoSaveTimer()
@@ -717,7 +761,7 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
             <div class="todos-toolbar-left">
               <span class="pay-date-wrap">
                 <span class="control-label">实际发薪/缴纳日</span>
-                <NDatePicker v-model:formatted-value="payDate" value-format="yyyy-MM-dd" type="date" :clearable="false" size="small" class="pay-date-picker" />
+                <NDatePicker v-model:formatted-value="payDate" value-format="yyyy-MM-dd" type="date" fast-month-select :clearable="false" size="small" class="pay-date-picker" />
               </span>
               <span v-if="sheet.paymentStatus === 'pending_review' && viewStore.isBoss" class="cta-warn">
                 <i class="ri-shield-flash-line" /> 工资发放凭证已提交审核中心，复核通过后才算发放完成
@@ -870,6 +914,19 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
             重新同步上月
           </NButton>
         </div>
+        <div class="roster-sync-row" :class="{ stale: sheet?.rosterSync?.stale }">
+          <div class="roster-sync-info">
+            <i class="ri-team-line" />
+            <span v-if="sheet?.rosterSync?.stale">
+              花名册有 <b>{{ sheet.rosterSync.count }}</b> 处更新未同步到本月草稿
+            </span>
+            <span v-else>基本工资与五险一金以花名册为准</span>
+          </div>
+          <NButton size="tiny" quaternary type="primary" @click="openRosterSync">
+            <template #icon><i class="ri-refresh-line" /></template>
+            按花名册刷新
+          </NButton>
+        </div>
         <p class="auto-save-hint">
           <i class="ri-magic-line" /> 个税与五险一金已自动测算，修改后自动保存
           <span class="auto-save-sub">· 点击行末「微调」可修改补助与社保公积金明细</span>
@@ -952,6 +1009,13 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
                 >
                   {{ formatMoney(row.personal_tax) }}
                 </button>
+                <div
+                  v-if="ownerExemptIds.has(row.employee_id)"
+                  class="cell-sub"
+                  title="个体户/个独业主走经营所得，免代扣工资个税"
+                >
+                  业主免代扣
+                </div>
               </td>
               <td class="col-amount net-salary num-cell">{{ formatMoney(row.net_salary) }}</td>
               <td class="col-amount">
@@ -1057,6 +1121,80 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
               @click="confirmUnaccrue"
             >
               {{ sheet?.status === 'pending_review' ? '确认撤回' : (hasActiveDownstream ? '确认全部冲销并退回草稿' : '确认冲销并退回草稿') }}
+            </NButton>
+          </NSpace>
+        </template>
+      </NModal>
+
+      <NModal
+        v-model:show="showRosterSync"
+        preset="card"
+        title="按花名册刷新本月草稿"
+        style="width: min(560px, 94vw); border-radius: var(--solo-radius-lg)"
+      >
+        <NSpin :show="rosterSyncPreviewing">
+          <div class="roster-sync-modal">
+            <p class="roster-sync-desc">
+              以花名册最新档案更新 {{ selectedMonth }} 草稿工资表的基本工资、姓名、五险一金与个税；
+              奖金、补助、考勤扣款保持不变。已计提或已发放的月份不受影响。
+            </p>
+            <template v-if="rosterSyncPreview">
+              <div v-if="!rosterSyncPreview.canSync" class="roster-sync-empty">
+                {{ rosterSyncPreview.reason || '当前工资表不能刷新' }}
+              </div>
+              <div v-else-if="rosterSyncPreview.total === 0" class="roster-sync-empty">
+                <i class="ri-checkbox-circle-line" /> 本月草稿已与花名册一致
+              </div>
+              <div v-else class="roster-sync-list">
+                <section v-if="rosterSyncPreview.changes.length" class="roster-sync-group">
+                  <h4>更新 {{ rosterSyncPreview.changes.length }} 人</h4>
+                  <div
+                    v-for="change in rosterSyncPreview.changes"
+                    :key="change.employeeId"
+                    class="roster-sync-item"
+                  >
+                    <strong>{{ change.employeeName }}</strong>
+                    <span v-for="field in change.fields" :key="field.key" class="field-change">
+                      {{ field.label }} {{ field.from }} → <b>{{ field.to }}</b>
+                    </span>
+                  </div>
+                </section>
+                <section v-if="rosterSyncPreview.additions.length" class="roster-sync-group">
+                  <h4>补入 {{ rosterSyncPreview.additions.length }} 人</h4>
+                  <div
+                    v-for="item in rosterSyncPreview.additions"
+                    :key="item.employeeId"
+                    class="roster-sync-item"
+                  >
+                    <strong>{{ item.employeeName }}</strong>
+                    <span class="field-change">按花名册新增工资行</span>
+                  </div>
+                </section>
+                <section v-if="rosterSyncPreview.removals.length" class="roster-sync-group">
+                  <h4>移除 {{ rosterSyncPreview.removals.length }} 人</h4>
+                  <div
+                    v-for="item in rosterSyncPreview.removals"
+                    :key="item.employeeId"
+                    class="roster-sync-item"
+                  >
+                    <strong>{{ item.employeeName }}</strong>
+                    <span class="field-change">{{ item.reason }}</span>
+                  </div>
+                </section>
+              </div>
+            </template>
+          </div>
+        </NSpin>
+        <template #footer>
+          <NSpace justify="end">
+            <NButton :disabled="rosterSyncing" @click="showRosterSync = false">取消</NButton>
+            <NButton
+              type="primary"
+              :disabled="!rosterSyncPreview?.canSync || !rosterSyncPreview?.total"
+              :loading="rosterSyncing"
+              @click="applyRosterSync"
+            >
+              确认刷新
             </NButton>
           </NSpace>
         </template>
@@ -1562,4 +1700,71 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
   .suggest-row { grid-template-columns: 1fr; }
   .step-inline-desc { display: none; }
 }
+
+.roster-sync-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: var(--solo-radius);
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+}
+.roster-sync-row.stale {
+  background: var(--solo-warning-bg);
+  border-color: var(--solo-warning);
+  color: var(--solo-text-primary);
+}
+.roster-sync-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.roster-sync-info i { color: var(--solo-primary); }
+.roster-sync-row.stale .roster-sync-info i { color: var(--solo-warning); }
+
+.roster-sync-modal { display: flex; flex-direction: column; gap: 12px; }
+.roster-sync-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--solo-text-secondary);
+}
+.roster-sync-empty {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 14px 12px;
+  border-radius: var(--solo-radius);
+  background: var(--solo-bg-soft);
+  font-size: 13px;
+  color: var(--solo-text-secondary);
+}
+.roster-sync-empty i { color: var(--solo-success, #18a058); font-size: 16px; }
+.roster-sync-list { display: flex; flex-direction: column; gap: 12px; }
+.roster-sync-group h4 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--solo-text-muted);
+}
+.roster-sync-item {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border-light);
+  font-size: 12.5px;
+}
+.roster-sync-item strong { font-weight: 600; color: var(--solo-text-primary); }
+.field-change { color: var(--solo-text-secondary); font-variant-numeric: tabular-nums; }
+.field-change b { color: var(--solo-text-primary); }
 </style>

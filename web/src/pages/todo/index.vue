@@ -20,9 +20,11 @@ import {
   isFixedAssetTodo,
   isIntangibleAssetTodo,
   showCardCheckbox,
+  summarizeTodoCounts,
   todoCardBadge,
   type TaxPeriodBundle,
 } from '@/utils/todoAction'
+import { syncTodoBadgeIfActive } from '@/stores/todoBadge'
 import type { TodoItem } from '@/api/types'
 import { SoloEmpty } from '@/components/ui'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
@@ -82,10 +84,11 @@ function todoCategory(todo: TodoItem): string {
   return todo.category || ruleIdCategory[String(todo.meta?.ruleId || '')] || 'other'
 }
 
-// 跨 tab 紧急可见性与全局看板统计
-const highCount = computed(() => todos.value.filter((t) => !t.done && !t.dismissed && t.priority === 'high').length)
-const pendingCount = computed(() => todos.value.filter((t) => !t.done && !t.dismissed).length)
-const doneCount = computed(() => todos.value.filter((t) => t.done && !t.dismissed).length)
+// 跨 tab 紧急可见性与全局看板统计（与侧栏角标共用同一份 summarizeTodoCounts 口径）
+const todoCounts = computed(() => summarizeTodoCounts(todos.value))
+const highCount = computed(() => todoCounts.value.highCount)
+const pendingCount = computed(() => todoCounts.value.pendingCount)
+const doneCount = computed(() => todoCounts.value.doneCount)
 const totalPendingAmount = computed(() =>
   todos.value.filter((t) => !t.done && !t.dismissed).reduce((sum, t) => sum + (Number(t.amount) || 0), 0),
 )
@@ -212,6 +215,7 @@ async function load(autoAi = true) {
     const resp = await getTodos()
     todos.value = resp.todos ?? []
     autoResolved.value = resp.autoResolved ?? []
+    syncTodoBadgeIfActive(todos.value)
 
     // 针对尚未得到 LLM 深度建议且需语义判断的条目，后台静默拉取一次
     if (autoAi && todos.value.some(needsLlmAdvice)) {
@@ -231,6 +235,7 @@ async function triggerAiAdvice() {
     const resp = await requestTodoAiAdvice()
     if (resp.todos && resp.todos.length > 0) {
       todos.value = resp.todos
+      syncTodoBadgeIfActive(todos.value)
     }
   } catch {
     // 静默降级，继续展示确定性规则建议

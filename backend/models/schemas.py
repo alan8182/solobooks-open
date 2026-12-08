@@ -227,6 +227,7 @@ class EntryUpdateRequest(BaseModel):
     occurDate: Optional[str] = None
     paymentDate: Optional[str] = None
     taxDeductible: Optional[bool] = None
+    mixedUsePersonalBusiness: Optional[bool] = None
     riskTags: Optional[list] = None
     is_archive_only: Optional[bool] = None
     isArchiveOnly: Optional[bool] = None
@@ -1147,6 +1148,7 @@ class RdProjectCreate(BaseModel):
     manager: Optional[str] = None
     startDate: date
     endDate: Optional[date] = None
+    capitalizationStartDate: Optional[date] = None
     status: Literal["draft", "active", "completed"] = "draft"
     initiationDocumentStatus: Literal["missing", "partial", "complete"] = "missing"
     notes: Optional[str] = None
@@ -1157,6 +1159,7 @@ class RdProjectUpdate(BaseModel):
     manager: Optional[str] = None
     startDate: Optional[date] = None
     endDate: Optional[date] = None
+    capitalizationStartDate: Optional[date] = None
     status: Optional[Literal["draft", "active", "completed", "archived"]] = None
     initiationDocumentStatus: Optional[Literal["missing", "partial", "complete"]] = None
     notes: Optional[str] = None
@@ -1169,6 +1172,7 @@ class RdProjectResponse(BaseModel):
     manager: Optional[str] = None
     startDate: date
     endDate: Optional[date] = None
+    capitalizationStartDate: Optional[date] = None
     status: str
     initiationDocumentStatus: str
     notes: Optional[str] = None

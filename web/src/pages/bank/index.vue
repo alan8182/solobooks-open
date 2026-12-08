@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed, ref, h, onBeforeUnmount, onMounted, watch } from 'vue'
 import { accountingErrorText } from '@/utils/errors'
+import { reportErrorToast } from '@/utils/errorPresenter'
 import { useRouter } from 'vue-router'
 import {
   NAlert, NCard, NButton, NTag, NSpace, useMessage, NSpin,
@@ -21,6 +22,10 @@ import {
   type VoucherAttachmentItem,
 } from '@/api/attachments'
 import { saveBlobFile } from '@/utils/download'
+import {
+  DEFAULT_VISIBLE_MISMATCH_ROWS,
+  partitionBankEffectIssues,
+} from '@/utils/bankEffectIssues'
 import { isInvoiceReimbursementPosted } from '@/utils/closingWizard'
 import { applySalaryPayment, applyPayrollLiability } from '@/api/salary'
 import { getRdExpenseTypes, getRdProjects } from '@/api/rd'
@@ -285,13 +290,26 @@ async function handleRelinkBankReceipts() {
 
 const balanceSummary = computed(() => diffReport.value?.balance_reconciliation || null)
 const matchedEffectIssues = computed<any[]>(() => diffReport.value?.matched_effect_issues || [])
+const partitionedEffectIssues = computed(() => partitionBankEffectIssues(matchedEffectIssues.value))
+const unpostedMatchIssues = computed(() => partitionedEffectIssues.value.unposted)
+const bankEffectMismatches = computed(() => partitionedEffectIssues.value.mismatches)
+const unpostedNetAmount = computed(() => partitionedEffectIssues.value.unpostedNetAmount)
+const mismatchNetAmount = computed(() => partitionedEffectIssues.value.mismatchNetAmount)
+const unpostedExpanded = ref(false)
+const mismatchesExpanded = ref(false)
+const visibleBankEffectMismatches = computed(() =>
+  mismatchesExpanded.value
+    ? bankEffectMismatches.value
+    : bankEffectMismatches.value.slice(0, DEFAULT_VISIBLE_MISMATCH_ROWS),
+)
 const unmatchedCount = computed(() =>
   Number(diffReport.value?.bank_only_count || 0) + Number(diffReport.value?.book_only_count || 0),
 )
 const reconciliationStatusText = computed(() => {
   if (balanceSummary.value?.fully_reconciled) return '本期银行对账完成'
   if (!balanceSummary.value?.flow_balanced) return '流水余额不连续'
-  if (matchedEffectIssues.value.length > 0) return `发现 ${matchedEffectIssues.value.length} 笔账银影响异常`
+  if (bankEffectMismatches.value.length > 0) return `发现 ${bankEffectMismatches.value.length} 笔账银影响异常`
+  if (unpostedMatchIssues.value.length > 0) return `有 ${unpostedMatchIssues.value.length} 笔关联凭证待过账`
   if (Math.abs(Number(balanceSummary.value?.book_difference || 0)) > 0.01) return '银行与账本余额不一致'
   if (unmatchedCount.value > 0) return `仍有 ${unmatchedCount.value} 项未匹配`
   return '本期仍有待核对项目'
@@ -738,6 +756,8 @@ async function loadStatements() {
 
 async function loadDiff() {
   loading.value = true
+  unpostedExpanded.value = false
+  mismatchesExpanded.value = false
   try {
     diffReport.value = await apiClient.get('/api/bank/difference', {
       params: { month: month.value },
@@ -747,6 +767,10 @@ async function loadDiff() {
   } finally {
     loading.value = false
   }
+}
+
+function goToVouchersForPosting() {
+  router.push({ path: '/vouchers', query: month.value ? { month: month.value } : {} })
 }
 
 function openIssueEntry(issue: any) {
@@ -1042,7 +1066,7 @@ async function handleDeleteStatement(id: string) {
     checkedRowKeys.value = checkedRowKeys.value.filter(key => key !== id)
     await loadStatements()
   } catch (err) {
-    message.error(accountingErrorText(err, '删除流水失败，请重试'))
+    reportErrorToast(message, err, '删除流水失败，请重试')
   } finally {
     loading.value = false
   }
@@ -1052,7 +1076,7 @@ function confirmBatchDeleteStatements() {
   const ids = checkedRowKeys.value.map(String)
   if (ids.length === 0) return
   confirmDelete({
-    content: `确定删除选中的 ${ids.length} 条银行流水吗？已建立的匹配关系会一并解除，此操作不可撤销。`,
+    content: `确定删除选中的 ${ids.length} 条银行流水吗？已匹配凭证的流水需先取消匹配后才能删除，此操作不可撤销。`,
     onConfirm: () => handleBatchDeleteStatements(ids),
   })
 }
@@ -1066,7 +1090,7 @@ async function handleBatchDeleteStatements(ids: string[]) {
     checkedRowKeys.value = []
     await loadStatements()
   } catch (err) {
-    message.error(accountingErrorText(err, '批量删除失败，请重试'))
+    reportErrorToast(message, err, '批量删除失败，请重试')
   } finally {
     batchDeleting.value = false
     loading.value = false
@@ -1277,8 +1301,76 @@ usePageRefresh(loadStatements)
         </SoloEmpty>
       </section>
 
+      <!-- 已匹配但凭证尚在草稿/待复核的流水：默认收起为轻量单行提醒 -->
       <section
-        v-if="matchedEffectIssues.length > 0"
+        v-if="unpostedMatchIssues.length > 0"
+        class="unposted-notice mb-4"
+        aria-labelledby="unposted-notice-title"
+      >
+        <div class="unposted-notice-bar">
+          <div class="unposted-notice-copy">
+            <div class="unposted-notice-title-row">
+              <span class="unposted-dot" aria-hidden="true" />
+              <strong id="unposted-notice-title">
+                {{ unpostedMatchIssues.length }} 笔已匹配凭证待过账
+              </strong>
+            </div>
+            <span>过账后自动计入 1002 银行存款余额</span>
+          </div>
+          <div class="unposted-notice-right">
+            <div class="unposted-notice-metric">
+              <span class="unposted-metric-label">待计入净额</span>
+              <strong class="unposted-metric-value">{{ formatMoney(unpostedNetAmount) }}</strong>
+            </div>
+            <span class="unposted-notice-divider" aria-hidden="true" />
+            <div class="unposted-notice-actions">
+              <NButton size="small" type="primary" secondary @click="goToVouchersForPosting">
+                去凭证页过账
+              </NButton>
+              <NButton size="small" quaternary @click="unpostedExpanded = !unpostedExpanded">
+                <template #icon>
+                  <i :class="unpostedExpanded ? 'ri-arrow-up-s-line' : 'ri-arrow-down-s-line'" />
+                </template>
+                {{ unpostedExpanded ? '收起' : '明细' }}
+              </NButton>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="unpostedExpanded" class="effect-issues-table-wrap unposted-table-wrap">
+          <table class="effect-issues-table">
+            <thead>
+              <tr>
+                <th>日期 / 流水</th>
+                <th class="numeric">流水金额</th>
+                <th>关联草稿凭证</th>
+                <th class="action-column">处理</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="issue in unpostedMatchIssues" :key="issue.statementId">
+                <td>
+                  <span class="issue-date">{{ issue.date }}</span>
+                  <span class="issue-description">{{ issue.description }}</span>
+                </td>
+                <td class="numeric">{{ formatMoney(issue.statementAmount) }}</td>
+                <td>
+                  <span class="issue-reason">{{ issue.entryTitles?.join('、') || '未命名草稿凭证' }}</span>
+                </td>
+                <td class="action-column">
+                  <NButton size="tiny" quaternary @click="openIssueEntry(issue)">
+                    查看账目
+                  </NButton>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 真正已过账但 1002 银行存款影响不一致的异常 -->
+      <section
+        v-if="bankEffectMismatches.length > 0"
         class="effect-issues mb-4"
         aria-labelledby="effect-issues-title"
       >
@@ -1286,12 +1378,12 @@ usePageRefresh(loadStatements)
           <div class="effect-issues-title-wrap">
             <i class="ri-error-warning-line" />
             <div>
-              <h3 id="effect-issues-title">已匹配，但银行存款影响不一致 ({{ matchedEffectIssues.length }})</h3>
-              <p>这些流水已经关联账目，但凭证对 1002 银行存款的影响没有还原实际收付款。</p>
+              <h3 id="effect-issues-title">已匹配，但银行存款影响不一致 ({{ bankEffectMismatches.length }})</h3>
+              <p>这些流水已经关联账目，但已过账凭证对 1002 银行存款的影响没有还原实际收付款。</p>
             </div>
           </div>
           <span class="effect-issues-total">
-            合计差额 {{ formatMoney(matchedEffectIssues.reduce((sum, item) => sum + Number(item.difference || 0), 0)) }}
+            合计差额 {{ formatMoney(mismatchNetAmount) }}
           </span>
         </div>
         <div class="effect-issues-table-wrap">
@@ -1307,7 +1399,7 @@ usePageRefresh(loadStatements)
               </tr>
             </thead>
             <tbody>
-              <tr v-for="issue in matchedEffectIssues" :key="issue.statementId">
+              <tr v-for="issue in visibleBankEffectMismatches" :key="issue.statementId">
                 <td>
                   <span class="issue-date">{{ issue.date }}</span>
                   <span class="issue-description">{{ issue.description }}</span>
@@ -1337,6 +1429,14 @@ usePageRefresh(loadStatements)
               </tr>
             </tbody>
           </table>
+        </div>
+        <div
+          v-if="bankEffectMismatches.length > DEFAULT_VISIBLE_MISMATCH_ROWS"
+          class="effect-issues-footer"
+        >
+          <NButton size="tiny" quaternary @click="mismatchesExpanded = !mismatchesExpanded">
+            {{ mismatchesExpanded ? '收起' : `展开全部 (${bankEffectMismatches.length})` }}
+          </NButton>
         </div>
       </section>
 
@@ -1387,6 +1487,7 @@ usePageRefresh(loadStatements)
           <NDatePicker
             v-model:value="dateRange"
             type="daterange"
+            fast-month-select
             clearable
             start-placeholder="开始日期"
             end-placeholder="结束日期"
@@ -2012,11 +2113,99 @@ usePageRefresh(loadStatements)
   color: var(--solo-text-muted);
   text-align: center;
 }
+.unposted-notice {
+  overflow: hidden;
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-lg);
+  background: var(--solo-bg-card);
+}
+.unposted-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 13px 18px;
+}
+.unposted-notice-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 3px;
+}
+.unposted-notice-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.unposted-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--solo-radius-pill);
+  background: var(--solo-primary);
+}
+.unposted-notice-title-row strong {
+  color: var(--solo-text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.unposted-notice-copy > span {
+  padding-left: 14px;
+  color: var(--solo-text-secondary);
+  font-size: 12px;
+}
+.unposted-notice-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-left: auto;
+}
+.unposted-notice-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+.unposted-metric-label {
+  color: var(--solo-text-muted);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.unposted-metric-value {
+  color: var(--solo-text-primary);
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+.unposted-notice-divider {
+  width: 1px;
+  height: 28px;
+  background: var(--solo-border-light);
+}
+.unposted-notice-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+}
+.unposted-table-wrap {
+  border-top: 1px solid var(--solo-border-light);
+}
 .effect-issues {
   overflow: hidden;
   border: 1px solid var(--solo-warning);
   border-radius: var(--solo-radius-lg);
   background: var(--solo-bg-card);
+}
+.effect-issues-footer {
+  display: flex;
+  justify-content: center;
+  padding: 8px 12px;
+  border-top: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-soft);
 }
 .effect-issues-heading {
   display: flex;
@@ -2095,9 +2284,11 @@ usePageRefresh(loadStatements)
   font-size: 11px;
 }
 .issue-description {
-  max-width: 230px;
+  max-width: 260px;
   margin-top: 2px;
   color: var(--solo-text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .issue-reason { color: var(--solo-text-primary); }
 .issue-entries {
@@ -2384,6 +2575,17 @@ usePageRefresh(loadStatements)
   .effect-issues-heading {
     align-items: flex-start;
     flex-direction: column;
+  }
+  .unposted-notice-right {
+    width: 100%;
+    justify-content: space-between;
+    margin-left: 0;
+  }
+  .unposted-notice-metric {
+    align-items: flex-start;
+  }
+  .unposted-notice-divider {
+    display: none;
   }
   .key-field-row {
     flex-wrap: wrap;

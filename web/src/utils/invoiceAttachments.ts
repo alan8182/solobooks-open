@@ -84,9 +84,11 @@ export interface UploadOutcomeLike {
   fileName: string
   outcome: string
   error?: string
+  /** 后端解析/匹配告警（红字不支持草稿、方向判不出、金额不一致等） */
+  warnings?: string[]
 }
 
-/** 上传结果聚合成一条用户可读摘要（命中/暂存/留存/重复/拒收 + 首条原因） */
+/** 上传结果聚合成一条用户可读摘要（命中/暂存/留存/重复/拒收 + 首条原因与告警） */
 export function summarizeUploadResults(results: UploadOutcomeLike[]): string {
   if (results.length === 0) return ''
   const buckets = new Map<string, number>()
@@ -100,9 +102,42 @@ export function summarizeUploadResults(results: UploadOutcomeLike[]): string {
     if (count) parts.push(`${INVOICE_UPLOAD_OUTCOME_LABELS[outcome]} ${count} 份`)
   }
   const firstRejected = results.find(result => result.outcome === 'rejected' && result.error)
+  const firstWarning = results.find(result => (result.warnings?.length || 0) > 0)
   let message = parts.length > 0 ? `原件处理完成：${parts.join('，')}` : ''
   if (firstRejected?.error) {
     message += `；「${firstRejected.fileName}」${firstRejected.error}`
   }
+  if (firstWarning?.warnings?.length) {
+    message += `；「${firstWarning.fileName}」${firstWarning.warnings[0]}`
+  }
   return message
+}
+
+/** 本次上传是否全部落在已有台账（matched）或此前已归档（duplicate）上 */
+export function isMatchedOrDuplicateOnly(results: UploadOutcomeLike[]): boolean {
+  return results.length > 0 && results.every(result => result.outcome === 'matched' || result.outcome === 'duplicate')
+}
+
+export interface UploadNotice {
+  level: 'success' | 'warning'
+  text: string
+}
+
+/** 台账已有同号票时的一句话结论：只归档原件，不需要再传 Excel */
+export function matchedUploadNotice(results: UploadOutcomeLike[]): UploadNotice {
+  const matchedCount = results.filter(result => result.outcome === 'matched').length
+  const duplicateCount = results.length - matchedCount
+  let text: string
+  if (matchedCount > 0 && duplicateCount > 0) {
+    text = `这 ${results.length} 张发票已在台账中（${matchedCount} 张本次挂接、${duplicateCount} 张此前已归档），无需再导入 Excel`
+  } else if (matchedCount > 0) {
+    text = `这 ${matchedCount} 张发票已在台账中，原件已归档并挂接；无需再导入 Excel`
+  } else {
+    text = '这些原件此前已上传过；台账已有同号发票，无需重复导入'
+  }
+  const firstWarning = results.find(result => (result.warnings?.length || 0) > 0)
+  if (firstWarning?.warnings?.length) {
+    return { level: 'warning', text: `${text}；「${firstWarning.fileName}」${firstWarning.warnings[0]}` }
+  }
+  return { level: 'success', text }
 }

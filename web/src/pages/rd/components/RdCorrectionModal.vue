@@ -28,9 +28,22 @@ const correctionDate = ref(dayjs().format('YYYY-MM-DD'))
 const correctionReason = ref('补充研发项目、费用类别及分摊依据')
 const allocations = ref<RdCorrectionAllocation[]>([])
 
+const isCapitalizedTarget = computed(() =>
+  props.target?.stage === 'capitalized' || String(props.target?.accountCode || '').startsWith('4301002'),
+)
+
+const effectiveStageDate = computed(() => {
+  if (!props.target) return correctionDate.value
+  return props.target.status === 'posted' ? correctionDate.value : props.target.date
+})
+
 const activeProjectOptions = computed(() =>
   props.projects
     .filter((p) => ['active', 'completed'].includes(p.status))
+    .filter((p) => {
+      if (!isCapitalizedTarget.value) return true
+      return Boolean(p.capitalizationStartDate && effectiveStageDate.value >= p.capitalizationStartDate)
+    })
     .map((p) => ({ label: `${p.code} · ${p.name}`, value: p.id })),
 )
 
@@ -160,6 +173,15 @@ async function handleSubmit() {
           ? '该凭证已过账。提交后将在更正日期自动生成红字冲销凭证与新的规范研发归集凭证，遵循权威会计审计准则，不会擅自改写原凭证。'
           : '该凭证处于草稿状态，提交后将直接规范更新草稿分录并写入审计留痕。'
       }}
+    </NAlert>
+
+    <NAlert
+      v-if="isCapitalizedTarget"
+      type="info"
+      :bordered="false"
+      class="mb-4"
+    >
+      该待归集行属于「研发支出-资本化支出（4301002）」，只能归集到在生效日期已进入资本化阶段的项目；若列表为空，请先在「研发项目」设置项目的资本化开始日期。
     </NAlert>
 
     <NForm label-placement="top">

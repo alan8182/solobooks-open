@@ -100,6 +100,7 @@ interface Package {
     surchargeTotal?: number
     goodsLaborSales?: number
     serviceSales?: number
+    specialInvoiceSales?: number
     vatReduction?: number
     invoicedSales?: number
     uninvoicedSales?: number
@@ -147,6 +148,7 @@ interface Package {
     halvingApplied: boolean
     suggestedPayable: number
     previouslyPaid: number
+    previouslyPaidSource?: string
     notes: string[]
     deadline: DeadlineInfo
   } | null
@@ -257,13 +259,13 @@ const activeCard = ref<FilingCardKey>(
   validCards.includes(queryCard as FilingCardKey) ? (queryCard as FilingCardKey) : 'overview',
 )
 
-const cardTitleMap: Record<FilingCardKey, string> = {
+const cardTitleMap = computed<Record<FilingCardKey, string>>(() => ({
   overview: '报前核对与总览',
   vat: '增值税申报',
-  cit: '企业所得税预缴',
+  cit: pkg.value?.citNotice?.citApplicable === false ? '经营所得个税预缴' : '企业所得税预缴',
   fin_statements: '财务报表报送',
   other_taxes: '其他税费确认',
-}
+}))
 
 async function load() {
   loading.value = true
@@ -300,7 +302,7 @@ function advanceAfterResolve(previousCard: FilingCardKey, actionText: string) {
   const nextCard = resolveNextPendingCard(pkg.value, previousCard)
   if (nextCard && nextCard !== previousCard) {
     activeCard.value = nextCard
-    message.success(`${actionText}，已自动切换到「${cardTitleMap[nextCard]}」`)
+    message.success(`${actionText}，已自动切换到「${cardTitleMap.value[nextCard]}」`)
   } else if (nextCard === previousCard) {
     message.success(`${actionText}，请继续确认本卡片剩余待办项`)
   } else {
@@ -368,13 +370,18 @@ interface IitAnnualCard {
     donationExcess?: number
     salaryBase?: number
     finesAndPenalties?: number
+    mixedUseExcess?: number
     items?: Array<{ code: string; label: string; amount: number; basis: string }>
   }
   deductions?: { total: number; statutory: number }
   taxableIncome?: number
+  priorYearLoss?: number
+  priorYearLossDeducted?: number
+  priorYearLossSource?: string
   tax?: number
   halvingApplied?: boolean
   prepaidTotal?: number
+  prepaidSource?: string
   finalPayable?: number
   finalRefund?: number
   notes?: string[]
@@ -387,8 +394,9 @@ const iitAnnualInput = ref<{
   ownerSalary: number | null
   statutoryDeduction: number | null
   specialAdditionalDeductions: number | null
+  priorYearLoss: number | null
   prepaidTotal: number | null
-}>({ ownerSalary: null, statutoryDeduction: null, specialAdditionalDeductions: null, prepaidTotal: null })
+}>({ ownerSalary: null, statutoryDeduction: null, specialAdditionalDeductions: null, priorYearLoss: null, prepaidTotal: null })
 const iitAnnualYearOptions = Array.from({ length: 3 }).map((_, i) => {
   const year = now.getFullYear() - i
   return { label: `${year} 年度`, value: year }
@@ -402,6 +410,7 @@ async function loadIitAnnual() {
     if (input.ownerSalary != null) payload.ownerSalary = input.ownerSalary
     if (input.statutoryDeduction != null) payload.statutoryDeduction = input.statutoryDeduction
     if (input.specialAdditionalDeductions != null) payload.specialAdditionalDeductions = input.specialAdditionalDeductions
+    if (input.priorYearLoss != null) payload.priorYearLoss = input.priorYearLoss
     if (input.prepaidTotal != null) payload.prepaidTotal = input.prepaidTotal
     const data = (await apiClient.post<IitAnnualCard>('/api/tax-filing/iit-annual-assist', payload)) as unknown as IitAnnualCard
     if (!data.applicable) {
@@ -523,6 +532,7 @@ const vatGuideData = computed<VatFilingGuideData>(() => ({
   totalSales: pkg.value?.vat.totalSales ?? 0,
   goodsLaborSales: pkg.value?.vat.goodsLaborSales ?? 0,
   serviceSales: pkg.value?.vat.serviceSales ?? 0,
+  specialInvoiceSales: pkg.value?.vat.specialInvoiceSales ?? 0,
   isBelowThreshold: pkg.value?.vat.isBelowThreshold ?? true,
   vatPayable: pkg.value?.summary.vatPayable ?? pkg.value?.vat.totalVatPayable ?? 0,
   vatReduction: pkg.value?.vat.vatReduction ?? 0,
@@ -608,7 +618,8 @@ const allDeadlines = computed(() => {
   if (!pkg.value) return []
   const list: (DeadlineInfo | ChecklistItem)[] = []
   if (pkg.value.vat?.deadline) list.push(pkg.value.vat.deadline)
-  if (pkg.value.cit?.deadline) list.push(pkg.value.cit.deadline)
+  const incomeDeadline = pkg.value.cit?.deadline ?? pkg.value.businessIncomeIit?.deadline
+  if (incomeDeadline) list.push(incomeDeadline)
   if (pkg.value.checklist) list.push(...pkg.value.checklist)
   return list
 })
@@ -623,7 +634,7 @@ const taskStats = computed(() => {
   if (!pkg.value) return { total: 0, resolved: 0, filed: 0, waived: 0, pending: 0, overdue: 0 }
   const slots = [
     pkg.value.vat?.deadline,
-    pkg.value.cit?.deadline,
+    pkg.value.cit?.deadline ?? pkg.value.businessIncomeIit?.deadline,
     ...(pkg.value.checklist ?? []),
   ].filter((s): s is DeadlineInfo | ChecklistItem => !!s && !!s.status)
   const filed = slots.filter(s => s.status === 'filed').length
@@ -690,7 +701,11 @@ const switcherCards = computed(() => {
       step: 2,
       title: '增值税申报',
       metric: p.summary.vatPayable > 0 ? `应缴 ¥${money(p.summary.vatPayable)}` : '免征 ¥0.00',
-      sub: p.vat.isBelowThreshold ? '小规模未超 30 万免税' : '按 1% 征收率填报',
+      sub: p.vat.isBelowThreshold
+        ? (p.summary.vatPayable > 0 || (p.vat.specialInvoiceSales ?? 0) > 0
+            ? '未超免税线 · 专票按 1% 缴税'
+            : '小规模未超 30 万免税')
+        : '按 1% 征收率填报',
       tag: statusTag(p.vat.deadline.status),
       isDone: p.vat.deadline.status === 'filed' || p.vat.deadline.status === 'waived',
     },
@@ -725,15 +740,25 @@ const switcherCards = computed(() => {
             tag: { text: '不适用', type: 'default' as const },
             isDone: true,
           },
-    {
-      key: 'fin_statements' as FilingCardKey,
-      step: 4,
-      title: '财务报表报送',
-      metric: '标准三表 XLS',
-      sub: '一键导出上传税局',
-      tag: statusTag(finStatus),
-      isDone: finStatus === 'filed' || finStatus === 'waived',
-    },
+    finStatementCheckItem.value
+      ? {
+          key: 'fin_statements' as FilingCardKey,
+          step: 4,
+          title: '财务报表报送',
+          metric: '标准三表 XLS',
+          sub: '一键导出上传税局',
+          tag: statusTag(finStatus),
+          isDone: finStatus === 'filed' || finStatus === 'waived',
+        }
+      : {
+          key: 'fin_statements' as FilingCardKey,
+          step: 4,
+          title: '财务报表报送',
+          metric: '无需报送',
+          sub: '当前认定表未包含财报',
+          tag: { text: '无需报送', type: 'default' as const },
+          isDone: true,
+        },
     {
       key: 'other_taxes' as FilingCardKey,
       step: 5,
@@ -1084,12 +1109,12 @@ usePageRefresh(load)
                   {{
                     pkg.deductionMaterials.pendingDeductibility > 0
                       ? `有 ¥ ${money(pkg.deductionMaterials.pendingDeductibility)} 支出待确认扣除资料（发票/收据）`
-                      : '支出扣除资料齐备，企业所得税税前扣除无忧'
+                      : `支出扣除资料齐备，${pkg.citNotice?.incomeTaxLabel || '企业所得税'}税前扣除无忧`
                   }}
                 </span>
                 <NTooltip trigger="hover">
                   <template #trigger><i class="ri-information-line sub-info-icon" /></template>
-                  小规模纳税人不抵扣进项增值税；这里展示的是企业所得税税前扣除资料状态，按发票/收据确认情况逐笔标记
+                  小规模纳税人不抵扣进项增值税；这里展示的是{{ pkg.citNotice?.incomeTaxLabel || '企业所得税' }}税前扣除资料状态，按发票/收据确认情况逐笔标记
                 </NTooltip>
               </div>
               <div class="deduction-four-columns">
@@ -1389,9 +1414,15 @@ usePageRefresh(load)
                     </div>
                     <div class="item-amount-val">-¥ {{ money(pkg.businessIncomeIit.halvingReduction) }}</div>
                   </div>
+                  <div class="handcard-item" v-if="(pkg.businessIncomeIit.previouslyPaid || 0) > 0">
+                    <div class="handcard-item-top">
+                      <span class="item-label">本年已预缴（自动汇总）</span>
+                    </div>
+                    <div class="item-amount-val">-¥ {{ money(pkg.businessIncomeIit.previouslyPaid) }}</div>
+                  </div>
                   <div class="handcard-item">
                     <div class="handcard-item-top">
-                      <span class="item-label">本期待缴（已缴待核）</span>
+                      <span class="item-label">本期待缴（已扣减已预缴）</span>
                     </div>
                     <div class="item-amount-val" :class="{ 'is-zero-val': !pkg.businessIncomeIit.suggestedPayable }">
                       ¥ {{ money(pkg.businessIncomeIit.suggestedPayable) }}
@@ -1433,7 +1464,7 @@ usePageRefresh(load)
                   </div>
                   <div class="handcard-item">
                     <div class="handcard-item-top">
-                      <span class="item-label">纳税调增（业主工资/限额/无票）</span>
+                      <span class="item-label">纳税调增（业主工资/限额/无票/混用）</span>
                       <NTooltip v-if="iitAnnual.adjustments?.items?.length" trigger="hover">
                         <template #trigger>
                           <i class="ri-information-line sub-info-icon" />
@@ -1445,9 +1476,17 @@ usePageRefresh(load)
                     </div>
                     <div class="item-amount-val">+¥ {{ money(iitAnnual.adjustments?.total) }}</div>
                   </div>
+                  <div class="handcard-item" v-if="(iitAnnual.adjustments?.mixedUseExcess || 0) > 0">
+                    <div class="handcard-item-top"><span class="item-label">家商混用 60% 调增</span></div>
+                    <div class="item-amount-val">+¥ {{ money(iitAnnual.adjustments?.mixedUseExcess) }}</div>
+                  </div>
                   <div class="handcard-item">
                     <div class="handcard-item-top"><span class="item-label">合计扣除（含 6 万）</span></div>
                     <div class="item-amount-val">-¥ {{ money(iitAnnual.deductions?.total) }}</div>
+                  </div>
+                  <div class="handcard-item" v-if="(iitAnnual.priorYearLossDeducted || 0) > 0">
+                    <div class="handcard-item-top"><span class="item-label">弥补以前年度亏损</span></div>
+                    <div class="item-amount-val">-¥ {{ money(iitAnnual.priorYearLossDeducted) }}</div>
                   </div>
                   <div class="handcard-item">
                     <div class="handcard-item-top"><span class="item-label">应纳税所得额</span></div>
@@ -1476,8 +1515,25 @@ usePageRefresh(load)
                   <label>专项附加扣除
                     <NInputNumber v-model:value="iitAnnualInput.specialAdditionalDeductions" :min="0" :precision="2" size="small" style="width: 140px" />
                   </label>
+                  <label>弥补以前年度亏损
+                    <NInputNumber
+                      v-model:value="iitAnnualInput.priorYearLoss"
+                      :min="0"
+                      :precision="2"
+                      size="small"
+                      style="width: 140px"
+                      :placeholder="(iitAnnual.priorYearLoss || 0) > 0 ? `自动 ${money(iitAnnual.priorYearLoss)}` : '缺省取期初备忘'"
+                    />
+                  </label>
                   <label>已预缴合计
-                    <NInputNumber v-model:value="iitAnnualInput.prepaidTotal" :min="0" :precision="2" size="small" style="width: 140px" />
+                    <NInputNumber
+                      v-model:value="iitAnnualInput.prepaidTotal"
+                      :min="0"
+                      :precision="2"
+                      size="small"
+                      style="width: 140px"
+                      :placeholder="(iitAnnual.prepaidTotal || 0) > 0 ? `自动 ${money(iitAnnual.prepaidTotal)}` : '自动汇总回执'"
+                    />
                   </label>
                   <NButton size="small" @click="loadIitAnnual">重新测算</NButton>
                 </div>
@@ -1727,7 +1783,19 @@ usePageRefresh(load)
                 </NTag>
                 <span class="task-deadline-text">{{ deadlineText(finStatementCheckItem) }}</span>
               </div>
+              <div class="task-status-box" v-else>
+                <NTag size="small" type="default" :bordered="false">无需报送</NTag>
+              </div>
             </div>
+
+            <NAlert
+              v-if="!finStatementCheckItem"
+              type="info"
+              :bordered="false"
+              style="margin-bottom: 12px;"
+            >
+              当前主体已同步税费种认定表且未包含财务报表报送义务，通常无需按季报送；如主管税务局另有要求，仍可在下方导出标准三表 XLS。
+            </NAlert>
 
             <!-- 财务报表两步极简指引手卡 -->
             <div class="quick-copy-handcard">

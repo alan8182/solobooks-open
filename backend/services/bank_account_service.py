@@ -23,7 +23,7 @@ from core.money import ZERO, money, money_text
 from db.models import BankAccount
 from db.session import session_scope
 
-ACCOUNT_TYPES = ("basic", "general")
+ACCOUNT_TYPES = ("basic", "general", "personal_biz")
 _DEFAULT_PLACEHOLDER_NAME = "默认对公账户"
 _BALANCE_TOLERANCE = Decimal("0.01")
 
@@ -74,11 +74,28 @@ def _parse_opening_balance(value: Any) -> Decimal:
         raise ValueError(f"期初余额格式不合法：{value!r}") from exc
 
 
-def _validate_account_type(value: Any, *, default: str = "general") -> str:
+def _validate_account_type(
+    value: Any,
+    *,
+    default: str = "general",
+    allow_personal_biz: bool = False,
+) -> str:
     text_val = str(value or "").strip().lower() or default
     if text_val not in ACCOUNT_TYPES:
-        raise ValueError("账户类型仅支持 basic（基本户）或 general（一般户）")
+        raise ValueError("账户类型仅支持 basic（基本户）、general（一般户）或 personal_biz（经营专用个人卡）")
+    if text_val == "personal_biz" and not allow_personal_biz:
+        raise ValueError("有限责任公司仅支持 basic（基本户）或 general（一般户），不支持将个人卡设为对公银行账户")
     return text_val
+
+
+async def _allow_personal_biz_account(session: AsyncSession, company_id: str) -> bool:
+    from db.models import Company
+    from services.company_entity_service import normalize_entity_type, pays_corporate_income_tax
+
+    row = await session.get(Company, company_id)
+    payload = row.payload if row is not None and isinstance(row.payload, dict) else {}
+    entity_type = normalize_entity_type(payload.get("type"))
+    return not pays_corporate_income_tax(entity_type)
 
 
 async def _clear_other_defaults(
@@ -222,11 +239,12 @@ async def create_bank_account(
         raise ValueError("请填写银行账户名称（如「招商银行基本户」）")
     clean_bank = str(bank_name or "").strip()
     clean_no = normalize_account_no(account_no)
-    clean_type = _validate_account_type(account_type)
     clean_opening = _parse_opening_balance(opening_balance)
     clean_note = str(note or "").strip()
 
     async def _run(s: AsyncSession) -> dict[str, Any]:
+        allow_personal_biz = await _allow_personal_biz_account(s, company_id)
+        clean_type = _validate_account_type(account_type, allow_personal_biz=allow_personal_biz)
         active = await _list_models(s, company_id, include_inactive=False)
         if any(row.name.strip() == clean_name for row in active):
             raise ValueError(f"已存在同名启用账户「{clean_name}」，请换一个名称区分")
@@ -304,7 +322,12 @@ async def update_bank_account(
         if account_no is not None:
             model.account_no = normalize_account_no(account_no)
         if account_type is not None:
-            model.account_type = _validate_account_type(account_type)
+            if account_type == model.account_type:
+                # 主体后来从个体户/个独切回有限公司时，允许继续编辑存量经营专卡的名称/备注等字段
+                model.account_type = _validate_account_type(account_type, allow_personal_biz=True)
+            else:
+                allow_personal_biz = await _allow_personal_biz_account(s, company_id)
+                model.account_type = _validate_account_type(account_type, allow_personal_biz=allow_personal_biz)
         if opening_balance is not None:
             model.opening_balance = _parse_opening_balance(opening_balance)
         if note is not None:

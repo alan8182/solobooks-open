@@ -10,6 +10,7 @@
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
+from services.company_entity_service import pays_corporate_income_tax
 from services.todo_service import _has_invoice, _silent_non_invoice_expense_reason
 
 _SALARY_SETTLEMENT_SOURCES = frozenset(
@@ -40,6 +41,8 @@ def calculate_health_score(
     target_month: str = "",
     checks: Optional[Dict[str, Any]] = None,
     todos: Optional[List[Dict[str, Any]]] = None,
+    *,
+    entity_type: str = "ltd",
 ) -> Dict[str, Any]:
     """计算百分制经营健康度评分。
 
@@ -181,10 +184,15 @@ def calculate_health_score(
         large_ded = min(large_cnt * 3, 10)
         invoice_score -= large_ded
         large_total = sum((_to_decimal(e.get("amount", 0)) for e in large_unbilled_expenses), Decimal("0"))
+        unbilled_desc = (
+            "大额支出无合规凭据，企业所得税汇算清缴时需调增补税"
+            if pays_corporate_income_tax(entity_type)
+            else "大额支出无合规凭据，经营所得年度汇算清缴（B 表）时需调增补税"
+        )
         add_penalty(
             "invoice",
             f"{large_cnt} 笔单笔超千元无票支出 (共 ¥{large_total:,.2f})",
-            "大额支出无合规凭据，企业所得税汇算清缴时需调增补税",
+            unbilled_desc,
             large_ded,
             "high",
             f"/ledger?billingStatus=missing&minAmount=1000&month={target_month}",

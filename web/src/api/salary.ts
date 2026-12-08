@@ -138,7 +138,49 @@ export interface SalarySheet {
   company_housing_fund_total?: number
   carryForward?: CarryForwardMeta | null
   missingEmployeesSignal?: MissingEmployeesSignal | null
+  /** 草稿相对花名册的结构性陈旧（姓名/基本工资/增删行），用于提示「按花名册刷新」 */
+  rosterSync?: { stale: boolean; count: number } | null
   records: SalaryRecord[]
+}
+
+export interface RosterSyncFieldChange {
+  key: 'employee_name' | 'base_salary' | 'personal_social_security' | 'company_social_security' | string
+  label: string
+  from: string
+  to: string
+}
+
+export interface RosterSyncChange {
+  employeeId: string
+  employeeName: string
+  fields: RosterSyncFieldChange[]
+}
+
+export interface RosterSyncAddition {
+  employeeId: string
+  employeeName: string
+}
+
+export interface RosterSyncRemoval {
+  employeeId: string
+  employeeName: string
+  reason: string
+}
+
+export interface RosterSyncPreview {
+  canSync: boolean
+  status: string
+  reason?: string
+  changes: RosterSyncChange[]
+  additions: RosterSyncAddition[]
+  removals: RosterSyncRemoval[]
+  total: number
+}
+
+export interface EmployeeSheetSyncResult {
+  success: boolean
+  /** removed=已从本月草稿移除；not_draft=本月已计提未改动；read_only=早于启用月未改动；其余无需联动 */
+  sheetSync?: 'removed' | 'not_draft' | 'read_only' | 'no_sheet' | 'not_in_sheet' | 'no_month'
 }
 
 export interface PayrollLiabilitySuggestion {
@@ -205,8 +247,14 @@ export function importEmployees(rows: EmployeeImportRow[]): Promise<EmployeeImpo
   return apiClient.post<EmployeeImportResult>('/api/salary/employees/import', { rows })
 }
 
-export function addEmployee(data: Employee): Promise<Employee> {
-  return apiClient.post<Employee>('/api/salary/employees', data)
+export function addEmployee(
+  data: Employee,
+  opts?: { month?: string; recalculate?: boolean },
+): Promise<Employee> {
+  const params = opts?.recalculate && opts?.month
+    ? { month: opts.month, recalculate: true }
+    : undefined
+  return apiClient.post<Employee>('/api/salary/employees', data, { params })
 }
 
 export function updateEmployee(
@@ -220,8 +268,9 @@ export function updateEmployee(
   return apiClient.put<Employee>(`/api/salary/employees/${id}`, data, { params })
 }
 
-export function deleteEmployee(id: string): Promise<{ success: boolean }> {
-  return apiClient.delete<{ success: boolean }>(`/api/salary/employees/${id}`)
+export function deleteEmployee(id: string, opts?: { month?: string }): Promise<EmployeeSheetSyncResult> {
+  const params = opts?.month ? { month: opts.month } : undefined
+  return apiClient.delete<EmployeeSheetSyncResult>(`/api/salary/employees/${id}`, { params })
 }
 
 export function getSalarySheet(month: string): Promise<SalarySheet> {
@@ -230,6 +279,16 @@ export function getSalarySheet(month: string): Promise<SalarySheet> {
 
 export function syncSalarySheetFromPrevious(month: string): Promise<SalarySheet> {
   return apiClient.post<SalarySheet>(`/api/salary/sheets/${month}/sync-previous`)
+}
+
+/** 只读预览：草稿工资表按最新花名册刷新会改动哪些人。 */
+export function previewSalaryRosterSync(month: string): Promise<RosterSyncPreview> {
+  return apiClient.get<RosterSyncPreview>(`/api/salary/sheets/${month}/roster-diff`)
+}
+
+/** 按最新花名册刷新草稿工资表（只动草稿；已计提/已发放月份不受影响）。 */
+export function syncSalarySheetRoster(month: string): Promise<SalarySheet> {
+  return apiClient.post<SalarySheet>(`/api/salary/sheets/${month}/sync-roster`)
 }
 
 export function updateSalaryRecords(month: string, records: Partial<SalaryRecord>[]): Promise<SalarySheet> {
@@ -376,6 +435,8 @@ export interface TaxPreview {
   prepaidTax: string
   taxDue: string
   monthlySpecialAdditional: string
+  ownerIitExempt?: boolean
+  ownerIitNotice?: string
 }
 
 export function previewSalaryTax(payload: {

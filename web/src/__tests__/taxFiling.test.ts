@@ -139,6 +139,22 @@ describe('tax filing calculation & intelligence copilot utilities', () => {
         summary: { vatPayable: 3960.4, citPayable: 0 },
       })
       expect(insight.detail).toContain('经营所得（5%–35%）')
+      expect(insight.detail).toContain('经营所得个人所得税预缴测算见卡片 3')
+      expect(insight.detail).not.toContain('当前作业包不测算')
+      expect(insight.detail).not.toContain('企业所得税')
+    })
+
+    it('shows estimated business income IIT payable when citApplicable is false and iitPayable is provided', () => {
+      const insight = generateTaxCopilotInsight({
+        vat: { totalSales: 400000, isBelowThreshold: false, totalVatPayable: 3960.4 },
+        cit: null,
+        citNotice: { citApplicable: false, incomeTaxLabel: '经营所得个人所得税' },
+        crossCheck: { consistent: true },
+        summary: { vatPayable: 3960.4, citPayable: 0, iitPayable: 1200 },
+      })
+      expect(insight.detail).toContain('1,200.00')
+      expect(insight.detail).toContain('测算明细见卡片 3')
+      expect(insight.detail).not.toContain('当前作业包不测算')
       expect(insight.detail).not.toContain('企业所得税')
     })
   })
@@ -336,6 +352,28 @@ describe('tax filing calculation & intelligence copilot utilities', () => {
       }
       expect(resolveNextPendingCard(pkg, 'other_taxes')).toBeNull()
     })
+
+    it('treats pending businessIncomeIit deadline as pending cit card when cit is null', () => {
+      const pkg = {
+        vat: { deadline: { status: 'filed' } },
+        cit: null,
+        businessIncomeIit: { deadline: { status: 'pending' } },
+        checklist: [
+          { taxKind: 'fin_statements', status: 'filed' },
+          { taxKind: 'stamp_duty', status: 'filed' },
+        ],
+      }
+      expect(isFilingCardPending(pkg, 'cit')).toBe(true)
+      expect(resolveNextPendingCard(pkg, 'overview')).toBe('cit')
+      expect(resolveNextPendingCard(pkg, 'vat')).toBe('cit')
+
+      const pkgFiled = {
+        ...pkg,
+        businessIncomeIit: { deadline: { status: 'filed' } },
+      }
+      expect(isFilingCardPending(pkgFiled, 'cit')).toBe(false)
+      expect(resolveNextPendingCard(pkgFiled, 'vat')).toBeNull()
+    })
   })
 
   describe('buildVatFilingGuide', () => {
@@ -449,6 +487,38 @@ describe('tax filing calculation & intelligence copilot utilities', () => {
     it('keeps a two-step zero filing card in both modes', () => {
       expect(buildVatFilingGuide({ totalSales: 0 }, 'confirm').steps).toHaveLength(2)
       expect(buildVatFilingGuide({ totalSales: 0 }, 'form').steps).toHaveLength(2)
+    })
+
+    it('separates special invoice taxable sales and exempt sales when below threshold with special invoices', () => {
+      const formGuide = buildVatFilingGuide({
+        periodType: 'quarter',
+        totalSales: 180000,
+        goodsLaborSales: 30000,
+        serviceSales: 150000,
+        specialInvoiceSales: 100000,
+        isBelowThreshold: true,
+        vatPayable: 1000,
+        vatReduction: 2000,
+        surchargeTotal: 35,
+      }, 'form')
+      const main = formGuide.steps.find(step => step.title.startsWith('主表'))
+      expect(main?.amounts?.some(row => row.label.includes('第 1 栏') && row.amount === 100000)).toBe(true)
+      expect(main?.amounts?.some(row => row.label.includes('第 10 栏') && row.amount === 80000)).toBe(true)
+      expect(main?.amounts?.some(row => row.label.includes('第 22 栏') && row.amount === 1000)).toBe(true)
+      const surcharge = formGuide.steps.find(step => step.title.includes('附列资料（三）'))
+      expect(surcharge?.detail).toContain('教育费附加与地方教育附加全额免征')
+      expect(surcharge?.amounts?.[0].amount).toBe(35)
+
+      const insight = generateTaxCopilotInsight({
+        vat: { totalSales: 180000, specialInvoiceSales: 100000, isBelowThreshold: true, totalVatPayable: 1000 },
+        cit: null,
+        citNotice: { citApplicable: false, incomeTaxLabel: '经营所得个人所得税' },
+        crossCheck: { consistent: true },
+        summary: { vatPayable: 1000, citPayable: 0, iitPayable: 0 },
+      })
+      expect(insight.badgeText).toBe('含专票需缴税')
+      expect(insight.detail).not.toContain('已超小规模季度 30 万元免税门槛')
+      expect(insight.detail).toContain('教育费附加与地方教育附加免征')
     })
   })
 })

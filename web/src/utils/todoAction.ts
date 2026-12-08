@@ -330,3 +330,33 @@ export function showCardCheckbox(todo: TodoItem, isBatchMode: boolean): boolean 
   if (isBatchMode || todo.done) return true
   return !['invoice_unpaid', 'owner_transfer_nature', 'filing_deadline', 'tax_registration_unsynced'].includes(ruleId)
 }
+
+export interface TodoCounts {
+  pendingCount: number
+  highCount: number
+  doneCount: number
+}
+
+/** 唯一计数口径：忽略已忽略（dismissed）条目，分别统计待处理、紧急（priority === 'high'）与已办结数。 */
+export function summarizeTodoCounts(
+  todos: readonly Pick<TodoItem, 'done' | 'dismissed' | 'priority'>[],
+): TodoCounts {
+  let pendingCount = 0
+  let highCount = 0
+  let doneCount = 0
+  for (const t of todos) {
+    if (t.dismissed) continue
+    if (t.done) {
+      doneCount += 1
+    } else {
+      pendingCount += 1
+      if (t.priority === 'high') highCount += 1
+    }
+  }
+  return { pendingCount, highCount, doneCount }
+}
+
+export function formatTodoBadgeText(count: number): string {
+  if (count <= 0) return ''
+  return count > 99 ? '99+' : String(count)
+}

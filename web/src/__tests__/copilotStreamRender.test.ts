@@ -207,3 +207,66 @@ describe('copilot 输入框 IME 回车守卫', () => {
     wrapper.unmount()
   })
 })
+
+describe('copilot 额度耗尽提示', () => {
+  it('额度耗尽显示明确卡片、不显示重试，并提供解锁入口', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await sendMessage(wrapper)
+
+    harness.onEvent!({
+      type: 'error',
+      code: 'QUOTA_EXCEEDED',
+      context: { planCode: 'trial', promoEligible: true, isCompanyOwner: true },
+    })
+    harness.resolveStream!()
+    await flushPromises()
+
+    expect(wrapper.find('.quota-exceeded-notice').exists()).toBe(true)
+    expect(wrapper.find('.quota-exceeded-title').text()).toBe('本期体验额度已用完')
+    expect(wrapper.find('.msg-bubble.is-error').exists()).toBe(false)
+    expect(wrapper.find('.retry-inline-btn').exists()).toBe(false)
+
+    const promoButton = wrapper
+      .findAll('.quota-exceeded-btn')
+      .find((button) => button.text().includes('¥1 解锁 80 万'))
+    expect(promoButton).toBeTruthy()
+    await promoButton!.trigger('click')
+    expect(harness.push).toHaveBeenCalledWith('/mine/plan?promo=first_month')
+    wrapper.unmount()
+  })
+
+  it('企业成员只看到联系所有者，没有购买按钮', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await sendMessage(wrapper)
+
+    harness.onEvent!({
+      type: 'error',
+      code: 'QUOTA_EXCEEDED',
+      context: { planCode: 'trial', promoEligible: true, isCompanyOwner: false },
+    })
+    harness.resolveStream!()
+    await flushPromises()
+
+    expect(wrapper.find('.quota-exceeded-title').text()).toBe('当前企业 AI 额度已用完')
+    expect(wrapper.find('.quota-exceeded-actions').exists()).toBe(false)
+    expect(wrapper.find('.retry-inline-btn').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('普通 error 仍显示红色错误和重试', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await sendMessage(wrapper)
+
+    harness.onEvent!({ type: 'error', message: 'AI 处理失败' })
+    harness.resolveStream!()
+    await flushPromises()
+
+    expect(wrapper.find('.msg-bubble.is-error').exists()).toBe(true)
+    expect(wrapper.find('.retry-inline-btn').exists()).toBe(true)
+    expect(wrapper.find('.quota-exceeded-notice').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})

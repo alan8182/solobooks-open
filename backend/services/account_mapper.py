@@ -479,6 +479,12 @@ CATEGORY_TO_ACCOUNT = {
         "accountType": "损益-费用",
         "defaultCounterparty": "2221006"  # 应交所得税
     },
+    "经营所得个税缴纳": {
+        "accountCode": "122102",
+        "accountName": "其他应收款-股东",
+        "accountType": "资产",
+        "defaultCounterparty": "1002"
+    },
 
     # ── 资本与往来 ──
     "股东投入": {
@@ -734,6 +740,7 @@ CATEGORY_GROUPS: dict[str, str] = {
     "资本公积": "资本",
     "股东垫付": "往来",
     "股东取现": "往来",
+    "经营所得个税缴纳": "往来",
     "股东垫付报销": "往来",
     "员工垫付报销": "往来",
     "微信支付结算": "收入",
@@ -757,6 +764,7 @@ _CATEGORY_DIRECTION_OVERRIDES: dict[str, str] = {
     "资本公积": "owner_transfer",
     "股东垫付": "owner_transfer",
     "股东取现": "owner_transfer",
+    "经营所得个税缴纳": "owner_transfer",
     "其他应收款": "owner_transfer",
     "其他应付款": "owner_transfer",
     "往来款": "owner_transfer",
@@ -772,6 +780,7 @@ CATEGORY_PROMPT_HINTS: dict[str, str] = {
     "社保公积金": "已计提时走工资模块缴纳",
     "个税代缴": "代扣代缴员工个税，走工资模块按流水核销应交个人所得税，不得记所得税费用",
     "税费缴纳": "小规模纳税人正常税款缴纳，含增值税/附加税等；不含罚款滞纳金",
+    "经营所得个税缴纳": "个体工商户/个人独资企业缴纳经营所得个人所得税属业主个人税负，记业主往来/提款（122102），不得记入 5801 所得税费用",
     "罚款支出": "税务罚款/逾期申报罚款/行政处罚等，企业所得税不得税前扣除",
     "税收滞纳金": "逾期缴税产生的滞纳金，企业所得税不得税前扣除",
     "政府补助": "政府补贴/稳岗返还/财政奖励/个税手续费返还等",
@@ -793,6 +802,7 @@ _OCR_VAT_RATE_BY_CATEGORY: dict[str, str] = {
     "员工福利费": "0%",
     "税费缴纳": "0%",
     "所得税费用": "0%",
+    "经营所得个税缴纳": "0%",
     "营业外支出": "0%",
     "罚款支出": "0%",
     "税收滞纳金": "0%",
@@ -814,6 +824,7 @@ _OCR_EXCLUDED_CATEGORIES: set[str] = {
     "工资发放",
     "社保公积金",
     "个税代缴",
+    "经营所得个税缴纳",
     "往来款",
     "往来退款",
     "其他应收款",
@@ -997,6 +1008,32 @@ def _normalize_category_alias(direction: str, category: str) -> str:
     return cat
 
 
+def normalize_income_tax_category(category: str, entity_type: str) -> str:
+    """非有限公司不得将缴税记入 5801 所得税费用，统一归为经营所得个税缴纳（122102）。"""
+    from services.company_entity_service import pays_corporate_income_tax
+
+    cat = str(category or "").strip()
+    if pays_corporate_income_tax(entity_type):
+        return cat
+    if cat == "所得税费用":
+        return "经营所得个税缴纳"
+    return cat
+
+
+def normalize_entry_income_tax_payload(payload: dict, entity_type: str) -> dict:
+    """非有限公司入账时拦截误选的 5801 所得税费用，改记业主往来/提款（122102）。"""
+    normalized_cat = normalize_income_tax_category(str(payload.get("category") or ""), entity_type)
+    if normalized_cat == str(payload.get("category") or "").strip():
+        return payload
+    explicit_code = str(payload.get("accountCode") or "").strip()
+    if explicit_code and explicit_code != "5801":
+        return payload
+    next_payload = {**payload, "category": normalized_cat, "direction": "owner_transfer"}
+    next_payload.pop("accountCode", None)
+    next_payload.pop("accountName", None)
+    return next_payload
+
+
 def is_custom_account_override(direction: str, category: str, account_code: Any) -> bool:
     """判断是否显式选择了常见映射以外的会计科目（或不同于分类默认映射的科目）。"""
     explicit_code = str(account_code or "").strip()
@@ -1173,7 +1210,7 @@ def get_voucher_hint(
             "credit": [{"accountCode": counterparty, "accountName": cp_name, "amount": amount}]
         }
     elif direction == "owner_transfer":
-        outflow = amount < 0 or category in ("股东取现", "股东垫付报销", "员工垫付报销")
+        outflow = amount < 0 or category in ("股东取现", "股东垫付报销", "员工垫付报销", "经营所得个税缴纳")
         amount_abs = abs(amount)
         if outflow:
             # 借: 往来科目 (122102/122103/2241), 贷: 银行存款 (1002)

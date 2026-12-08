@@ -13,6 +13,7 @@ export interface RdProjectInput {
   manager?: string
   startDate: string
   endDate?: string
+  capitalizationStartDate?: string | null
   status: 'draft' | 'active' | 'completed'
   initiationDocumentStatus: 'missing' | 'partial' | 'complete'
   notes?: string
@@ -27,6 +28,7 @@ export interface RdLedgerItem {
   projectName: string
   expenseTypeLabel: string
   accountCode: string
+  stage?: 'expensed' | 'capitalized'
   amount: number
   allocationRate: number
   allocationMethod: string
@@ -41,6 +43,7 @@ export interface RdUnallocatedItem {
   summary: string
   accountCode: string
   accountName: string
+  stage?: 'expensed' | 'capitalized'
   amount: number
   reason: string
   status: 'draft' | 'pending_review' | 'posted'
@@ -68,8 +71,13 @@ export interface RdReconciliationSummary {
   difference: number
   isReconciled: boolean
   unallocatedCount: number
+  taxDeductionApplicable?: boolean
+  taxDeductionNotice?: string
   /** 资本化研发支出（4301002）净额：不参与费用化归集与当期加计，仅在提示里亮边界 */
   capitalizedExpenseAmount?: string
+  capitalizedAllocatedAmount?: string
+  capitalizedUnallocatedAmount?: string
+  transferredToIntangibleAmount?: string
   capitalizedExpenseNote?: string
   policyStatus: 'suggested' | 'waiting_review' | 'not_included'
   projectSummary: Array<{ projectId: string; projectCode: string; projectName: string; amount: number }>
@@ -172,7 +180,60 @@ export function createRdEvidence(data: RdEvidenceInput): Promise<RdEvidenceDocum
   return apiClient.post('/api/rd/evidence', data)
 }
 
-/** 官方 12 列研发支出辅助账（一项目×年度一 sheet）。后端生成 xlsx。 */
+export interface RdDeductionAmounts {
+  personnel: string
+  directInput: string
+  depreciation: string
+  amortization: string
+  design: string
+  firstFiveSubtotal: string
+  otherRelated: string
+  otherRelatedAdjusted: string | null
+  outsourcedDomestic: string
+  outsourcedDomesticAllowed: string
+  outsourcedOverseas: string
+  outsourcedOverseasAdjusted: string | null
+  allowedTotal: string
+}
+
+export interface RdDeductionRow extends RdDeductionAmounts {
+  projectId: string
+  projectCode: string
+  projectName: string
+  completion: '未结束' | '已结束'
+  expenditureType: '费用化' | '资本化'
+}
+
+export interface RdDeductionSummary {
+  year: number
+  startDate: string
+  endDate: string
+  taxId: string
+  companyName: string
+  policyBasis: string
+  warnings: Array<{ code: string; level: 'info' | 'warning' | 'error'; message: string }>
+  rows: RdDeductionRow[]
+  capitalizedSubtotal: RdDeductionAmounts
+  expensedSubtotal: RdDeductionAmounts
+  otherItems: RdDeductionAmounts
+  total: RdDeductionAmounts
+  limits: {
+    otherRelated: { actual: string; cap: string; adjusted: string; isLimited: boolean }
+    overseas: { actual: string; base80: string; cap: string; adjusted: string; isLimited: boolean }
+  }
+  projectCount: number
+  taxDeductionApplicable?: boolean
+  taxDeductionNotice?: string
+}
+
+export function getRdDeductionSummary(params: {
+  startDate: string
+  endDate: string
+}): Promise<RdDeductionSummary> {
+  return apiClient.get('/api/rd/deduction-summary', { params })
+}
+
+/** 官方 12/14 列研发支出辅助账（含 17 列汇总表）。后端生成 xlsx。 */
 export function exportRdOfficialAuxiliary(params: {
   startDate: string
   endDate: string

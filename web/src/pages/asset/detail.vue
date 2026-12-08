@@ -391,7 +391,7 @@ onMounted(load)
           <NSelect v-model:value="disposalForm.disposalType" :options="disposalTypeOptions" />
         </NFormItem>
         <NFormItem label="处置日期（该月不再计提折旧）">
-          <NDatePicker v-model:formatted-value="disposalForm.disposalDate" value-format="yyyy-MM-dd" type="date" style="width: 100%;" />
+          <NDatePicker v-model:formatted-value="disposalForm.disposalDate" value-format="yyyy-MM-dd" type="date" fast-month-select style="width: 100%;" />
         </NFormItem>
         <NFormItem :label="disposalForm.disposalType === 'transfer_out' ? '投资作价（元，必填）' : '处置价款 / 残料收入（元，不含税）'">
           <NInputNumber v-model:value="disposalForm.proceedsAmount" :min="0" :step="1000" style="width: 100%;" />

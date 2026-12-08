@@ -61,7 +61,6 @@ function navigateToVoucher(entryId: string) {
           class="recon-alert mb-4"
         >
           <div class="alert-row">
-            <i :class="reconciliation.isReconciled ? 'ri-checkbox-circle-fill' : 'ri-close-circle-fill'" class="recon-icon" />
             <div class="alert-desc">
               <span>
                 辅助账合计 <strong>{{ formatMoney(reconciliation.ledgerTotal) }}</strong>，
@@ -79,17 +78,25 @@ function navigateToVoucher(entryId: string) {
           </div>
         </NAlert>
 
-        <!-- 资本化支出边界提示：4301002 是资产性质，不参与费用化归集与当期加计 -->
+        <!-- 资本化支出边界与明细（4301002） -->
         <NAlert
-          v-if="reconciliation.capitalizedExpenseNote"
-          type="warning"
+          v-if="
+            reconciliation.capitalizedExpenseNote
+              || Number(reconciliation.capitalizedAllocatedAmount || 0) !== 0
+              || Number(reconciliation.transferredToIntangibleAmount || 0) !== 0
+          "
+          :type="reconciliation.capitalizedExpenseNote ? 'warning' : 'info'"
           :bordered="false"
           class="recon-alert mb-4"
         >
           <div class="alert-row">
-            <i class="ri-information-fill recon-icon" />
             <div class="alert-desc">
-              <span>{{ reconciliation.capitalizedExpenseNote }}</span>
+              <span v-if="reconciliation.capitalizedExpenseNote">{{ reconciliation.capitalizedExpenseNote }}</span>
+              <span>
+                已归集资本化：<strong>{{ formatMoney(Number(reconciliation.capitalizedAllocatedAmount || 0)) }}</strong>，
+                待归集资本化：<strong>{{ formatMoney(Number(reconciliation.capitalizedUnallocatedAmount || 0)) }}</strong>，
+                已转无形资产：<strong>{{ formatMoney(Number(reconciliation.transferredToIntangibleAmount || 0)) }}</strong>。
+              </span>
             </div>
           </div>
         </NAlert>
@@ -308,9 +315,6 @@ function navigateToVoucher(entryId: string) {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.recon-icon {
-  font-size: 20px;
 }
 .alert-desc {
   display: flex;

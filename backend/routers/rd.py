@@ -17,6 +17,7 @@ from deps.auth import AuthContext, require_auth
 from models.schemas import RdProjectCreate, RdProjectResponse, RdProjectUpdate
 from services.account_service import get_user_profile
 from services.accounting_core_service import get_idempotent_response, save_idempotent_response
+from services.rd_deduction_service import build_deduction_summary
 from services.rd_export_service import build_audit_papers_workbook, build_official_auxiliary_workbook
 from services.rd_service import (
     RD_EXPENSE_TYPES,
@@ -210,6 +211,21 @@ async def correct_unallocated(
     return response
 
 
+async def _rd_tax_deduction_meta(company_id: str) -> dict[str, Any]:
+    from services.company_entity_service import get_company_entity_type, pays_corporate_income_tax
+
+    entity_type = await get_company_entity_type(company_id)
+    applicable = pays_corporate_income_tax(entity_type)
+    return {
+        "taxDeductionApplicable": applicable,
+        "taxDeductionNotice": (
+            ""
+            if applicable
+            else "当前主体为个体工商户/个人独资企业，不缴纳企业所得税，不适用研发费用税前加计扣除优惠；本模块仍可用于内部研发项目成本归集。"
+        ),
+    }
+
+
 @router.get("/reconciliation-summary")
 async def reconciliation_summary(
     start_date: date = Query(alias="startDate"),
@@ -220,11 +236,32 @@ async def reconciliation_summary(
     ctx: AuthContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
-    return await rd_reconciliation_summary(
+    summary = await rd_reconciliation_summary(
         session, ctx.company_id, ctx.user_id,
         start_date=start_date, end_date=end_date, policy_version=policy_version,
         region=region, program_batch=program_batch,
     )
+    meta = await _rd_tax_deduction_meta(ctx.company_id)
+    return {**summary, **meta}
+
+
+@router.get("/deduction-summary")
+async def deduction_summary(
+    start_date: date = Query(alias="startDate"),
+    end_date: date = Query(alias="endDate"),
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """2021 版研发支出辅助账汇总表（含 10% 其他相关费用合并限额、80% 境内及 2/3 境外委外限额）。只读。"""
+    summary = await build_deduction_summary(
+        session,
+        ctx.company_id,
+        ctx.user_id,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    meta = await _rd_tax_deduction_meta(ctx.company_id)
+    return {**summary, **meta}
 
 
 async def _company_display_name(user_id: str) -> str:

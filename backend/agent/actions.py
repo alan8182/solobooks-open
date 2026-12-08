@@ -9,6 +9,7 @@ create_entry(confirm=True)），保证 agent 发起的账与手工记账走完�
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -247,6 +248,7 @@ async def approve_action(
     stale_error: AccountingError | None = None
     stale_action_snapshot: Dict[str, Any] | None = None
     result: Dict[str, Any] = {}
+    archive_plan: Optional[Dict[str, Any]] = None
 
     # 先在独立的短事务里校验角色/确保租户存在，提交释放 SQLite 写锁；
     # 否则后续 propose_company_setup 调用 create_company()（独立 aiosqlite 连接）会自死锁。
@@ -440,6 +442,7 @@ async def approve_action(
             onboarding_type = str(merged.get("onboardingType") or "new").strip()
             if onboarding_type not in ("new", "migration"):
                 onboarding_type = "new"
+            tax_collection_method = str(merged.get("taxCollectionMethod") or "").strip()
             company_fields = {
                 "type": str(merged.get("type") or "有限责任公司").strip(),
                 "taxpayerType": str(merged.get("taxpayerType") or "小规模纳税人").strip(),
@@ -449,6 +452,11 @@ async def approve_action(
                 "industry": str(merged.get("industry") or "").strip(),
                 "vatFilingCycle": str(merged.get("vatFilingCycle") or "quarter").strip(),
                 "onboardingType": onboarding_type,
+                **(
+                    {"taxCollectionMethod": tax_collection_method}
+                    if tax_collection_method in ("audit", "approved")
+                    else {}
+                ),
             }
             current_co = await get_company(company_id) or {}
             if current_co.get("isDemo"):
@@ -493,6 +501,9 @@ async def approve_action(
         else:  # pragma: no cover — create_action 已限制类型
             raise HTTPException(status_code=422, detail=f"不支持的动作类型：{row.action_type}")
 
+        if stale_error is None and row.action_type in ("propose_voucher", "propose_vouchers"):
+            archive_plan = _plan_source_image_archive(row, result)
+
         if stale_error is None:
             row.status = "approved"
             row.resolved_at = _now()
@@ -528,6 +539,15 @@ async def approve_action(
             )
         except Exception:
             logger.exception("profile write-back failed for %s", update["merchant"])
+
+    if archive_plan is not None:
+        await _archive_source_images(
+            archive_plan,
+            company_id=company_id,
+            user_id=user_id,
+            action_id=action_id,
+            result=result,
+        )
 
     await log_action(
         company_id, user_id, "agent_action_approve", "agent_action", action_id, action_snapshot
@@ -667,6 +687,8 @@ async def _approve_voucher_items(
                     )
                     booking["bankMatch"] = bank_match
                 booking.update({"index": index, "status": "booked"})
+                if raw.get("sourceImageIndex") is not None:
+                    booking["sourceImageIndex"] = raw.get("sourceImageIndex")
             booked_results.append(booking)
             # 画像回写延迟到事务提交之后（见 approve_action 末尾），避免事务内嵌套写库
             merchant = str(merged.get("merchant") or merged.get("title") or "").strip()
@@ -691,6 +713,103 @@ async def _approve_voucher_items(
             logger.exception("batch item %s booking failed", index)
             booked_results.append({"index": index, "status": "failed", "error": str(exc)})
     return {"items": booked_results}
+
+
+def _plan_source_image_archive(row: AgentAction, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """把动作 evidence 里的来源图片与已入账条目配对，供事务提交后归档。
+
+    单笔记账用 evidence.sourceImageIndex；批量记账按行读 sourceImageIndex。
+    没有图片或没有成功入账的行时返回 None。
+    """
+    evidence = row.evidence or {}
+    source_images = [str(item) for item in (evidence.get("sourceImages") or []) if item]
+    if not source_images:
+        return None
+    default_index = evidence.get("sourceImageIndex")
+    candidates: List[Dict[str, Any]] = []
+    for item in result.get("items") or []:
+        if item.get("status") != "booked" or not item.get("entryId"):
+            continue
+        index = item.get("sourceImageIndex")
+        if index is None:
+            index = default_index
+        if index is None and len(source_images) == 1:
+            index = 0
+        candidates.append({"entryId": str(item["entryId"]), "sourceImageIndex": index})
+    if not candidates:
+        return None
+    return {"sourceImages": source_images, "items": candidates}
+
+
+async def _archive_source_images(
+    plan: Dict[str, Any],
+    *,
+    company_id: str,
+    user_id: str,
+    action_id: str,
+    result: Dict[str, Any],
+) -> None:
+    """审批通过后把来源图片复制进凭证附件；失败只提示，不回滚已入账凭证。"""
+    from services.attachment_storage_service import upload_voucher_attachments
+    from services.copilot_attachment_service import CopilotImageError, load_copilot_images
+
+    source_images = plan.get("sourceImages") or []
+    try:
+        images = await load_copilot_images(company_id, source_images)
+    except CopilotImageError as exc:
+        logger.warning("source images unavailable action=%s: %s", action_id, exc)
+        result.setdefault("imageArchiveWarnings", []).append(exc.message)
+        return
+    except Exception:  # noqa: BLE001 - 凭证已提交，读取图片失败不能反向报错
+        logger.exception("source images load failed action=%s", action_id)
+        result.setdefault("imageArchiveWarnings", []).append("来源图片读取失败，请稍后手动上传原件")
+        return
+    if not images:
+        return
+    by_id = {image["id"]: image for image in images}
+    archived: List[Dict[str, Any]] = []
+    for item in plan.get("items") or []:
+        index = item.get("sourceImageIndex")
+        try:
+            index = int(index) if index is not None else None
+        except (TypeError, ValueError):
+            index = None
+        if index is None or index < 0 or index >= len(source_images):
+            continue
+        image = by_id.get(source_images[index])
+        if image is None:
+            continue
+        file_name = os.path.splitext(os.path.basename(image.get("name") or "image"))[0] or "image"
+        try:
+            outcomes = await upload_voucher_attachments(
+                company_id,
+                user_id,
+                item["entryId"],
+                "other",
+                [{"file_name": f"{file_name}.jpg", "payload": image["data"]}],
+            )
+            archived.append(
+                {
+                    "entryId": item["entryId"],
+                    "imageId": source_images[index],
+                    "outcome": (outcomes[0] or {}).get("outcome") if outcomes else "",
+                }
+            )
+        except Exception:  # noqa: BLE001 - 归档失败不能回滚已确认的账
+            logger.exception("archive copilot image failed action=%s entry=%s", action_id, item["entryId"])
+            result.setdefault("imageArchiveWarnings", []).append("来源图片归档失败，请稍后手动上传原件")
+    if archived:
+        try:
+            await log_action(
+                company_id,
+                user_id,
+                "agent_action_archive_source_images",
+                "agent_action",
+                action_id,
+                {"archived": archived},
+            )
+        except Exception:  # pragma: no cover - 审计失败不影响主流程
+            logger.exception("log source image archive failed action=%s", action_id)
 
 
 async def _book_voucher_payload(

@@ -35,6 +35,7 @@ import {
 } from '@/utils/voucherBook'
 import VoucherBookSheet from '@/components/business/VoucherBookSheet.vue'
 import VoucherBookViewer from '@/components/business/VoucherBookViewer.vue'
+import SignerNameBanner from '@/components/business/SignerNameBanner.vue'
 import { SoloEmpty, SoloMonthPicker } from '@/components/ui'
 import { getCurrentMonth } from '@/utils/format'
 
@@ -276,6 +277,8 @@ onMounted(load)
       </template>
       <span v-if="periodStatus !== 'closed'" class="issue-hint">期间未结账，签发不可用</span>
     </div>
+
+    <SignerNameBanner />
 
     <!-- 已签发列表 -->
     <div v-if="issuedList.length > 0" class="history-card">

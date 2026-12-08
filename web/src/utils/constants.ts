@@ -173,6 +173,7 @@ export const NAV_ITEMS: NavItem[] = [
       { path: '/mine/opening', label: '期初建账', icon: 'ri-calendar-check-line', workspace: ['accounting'] },
       { path: '/mine/backup', label: '备份与归档', icon: 'ri-archive-drawer-line', workspace: ['accounting'] },
       { path: '/mine/mcp', label: 'AI 连接（MCP）', icon: 'ri-plug-line', workspace: ['accounting'] },
+      { path: '/mine/notifications', label: '消息提醒', icon: 'ri-notification-3-line' },
       { path: '/mine', label: '个人设置', icon: 'ri-user-settings-line' },
     ],
   },

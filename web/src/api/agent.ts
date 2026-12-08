@@ -9,10 +9,26 @@
  */
 import apiClient from './client'
 
+export interface QuotaExceededContext {
+  planCode?: string | null
+  periodStart?: string | null
+  periodEnd?: string | null
+  limitTokens?: number | null
+  usedTokens?: number | null
+  tokenBalance?: number | null
+  promoTokenBalance?: number | null
+  promoEligible?: boolean
+  isCompanyOwner?: boolean
+}
+
 export interface AgentStreamEvent {
   type: 'meta' | 'token' | 'reasoning' | 'tool_call' | 'tool_result' | 'closing_link' | 'action' | 'final' | 'done' | 'error'
   content?: string
   message?: string
+  /** 仅 error 事件：结构化错误码，额度耗尽为 QUOTA_EXCEEDED */
+  code?: string
+  /** 仅 error 事件：额度耗尽时的套餐/资格上下文 */
+  context?: QuotaExceededContext
   step?: number
   name?: string
   ok?: boolean
@@ -54,8 +70,15 @@ export interface AgentActionItem {
   resolvedAt: string | null
 }
 
+export interface AgentChatInputMessage {
+  role: 'user' | 'assistant'
+  content: string
+  /** Copilot 临时图片 id；仅 user 消息使用 */
+  images?: string[]
+}
+
 export function chatAgentStream(
-  messages: { role: 'user' | 'assistant'; content: string }[],
+  messages: AgentChatInputMessage[],
   onEvent: (ev: AgentStreamEvent) => void,
   signal?: AbortSignal,
   conversationId?: string,
@@ -84,7 +107,14 @@ export function chatAgentStream(
       signal,
     })
     if (!resp.ok || !resp.body) {
-      throw new Error(`Agent 请求失败（HTTP ${resp.status}）`)
+      let detail = ''
+      try {
+        const body = (await resp.json()) as { detail?: unknown }
+        if (typeof body.detail === 'string') detail = body.detail
+      } catch {
+        // 非 JSON 错误体（网关/代理）按状态码提示
+      }
+      throw new Error(detail || `Agent 请求失败（HTTP ${resp.status}）`)
     }
     const reader = resp.body.getReader()
     const decoder = new TextDecoder('utf-8')

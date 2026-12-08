@@ -298,4 +298,143 @@ describe('BossTaxCheatSheet electronic tax bureau cheat sheet', () => {
     expect(wrapper.text()).toContain('7,000.00')
     expect(wrapper.text()).toContain('3,500.00')
   })
+
+  it('renders 经营所得 A 表 step card with 自然人电子税务局 guide and halving hint for individual_business without CIT A200000', async () => {
+    const individualPkg = {
+      periodType: 'quarter',
+      vat: {
+        totalSales: 80000,
+        isBelowThreshold: true,
+        totalVatPayable: 0,
+        deadline: { deadlineId: 'dl-vat-ind', status: 'pending', dueDate: '2026-10-26' },
+      },
+      cit: null,
+      citNotice: {
+        citApplicable: false,
+        entityType: 'individual_business',
+        incomeTaxLabel: '经营所得个人所得税',
+      },
+      businessIncomeIit: {
+        applicable: true,
+        revenue: 120000,
+        expenses: 40000,
+        taxableIncome: 80000,
+        tax: 6500,
+        halvingReduction: 3250,
+        halvingApplied: true,
+        suggestedPayable: 3250,
+        deadline: { deadlineId: 'dl-iit-ind', status: 'pending', dueDate: '2026-10-26' },
+      },
+      summary: {
+        vatPayable: 0,
+        citPayable: 0,
+        iitPayable: 3250,
+      },
+      checklist: [],
+    }
+
+    const wrapper = mount(BossTaxCheatSheet, {
+      props: { pkg: individualPkg, period: '2026-Q3' },
+      global: { stubs: { RouterLink: true } },
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain('经营所得个人所得税预缴（A 表 · 查账征收）')
+    expect(text).toContain('自然人电子税务局（WEB 端 / 扣缴端，非企业电子税务局）')
+    expect(text).toContain('累计收入总额（不含税）')
+    expect(text).toContain('120,000.00')
+    expect(text).toContain('累计成本费用')
+    expect(text).toContain('40,000.00')
+    expect(text).toContain('累计应纳税所得额')
+    expect(text).toContain('80,000.00')
+    expect(text).toContain('本期待缴税额')
+    expect(text).toContain('3,250.00')
+    expect(text).toContain('≤200 万')
+    expect(text).not.toContain('企业所得税季度预缴（A200000')
+
+    const markBtn = wrapper.findAll('button').find((b) => b.text().includes('标记「经营所得个税预缴」已申报办结'))!
+    await markBtn.trigger('click')
+    expect(wrapper.emitted('markFiled')).toEqual([['dl-iit-ind']])
+  })
+
+  it('shows fallback and hides CIT A200000 when non-CIT entity has no businessIncomeIit data', () => {
+    const wrapper = mount(BossTaxCheatSheet, {
+      props: {
+        pkg: {
+          ...defaultPkg,
+          cit: null,
+          citNotice: { citApplicable: false, entityType: 'sole_proprietorship' },
+          businessIncomeIit: null,
+        },
+        period: '2026-Q3',
+      },
+      global: { stubs: { RouterLink: true } },
+    })
+
+    expect(wrapper.text()).toContain('经营所得个税测算暂不可用')
+    expect(wrapper.text()).not.toContain('企业所得税季度预缴（A200000')
+  })
+
+  it('still renders CIT A200000 step card for ltd entities', () => {
+    const wrapper = mount(BossTaxCheatSheet, {
+      props: {
+        pkg: {
+          ...defaultPkg,
+          citNotice: { citApplicable: true, entityType: 'ltd' },
+        },
+        period: '2026-Q3',
+      },
+      global: { stubs: { RouterLink: true } },
+    })
+
+    expect(wrapper.text()).toContain('企业所得税季度预缴（A200000 查账征收）')
+    expect(wrapper.text()).not.toContain('经营所得个人所得税预缴（A 表 · 查账征收）')
+  })
+
+  it('shows special invoice taxable breakdown when sales are under 300k with special invoices and uses sequential step numbers without fin_statements', () => {
+    const wrapper = mount(BossTaxCheatSheet, {
+      props: {
+        pkg: {
+          periodType: 'quarter',
+          vat: {
+            totalSales: 180000,
+            specialInvoiceSales: 100000,
+            isBelowThreshold: true,
+            totalVatPayable: 1000,
+            deadline: { deadlineId: 'dl-vat-sp', status: 'pending', dueDate: '2026-07-15' },
+          },
+          cit: null,
+          citNotice: { citApplicable: false, entityType: 'individual_business', incomeTaxLabel: '经营所得个人所得税' },
+          businessIncomeIit: {
+            applicable: true,
+            revenue: 180000,
+            expenses: 80000,
+            taxableIncome: 100000,
+            tax: 9500,
+            halvingReduction: 4750,
+            halvingApplied: true,
+            suggestedPayable: 4750,
+            deadline: { deadlineId: 'dl-iit-sp', status: 'pending', dueDate: '2026-07-15' },
+          },
+          summary: { vatPayable: 1000, citPayable: 0, iitPayable: 4750 },
+          checklist: [
+            { taxKind: 'stamp_duty', name: '印花税', deadlineId: 'dl-stamp-sp', status: 'pending', dueDate: '2026-07-15' },
+          ],
+        },
+        period: '2026-Q2',
+      },
+      global: { stubs: { RouterLink: true } },
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain('含专票纳税 · 应缴')
+    expect(text).toContain('1,000.00')
+    expect(text).toContain('主表第 1 栏【专票应税不含税销售额】')
+    expect(text).toContain('100,000.00')
+    expect(text).toContain('80,000.00')
+    expect(text).toContain('除增值税、经营所得个税外')
+    expect(text).not.toContain('除增值税、企业所得税和财报外')
+    const badges = wrapper.findAll('.step-badge').map((el) => el.text())
+    expect(badges).toEqual(['1', '2', '3'])
+  })
 })

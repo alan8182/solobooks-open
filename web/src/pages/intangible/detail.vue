@@ -520,7 +520,7 @@ onMounted(load)
           <NSelect v-model:value="disposalForm.disposalType" :options="disposalTypeOptions" />
         </NFormItem>
         <NFormItem label="处置日期（该月不再计提摊销）">
-          <NDatePicker v-model:formatted-value="disposalForm.disposalDate" value-format="yyyy-MM-dd" type="date" style="width: 100%;" />
+          <NDatePicker v-model:formatted-value="disposalForm.disposalDate" value-format="yyyy-MM-dd" type="date" fast-month-select style="width: 100%;" />
         </NFormItem>
         <NFormItem label="处置价款（不含税，出售/转让必填）">
           <NInputNumber v-model:value="disposalForm.proceedsAmount" :min="0" :step="1000" style="width: 100%;" />
@@ -546,7 +546,7 @@ onMounted(load)
           <NSelect v-model:value="impairmentForm.triggerType" :options="triggerOptions" />
         </NFormItem>
         <NFormItem label="测试日期">
-          <NDatePicker v-model:formatted-value="impairmentForm.testDate" value-format="yyyy-MM-dd" type="date" style="width: 100%;" />
+          <NDatePicker v-model:formatted-value="impairmentForm.testDate" value-format="yyyy-MM-dd" type="date" fast-month-select style="width: 100%;" />
         </NFormItem>
         <NFormItem label="迹象描述（必填）">
           <NInput v-model:value="impairmentForm.indicatorDescription" type="textarea" :rows="3" placeholder="例如：该专利技术已被新一代方案替代，继续使用经济性显著下降" />

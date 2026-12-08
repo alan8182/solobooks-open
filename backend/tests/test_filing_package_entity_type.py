@@ -161,7 +161,17 @@ async def test_individual_business_package_has_no_cit(monkeypatch):
     assert pkg["businessIncomeIit"]["halvingApplied"] is True
     assert pkg["businessIncomeIit"]["suggestedPayable"] == 3750.0
     assert pkg["summary"]["iitPayable"] == 3750.0
-    assert any(item["taxKind"] == "business_income_iit_prepay" for item in pkg["checklist"])
+    assert all(item["taxKind"] != "business_income_iit_prepay" for item in pkg["checklist"])
+    assert pkg["businessIncomeIit"]["deadline"] is not None
+    assert pkg["businessIncomeIit"]["deadline"]["deadlineId"]
+    annual_iit = next(
+        (item for item in pkg["checklist"] if item["taxKind"] == "business_income_iit_annual"),
+        None,
+    )
+    assert annual_iit is not None
+    assert annual_iit["itemPeriod"] == "2026"
+    assert annual_iit["deadlineId"]
+    assert any(p["code"] == "iit_individual_halving" for p in pkg["preferences"])
     assert "核定征收" in pkg["citNotice"]["notice"]
 
 
@@ -206,7 +216,9 @@ async def test_non_corporate_entity_has_no_cit_deadlines():
     assert "cit" not in kinds
     assert "cit_annual" not in kinds
     assert "vat" in kinds
-    assert "iit_withholding" in kinds
+    assert "business_income_iit_prepay" in kinds
+    assert "business_income_iit_annual" in kinds
+    assert "iit_withholding" not in kinds
 
 
 @pytest.mark.asyncio
@@ -228,3 +240,158 @@ async def test_switch_to_non_corporate_waives_stock_cit_deadlines():
     cit_rows = [v for k, v in after.items() if k[0] in ("cit", "cit_annual")]
     assert cit_rows, "存量行仍在（豁免而非删除）"
     assert all(row["status"] == "waived" for row in cit_rows)
+
+
+@pytest.mark.asyncio
+async def test_non_ltd_checklist_fin_statements_gated_by_tax_registrations(monkeypatch):
+    """非有限公司：已同步税种且未登记财务报表报送时隐藏 fin_statements；已登记或有限公司则保留。"""
+    await _ensure_schema()
+    await _create_company("c-ent-ib-reg", entity_type="个体工商户")
+    await _create_company("c-ent-ltd-reg", entity_type="有限责任公司")
+    calls = {"count": 0}
+    iit_calls = {"count": 0}
+    _patch_collaborators(monkeypatch, cit_calls=calls, iit_calls=iit_calls)
+
+    from services import filing_package_service as fps
+
+    regs_by_company = {
+        "c-ent-ib-reg": [
+            {"returnGroup": "vat", "filingCycle": "quarter", "deadlineRule": "next_month_15"},
+            {"returnGroup": "business_income_iit_prepay", "filingCycle": "quarter", "deadlineRule": "next_month_15"},
+        ],
+        "c-ent-ltd-reg": [
+            {"returnGroup": "vat", "filingCycle": "quarter", "deadlineRule": "next_month_15"},
+        ],
+    }
+
+    async def fake_list_registrations(company_id: str):
+        return list(regs_by_company.get(company_id, []))
+
+    monkeypatch.setattr(
+        "services.tax_registration_service.list_registrations",
+        fake_list_registrations,
+    )
+
+    pkg_ib_without_fin = await fps.build_filing_package("u-ent", "c-ent-ib-reg", "2026-Q4")
+    assert all(item["taxKind"] != "fin_statements" for item in pkg_ib_without_fin["checklist"])
+    assert all(item["taxKind"] != "business_income_iit_prepay" for item in pkg_ib_without_fin["checklist"])
+    assert pkg_ib_without_fin["businessIncomeIit"] is not None
+    assert pkg_ib_without_fin["businessIncomeIit"]["deadline"] is not None
+
+    # 有限公司即使税种同步列表只启用了 vat，也保留财务报表导出入口
+    pkg_ltd = await fps.build_filing_package("u-ent", "c-ent-ltd-reg", "2026-Q4")
+    assert any(item["taxKind"] == "fin_statements" for item in pkg_ltd["checklist"])
+
+    # 个体户显式登记了 fin_statements 时恢复展示
+    regs_by_company["c-ent-ib-reg"] = [
+        {"returnGroup": "vat", "filingCycle": "quarter", "deadlineRule": "next_month_15"},
+        {"returnGroup": "business_income_iit_prepay", "filingCycle": "quarter", "deadlineRule": "next_month_15"},
+        {"returnGroup": "fin_statements", "filingCycle": "month", "deadlineRule": "next_month_15"},
+    ]
+    pkg_ib_with_fin = await fps.build_filing_package("u-ent", "c-ent-ib-reg", "2026-Q4")
+    assert any(item["taxKind"] == "fin_statements" for item in pkg_ib_with_fin["checklist"])
+
+
+@pytest.mark.asyncio
+async def test_agent_company_setup_persists_tax_collection_method():
+    """AI 建账审批卡提交的 taxCollectionMethod=audit 必须写回公司画像。"""
+    await _ensure_schema()
+
+    from agent.actions import approve_action
+    from db.models import AgentAction, Company
+    from db.session import session_scope
+
+    async with session_scope() as session:
+        session.add(
+            Company(
+                company_id="c-ent-agent",
+                owner_user_id="u-ent",
+                payload={
+                    "company_id": "c-ent-agent",
+                    "name": "旧公司",
+                    "owner_user_id": "u-ent",
+                    "type": "有限责任公司",
+                    "taxId": "91330100MA2TEST001",
+                },
+                created_at="2026-01-01T00:00:00+00:00",
+                updated_at="2026-01-01T00:00:00+00:00",
+            )
+        )
+        session.add(
+            AgentAction(
+                id="act-company-audit",
+                company_id="c-ent-agent",
+                user_id="u-ent",
+                action_type="propose_company_setup",
+                title="确认建账主体",
+                payload={"name": "测试个体店", "taxId": "92330100MA2TEST002", "type": "有限责任公司"},
+                evidence={},
+                status="pending",
+            )
+        )
+
+    res = await approve_action(
+        "act-company-audit",
+        user_id="u-ent",
+        company_id="c-ent-agent",
+        edits={"0": {"type": "个体工商户", "taxCollectionMethod": "audit"}},
+    )
+    assert res["result"]["company"]["type"] == "个体工商户"
+    assert res["result"]["company"]["taxCollectionMethod"] == "audit"
+
+
+@pytest.mark.asyncio
+async def test_sole_proprietorship_no_individual_halving_preference(monkeypatch):
+    """个人独资企业不享受个体户 ≤200 万减半征收优惠卡片；个体工商户享受。"""
+    await _ensure_schema()
+    await _create_company("c-ent-sp-pref", entity_type="个人独资企业")
+    await _create_company("c-ent-ib-pref", entity_type="个体工商户")
+    _patch_collaborators(monkeypatch, cit_calls={"count": 0}, iit_calls={"count": 0})
+
+    from services import filing_package_service as fps
+
+    sp_pkg = await fps.build_filing_package("u-ent", "c-ent-sp-pref", "2026-Q2")
+    assert all(p["code"] != "iit_individual_halving" for p in sp_pkg["preferences"])
+
+    ib_pkg = await fps.build_filing_package("u-ent", "c-ent-ib-pref", "2026-Q2")
+    halving = next((p for p in ib_pkg["preferences"] if p["code"] == "iit_individual_halving"), None)
+    assert halving is not None
+    assert "2027-12-31" in halving["detail"]
+    assert "3750.0" in halving["detail"]
+
+
+@pytest.mark.asyncio
+async def test_q4_non_corporate_checklist_includes_business_income_iit_annual_with_deadline(monkeypatch):
+    """非公司制 Q4 清单包含经营所得汇算清缴（B 表）且 itemPeriod=年度，能匹配到非空 deadlineId；Q2 不包含。"""
+    await _ensure_schema()
+    await _create_company("c-ent-q4-annual", entity_type="个体工商户")
+    _patch_collaborators(monkeypatch, cit_calls={"count": 0}, iit_calls={"count": 0})
+
+    from services import filing_package_service as fps
+
+    q2_pkg = await fps.build_filing_package("u-ent", "c-ent-q4-annual", "2026-Q2")
+    assert all(item["taxKind"] != "business_income_iit_annual" for item in q2_pkg["checklist"])
+
+    q4_pkg = await fps.build_filing_package("u-ent", "c-ent-q4-annual", "2026-Q4")
+    annual = next((i for i in q4_pkg["checklist"] if i["taxKind"] == "business_income_iit_annual"), None)
+    assert annual is not None
+    assert annual["itemPeriod"] == "2026"
+    assert annual["deadlineId"]
+
+
+def test_preferences_below_threshold_with_special_invoice_not_claiming_zero_vat():
+    """未超 30 万免征线但含专票应税销售额时，不得误写「增值税及附加均为 0」。"""
+    from services.filing_package_service import _preferences
+
+    vat_with_special = {
+        "totalSales": 50000.0,
+        "isBelowThreshold": True,
+        "specialInvoiceSales": 10000.0,
+        "totalVatPayable": 100.0,
+        "surchargeTotal": 6.0,
+    }
+    prefs = _preferences(vat_with_special, None, cit_applicable=False, entity_type="individual_business")
+    vat_pref = next(p for p in prefs if p["code"] == "vat_exemption")
+    assert "增值税及附加均为 0" not in vat_pref["detail"]
+    assert "100.00" in vat_pref["detail"]
+    assert "专票" in vat_pref["detail"]

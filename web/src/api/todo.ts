@@ -23,8 +23,17 @@ export interface GetTodosResponse {
   autoResolvedCount?: number
 }
 
+export interface TodoSummary {
+  pendingCount: number
+  highCount: number
+}
+
 export function getTodos(): Promise<GetTodosResponse> {
   return apiClient.get('/api/todos')
+}
+
+export function getTodoSummary(): Promise<TodoSummary> {
+  return apiClient.get('/api/todos/summary')
 }
 
 export function updateTodoState(todoKey: string, data: TodoStateUpdate): Promise<{ message: string }> {

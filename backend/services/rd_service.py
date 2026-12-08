@@ -19,6 +19,7 @@ from services.accounting_core_service import (
     POSTING_ROLES,
     RD_ACCOUNT_BY_TYPE,
     RD_ACCOUNT_NAMES,
+    RD_CAPITALIZED_ACCOUNT,
     _entry_lines,
     create_entry,
     ensure_tenant,
@@ -29,6 +30,7 @@ from services.accounting_core_service import (
     serialize_journal,
     update_draft,
 )
+from services.rd_auxiliary_data import gl_rd_net, transferred_to_intangible
 
 
 RD_EXPENSE_TYPES = [
@@ -62,6 +64,7 @@ def serialize_project(project: RdProject) -> dict[str, Any]:
         "manager": project.manager,
         "startDate": project.start_date,
         "endDate": project.end_date,
+        "capitalizationStartDate": project.capitalization_start_date,
         "status": project.status,
         "initiationDocumentStatus": project.initiation_document_status,
         "notes": project.notes,
@@ -172,8 +175,11 @@ async def create_project(
         raise AccountingError(DUPLICATE_SOURCE, "研发项目编号已存在", 409, {"code": code})
     start_date = payload["startDate"]
     end_date = payload.get("endDate")
+    cap_date = payload.get("capitalizationStartDate")
     if end_date and end_date < start_date:
         raise AccountingError("INVALID_RD_PROJECT_DATES", "项目结束日期不能早于开始日期", 422)
+    if cap_date is not None and (cap_date < start_date or (end_date and cap_date > end_date)):
+        raise AccountingError("INVALID_RD_CAPITALIZATION_DATE", "资本化开始日期必须在项目开始与结束日期之间", 422)
     project = RdProject(
         id=str(uuid4()),
         company_id=company_id,
@@ -182,6 +188,7 @@ async def create_project(
         manager=str(payload.get("manager") or "").strip() or None,
         start_date=start_date,
         end_date=end_date,
+        capitalization_start_date=cap_date,
         status=str(payload.get("status") or "draft"),
         initiation_document_status=str(payload.get("initiationDocumentStatus") or "missing"),
         notes=str(payload.get("notes") or "").strip() or None,
@@ -216,11 +223,13 @@ async def update_project(
     if project is None or project.company_id != company_id:
         raise AccountingError(NOT_FOUND, "研发项目不存在", 404)
     before = serialize_project(project)
+    old_cap_date = project.capitalization_start_date
     mapping = {
         "name": "name",
         "manager": "manager",
         "startDate": "start_date",
         "endDate": "end_date",
+        "capitalizationStartDate": "capitalization_start_date",
         "status": "status",
         "initiationDocumentStatus": "initiation_document_status",
         "notes": "notes",
@@ -230,6 +239,47 @@ async def update_project(
             setattr(project, target, payload[source])
     if project.end_date and project.end_date < project.start_date:
         raise AccountingError("INVALID_RD_PROJECT_DATES", "项目结束日期不能早于开始日期", 422)
+    if project.capitalization_start_date is not None and (
+        project.capitalization_start_date < project.start_date
+        or (project.end_date and project.capitalization_start_date > project.end_date)
+    ):
+        raise AccountingError("INVALID_RD_CAPITALIZATION_DATE", "资本化开始日期必须在项目开始与结束日期之间", 422)
+    if project.capitalization_start_date != old_cap_date:
+        existing_rows = (
+            await session.execute(
+                select(JournalLine.account_code, JournalEntry.occurred_on, JournalEntry.voucher_no, JournalEntry.id)
+                .join(RdJournalLineDetail, RdJournalLineDetail.journal_line_id == JournalLine.id)
+                .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+                .where(
+                    RdJournalLineDetail.company_id == company_id,
+                    RdJournalLineDetail.project_id == project.id,
+                    JournalEntry.company_id == company_id,
+                    JournalEntry.status != "reversed",
+                    JournalEntry.entry_type != "reversal",
+                )
+                .order_by(JournalEntry.occurred_on, JournalEntry.voucher_no)
+            )
+        ).all()
+        conflict_vouchers: list[str] = []
+        seen_vouchers: set[str] = set()
+        for acct_code, occurred_on, voucher_no, entry_id in existing_rows:
+            should_be_cap = bool(
+                project.capitalization_start_date is not None
+                and occurred_on >= project.capitalization_start_date
+            )
+            is_cap = str(acct_code or "").startswith("4301002")
+            if should_be_cap != is_cap:
+                ref = str(voucher_no or entry_id)
+                if ref not in seen_vouchers:
+                    seen_vouchers.add(ref)
+                    conflict_vouchers.append(ref)
+        if conflict_vouchers:
+            raise AccountingError(
+                "RD_STAGE_CHANGE_CONFLICT",
+                "修改资本化开始日期将导致已有凭证在费用化与资本化科目间切换，请先冲销相关凭证后再修改",
+                409,
+                {"voucherNos": conflict_vouchers},
+            )
     project.updated_at = datetime.now(timezone.utc)
     await session.flush()
     await record_audit(
@@ -278,6 +328,7 @@ async def rd_ledger(
     for detail, project, line, entry in rows:
         signed_amount = detail.rd_amount if line.direction == "debit" else -detail.rd_amount
         total += signed_amount
+        acct_code = str(line.account_code or "")
         items.append({
             "date": entry.occurred_on,
             "voucherNo": entry.voucher_no,
@@ -290,6 +341,7 @@ async def rd_ledger(
             "expenseTypeLabel": type_labels[detail.expense_type],
             "accountCode": line.account_code,
             "accountName": line.account_name,
+            "stage": "capitalized" if acct_code.startswith("4301002") else "expensed",
             "amount": money_text(signed_amount),
             "originalAmount": money_text(detail.original_amount),
             "allocationRate": str(detail.allocation_rate),
@@ -315,8 +367,9 @@ async def unallocated_rd_lines(
             .where(
                 JournalEntry.company_id == company_id,
                 JournalEntry.status.in_(("draft", "pending_review", "posted")),
-                JournalEntry.entry_type != "reversal",
+                JournalEntry.entry_type.in_(("standard", "accrual")),
                 JournalLine.company_id == company_id,
+                JournalLine.direction == "debit",
                 JournalLine.account_code.startswith("4301"),
                 RdJournalLineDetail.journal_line_id.is_(None),
             )
@@ -332,8 +385,13 @@ async def unallocated_rd_lines(
             "summary": entry.summary,
             "accountCode": line.account_code,
             "accountName": line.account_name,
-            "amount": money_text(line.amount if line.direction == "debit" else -line.amount),
-            "reason": "缺少研发项目或费用类别",
+            "stage": "capitalized" if str(line.account_code or "").startswith("4301002") else "expensed",
+            "amount": money_text(line.amount),
+            "reason": (
+                "资本化支出未归集到研发项目"
+                if str(line.account_code or "").startswith("4301002")
+                else "缺少研发项目或费用类别"
+            ),
         }
         for entry, line in rows
     ]
@@ -372,6 +430,14 @@ async def correct_unallocated_entry(
     ]
     if not target_lines:
         raise AccountingError("RD_UNALLOCATED_LINE_NOT_FOUND", "该凭证没有可补充归集的研发费用行", 409)
+    has_cap = any(line.account_code.startswith("4301002") for line in target_lines)
+    has_exp = any(not line.account_code.startswith("4301002") for line in target_lines)
+    if has_cap and has_exp:
+        raise AccountingError(
+            "RD_CORRECTION_MIXED_STAGE",
+            "同一凭证同时包含费用化与资本化待归集行，请先拆分后再归集",
+            409,
+        )
     target_total = sum((line.amount for line in target_lines), ZERO)
 
     normalized_allocations: list[dict[str, Any]] = []
@@ -405,6 +471,31 @@ async def correct_unallocated_entry(
             {"expected": money_text(target_total), "actual": money_text(allocation_total)},
         )
 
+    if has_cap:
+        effective_date = entry.occurred_on if entry.status in {"draft", "pending_review"} else correction_date
+        target_project_ids = {item["projectId"] for item in normalized_allocations}
+        project_rows = (
+            await session.execute(
+                select(RdProject).where(
+                    RdProject.company_id == company_id,
+                    RdProject.id.in_(target_project_ids),
+                )
+            )
+        ).scalars().all()
+        project_map = {p.id: p for p in project_rows}
+        for item in normalized_allocations:
+            proj = project_map.get(item["projectId"])
+            if (
+                proj is None
+                or proj.capitalization_start_date is None
+                or effective_date < proj.capitalization_start_date
+            ):
+                raise AccountingError(
+                    "RD_STAGE_MISMATCH",
+                    "资本化支出只能归集到在更正日期已进入资本化阶段的项目",
+                    422,
+                )
+
     target_ids = {line.id for line in target_lines}
     rebuilt_lines: list[dict[str, Any]] = []
     allocations_inserted = False
@@ -414,10 +505,15 @@ async def correct_unallocated_entry(
                 continue
             for allocation in normalized_allocations:
                 expense_type = allocation["expenseType"]
+                acct_code, acct_name = (
+                    RD_CAPITALIZED_ACCOUNT
+                    if has_cap
+                    else (RD_ACCOUNT_BY_TYPE[expense_type], RD_ACCOUNT_NAMES[expense_type])
+                )
                 rebuilt_lines.append({
                     "direction": "debit",
-                    "accountCode": RD_ACCOUNT_BY_TYPE[expense_type],
-                    "accountName": RD_ACCOUNT_NAMES[expense_type],
+                    "accountCode": acct_code,
+                    "accountName": acct_name,
                     "amount": allocation["amount"],
                     "rdDetail": {
                         "projectId": allocation["projectId"],
@@ -589,36 +685,34 @@ async def rd_reconciliation_summary(
             ):
                 add_issue(item, "source_document", "缺少发票、收据或来源单据标识")
 
-    gl_total = (await session.execute(
-        select(func.coalesce(func.sum(
-            JournalLine.amount * case((JournalLine.direction == "debit", 1), else_=-1)
-        ), 0))
-        .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
-        .where(
-            JournalEntry.company_id == company_id,
-            JournalEntry.status.in_(("posted", "reversed")),
-            JournalEntry.occurred_on >= start_date,
-            JournalEntry.occurred_on <= end_date,
-            JournalLine.account_code.startswith("4301"),
-        )
-    )).scalar_one()
-    # 资本化研发支出（4301002，资产性质）：不参与费用化归集与当期加计，只在勾稽处亮边界。
-    # GL 净额含 4301002，账上有资本化时它会表现为勾稽差异的一部分——这里单独给出解释口径。
-    capitalized_total = money((await session.execute(
-        select(func.coalesce(func.sum(
-            JournalLine.amount * case((JournalLine.direction == "debit", 1), else_=-1)
-        ), 0))
-        .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
-        .where(
-            JournalEntry.company_id == company_id,
-            JournalEntry.status.in_(("posted", "reversed")),
-            JournalEntry.occurred_on >= start_date,
-            JournalEntry.occurred_on <= end_date,
-            JournalLine.account_code == "4301002",
-        )
-    )).scalar_one())
+    gl_total = await gl_rd_net(session, company_id, start_date, end_date, account_prefix="4301")
+    capitalized_total = await gl_rd_net(session, company_id, start_date, end_date, account_prefix="4301002")
+    capitalized_allocated = sum(
+        (money(item["amount"]) for item in ledger["items"] if item.get("stage") == "capitalized"),
+        ZERO,
+    )
+    capitalized_unallocated = money(
+        (
+            await session.execute(
+                select(func.coalesce(func.sum(JournalLine.amount), 0))
+                .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+                .outerjoin(RdJournalLineDetail, RdJournalLineDetail.journal_line_id == JournalLine.id)
+                .where(
+                    JournalEntry.company_id == company_id,
+                    JournalEntry.status == "posted",
+                    JournalEntry.entry_type.in_(("standard", "accrual")),
+                    JournalEntry.occurred_on >= start_date,
+                    JournalEntry.occurred_on <= end_date,
+                    JournalLine.company_id == company_id,
+                    JournalLine.direction == "debit",
+                    JournalLine.account_code.startswith("4301002"),
+                    RdJournalLineDetail.journal_line_id.is_(None),
+                )
+            )
+        ).scalar_one()
+    )
+    transferred_amount = await transferred_to_intangible(session, company_id, start_date, end_date)
     ledger_total = money(ledger["total"])
-    gl_total = money(gl_total)
     difference = gl_total - ledger_total
     unallocated = await unallocated_rd_lines(session, company_id, user_id)
     policy_status = "suggested" if not evidence_issues and difference == ZERO and unallocated["count"] == 0 else "waiting_review"
@@ -632,6 +726,12 @@ async def rd_reconciliation_summary(
         "status": "waiting_review" if item["entryId"] in issue_messages_by_entry else "suggested",
         "reason": "；".join(issue_messages_by_entry.get(item["entryId"], [])) or "会计归集及通用资料检查通过，仍需按专项政策复核",
     } for item in ledger["items"]]
+    capitalized_note = ""
+    if capitalized_unallocated != ZERO:
+        capitalized_note = (
+            f"存在待归集资本化研发支出 {money_text(capitalized_unallocated)} 元（研发支出-资本化支出 4301002），"
+            "尚未归集到研发项目，未纳入研发费用归集与加计扣除申报范围；请补充项目归集。"
+        )
     return {
         "policyVersion": policy_version,
         "policyLabel": "通用研发补助资料准备规则（2026版）",
@@ -649,11 +749,10 @@ async def rd_reconciliation_summary(
         "evidenceIssues": evidence_issues,
         "unallocatedCount": unallocated["count"],
         "capitalizedExpenseAmount": money_text(capitalized_total),
-        "capitalizedExpenseNote": (
-            f"存在资本化研发支出 {money_text(capitalized_total)} 元（研发支出-资本化支出 4301002，资产性质），"
-            "未纳入研发费用归集与加计扣除申报范围；如有高新技术企业申报需求需另行归集。"
-            if capitalized_total != ZERO else ""
-        ),
+        "capitalizedAllocatedAmount": money_text(capitalized_allocated),
+        "capitalizedUnallocatedAmount": money_text(capitalized_unallocated),
+        "transferredToIntangibleAmount": money_text(transferred_amount),
+        "capitalizedExpenseNote": capitalized_note,
         "policyStatus": policy_status,
         "policyReviewItems": policy_review_items,
         "evidenceDocuments": [serialize_evidence(document) for document in evidence_rows],

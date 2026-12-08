@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-SoloBooks_v2.0-blue.svg" alt="SoloBooks License v2.0" /></a>
   <a href="#技术栈"><img src="https://img.shields.io/badge/Python-3.13-brightgreen.svg" alt="Python 3.13" /></a>
   <a href="#技术栈"><img src="https://img.shields.io/badge/Vue-3.x-42b883.svg" alt="Vue 3" /></a>
-  <a href="docs/mcp-integration.md"><img src="https://img.shields.io/badge/MCP-27_Tools-purple.svg" alt="MCP 27 Tools" /></a>
+  <a href="https://solobooks.cn/ai-connect"><img src="https://img.shields.io/badge/MCP-27_Tools-purple.svg" alt="MCP 27 Tools" /></a>
 </p>
 
 很多人心里都有一条想出发的 318，困住小微经营者与创业者的，往往不是热爱的事，而是月底对不完的流水、填不完的表。**我们坚信 AI 替代的从来不是人，而是消耗生命的机械劳动。**
@@ -21,6 +21,12 @@
 **梭罗记账（SoloBooks）**是[芥子星辰](https://jiezixingchen.com)面向**小微企业与一人公司（OPC）**打造的驻场 AI 财务官：微信/银行流水与全电发票自动识别，AI 预制入账方案，老板点一点确认即可入账；财税疑难随时大白话提问；月末自动结账检查，一键生成电子税务局申报底稿。「老板白话视图 + 会计标准账表」同源映射，养出一本**票流一致、公私分明、随时经得起审计与投资人尽调**的干净账。
 
 > 梭罗一个人在瓦尔登湖畔独立生活、劳作与记录——一个小微团队，同样值得把大机构级的专业规范做成日常外骨骼，让好公司不必等到融了资才开始规范。
+
+## 产品演示
+
+49 秒看懂 SoloBooks 月度结账闭环（导入发票流水 → AI 建议自动对账 → 五项核验锁账）与 AI 财务官对话：
+
+https://github.com/user-attachments/assets/64a6c4ec-66ee-4db3-94a3-e3a643d9aa8c
 
 ## 为什么做一套「80 分成熟产品」，而不是 AI Demo
 
@@ -107,20 +113,21 @@
 
 梭罗记账内置 **27 个原生 MCP 工具**（20 只读 + 7 草稿写入）：Claude Desktop、Cursor 等任何支持 MCP 的外部 AI 都能安全接入你的账本。安全红线是**人机双签**——AI 只产生待确认草稿、绝不直接入账，不碰密码与提交按钮。
 
-- 接入指南：[docs/mcp-integration.md](docs/mcp-integration.md)
-- 图文版 AI 连接中心：[solobooks.cn/ai-connect](https://solobooks.cn/ai-connect)
+- 接入指南（图文版）：[solobooks.cn/ai-connect](https://solobooks.cn/ai-connect)
 
 ## 自托管快速开始
 
-> 依赖：Python 3.13+、Node.js、Docker（本地 PostgreSQL）。完整流程（热更新、数据库变更、生产部署细节）见 [docs/development-workflow.md](docs/development-workflow.md)。
+> 依赖：Python 3.13+、Node.js、Docker（本地 PostgreSQL）。
 
 **生产部署（Docker Compose 一键拉起 PostgreSQL + 后端 + 前端）：**
 
 ```bash
 cd deploy
-cp .env.staging.example .env.staging.local   # 填入真实密钥
+cp .env.staging.example .env   # 填入真实密钥（.env 已被 gitignore）
 docker compose up -d
 ```
+
+> 内存小于 4G 的机器建议先 `bash deploy/setup-swap.sh` 加 swap，否则镜像构建可能耗尽内存。
 
 **本地开发（后端 8001 / 前端 5173）：**
 
@@ -167,21 +174,14 @@ cd web && npm run test    # 前端
 │   └── tests/          # 后端测试
 ├── web/                # Vue 前端
 │   ├── src/pages/      # 页面（工作台/AI CFO/账本/报表/结账/归集…）
-│   └── docs/           # 前端设计规范与页面交互文档
 ├── mobile/             # 移动端工程（仅私有仓库维护）
 ├── deploy/             # Docker/生产部署配置
-├── brand/              # 品牌素材（logo、封面、favicon）
-└── docs/               # 开发与运维文档
+└── brand/              # 品牌素材（logo、封面、favicon）
 ```
 
 ## 文档索引
 
-| 文档 | 说明 |
-|---|---|
-| [web/docs/pages-and-interactions.md](web/docs/pages-and-interactions.md) | 前端页面、路由与交互逻辑总览 |
-| [docs/development-workflow.md](docs/development-workflow.md) | 本地热更新、Docker 构建与数据库变更流程 |
-| [docs/finance-core-runbook.md](docs/finance-core-runbook.md) | 财务核心运维与排障手册 |
-| [docs/mcp-integration.md](docs/mcp-integration.md) | 外部 AI 接入设计与使用说明；在线图文版见 [AI 连接中心](https://solobooks.cn/ai-connect) |
+开发流程、财务运维手册、前端设计规范与页面交互文档仅在私有开发仓库中维护，不随本开源库发布；外部 AI 接入指南见在线版 [AI 连接中心](https://solobooks.cn/ai-connect)。
 
 ## 关于芥子星辰（我们是谁）
 

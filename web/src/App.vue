@@ -4,6 +4,7 @@ import { NConfigProvider, NMessageProvider, NDialogProvider, zhCN, dateZhCN } fr
 import type { GlobalThemeOverrides } from 'naive-ui'
 import StartDateGuideModal from '@/components/business/StartDateGuideModal.vue'
 import RescueDialog from '@/components/business/RescueDialog.vue'
+import PromoPayModalHost from '@/components/business/PromoPayModalHost.vue'
 import BetaContactWidget from '@/components/business/BetaContactWidget.vue'
 
 /* naive-ui 默认的 success/warning/info/error 是另一套色（#18a058 / #f0a020 /
@@ -126,6 +127,7 @@ const themeOverrides: GlobalThemeOverrides = {
         <router-view />
         <StartDateGuideModal />
         <RescueDialog />
+        <PromoPayModalHost />
         <BetaContactWidget />
       </NDialogProvider>
     </NMessageProvider>

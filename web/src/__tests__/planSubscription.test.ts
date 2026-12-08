@@ -122,7 +122,7 @@ describe('standalone plan subscription page (/mine/plan)', () => {
     expect(text).toContain('2,980')
     expect(text).toContain('1 对 1 历史旧账导入与期初建账')
     expect(text).toContain('每年 1000 万 AI Token 额度')
-    expect(text).toContain('最多支持 3 个公司账套')
+    expect(text).toContain('多账套管理：最多 3 个公司账套')
     expect(text).toContain('专业会计师每季度审账复核（内部管理把关，非事务所法定审计报告）')
     expect(text).toContain('服务协议（含付费订阅与退款规则）')
 

@@ -12,8 +12,8 @@
  *    之前这里写的是 `max-width: 1440px !important`，把所有页面的宽度声明都吃掉了：
  *    聚焦型页面被拉成满宽，电子账簿的操作区还被右侧固定导航压住。
  */
-/* 通知条不是路由页面：套上页面容器的 28/56 内边距会被撑成一张 115px 高的大卡片 */
-:where(.content) > *:where(:not(.workspace-view-notice)) {
+/* 通知条与顶部横幅不是路由页面：套上页面容器的 28/56 内边距会被撑成一张 115px 高的大卡片 */
+:where(.content) > *:where(:not(.workspace-view-notice)):where(:not(.quota-low-banner)) {
   max-width: var(--page-width);
   margin: 0 auto !important;
   /* 顶部 28px 原本由 .content 的 padding 提供，现在移到这里：

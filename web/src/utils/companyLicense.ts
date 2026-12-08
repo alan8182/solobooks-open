@@ -16,8 +16,8 @@
 import type { LicenseOcrResult } from '@/api/types'
 import { etaxRegionFromAddress, etaxRegionFromTaxId, etaxRegionLabel } from '@/utils/etaxPortal'
 
-/** 新建主体支持的主体类型（个体户/个独当前内测中，不参与自动预填）。 */
-export const SUPPORTED_COMPANY_TYPES = ['有限责任公司'] as const
+/** 新建主体支持的主体类型。 */
+export const SUPPORTED_COMPANY_TYPES = ['有限责任公司', '个人独资企业', '个体工商户'] as const
 export type SupportedCompanyType = (typeof SUPPORTED_COMPANY_TYPES)[number]
 
 export interface EntityTypeMapping {
@@ -34,16 +34,23 @@ export interface EntityTypeMapping {
  *
  * 按关键词从窄到宽匹配：`有限责任公司` 必须先于宽泛的 `公司`，
  * 「股份有限公司」不属于有限责任公司，不能因为带「公司」就归过去；
- * 个体工商户与个人独资企业当前在内测中，不自动填入，改为明确提示加微信申请内测。
+ * 个人独资企业与个体工商户自动回填对应类型，并提示核对是否为查账征收。
  */
 export function mapLicenseEntityType(raw?: string | null): EntityTypeMapping {
   const text = String(raw || '').trim()
   if (!text) return { type: '', raw: '', note: '' }
-  if (/个体|个人独资/.test(text)) {
+  if (/个人独资/.test(text)) {
     return {
-      type: '',
+      type: '个人独资企业',
       raw: text,
-      note: `执照上的主体类型是「${text}」，个体工商户与个人独资企业当前在内测中，暂仅支持有限责任公司；如需优先体验可加微信申请内测`,
+      note: '已按营业执照识别为「个人独资企业」，请确认税务核定为查账征收（核定征收暂不适用）',
+    }
+  }
+  if (/个体/.test(text)) {
+    return {
+      type: '个体工商户',
+      raw: text,
+      note: '已按营业执照识别为「个体工商户」，请确认税务核定为查账征收（定期定额/核定征收暂不适用）',
     }
   }
   if (/有限责任公司/.test(text)) return { type: '有限责任公司', raw: text, note: '' }

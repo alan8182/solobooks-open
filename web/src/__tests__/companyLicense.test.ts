@@ -30,19 +30,17 @@ function emptyForm(): LicenseTargetForm {
 }
 
 describe('执照主体类型映射', () => {
-  it('按关键词归并到受支持的类型，内测中的个体户/个独给出提示不自动填入', () => {
+  it('按关键词归并到受支持的类型，个体户/个独自动映射并提示核对查账征收', () => {
     expect(mapLicenseEntityType('有限责任公司(自然人独资)').type).toBe('有限责任公司')
     expect(mapLicenseEntityType('有限责任公司').type).toBe('有限责任公司')
 
     const sp = mapLicenseEntityType('个人独资企业')
-    expect(sp.type).toBe('')
-    expect(sp.note).toContain('内测中')
-    expect(sp.note).toContain('加微信')
+    expect(sp.type).toBe('个人独资企业')
+    expect(sp.note).toContain('查账征收')
 
     const ind = mapLicenseEntityType('个体工商户')
-    expect(ind.type).toBe('')
-    expect(ind.note).toContain('内测中')
-    expect(ind.note).toContain('加微信')
+    expect(ind.type).toBe('个体工商户')
+    expect(ind.note).toContain('查账征收')
   })
 
   it('股份有限公司不因带「公司」被错归为有限责任公司', () => {

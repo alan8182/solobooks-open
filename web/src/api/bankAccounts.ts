@@ -12,7 +12,7 @@ export interface BankAccountItem {
   bankName: string
   accountNo: string
   accountNoLast4: string
-  accountType: 'basic' | 'general'
+  accountType: 'basic' | 'general' | 'personal_biz'
   openingBalance: number
   openingBalanceText: string
   isDefault: boolean
@@ -32,7 +32,7 @@ export interface BankAccountPayload {
   name: string
   bank_name?: string
   account_no?: string
-  account_type?: 'basic' | 'general'
+  account_type?: 'basic' | 'general' | 'personal_biz'
   opening_balance?: number
   is_default?: boolean
   note?: string

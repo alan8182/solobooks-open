@@ -486,6 +486,7 @@ usePageRefresh(load)
         :scroll-x="1330"
         :pagination="pagination"
         :checked-row-keys="checkedRowKeys"
+        remote
         clickable
         empty-title="本期没有发票"
         empty-description="该期间没有发票记录；可批量导入或回填历史发票。"

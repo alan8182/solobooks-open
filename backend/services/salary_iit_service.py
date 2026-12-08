@@ -19,7 +19,13 @@ from decimal import Decimal
 from typing import Any, Dict, Optional
 
 from core.money import ZERO, money
+from services.company_entity_service import get_company_entity_type, pays_corporate_income_tax
 from services.database import get_conn
+
+OWNER_BUSINESS_INCOME_IIT_NOTICE = (
+    "个体工商户/个人独资企业业主报酬属于经营所得，不得按工资薪金代扣综合所得个税"
+    "（避免与经营所得 B 表调增重复缴税）；日常提款可直接走业主往来/提款，无需走工资表。"
+)
 
 # 每月基本减除费用（起征点）
 BASIC_DEDUCTION = Decimal("5000.00")
@@ -226,7 +232,7 @@ async def preview_individual_income_tax(
     conn = await get_conn()
     try:
         cursor = await conn.execute(
-            "SELECT id, name, hire_date, special_additional_deduction FROM employees "
+            "SELECT id, name, hire_date, special_additional_deduction, is_owner FROM employees "
             "WHERE company_id = ? AND id = ?",
             (company_id, employee_id),
         )
@@ -291,11 +297,18 @@ async def preview_individual_income_tax(
     if taxable < ZERO:
         taxable = ZERO
 
-    cumulative_taxable_amount, tax_rate, quick_deduction = cumulative_tax(taxable)
-    due = money(cumulative_taxable_amount - prior_tax)
-    if due < ZERO:
-        # 本期算出来是负数时不退税，结转下期抵减（与扣缴端一致）
-        due = ZERO
+    entity_type = await get_company_entity_type(company_id)
+    owner_exempt = (not pays_corporate_income_tax(entity_type)) and bool(employee["is_owner"])
+
+    if owner_exempt:
+        taxable = ZERO
+        cumulative_taxable_amount, tax_rate, quick_deduction, due = ZERO, ZERO, ZERO, ZERO
+    else:
+        cumulative_taxable_amount, tax_rate, quick_deduction = cumulative_tax(taxable)
+        due = money(cumulative_taxable_amount - prior_tax)
+        if due < ZERO:
+            # 本期算出来是负数时不退税，结转下期抵减（与扣缴端一致）
+            due = ZERO
 
     return {
         "employeeId": str(employee["id"]),
@@ -322,6 +335,8 @@ async def preview_individual_income_tax(
         "prepaidTax": str(prior_tax),
         "taxDue": str(due),
         "monthlySpecialAdditional": str(monthly_special),
+        "ownerIitExempt": owner_exempt,
+        "ownerIitNotice": OWNER_BUSINESS_INCOME_IIT_NOTICE if owner_exempt else "",
     }
 
 
@@ -346,7 +361,7 @@ async def preview_sheet_individual_income_tax(
     conn = await get_conn()
     try:
         cursor = await conn.execute(
-            f"SELECT id, name, hire_date, special_additional_deduction FROM employees "
+            f"SELECT id, name, hire_date, special_additional_deduction, is_owner FROM employees "
             f"WHERE company_id = ? AND id IN ({placeholders})",
             (company_id, *employee_ids),
         )
@@ -373,6 +388,9 @@ async def preview_sheet_individual_income_tax(
     finally:
         await conn.close()
 
+    entity_type = await get_company_entity_type(company_id)
+    is_non_ltd = not pays_corporate_income_tax(entity_type)
+
     result_items: list[Dict[str, Any]] = []
     total_due = ZERO
 
@@ -382,6 +400,7 @@ async def preview_sheet_individual_income_tax(
         if not emp:
             continue
         hist = history_by_id.get(eid) or {}
+        owner_exempt = is_non_ltd and bool(emp.get("is_owner"))
 
         stored_special = money(emp.get("special_additional_deduction") or ZERO, allow_negative=False)
         special_param = item.get("specialAdditional")
@@ -421,10 +440,14 @@ async def preview_sheet_individual_income_tax(
         if taxable < ZERO:
             taxable = ZERO
 
-        cumulative_taxable_amount, tax_rate, quick_deduction = cumulative_tax(taxable)
-        due = money(cumulative_taxable_amount - prior_tax)
-        if due < ZERO:
-            due = ZERO
+        if owner_exempt:
+            taxable = ZERO
+            cumulative_taxable_amount, tax_rate, quick_deduction, due = ZERO, ZERO, ZERO, ZERO
+        else:
+            cumulative_taxable_amount, tax_rate, quick_deduction = cumulative_tax(taxable)
+            due = money(cumulative_taxable_amount - prior_tax)
+            if due < ZERO:
+                due = ZERO
 
         total_due = money(total_due + due)
         result_items.append({
@@ -451,6 +474,8 @@ async def preview_sheet_individual_income_tax(
             "prepaidTax": str(prior_tax),
             "taxDue": str(due),
             "monthlySpecialAdditional": str(monthly_special),
+            "ownerIitExempt": owner_exempt,
+            "ownerIitNotice": OWNER_BUSINESS_INCOME_IIT_NOTICE if owner_exempt else "",
         })
 
     return {
@@ -517,7 +542,7 @@ async def preview_annual_bonus_tax(
     conn = await get_conn()
     try:
         cursor = await conn.execute(
-            "SELECT id, name, hire_date, special_additional_deduction FROM employees "
+            "SELECT id, name, hire_date, special_additional_deduction, is_owner FROM employees "
             "WHERE company_id = ? AND id = ?",
             (company_id, employee_id),
         )
@@ -565,50 +590,73 @@ async def preview_annual_bonus_tax(
     finally:
         await conn.close()
 
-    separate_tax, sep_rate, sep_quick = annual_bonus_separate_tax(bonus)
-    separate_net = money(bonus - separate_tax)
-    blind_spot = detect_annual_bonus_blind_spot(bonus)
-    separate_already_used = employee_id in used_separate_ids
+    entity_type = await get_company_entity_type(company_id)
+    owner_exempt = (not pays_corporate_income_tax(entity_type)) and bool(employee["is_owner"])
 
-    other_bonus_gross, _ = other_combined.get(employee_id, (ZERO, ZERO))
-    base_income = money((history["gross"] if history else ZERO) + other_bonus_gross, allow_negative=False)
-    base_withheld = money(history["withheld"] if history else ZERO, allow_negative=False)
-    start_month = resolve_start_month(
-        accrual_month,
-        employee["hire_date"],
-        str(history["first_month"]) if history and history["first_month"] else None,
-    )
-    months = _months_inclusive(start_month, accrual_month)
-
-    total_deductions = money(
-        BASIC_DEDUCTION * months
-        + base_withheld
-        + monthly_special * months
-        + monthly_other * months
-    )
-    base_taxable = money(base_income - total_deductions)
-    if base_taxable < ZERO:
-        base_taxable = ZERO
-    new_taxable = money(base_income + bonus - total_deductions)
-    if new_taxable < ZERO:
-        new_taxable = ZERO
-
-    tax_before, _, _ = cumulative_tax(base_taxable)
-    tax_after, comb_rate, comb_quick = cumulative_tax(new_taxable)
-    combined_tax = money(tax_after - tax_before)
-    if combined_tax < ZERO:
-        combined_tax = ZERO
-    combined_net = money(bonus - combined_tax)
-
-    if separate_already_used:
-        recommended_mode = "combined"
+    if owner_exempt:
+        separate_tax, sep_rate, sep_quick = ZERO, ZERO, ZERO
+        separate_net = bonus
+        blind_spot = None
+        separate_already_used = employee_id in used_separate_ids
+        other_bonus_gross, _ = other_combined.get(employee_id, (ZERO, ZERO))
+        base_income = money((history["gross"] if history else ZERO) + other_bonus_gross, allow_negative=False)
+        base_withheld = money(history["withheld"] if history else ZERO, allow_negative=False)
+        start_month = resolve_start_month(
+            accrual_month,
+            employee["hire_date"],
+            str(history["first_month"]) if history and history["first_month"] else None,
+        )
+        months = _months_inclusive(start_month, accrual_month)
+        base_taxable, new_taxable = ZERO, ZERO
+        combined_tax, comb_rate, comb_quick = ZERO, ZERO, ZERO
+        combined_net = bonus
+        recommended_mode = "combined" if separate_already_used else "separate"
         tax_saving = ZERO
-    elif combined_tax < separate_tax:
-        recommended_mode = "combined"
-        tax_saving = money(separate_tax - combined_tax)
     else:
-        recommended_mode = "separate"
-        tax_saving = money(combined_tax - separate_tax)
+        separate_tax, sep_rate, sep_quick = annual_bonus_separate_tax(bonus)
+        separate_net = money(bonus - separate_tax)
+        blind_spot = detect_annual_bonus_blind_spot(bonus)
+        separate_already_used = employee_id in used_separate_ids
+
+        other_bonus_gross, _ = other_combined.get(employee_id, (ZERO, ZERO))
+        base_income = money((history["gross"] if history else ZERO) + other_bonus_gross, allow_negative=False)
+        base_withheld = money(history["withheld"] if history else ZERO, allow_negative=False)
+        start_month = resolve_start_month(
+            accrual_month,
+            employee["hire_date"],
+            str(history["first_month"]) if history and history["first_month"] else None,
+        )
+        months = _months_inclusive(start_month, accrual_month)
+
+        total_deductions = money(
+            BASIC_DEDUCTION * months
+            + base_withheld
+            + monthly_special * months
+            + monthly_other * months
+        )
+        base_taxable = money(base_income - total_deductions)
+        if base_taxable < ZERO:
+            base_taxable = ZERO
+        new_taxable = money(base_income + bonus - total_deductions)
+        if new_taxable < ZERO:
+            new_taxable = ZERO
+
+        tax_before, _, _ = cumulative_tax(base_taxable)
+        tax_after, comb_rate, comb_quick = cumulative_tax(new_taxable)
+        combined_tax = money(tax_after - tax_before)
+        if combined_tax < ZERO:
+            combined_tax = ZERO
+        combined_net = money(bonus - combined_tax)
+
+        if separate_already_used:
+            recommended_mode = "combined"
+            tax_saving = ZERO
+        elif combined_tax < separate_tax:
+            recommended_mode = "combined"
+            tax_saving = money(separate_tax - combined_tax)
+        else:
+            recommended_mode = "separate"
+            tax_saving = money(combined_tax - separate_tax)
 
     return {
         "employeeId": str(employee["id"]),
@@ -621,6 +669,8 @@ async def preview_annual_bonus_tax(
         "separateAlreadyUsed": separate_already_used,
         "recommendedMode": recommended_mode,
         "taxSaving": format(tax_saving, ".2f"),
+        "ownerIitExempt": owner_exempt,
+        "ownerIitNotice": OWNER_BUSINESS_INCOME_IIT_NOTICE if owner_exempt else "",
         "separate": {
             "tax": format(separate_tax, ".2f"),
             "rate": str(sep_rate),

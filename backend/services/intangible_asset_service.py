@@ -17,7 +17,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func as sa_func, select
+from sqlalchemy import case, func as sa_func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AccountingError, NOT_FOUND
@@ -33,6 +33,7 @@ from db.models import (
     IntangibleAsset,
     JournalEntry,
     JournalLine,
+    RdJournalLineDetail,
     RdProject,
 )
 from services.accounting_core_service import (
@@ -330,8 +331,14 @@ def _acquisition_entry_payload(asset: IntangibleAsset) -> dict[str, Any]:
     }
 
 
-async def _validate_rd_capitalization_balance(session: AsyncSession, company_id: str, amount: Decimal) -> None:
-    """资本化结转额不得超过 4301002 已过账余额。"""
+async def _validate_rd_capitalization_balance(
+    session: AsyncSession,
+    company_id: str,
+    amount: Decimal,
+    *,
+    asset: IntangibleAsset | None = None,
+) -> None:
+    """资本化结转额不得超过 4301002 已过账余额；项目已启用资本化开始日期时再校验项目资本化净额。"""
     from db.models import JournalLine
 
     async def _sum_lines(direction: str) -> Decimal:
@@ -355,6 +362,59 @@ async def _validate_rd_capitalization_balance(session: AsyncSession, company_id:
         raise AccountingError(
             "RD_CAPITALIZATION_BALANCE_INSUFFICIENT",
             f"研发支出-资本化支出余额 {money_text(balance)} 不足以结转 {money_text(amount)}，请先归集研发支出",
+            422,
+        )
+
+    if asset is None or not asset.rd_project_id:
+        return
+    project = await session.get(RdProject, asset.rd_project_id)
+    if project is None or project.capitalization_start_date is None:
+        return
+    if asset.acquisition_date < project.capitalization_start_date:
+        raise AccountingError(
+            "RD_PROJECT_CAPITALIZATION_DATE_MISMATCH",
+            f"无形资产取得日期 {asset.acquisition_date.isoformat()} 早于项目资本化开始日期 {project.capitalization_start_date.isoformat()}",
+            422,
+        )
+    project_cap_raw = (
+        await session.execute(
+            select(
+                sa_func.coalesce(
+                    sa_func.sum(
+                        JournalLine.amount * case((JournalLine.direction == "debit", 1), else_=-1)
+                    ),
+                    0,
+                )
+            )
+            .select_from(RdJournalLineDetail)
+            .join(JournalLine, JournalLine.id == RdJournalLineDetail.journal_line_id)
+            .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+            .where(
+                RdJournalLineDetail.company_id == company_id,
+                RdJournalLineDetail.project_id == project.id,
+                JournalLine.account_code.startswith("4301002"),
+                JournalEntry.status == "posted",
+                JournalEntry.entry_type != "reversal",
+            )
+        )
+    ).scalar() or 0
+    other_originals_raw = (
+        await session.execute(
+            select(sa_func.coalesce(sa_func.sum(IntangibleAsset.original_value), 0)).where(
+                IntangibleAsset.company_id == company_id,
+                IntangibleAsset.rd_project_id == project.id,
+                IntangibleAsset.acquisition_type == "self_developed",
+                IntangibleAsset.status != "draft",
+                IntangibleAsset.deleted_at.is_(None),
+                IntangibleAsset.id != asset.id,
+            )
+        )
+    ).scalar() or 0
+    available = money(money(project_cap_raw) - money(other_originals_raw))
+    if amount > available:
+        raise AccountingError(
+            "RD_PROJECT_CAPITALIZATION_INSUFFICIENT",
+            f"研发项目 {project.code} 剩余可结转资本化支出 {money_text(available)} 不足以结转 {money_text(amount)}",
             422,
         )
 
@@ -860,7 +920,7 @@ async def submit_asset(
     if asset.status not in ("draft",):
         raise AccountingError("ASSET_NOT_DRAFT", "仅草稿状态可以提交审核", 409)
     if asset.acquisition_type == "self_developed":
-        await _validate_rd_capitalization_balance(session, company_id, money(asset.original_value))
+        await _validate_rd_capitalization_balance(session, company_id, money(asset.original_value), asset=asset)
 
     payload = _acquisition_entry_payload(asset)
     entry_id = str(payload["id"])

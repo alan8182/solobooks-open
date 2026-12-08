@@ -609,6 +609,78 @@ async def quota_state(user_id: str) -> dict[str, Any] | None:
         return _assemble_state(plan, user, start, end, used, company_count=company_count, today=today)
 
 
+async def quota_states_for_users(
+    session: Any,
+    users: list[Any],
+    *,
+    today: date | None = None,
+) -> dict[str, dict[str, Any]]:
+    """批量计算一组用户的当前配额状态（管理端用户列表与保存后刷新复用，避免 N+1 查询）。"""
+    if not users:
+        return {}
+
+    from sqlalchemy import select
+
+    from db.models import LlmUsage, UserQuotaCounter
+
+    ref_today = today or datetime.now(timezone.utc).date()
+    resolved: list[tuple[Any, PlanDef, date, date]] = []
+    for user in users:
+        plan = _effective_plan(user)
+        anchor = _anchor_date(user, ref_today)
+        start, end = current_period(plan, anchor, ref_today)
+        resolved.append((user, plan, start, end))
+
+    user_ids = [u.user_id for u, _, _, _ in resolved]
+    counter_rows = (
+        await session.execute(
+            select(UserQuotaCounter).where(UserQuotaCounter.user_id.in_(user_ids))
+        )
+    ).scalars().all()
+    counters = {
+        (row.user_id, row.period_type, row.period_start): int(row.used_tokens or 0)
+        for row in counter_rows
+    }
+
+    missing: list[tuple[Any, date, date]] = []
+    for user, plan, start, end in resolved:
+        key = (user.user_id, plan.period_type, start.isoformat())
+        if key not in counters:
+            missing.append((user, start, end))
+
+    fallback_uids: set[str] = set()
+    if missing:
+        min_start = min(s for _, s, _ in missing)
+        max_end = max(e for _, _, e in missing)
+        min_begin = datetime(min_start.year, min_start.month, min_start.day, tzinfo=timezone.utc)
+        max_finish = datetime(max_end.year, max_end.month, max_end.day, tzinfo=timezone.utc)
+        fallback_uids = set(
+            (
+                await session.execute(
+                    select(LlmUsage.user_id)
+                    .where(
+                        LlmUsage.user_id.in_([u.user_id for u, _, _ in missing]),
+                        LlmUsage.created_at >= min_begin,
+                        LlmUsage.created_at < max_finish,
+                    )
+                    .distinct()
+                )
+            ).scalars().all()
+        )
+
+    states: dict[str, dict[str, Any]] = {}
+    for user, plan, start, end in resolved:
+        key = (user.user_id, plan.period_type, start.isoformat())
+        if key in counters:
+            used = counters[key]
+        elif user.user_id in fallback_uids:
+            used = await _period_usage_fallback_async(session, user.user_id, start, end)
+        else:
+            used = 0
+        states[user.user_id] = _assemble_state(plan, user, start, end, used, today=ref_today)
+    return states
+
+
 async def is_paid_plan_active(user_id: str | None) -> bool:
     """用户当前是否处于有效付费套餐（非 trial 且未过期）。"""
     if not user_id:

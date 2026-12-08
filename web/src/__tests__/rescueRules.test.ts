@@ -129,6 +129,61 @@ describe('rescue context quality', () => {
     expect(reason).toContain('21.05')
     expect(reason).toContain('贷方')
   })
+
+  it('explains bank statement deletion blockers with actionable next steps', () => {
+    const matched = rescueRuleFor(
+      errWith('BANK_STATEMENT_MATCHED', '无法删除：已匹配凭证', {
+        count: 2,
+        entryId: 'je-100',
+        voucherNos: ['记-001', '记-002'],
+        statements: [{ id: 'bs-1', date: '2026-04-10', description: '采购付款' }],
+      }),
+    )
+    expect(matched).not.toBeNull()
+    const matchedReason =
+      typeof matched!.rule.reason === 'function' ? matched!.rule.reason(matched!.ctx) : ''
+    expect(matchedReason).toContain('取消匹配')
+    expect(matchedReason).toContain('记-001')
+    expect(matched!.rule.actions(matched!.ctx)[0]).toMatchObject({
+      label: '查看关联凭证',
+      path: '/vouchers/je-100',
+    })
+
+    const hasVoucher = rescueRuleFor(
+      errWith('BANK_STATEMENT_HAS_VOUCHER', '无法删除：已生成凭证', {
+        count: 1,
+        entryId: 'je-200',
+        voucherNo: '记-008',
+        status: 'posted',
+      }),
+    )
+    expect(hasVoucher).not.toBeNull()
+    const voucherReason =
+      typeof hasVoucher!.rule.reason === 'function' ? hasVoucher!.rule.reason(hasVoucher!.ctx) : ''
+    expect(voucherReason).toContain('记-008')
+    expect(voucherReason).toContain('冲销')
+    expect(hasVoucher!.rule.actions(hasVoucher!.ctx)[0]).toMatchObject({
+      label: '定位这张凭证',
+      path: '/vouchers/je-200',
+    })
+
+    const closed = rescueRuleFor(
+      errWith('BANK_STATEMENT_PERIOD_CLOSED', '无法删除：期间已结账', {
+        period: '2026-03',
+        periods: ['2026-03'],
+        count: 1,
+      }),
+    )
+    expect(closed).not.toBeNull()
+    const closedReason =
+      typeof closed!.rule.reason === 'function' ? closed!.rule.reason(closed!.ctx) : ''
+    expect(closedReason).toContain('2026-03')
+    expect(closedReason).toContain('反结账')
+    expect(closed!.rule.actions(closed!.ctx)[0]).toMatchObject({
+      label: '去月末结账',
+      path: '/closing-wizard',
+    })
+  })
 })
 
 describe('rescue queue', () => {

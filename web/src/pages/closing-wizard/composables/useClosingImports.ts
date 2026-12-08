@@ -17,10 +17,16 @@ import apiClient from '@/api/client'
 import { fetchBankAccounts, type BankAccountItem } from '@/api/bankAccounts'
 import { importInvoices } from '@/api/invoice'
 import {
+  confirmPlatformBillReview,
   fetchPlatformBillRecords,
+  fetchPlatformBillReviewItems,
   importPlatformBill,
   parsePlatformBill,
+  suggestPlatformBillReview,
+  updatePlatformBillReviewItem,
   type PlatformBillPlatform,
+  type PlatformBillReviewItem,
+  type PlatformBillReviewSuggestion,
 } from '@/api/platform-bill'
 import {
   bankFileRejection,
@@ -32,11 +38,25 @@ import {
 } from '@/utils/bankImport'
 import { readFileAsArrayBuffer } from '@/utils/workbookFile'
 import { invoiceFileRejection } from '@/utils/invoiceImport'
-import { emptyBillWarning } from '@/utils/platformBill'
+import {
+  buildReviewChoiceFromSuggestion,
+  emptyBillWarning,
+  parseReviewOptionValue,
+} from '@/utils/platformBill'
 import { summarizeWechatImportFailures, type WechatImportFailureGroup } from '@/utils/wechatImport'
 import { accountingErrorText } from '@/utils/errors'
 import { useBackfillConfirm, isBackfillCancelled } from '@/composables/backfillConfirm'
 import type { useEntryStore } from '@/stores/entry'
+
+export interface ClosingBillReviewItemState extends PlatformBillReviewItem {
+  userNote: string
+  selectedOption: string
+  title: string
+  suggestion: PlatformBillReviewSuggestion | null
+  suggestLoading: boolean
+  confirmLoading: boolean
+  uiStatus: 'pending' | 'confirmed' | 'skipped'
+}
 
 export function useClosingImports(options: {
   month: Ref<string>
@@ -83,6 +103,14 @@ export function useClosingImports(options: {
   const wechatBillImported = ref(false)
   const wechatBillImporting = ref(false)
   const wechatImportMode = ref<'summary' | 'detail'>('summary')
+  const wechatBillParseError = ref<string>('')
+  const wechatBillParseWarnings = ref<string[]>([])
+  const wechatBillParseErrors = ref<{ row: number; reason: string }[]>([])
+  // Step 1 上传后的待暂存资金动账预览（点导入后持久化写入后端，第二步加载处理）
+  const wechatBillStagedReviewPreview = ref<PlatformBillReviewItem[]>([])
+  // Step 2 从后端持久化的当月待确认/已跳过资金动账列表
+  const platformBillReviewItems = ref<ClosingBillReviewItemState[]>([])
+  const wechatBillReviewSuggestingAll = ref(false)
   const wechatBillFailures = ref<WechatImportFailureGroup[]>([])
   const wechatBillRecords = ref<any[]>([])
   const wechatBillRecordsSummary = ref<Record<string, any>>({})
@@ -95,18 +123,76 @@ export function useClosingImports(options: {
     return Number.isFinite(n) ? n : 0
   }
 
+  function toReviewState(raw: PlatformBillReviewItem): ClosingBillReviewItemState {
+    const sug = raw.suggestion || null
+    return {
+      ...raw,
+      userNote: raw.userNote || '',
+      selectedOption: sug ? buildReviewChoiceFromSuggestion(raw.flow_direction, sug) : '',
+      title: sug?.title || raw.product_name || raw.business_type || '支付宝资金动账',
+      suggestion: sug,
+      suggestLoading: false,
+      confirmLoading: false,
+      uiStatus: raw.status === 'skipped' ? 'skipped' : (raw.status === 'confirmed' || raw.is_duplicate ? 'confirmed' : 'pending'),
+    }
+  }
+
+  async function loadPlatformBillReviewItems() {
+    if (!month.value) {
+      platformBillReviewItems.value = []
+      return
+    }
+    try {
+      const res = await fetchPlatformBillReviewItems(month.value)
+      const existingByFp = new Map(
+        platformBillReviewItems.value.map((r) => [r.dedupFingerprint, r]),
+      )
+      platformBillReviewItems.value = (Array.isArray(res.items) ? res.items : []).map((raw) => {
+        const next = toReviewState(raw)
+        const prev = existingByFp.get(next.dedupFingerprint)
+        if (prev) {
+          if (prev.userNote && !next.userNote) next.userNote = prev.userNote
+          if (prev.selectedOption && !next.selectedOption) next.selectedOption = prev.selectedOption
+          if (prev.title && !next.suggestion) next.title = prev.title
+        }
+        return next
+      })
+    } catch {
+      platformBillReviewItems.value = []
+    }
+  }
+
   // Parse platform bill CSV (WeChat / Alipay, auto-detected; preview only)
   async function processWechatBillFile(file: File) {
     // 直接拖入新文件时也要退出上一份账单的「已导入」态，否则成功提示会盖住新文件
     wechatBillImported.value = false
     wechatBillFailures.value = []
+    wechatBillParseError.value = ''
+    wechatBillParseWarnings.value = []
+    wechatBillParseErrors.value = []
+    wechatBillStagedReviewPreview.value = []
     loading.value = true
     try {
       const res = await parsePlatformBill(file)
+      const parsedWarnings = (res.warnings || []).map((item) => item.reason).filter(Boolean)
+      const parsedErrors = Array.isArray(res.errors) ? res.errors : []
+      const reviewList = Array.isArray(res.review_items) ? res.review_items : []
+      wechatBillStagedReviewPreview.value = reviewList
       if (!res.valid || res.valid.length === 0) {
-        // 解析成功但 0 行 ≠ 格式错误：最常见是导出的期间里本来就没有交易，
-        // 说「请检查文件格式」会让人去核对一个没问题的文件。文案收敛在 utils。
-        message.warning(emptyBillWarning(res.summary))
+        wechatBillParseWarnings.value = parsedWarnings
+        wechatBillParseErrors.value = parsedErrors
+        if (reviewList.length > 0) {
+          platformBillPlatform.value = res.platform
+          wechatBillSummary.value = res.summary || {}
+          message.success(`已解析出 ${reviewList.length} 条待确认资金动账，请点击导入并前往第二步确认`)
+        } else if (parsedErrors.length > 0) {
+          wechatBillParseError.value = '文件中仅包含暂不支持自动入账的业务类型或异常记录，详见下方列表'
+          message.error('账单文件无法自动导入，详见下方提示', { duration: 4000 })
+        } else {
+          // 解析成功但 0 行 ≠ 格式错误：最常见是导出的期间里本来就没有交易，
+          // 说「请检查文件格式」会让人去核对一个没问题的文件。文案收敛在 utils。
+          message.warning(emptyBillWarning(res.summary), { duration: 6000, closable: true })
+        }
         return
       }
       platformBillPlatform.value = res.platform
@@ -114,16 +200,154 @@ export function useClosingImports(options: {
       wechatBillSummary.value = res.summary || {}
       wechatBillImported.value = false
       wechatBillFailures.value = []
+      wechatBillParseWarnings.value = parsedWarnings
+      wechatBillParseErrors.value = parsedErrors
       const label = res.platform === 'alipay' ? '支付宝' : '微信'
-      message.success(`已解析 ${res.valid.length} 条${label}交易记录，请确认后点击导入`)
-      if (res.warnings?.length) {
-        message.warning(res.warnings.map((item) => item.reason).join('；'))
-      }
+      const hints: string[] = []
+      if (reviewList.length > 0) hints.push(`${reviewList.length} 条待确认资金动账`)
+      if (parsedErrors.length > 0) hints.push(`${parsedErrors.length} 条异常记录`)
+      const extraHint = hints.length > 0 ? `（另有 ${hints.join('、')}，导入后在第二步处理）` : ''
+      message.success(`已解析 ${res.valid.length} 条${label}交易记录，请确认后点击导入${extraHint}`)
     } catch (e) {
-      message.error(accountingErrorText(e, '平台账单文件解析失败，请确认为微信支付或支付宝商家后台导出的 CSV 格式'))
+      const errText = accountingErrorText(e, '平台账单文件解析失败，请确认为微信支付或支付宝商家后台导出的 CSV 格式')
+      wechatBillParseError.value = errText
+      message.error('账单文件无法导入，详见下方提示', { duration: 4000 })
     } finally {
       loading.value = false
     }
+  }
+
+  function applySuggestionToReviewRow(
+    row: ClosingBillReviewItemState,
+    suggestion: PlatformBillReviewSuggestion,
+  ) {
+    row.suggestion = suggestion
+    row.selectedOption = buildReviewChoiceFromSuggestion(row.flow_direction, suggestion)
+    if (suggestion.title) row.title = suggestion.title
+  }
+
+  async function suggestAllReviewItems() {
+    const targets = platformBillReviewItems.value.filter(
+      (r) => r.uiStatus === 'pending' && !r.is_duplicate,
+    )
+    if (targets.length === 0 || wechatBillReviewSuggestingAll.value) return
+    const platform = targets[0]?.platform || 'alipay'
+    wechatBillReviewSuggestingAll.value = true
+    try {
+      for (let i = 0; i < targets.length; i += 30) {
+        const batch = targets.slice(i, i + 30)
+        const res = await suggestPlatformBillReview(
+          platform,
+          batch.map((r) => ({ ...r, user_note: r.userNote })),
+        )
+        const byKey = new Map(
+          (res.items || []).map((item) => [item.dedupFingerprint, item]),
+        )
+        for (const row of batch) {
+          const sug = byKey.get(row.dedupFingerprint)
+          if (sug) applySuggestionToReviewRow(row, sug)
+        }
+      }
+      message.success(`已完成 ${targets.length} 条资金动账的 AI 识别建议`)
+    } catch (e) {
+      message.error(accountingErrorText(e, 'AI 识别失败，请稍后重试或手动选择科目'))
+    } finally {
+      wechatBillReviewSuggestingAll.value = false
+    }
+  }
+
+  async function suggestSingleReviewItem(dedupFingerprint: string) {
+    const row = platformBillReviewItems.value.find((r) => r.dedupFingerprint === dedupFingerprint)
+    if (!row || row.suggestLoading || row.uiStatus === 'confirmed') return
+    const platform = row.platform || 'alipay'
+    row.suggestLoading = true
+    try {
+      const res = await suggestPlatformBillReview(platform, [{ ...row, user_note: row.userNote }])
+      const sug = res.items?.[0]
+      if (sug) {
+        applySuggestionToReviewRow(row, sug)
+        message.success('已按补充说明更新 AI 建议')
+      }
+    } catch (e) {
+      message.error(accountingErrorText(e, '重新识别失败，请稍后重试或手动选择科目'))
+    } finally {
+      row.suggestLoading = false
+    }
+  }
+
+  async function confirmSingleReviewItem(dedupFingerprint: string) {
+    const row = platformBillReviewItems.value.find((r) => r.dedupFingerprint === dedupFingerprint)
+    if (!row || row.confirmLoading || row.uiStatus === 'confirmed') return
+    const choice = parseReviewOptionValue(row.selectedOption)
+    if (!choice) {
+      message.warning('请先选择记账科目，或点击「AI 识别」自动推荐')
+      return
+    }
+    const platform = row.platform || 'alipay'
+    row.confirmLoading = true
+    try {
+      const res = await backfillConfirm.withBackfill((allowBackfill, backfillReason) =>
+        confirmPlatformBillReview(
+          platform,
+          [
+            {
+              dedupFingerprint: row.dedupFingerprint,
+              occurred_on: row.occurred_on,
+              signed_amount: row.signed_amount,
+              direction: choice.direction,
+              category: choice.category,
+              accountCode: choice.accountCode,
+              accountName: choice.accountName,
+              entryMode: choice.entryMode,
+              title: row.title || row.product_name,
+              user_note: row.userNote,
+              remark: row.remark,
+              counterparty: row.counterparty,
+              business_type: row.business_type,
+              trade_no: row.trade_no,
+              merchant_order_no: row.merchant_order_no,
+              account_log_no: row.account_log_no,
+            },
+          ],
+          { allowBackfill, backfillReason },
+        ),
+      )
+      if (res.imported > 0 || res.ignored_duplicates > 0) {
+        row.uiStatus = 'confirmed'
+        message.success(
+          res.imported > 0
+            ? `「${row.title}」已确认入账`
+            : '该资金动账在系统中已存在',
+        )
+        await reloadAll()
+      } else {
+        message.error(res.results?.[0]?.error || '确认入账失败')
+      }
+    } catch (e) {
+      if (!isBackfillCancelled(e)) {
+        message.error(accountingErrorText(e, '确认入账失败，请重试'))
+      }
+    } finally {
+      row.confirmLoading = false
+    }
+  }
+
+  async function toggleSkipReviewItem(dedupFingerprint: string) {
+    const row = platformBillReviewItems.value.find((r) => r.dedupFingerprint === dedupFingerprint)
+    if (!row || row.uiStatus === 'confirmed') return
+    const nextStatus: 'pending' | 'skipped' = row.uiStatus === 'skipped' ? 'pending' : 'skipped'
+    if (row.id) {
+      try {
+        await updatePlatformBillReviewItem(row.id, {
+          status: nextStatus,
+          userNote: row.userNote,
+        })
+      } catch (e) {
+        message.error(accountingErrorText(e, '更新状态失败，请重试'))
+        return
+      }
+    }
+    row.uiStatus = nextStatus
   }
 
   // Remove a single row from wechat bill preview
@@ -131,12 +355,15 @@ export function useClosingImports(options: {
     wechatBillRows.value.splice(index, 1)
   }
 
-  // Confirm import of previewed wechat bill rows
+  // Confirm import of previewed wechat bill rows (and stage any fund review items for Step 2)
   async function confirmWechatBillImport() {
+    const hasSalesRows = wechatBillRows.value.length > 0
+    const hasReviewItems = wechatBillStagedReviewPreview.value.length > 0
     const isSummaryMode = wechatImportMode.value === 'summary'
     const importableRows = wechatBillRows.value.filter((row) => !row.is_duplicate)
     if (wechatBillImporting.value) return
-    if (!isSummaryMode && importableRows.length === 0) return
+    if (!hasSalesRows && !hasReviewItems) return
+    if (hasSalesRows && !isSummaryMode && importableRows.length === 0 && !hasReviewItems) return
 
     // 计算发生日期：取账单最晚一条日期或目标月份最后一天
     let latestDate = ''
@@ -144,6 +371,8 @@ export function useClosingImports(options: {
       if (r.date && (!latestDate || r.date > latestDate)) latestDate = r.date
     }
     const occurDate = latestDate || (month.value ? `${month.value}-28` : '')
+    const reviewMonth =
+      wechatBillStagedReviewPreview.value.find((r) => r.occurred_on)?.occurred_on?.slice(0, 7) || ''
 
     const platform = platformBillPlatform.value || 'wechat'
     const platformLabel = platform === 'alipay' ? '支付宝' : '微信'
@@ -157,21 +386,41 @@ export function useClosingImports(options: {
           importMode: wechatImportMode.value,
           summary: wechatBillSummary.value,
           occurDate,
+          reviewItems: hasReviewItems ? wechatBillStagedReviewPreview.value : undefined,
         }),
       )
       wechatBillFailures.value = summarizeWechatImportFailures(res.results || [])
       wechatBillImported.value = true
       wechatBillRows.value = []
-      let msg = isSummaryMode
-        ? `${platformLabel}账单汇总完成：已生成 1 张账单期间综合凭证（收入已价税分离计提增值税）。`
-        : `${platformLabel}账单导入完成：${res.imported} 条交易已入账（收入已价税分离计提增值税）。`
-      if (res.ignored_duplicates > 0) {
-        msg += `（已过滤 ${res.ignored_duplicates} 条已存在账目）`
+      wechatBillStagedReviewPreview.value = []
+      wechatBillParseWarnings.value = []
+      wechatBillParseErrors.value = []
+
+      const stagedCount = Number(res.staged_review || 0)
+      const ignoredReviewCount = Number(res.ignored_review_duplicates || 0)
+      let msg = ''
+      if (hasSalesRows) {
+        msg = isSummaryMode
+          ? `${platformLabel}账单汇总完成：已生成 1 张账单期间综合凭证（收入已价税分离计提增值税）。`
+          : `${platformLabel}账单导入完成：${res.imported} 条交易已入账（收入已价税分离计提增值税）。`
+        if (res.ignored_duplicates > 0) {
+          msg += `（已过滤 ${res.ignored_duplicates} 条已存在账目）`
+        }
+        if (stagedCount > 0) {
+          msg += `；另有 ${stagedCount} 条非销售资金动账已转入第二步待确认`
+        }
+      } else {
+        msg = stagedCount > 0
+          ? `已暂存 ${stagedCount} 条待确认资金动账，请在「第二步 · 对账与确认」识别并确认入账`
+          : `该批资金动账已存在或已在待确认列表中（跳过 ${ignoredReviewCount} 条）`
+      }
+      if (stagedCount > 0 && reviewMonth && month.value && reviewMonth !== month.value) {
+        msg += `（所属月份为 ${reviewMonth}，请切换到 ${reviewMonth} 查看）`
       }
       if (res.failed > 0) {
         msg += `，${res.failed} 条失败（原因见下方提示）`
       }
-      if (res.imported > 0) {
+      if (res.imported > 0 || stagedCount > 0) {
         message.success(msg)
       } else {
         message.warning(msg)
@@ -472,11 +721,22 @@ export function useClosingImports(options: {
     wechatBillImported,
     wechatBillImporting,
     wechatImportMode,
+    wechatBillParseError,
+    wechatBillParseWarnings,
+    wechatBillParseErrors,
+    wechatBillStagedReviewPreview,
+    platformBillReviewItems,
+    wechatBillReviewSuggestingAll,
     wechatBillFailures,
     wechatBillRecords,
     wechatBillRecordsSummary,
     loadWechatBillRecords,
+    loadPlatformBillReviewItems,
     processWechatBillFile,
+    suggestAllReviewItems,
+    suggestSingleReviewItem,
+    confirmSingleReviewItem,
+    toggleSkipReviewItem,
     removeWechatRow,
     confirmWechatBillImport,
     // 发票

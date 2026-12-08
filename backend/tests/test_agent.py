@@ -388,6 +388,68 @@ async def test_run_agent_stream_thinking_and_reasoning_events(monkeypatch):
     assert "50000" in token_events[0]["content"]
 
 
+@pytest.mark.asyncio
+async def test_run_agent_stream_emits_structured_quota_error(monkeypatch):
+    """额度耗尽必须保留 code/context，前端才能显示额度提示而不是 LLM 故障。"""
+    from agent.loop import LoopContext, run_agent_stream
+    from core.errors import QuotaExceededError
+
+    quota_context = {
+        "planCode": "trial",
+        "periodStart": "2026-11-21",
+        "periodEnd": "2026-12-21",
+        "limitTokens": 200_000,
+        "usedTokens": 200_000,
+        "tokenBalance": 0,
+        "promoTokenBalance": 0,
+        "promoEligible": True,
+        "isCompanyOwner": True,
+    }
+
+    async def fake_chat_tools_stream_async(*args, **kwargs):
+        raise QuotaExceededError(context=quota_context)
+        yield  # pragma: no cover - 保证是 async generator
+
+    import agent.loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "chat_tools_stream_async", fake_chat_tools_stream_async)
+
+    ctx = LoopContext(user_id="u1", company_id="c1", conversation_id="conv-quota")
+    events = [ev async for ev in run_agent_stream(ctx, [{"role": "user", "content": "你好"}])]
+
+    error_events = [ev for ev in events if ev.get("type") == "error"]
+    assert len(error_events) == 1
+    event = error_events[0]
+    assert event["code"] == "QUOTA_EXCEEDED"
+    assert event["message"] == "AI 用量已达到当前套餐上限"
+    assert event["context"] == quota_context
+    assert "AI 服务暂时不可用" not in event["message"]
+    assert "QuotaExceededError" not in event["message"]
+
+
+@pytest.mark.asyncio
+async def test_run_agent_stream_keeps_generic_errors_generic(monkeypatch):
+    """非额度异常不能被额度分支误吞，仍要保留原有故障提示。"""
+    from agent.loop import LoopContext, run_agent_stream
+
+    async def fake_chat_tools_stream_async(*args, **kwargs):
+        raise RuntimeError("boom")
+        yield  # pragma: no cover - 保证是 async generator
+
+    import agent.loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "chat_tools_stream_async", fake_chat_tools_stream_async)
+
+    ctx = LoopContext(user_id="u1", company_id="c1", conversation_id="conv-generic")
+    events = [ev async for ev in run_agent_stream(ctx, [{"role": "user", "content": "你好"}])]
+
+    error_events = [ev for ev in events if ev.get("type") == "error"]
+    assert error_events == [
+        {"type": "error", "message": "AI 服务暂时不可用，请稍后重试（RuntimeError）"}
+    ]
+    assert "code" not in error_events[0]
+
+
 def test_product_agent_receives_closing_draft_tools_but_no_lock_tool():
     """产品内 AI 可检查和起草修复动作，但不能直接锁账。"""
     from agent.tools import (

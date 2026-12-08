@@ -109,6 +109,28 @@ describe('问 AI 弹窗流式渲染节流', () => {
     wrapper.unmount()
   })
 
+  it('额度耗尽显示额度提示，而不是 ⚠ 系统错误', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountPanel()
+    await flushPromises()
+    await openPanel(wrapper)
+
+    harness.onEvent!({
+      type: 'error',
+      code: 'QUOTA_EXCEEDED',
+      context: { planCode: 'trial', promoEligible: true, isCompanyOwner: true },
+    })
+    harness.resolveStream!()
+    await flushPromises()
+
+    expect(wrapper.find('.quota-exceeded-notice').exists()).toBe(true)
+    expect(wrapper.text()).toContain('本期体验额度已用完')
+    expect(wrapper.text()).not.toContain('⚠')
+    // 结账流程中不展示会中途跳走套餐页的按钮
+    expect(wrapper.find('.quota-exceeded-actions').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('中文输入法选词的回车不发送，普通回车发送', async () => {
     const wrapper = mountPanel()
     await flushPromises()

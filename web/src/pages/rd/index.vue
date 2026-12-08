@@ -3,28 +3,30 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  NBadge, NButton, NGrid, NGridItem, NTab, NTabs, useMessage,
+  NAlert, NBadge, NButton, NGrid, NGridItem, NTab, NTabs, useMessage,
 } from 'naive-ui'
 import dayjs from 'dayjs'
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import { useAuthStore } from '@/stores/auth'
 import {
   exportRdAuditPapers, exportRdOfficialAuxiliary,
-  getRdEvidence, getRdEvidenceTypes, getRdExpenseTypes, getRdLedger,
+  getRdDeductionSummary, getRdEvidence, getRdEvidenceTypes, getRdExpenseTypes, getRdLedger,
   getRdProjects, getRdReconciliationSummary, getRdUnallocated,
 } from '@/api/rd'
 import type {
-  RdEvidenceDocument, RdLedgerItem, RdReconciliationSummary, RdUnallocatedItem,
+  RdDeductionSummary, RdEvidenceDocument, RdLedgerItem, RdReconciliationSummary, RdUnallocatedItem,
 } from '@/api/rd'
 import type { RdExpenseTypeOption, RdProject } from '@/api/types'
 import { formatMoney } from '@/utils/format'
 import { saveWorkbook } from '@/utils/export'
 import { saveBlobFile } from '@/utils/download'
+import { isCrossYear } from '@/utils/rdDeduction'
 
 import RdLedgerTab from './components/RdLedgerTab.vue'
 import RdProjectsTab from './components/RdProjectsTab.vue'
 import RdUnallocatedTab from './components/RdUnallocatedTab.vue'
 import RdReconciliationTab from './components/RdReconciliationTab.vue'
+import RdDeductionTab from './components/RdDeductionTab.vue'
 import RdProjectModal from './components/RdProjectModal.vue'
 import RdCorrectionModal from './components/RdCorrectionModal.vue'
 import RdEvidenceModal from './components/RdEvidenceModal.vue'
@@ -34,9 +36,9 @@ const router = useRouter()
 const message = useMessage()
 const authStore = useAuthStore()
 
-type TabKey = 'ledger' | 'projects' | 'unallocated' | 'reconciliation'
+type TabKey = 'ledger' | 'deduction' | 'projects' | 'unallocated' | 'reconciliation'
 
-const validTabs: TabKey[] = ['ledger', 'projects', 'unallocated', 'reconciliation']
+const validTabs: TabKey[] = ['ledger', 'deduction', 'projects', 'unallocated', 'reconciliation']
 function parseTab(raw: unknown): TabKey {
   return validTabs.includes(raw as TabKey) ? (raw as TabKey) : 'ledger'
 }
@@ -66,6 +68,9 @@ const ledgerItems = ref<RdLedgerItem[]>([])
 const total = ref(0)
 const unallocatedItems = ref<RdUnallocatedItem[]>([])
 const reconciliation = ref<RdReconciliationSummary | null>(null)
+const deductionSummary = ref<RdDeductionSummary | null>(null)
+const deductionLoading = ref(false)
+const deductionError = ref('')
 const expenseTypes = ref<RdExpenseTypeOption[]>([])
 const evidenceDocuments = ref<RdEvidenceDocument[]>([])
 const evidenceTypes = ref<Array<{ value: string; label: string }>>([])
@@ -129,6 +134,27 @@ async function load() {
     message.error('研发费用数据加载失败')
   } finally {
     loading.value = false
+  }
+  await loadDeduction()
+}
+
+async function loadDeduction() {
+  const startDate = dayjs(period.value[0]).format('YYYY-MM-DD')
+  const endDate = dayjs(period.value[1]).format('YYYY-MM-DD')
+  if (isCrossYear(startDate, endDate)) {
+    deductionSummary.value = null
+    deductionError.value = ''
+    return
+  }
+  deductionLoading.value = true
+  deductionError.value = ''
+  try {
+    deductionSummary.value = await getRdDeductionSummary({ startDate, endDate })
+  } catch {
+    deductionSummary.value = null
+    deductionError.value = '加计扣除汇总计算失败，请稍后重试'
+  } finally {
+    deductionLoading.value = false
   }
 }
 
@@ -353,6 +379,39 @@ async function exportLedger() {
     }
   }
 
+  if (deductionSummary.value) {
+    const s = deductionSummary.value
+    const toRow = (label: string, completion: string, expenditureType: string, a: RdDeductionSummary['total']) => ({
+      项目编号: label,
+      完成情况: completion,
+      支出类型: expenditureType,
+      允许加计扣除合计: a.allowedTotal,
+      人员人工: a.personnel,
+      直接投入: a.directInput,
+      折旧费用: a.depreciation,
+      无形资产摊销: a.amortization,
+      新产品设计费等: a.design,
+      前五项小计: a.firstFiveSubtotal,
+      其他相关费用: a.otherRelated,
+      调整后其他相关费用: a.otherRelatedAdjusted ?? '',
+      委托境内: a.outsourcedDomestic,
+      允许扣除委托境内: a.outsourcedDomesticAllowed,
+      委托境外: a.outsourcedOverseas,
+      调整后委托境外: a.outsourcedOverseasAdjusted ?? '',
+    })
+    XLSX.utils.book_append_sheet(
+      workbook,
+      XLSX.utils.json_to_sheet([
+        ...s.rows.map((r) => toRow(`${r.projectCode} ${r.projectName}`, r.completion, r.expenditureType, r)),
+        toRow('资本化金额小计', '', '', s.capitalizedSubtotal),
+        toRow('费用化金额小计', '', '', s.expensedSubtotal),
+        toRow('其中：其他事项', '', '', s.otherItems),
+        toRow('金额合计', '', '', s.total),
+      ]),
+      '加计扣除汇总表',
+    )
+  }
+
   saveWorkbook(
     workbook,
     `研发费用辅助账_${dayjs(period.value[0]).format('YYYYMMDD')}_${dayjs(period.value[1]).format('YYYYMMDD')}.xlsx`,
@@ -388,6 +447,14 @@ usePageRefresh(load)
         </NButton>
       </div>
     </div>
+
+    <NAlert
+      v-if="reconciliation?.taxDeductionApplicable === false || deductionSummary?.taxDeductionApplicable === false"
+      type="info"
+      style="margin-bottom: 16px"
+    >
+      {{ reconciliation?.taxDeductionNotice || deductionSummary?.taxDeductionNotice }}
+    </NAlert>
 
     <!-- 顶部统计概览 -->
     <NGrid :cols="4" :x-gap="16" class="stats-grid">
@@ -459,6 +526,9 @@ usePageRefresh(load)
         <NTab name="ledger">
           研发辅助账 ({{ ledgerItems.length }})
         </NTab>
+        <NTab name="deduction">
+          加计扣除汇总
+        </NTab>
         <NTab name="projects">
           研发项目 ({{ projects.length }})
         </NTab>
@@ -499,6 +569,18 @@ usePageRefresh(load)
       @export="exportLedger"
       @export-official="exportOfficialAuxiliary"
       @export-papers="exportAuditPapers"
+    />
+
+    <RdDeductionTab
+      v-show="activeTab === 'deduction'"
+      :summary="deductionSummary"
+      :loading="deductionLoading"
+      :error-message="deductionError"
+      :period="period"
+      :exporting-official="exportingOfficial"
+      @update:period="period = $event"
+      @search="load"
+      @export-official="exportOfficialAuxiliary"
     />
 
     <RdProjectsTab
@@ -681,7 +763,7 @@ usePageRefresh(load)
   justify-content: flex-start;
 }
 .rd-tabs {
-  max-width: 520px;
+  max-width: 660px;
 }
 .diff-indicator {
   display: inline-block;

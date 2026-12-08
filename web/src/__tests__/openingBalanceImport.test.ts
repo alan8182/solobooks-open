@@ -856,8 +856,8 @@ describe('opening statement period detection and validation', () => {
   // 回归：3 月成立的公司被「必须从 1 月起」的规则挡住，财务无法导入 3-5 月余额表
   it('accepts a statement starting at the company inception month', () => {
     const period = { startYear: 2026, startMonth: 3, endYear: 2026, endMonth: 5, label: '' }
-    expect(checkOpeningPeriod(period, 2026, '06', '2026-03-01').ok).toBe(true)
-    expect(describeExpectedPeriod(expectedOpeningPeriod(2026, '06', '2026-03-01')))
+    expect(checkOpeningPeriod(period, 2026, '06', '2026-06-01', '2026-03-01').ok).toBe(true)
+    expect(describeExpectedPeriod(expectedOpeningPeriod(2026, '06', '2026-06-01', '2026-03-01')))
       .toBe('2026-03 ～ 2026-05')
   })
 
@@ -874,31 +874,45 @@ describe('opening statement period detection and validation', () => {
     expect(checkOpeningPeriod(period, 2026, '06', '2026-06-01', '2026-03-15').ok).toBe(true)
   })
 
-  it('falls back to the book start date and asks for the incorporation date when missing', () => {
-    expect(expectedOpeningPeriod(2026, '06', '2026-06-01').zeroOpening).toBe(true)
-    const check = checkOpeningPeriod(null, 2026, '06', '2026-06-01')
+  // 回归：未填公司成立日期时，2026-10 启用不再误判为 zeroOpening，应允许导入 2026-01 ~ 2026-09
+  it('allows full-year-to-prior-month import when incorporationDate is omitted for mid-year start', () => {
+    expect(expectedOpeningPeriod(2026, '10', '2026-10-01')).toMatchObject({
+      startYear: 2026,
+      startMonth: 1,
+      endYear: 2026,
+      endMonth: 9,
+      zeroOpening: false,
+    })
+    const period = { startYear: 2026, startMonth: 1, endYear: 2026, endMonth: 9, label: '' }
+    expect(checkOpeningPeriod(period, 2026, '10', '2026-10-01').ok).toBe(true)
+  })
+
+  // 回归：明确填了成立日期 2026-10 且 2026-10 启用、导入截止 2026-09 的表时，不应矛盾提示「改为 2026-10」
+  it('does not suggest changing start month to current start month on zero_opening mismatch', () => {
+    const period = { startYear: 2026, startMonth: 1, endYear: 2026, endMonth: 9, label: '' }
+    const check = checkOpeningPeriod(period, 2026, '10', '2026-10-01', '2026-10-01')
     expect(check.ok).toBe(false)
     if (!check.ok) {
       expect(check.reason).toBe('zero_opening')
-      expect(check.message).toContain('账套 2026-06 启用')
-      expect(check.message).toContain('补填公司成立日期')
+      expect(check.message).not.toContain('改为 2026-10')
+      expect(check.message).toContain('修正公司成立日期')
     }
   })
 
   it('rejects a statement starting later than the company inception month', () => {
     const period = { startYear: 2026, startMonth: 4, endYear: 2026, endMonth: 5, label: '' }
-    const check = checkOpeningPeriod(period, 2026, '06', '2026-03-01')
+    const check = checkOpeningPeriod(period, 2026, '06', '2026-06-01', '2026-03-01')
     expect(check.ok).toBe(false)
     if (!check.ok) expect(check.reason).toBe('start_mismatch')
   })
 
   it('treats an opening at or before inception as zero and suggests the next cutover', () => {
-    expect(expectedOpeningPeriod(2026, '03', '2026-03-15').zeroOpening).toBe(true)
-    expect(describeExpectedPeriod(expectedOpeningPeriod(2026, '03', '2026-03-15')))
+    expect(expectedOpeningPeriod(2026, '03', '2026-03-01', '2026-03-15').zeroOpening).toBe(true)
+    expect(describeExpectedPeriod(expectedOpeningPeriod(2026, '03', '2026-03-01', '2026-03-15')))
       .toContain('无需期初余额')
 
     const period = { startYear: 2026, startMonth: 3, endYear: 2026, endMonth: 5, label: '' }
-    const check = checkOpeningPeriod(period, 2026, '03', '2026-03-15')
+    const check = checkOpeningPeriod(period, 2026, '03', '2026-03-01', '2026-03-15')
     expect(check.ok).toBe(false)
     if (!check.ok) {
       expect(check.reason).toBe('zero_opening')
@@ -907,7 +921,7 @@ describe('opening statement period detection and validation', () => {
   })
 
   it('keeps the prior-December cutoff for January starts and starts options at inception', () => {
-    const expected = expectedOpeningPeriod(2026, '01', '2025-03-01')
+    const expected = expectedOpeningPeriod(2026, '01', '2026-01-01', '2025-03-01')
     expect(expected).toMatchObject({
       startYear: 2025,
       startMonth: 3,

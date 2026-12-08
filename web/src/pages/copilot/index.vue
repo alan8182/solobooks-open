@@ -12,8 +12,14 @@ import {
   type AgentActionItem,
   type AgentStreamEvent,
   type ClosingLink,
+  type QuotaExceededContext,
 } from '@/api/agent'
 import { recordReceipt, recordSpeech } from '@/api/record'
+import {
+  deleteCopilotImages,
+  fetchCopilotImagePreviewBlob,
+  uploadCopilotImage,
+} from '@/api/copilotImages'
 import { fetchMyUsage } from '@/api/usage'
 import { blobToWav16kMono } from '@/utils/audio'
 import { useAuthStore } from '@/stores/auth'
@@ -21,7 +27,10 @@ import { useEntryStore } from '@/stores/entry'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { clearCopilotChat, loadCopilotChat, saveCopilotChat } from '@/utils/copilotChat'
 import AgentActionCard from '@/components/business/AgentActionCard.vue'
+import QuotaExceededNotice from '@/components/business/QuotaExceededNotice.vue'
 import { renderMarkdown } from '@/utils/markdown'
+import { isQuotaExceededCode } from '@/utils/quotaNotice'
+import { isPromoCheckoutPath, triggerPromoCheckout } from '@/utils/promoCheckout'
 import { createMarkdownMemo, createStreamRenderThrottle } from '@/utils/streamRender'
 import { linkifyClosingWizardRoutes, localClosingWizardPath } from '@/utils/assistantLinks'
 import { copyToClipboard } from '@/utils/clipboard'
@@ -43,6 +52,20 @@ interface ToolStep {
   summary?: string
 }
 
+interface ChatImage {
+  id: string
+  name: string
+  previewUrl?: string
+}
+
+interface PendingImage {
+  key: string
+  id: string
+  name: string
+  previewUrl: string
+  uploading: boolean
+}
+
 interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
@@ -52,7 +75,9 @@ interface ChatMessage {
   reasoningCollapsed?: boolean
   streaming?: boolean
   failed?: boolean
+  quotaExceeded?: QuotaExceededContext
   imageUrl?: string
+  images?: ChatImage[]
   closingLink?: ClosingLink
 }
 
@@ -90,6 +115,12 @@ const input = ref('')
 const streaming = ref(false)
 const enableThinking = ref(false)
 const pendingActions = ref<AgentActionItem[]>([])
+const pendingImages = ref<PendingImage[]>([])
+const CHAT_IMAGE_MAX_COUNT = 4
+const CHAT_IMAGE_MAX_MB = 8
+const CHAT_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'heic', 'heif', 'bmp'])
+// 页面生命周期内创建的 object URL 统一登记，切换账套/清空/卸载时释放
+const managedImageUrls = new Set<string>()
 const showRightBoard = ref(true)
 const lastReceiptImage = ref<{ url: string; name: string; receipt?: Record<string, unknown> } | null>(null)
 const chatCardRef = ref<InstanceType<typeof NCard> | null>(null)
@@ -120,7 +151,11 @@ async function copyContent(content: string, index: number) {
 }
 
 
-const canSend = computed(() => !streaming.value && input.value.trim().length > 0)
+const canSend = computed(() => (
+  !streaming.value
+  && !pendingImages.value.some((image) => image.uploading)
+  && (input.value.trim().length > 0 || pendingImages.value.some((image) => image.id))
+))
 
 // 已在当前对话中展示过的动作不再重复进"待确认"条，避免两处实例状态不同步
 const stripActions = computed(() => {
@@ -186,6 +221,156 @@ async function onImagePicked(event: Event) {
   }
 }
 
+// ── 对话图片（原生多模态；服务端归一化后仅临时保存 96 小时）────────────
+const chatImageInput = ref<HTMLInputElement | null>(null)
+
+function trackImageUrl(url: string) {
+  managedImageUrls.add(url)
+}
+
+function releaseImageUrl(url?: string) {
+  if (!url || !managedImageUrls.has(url)) return
+  URL.revokeObjectURL(url)
+  managedImageUrls.delete(url)
+}
+
+function releaseAllImageUrls() {
+  for (const url of managedImageUrls) URL.revokeObjectURL(url)
+  managedImageUrls.clear()
+}
+
+function pickChatImage() {
+  if (streaming.value) return
+  if (pendingImages.value.length >= CHAT_IMAGE_MAX_COUNT) {
+    message.warning(`单条消息最多 ${CHAT_IMAGE_MAX_COUNT} 张图片`)
+    return
+  }
+  chatImageInput.value?.click()
+}
+
+function onChatImagesPicked(event: Event) {
+  const picker = event.target as HTMLInputElement
+  const files = Array.from(picker.files || [])
+  picker.value = ''
+  void attachChatImages(files)
+}
+
+function isSupportedChatImage(file: File): boolean {
+  const ext = (file.name.split('.').pop() || '').toLowerCase()
+  return file.type.startsWith('image/') || CHAT_IMAGE_EXTS.has(ext)
+}
+
+async function attachChatImages(files: File[]) {
+  const candidates = files.filter(isSupportedChatImage)
+  if (!candidates.length) {
+    message.warning('请选择 JPG/PNG/WebP/HEIC/HEIF/BMP 图片')
+    return
+  }
+  const room = CHAT_IMAGE_MAX_COUNT - pendingImages.value.length
+  if (room <= 0) {
+    message.warning(`单条消息最多 ${CHAT_IMAGE_MAX_COUNT} 张图片`)
+    return
+  }
+  const accepted = candidates.slice(0, room)
+  if (candidates.length > room) {
+    message.warning(`单条消息最多 ${CHAT_IMAGE_MAX_COUNT} 张，已保留前 ${room} 张`)
+  }
+  await Promise.all(accepted.map((file) => addPendingImage(file)))
+}
+
+async function addPendingImage(file: File) {
+  if (file.size > CHAT_IMAGE_MAX_MB * 1024 * 1024) {
+    message.error(`「${file.name || '图片'}」超过 ${CHAT_IMAGE_MAX_MB}MB，请压缩后重试`)
+    return
+  }
+  const localUrl = URL.createObjectURL(file)
+  trackImageUrl(localUrl)
+  const item = reactive<PendingImage>({
+    key: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    id: '',
+    name: file.name || 'image',
+    previewUrl: localUrl,
+    uploading: true,
+  })
+  pendingImages.value.push(item)
+  try {
+    const meta = await uploadCopilotImage(file)
+    item.id = meta.id
+    item.name = meta.name || item.name
+    // 用服务端归一化后的 JPEG 预览：Chrome 也能显示 HEIC 转换结果
+    try {
+      const blob = await fetchCopilotImagePreviewBlob(meta.id)
+      const normalizedUrl = URL.createObjectURL(blob)
+      trackImageUrl(normalizedUrl)
+      const previous = item.previewUrl
+      item.previewUrl = normalizedUrl
+      releaseImageUrl(previous)
+    } catch {
+      // 预览失败时保留本地 object URL
+    }
+  } catch (err) {
+    message.error(accountingErrorText(err))
+    removePendingImage(item, false)
+  } finally {
+    item.uploading = false
+  }
+}
+
+function removePendingImage(item: PendingImage, deleteRemote = true) {
+  const index = pendingImages.value.indexOf(item)
+  if (index >= 0) pendingImages.value.splice(index, 1)
+  releaseImageUrl(item.previewUrl)
+  if (deleteRemote && item.id) {
+    deleteCopilotImages([item.id]).catch(() => {
+      // 临时图片删除失败不阻断操作，服务端 TTL 会兜底
+    })
+  }
+}
+
+function clearPendingImages(deleteRemote = true) {
+  const ids = pendingImages.value.map((item) => item.id).filter(Boolean)
+  for (const item of pendingImages.value) releaseImageUrl(item.previewUrl)
+  pendingImages.value = []
+  if (deleteRemote && ids.length) {
+    deleteCopilotImages(ids).catch(() => {})
+  }
+}
+
+function onComposerPaste(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.items || [])
+    .filter((item) => item.kind === 'file')
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => file !== null)
+  if (!files.length) return
+  event.preventDefault()
+  void attachChatImages(files)
+}
+
+async function hydrateChatImagePreviews(source: ChatMessage[]) {
+  const images = source.flatMap((msg) => (msg.role === 'user' ? msg.images || [] : []))
+  await Promise.all(
+    images.map(async (image) => {
+      if (image.previewUrl) return
+      try {
+        const blob = await fetchCopilotImagePreviewBlob(image.id)
+        const url = URL.createObjectURL(blob)
+        trackImageUrl(url)
+        image.previewUrl = url
+      } catch {
+        // 过期图片不再显示缩略图，保留占位
+      }
+    }),
+  )
+}
+
+function chatImageIds(source: ChatMessage[]): string[] {
+  return [
+    ...new Set(
+      source.flatMap((msg) => (msg.role === 'user' ? (msg.images || []).map((img) => img.id) : [])),
+    ),
+  ]
+}
+
 // ── 语音输入（付费会员专属：ASR 转写后自动发送）──────────────────────────────────
 const recording = ref(false)
 const transcribing = ref(false)
@@ -197,7 +382,8 @@ let audioChunks: Blob[] = []
 
 async function refreshPlanStatus() {
   try {
-    const res = await fetchMyUsage(1)
+    // 后端 days 最小为 7；这里只取套餐状态
+    const res = await fetchMyUsage(7)
     currentPlanCode.value = res?.quota?.planCode ?? 'trial'
   } catch {
     // 加载失败时不覆盖已有状态；后端 /api/record/speech 仍会做最终权限兜底
@@ -260,6 +446,8 @@ onBeforeUnmount(() => {
   streamThrottle.dispose()
   boundScrollEl?.removeEventListener('scroll', onChatScroll)
   boundScrollEl = null
+  releaseAllImageUrls()
+  if (lastReceiptImage.value?.url) URL.revokeObjectURL(lastReceiptImage.value.url)
 })
 
 function chatScrollEl(): HTMLElement | undefined {
@@ -318,6 +506,14 @@ async function refreshPending() {
     pendingActions.value = await listAgentActions('pending')
   } catch {
     /* 静默：待办加载失败不阻塞对话 */
+  }
+}
+
+function handleQuotaAction(to: string) {
+  if (isPromoCheckoutPath(to)) {
+    triggerPromoCheckout((fallback) => router.push(fallback))
+  } else {
+    router.push(to)
   }
 }
 
@@ -383,8 +579,15 @@ function handleEvent(ev: AgentStreamEvent, target: ChatMessage) {
       if (ev.content && !target.content) target.content = ev.content
       break
     case 'error':
-      target.failed = true
-      target.content += (target.content ? '\n\n' : '') + `⚠ ${ev.message || 'Agent 处理失败'}`
+      if (isQuotaExceededCode(ev.code)) {
+        // 额度耗尽是明确业务状态：不追加 ⚠ 文本、不标记失败，由额度卡片接管展示。
+        target.quotaExceeded = ev.context ?? {}
+        target.failed = false
+      } else {
+        target.failed = true
+        target.content += (target.content ? '\n\n' : '') + `⚠ ${ev.message || 'Agent 处理失败'}`
+      }
+      scrollBottom()
       break
   }
 }
@@ -431,12 +634,24 @@ function handleMarkdownClick(event: MouseEvent) {
   router.push(path)
 }
 
-async function send(imageUrl?: string) {
-  const text = input.value.trim()
-  if (!text || streaming.value) return
+async function send(imageUrl?: string, imagesOverride?: ChatImage[], textOverride?: string) {
+  if (streaming.value || pendingImages.value.some((image) => image.uploading)) return
+  const text = (textOverride ?? input.value).trim()
+  const images = imagesOverride
+    ?? pendingImages.value
+      .filter((image) => image.id)
+      .map((image) => ({ id: image.id, name: image.name, previewUrl: image.previewUrl }))
+  if (!text && !imageUrl && images.length === 0) return
 
-  messages.value.push({ role: 'user', content: text, imageUrl })
+  messages.value.push({
+    role: 'user',
+    content: text,
+    imageUrl,
+    images: images.length ? images : undefined,
+  })
   input.value = ''
+  // 已发送图片的 object URL 移交给消息气泡，不在这里释放
+  if (!imagesOverride) pendingImages.value = []
   streaming.value = true
   streamThrottle.reset()
 
@@ -448,8 +663,12 @@ async function send(imageUrl?: string) {
   try {
     await chatAgentStream(
       messages.value
-        .filter((m) => m.content)
-        .map((m) => ({ role: m.role, content: m.content })),
+        .filter((m) => m.content || (m.role === 'user' && Boolean(m.images?.length)))
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+          images: m.images?.map((image) => image.id),
+        })),
       (ev) => handleEvent(ev, assistant),
       abortController.signal,
       conversationId.value,
@@ -458,9 +677,12 @@ async function send(imageUrl?: string) {
     )
   } catch (err) {
     if ((err as Error)?.name !== 'AbortError') {
+      const detail = (err as Error)?.message || ''
+      const readable = detail && !/failed to fetch|networkerror|load failed|network error/i.test(detail)
+        ? detail
+        : '连接中断，请稍后重试。'
       assistant.failed = true
-      assistant.content +=
-        (assistant.content ? '\n\n' : '') + '⚠ 连接中断，请稍后重试。'
+      assistant.content += (assistant.content ? '\n\n' : '') + `⚠ ${readable}`
     }
   } finally {
     streamThrottle.reset()
@@ -500,17 +722,25 @@ function saveChatToStorage(companyId: string | null = authStore.currentCompanyId
       role: m.role,
       content: m.content,
       imageUrl: m.imageUrl,
+      images: m.images?.map((image) => ({ id: image.id, name: image.name })),
       actions: m.actions,
       reasoning: m.reasoning,
       closingLink: m.closingLink,
+      quotaExceeded: m.quotaExceeded,
     })),
   )
 }
 
 function loadChatFromStorage() {
   const records = loadCopilotChat(authStore.currentCompanyId)
-  if (records.length > 0) {
-    messages.value = records
+  messages.value = records.map((record) => ({
+    ...record,
+    // 旧版本把 object URL 存进了 localStorage，刷新后必然失效，直接丢弃
+    imageUrl: record.imageUrl?.startsWith('blob:') ? undefined : record.imageUrl,
+    images: record.images?.map((image) => ({ ...image })),
+  }))
+  if (messages.value.length > 0) {
+    void hydrateChatImagePreviews(messages.value)
     void refreshActionStates(messages.value)
     // 恢复历史会话直接落在最新一条，并复位为跟随模式
     forceScrollBottom()
@@ -543,8 +773,10 @@ function retryLast() {
     if (messages.value.length > 0 && messages.value[messages.value.length - 1].role === 'assistant') {
       messages.value.pop()
     }
-    input.value = lastUserMsg.content
-    send(lastUserMsg.imageUrl)
+    // 撤回上一条用户消息再重发，避免重试后出现两条相同提问（含重复图片）
+    const index = messages.value.lastIndexOf(lastUserMsg)
+    if (index >= 0) messages.value.splice(index, 1)
+    void send(lastUserMsg.imageUrl, lastUserMsg.images, lastUserMsg.content)
   }
 }
 
@@ -563,7 +795,16 @@ async function onPendingResolved() {
 
 function clearChat() {
   if (streaming.value) return
+  const imageIds = chatImageIds(messages.value)
   messages.value = []
+  clearPendingImages()
+  if (imageIds.length) {
+    deleteCopilotImages(imageIds).catch(() => {
+      // 临时图片删除失败不阻断清空，服务端 TTL 会兜底
+    })
+  }
+  releaseAllImageUrls()
+  if (lastReceiptImage.value?.url) URL.revokeObjectURL(lastReceiptImage.value.url)
   lastReceiptImage.value = null
   clearCopilotChat(authStore.currentCompanyId)
   conversationId.value = `copilot-${Date.now().toString(36)}`
@@ -664,6 +905,10 @@ watch(
       stopStream()
       saveChatToStorage(prev)
     }
+    // 待发送图片属于原账套，不能跟到新账套；服务端临时文件交给 TTL 清理
+    clearPendingImages(false)
+    releaseAllImageUrls()
+    if (lastReceiptImage.value?.url) URL.revokeObjectURL(lastReceiptImage.value.url)
     lastReceiptImage.value = null
     conversationId.value = `copilot-${Date.now().toString(36)}`
     loadChatFromStorage()
@@ -727,6 +972,22 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
                   <img :src="msg.imageUrl" alt="单据图片" />
                 </div>
 
+                <!-- 对话图片缩略图 -->
+                <div v-if="msg.images && msg.images.length" class="msg-images">
+                  <div
+                    v-for="image in msg.images"
+                    :key="image.id"
+                    class="msg-image-item"
+                    :title="image.name"
+                  >
+                    <img v-if="image.previewUrl" :src="image.previewUrl" :alt="image.name" />
+                    <div v-else class="msg-image-fallback">
+                      <i class="ri-image-line" />
+                      <span>{{ image.name }}</span>
+                    </div>
+                  </div>
+                </div>
+
                 <!-- 工具调用过程 -->
                 <div class="tool-steps" v-if="msg.steps && msg.steps.length > 0">
                   <div class="tool-step" v-for="(step, j) in msg.steps" :key="j">
@@ -758,12 +1019,18 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
                   </div>
                 </div>
 
-                <div class="msg-bubble-wrap" v-if="msg.content || msg.role === 'user' || msg.streaming || !msg.reasoning">
-                  <div class="msg-bubble" :class="{ 'is-error': msg.failed }">
+                <div
+                  class="msg-bubble-wrap"
+                  v-if="msg.content || msg.streaming || msg.quotaExceeded || (msg.role === 'user' && !msg.images?.length && !msg.imageUrl) || (msg.role === 'assistant' && !msg.reasoning)"
+                >
+                  <div
+                    class="msg-bubble"
+                    :class="{ 'is-error': msg.failed && !msg.quotaExceeded, 'is-quota-only': msg.quotaExceeded && !msg.content }"
+                  >
                     <template v-if="msg.role === 'user'">{{ msg.content }}</template>
                     <template v-else>
                       <!-- 等待首字时的流体打字波 -->
-                      <div class="typing-wave" v-if="msg.streaming && !msg.content && !msg.reasoning && (!msg.steps || !msg.steps.length)">
+                      <div class="typing-wave" v-if="msg.streaming && !msg.content && !msg.reasoning && !msg.quotaExceeded && (!msg.steps || !msg.steps.length)">
                         <span></span>
                         <span></span>
                         <span></span>
@@ -775,8 +1042,13 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
                         @click="handleMarkdownClick"
                       ></div>
                       <span class="cursor-caret" v-if="msg.streaming && msg.content" />
+                      <QuotaExceededNotice
+                        v-if="msg.quotaExceeded"
+                        :context="msg.quotaExceeded"
+                        @select="handleQuotaAction"
+                      />
                     </template>
-                    <div v-if="msg.failed && !streaming" class="retry-hint">
+                    <div v-if="msg.failed && !msg.quotaExceeded && !streaming" class="retry-hint">
                       <button type="button" class="retry-inline-btn" @click="retryLast">
                         <i class="ri-refresh-line" /> 点击重试
                       </button>
@@ -833,7 +1105,7 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
           <div v-else class="chat-empty">
             <div class="empty-icon"><i class="ri-chat-3-line"></i></div>
             <h3 class="empty-title">有什么财税问题，直接问我</h3>
-            <p class="empty-subtitle">支持大白话提问，或点击左下角上传单据 / 语音记账</p>
+            <p class="empty-subtitle">支持大白话提问，可粘贴或上传单据图片 / 语音记账</p>
 
             <div class="prompt-grid">
               <button
@@ -876,64 +1148,108 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
         </NCard>
 
         <!-- 输入区 -->
-        <div class="input-bar">
-          <input
-            ref="imageInput"
-            type="file"
-            accept="image/png,image/jpeg,image/jpg,image/bmp"
-            style="display: none"
-            @change="onImagePicked"
-          />
-          <NButton
-            size="small"
-            quaternary
-            title="拍发票/单据给 AI 识别记账"
-            :disabled="streaming || attaching"
-            :loading="attaching"
-            @click="pickImage"
-          >
-            <i class="ri-attachment-2" />
-          </NButton>
-          <NButton
-            size="small"
-            quaternary
-            :type="recording ? 'error' : 'default'"
-            :title="recording ? '点击结束录音' : isPaidMember ? '语音提问：点击开始/结束' : '语音提问（付费会员专属）'"
-            :disabled="streaming || transcribing"
-            :loading="transcribing"
-            @click="toggleRecording"
-          >
-            <i :class="recording ? 'ri-stop-circle-fill' : 'ri-mic-line'" />
-            <span v-if="recording" class="recording-text">录音中</span>
-          </NButton>
-          <NTooltip trigger="hover" placement="top" :style="{ maxWidth: '280px' }">
-            <template #trigger>
-              <NButton
-                size="small"
-                :type="enableThinking ? 'primary' : 'default'"
-                :secondary="enableThinking"
-                :quaternary="!enableThinking"
-                class="thinking-toggle-btn"
-                :class="{ active: enableThinking }"
-                :disabled="streaming"
-                @click="enableThinking = !enableThinking"
+        <div class="composer">
+          <div v-if="pendingImages.length" class="pending-images">
+            <div
+              v-for="image in pendingImages"
+              :key="image.key"
+              class="pending-image"
+              :title="image.name"
+            >
+              <img :src="image.previewUrl" :alt="image.name" />
+              <div v-if="image.uploading" class="pending-image-mask">
+                <NSpin :size="16" />
+              </div>
+              <button
+                v-else
+                type="button"
+                class="pending-image-remove"
+                title="移除图片"
+                @click="removePendingImage(image)"
               >
-                <i class="ri-brain-line" />
-                <span class="thinking-label">{{ enableThinking ? '思考已开' : '深度思考' }}</span>
-              </NButton>
-            </template>
-            开启后 AI 会先展示推理过程再作答，适合复杂税务筹划与账务排查；日常简单记账保持关闭响应更快。
-          </NTooltip>
-          <NInput
-            v-model:value="input"
-            type="textarea"
-            :autosize="{ minRows: 1, maxRows: 6 }"
-            placeholder="例如：这个月赚了多少？这笔收入要交哪些税？"
-            :disabled="streaming"
-            @keydown.enter="onComposerKeydown($event as KeyboardEvent)"
-          />
-          <NButton v-if="streaming" type="warning" secondary @click="stopStream">停止</NButton>
-          <NButton v-else type="primary" :disabled="!canSend" @click="() => send()">发送</NButton>
+                <i class="ri-close-line" />
+              </button>
+            </div>
+            <span class="pending-image-count">{{ pendingImages.length }}/{{ CHAT_IMAGE_MAX_COUNT }}</span>
+          </div>
+          <div class="input-bar">
+            <input
+              ref="imageInput"
+              type="file"
+              accept="image/png,image/jpeg,image/jpg,image/bmp"
+              style="display: none"
+              @change="onImagePicked"
+            />
+            <input
+              ref="chatImageInput"
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/heic,image/heif,image/bmp"
+              multiple
+              style="display: none"
+              @change="onChatImagesPicked"
+            />
+            <NButton
+              size="small"
+              quaternary
+              title="拍发票/单据给 AI 识别记账"
+              :disabled="streaming || attaching"
+              :loading="attaching"
+              @click="pickImage"
+            >
+              <i class="ri-attachment-2" />
+            </NButton>
+            <NButton
+              size="small"
+              quaternary
+              title="添加图片（支持粘贴）"
+              :disabled="streaming || pendingImages.length >= CHAT_IMAGE_MAX_COUNT"
+              @click="pickChatImage"
+            >
+              <i class="ri-image-line" />
+            </NButton>
+            <NButton
+              size="small"
+              quaternary
+              :type="recording ? 'error' : 'default'"
+              :title="recording ? '点击结束录音' : isPaidMember ? '语音提问：点击开始/结束' : '语音提问（付费会员专属）'"
+              :disabled="streaming || transcribing"
+              :loading="transcribing"
+              @click="toggleRecording"
+            >
+              <i :class="recording ? 'ri-stop-circle-fill' : 'ri-mic-line'" />
+              <span v-if="recording" class="recording-text">录音中</span>
+            </NButton>
+            <NTooltip trigger="hover" placement="top" :style="{ maxWidth: '280px' }">
+              <template #trigger>
+                <NButton
+                  size="small"
+                  :type="enableThinking ? 'primary' : 'default'"
+                  :secondary="enableThinking"
+                  :quaternary="!enableThinking"
+                  class="thinking-toggle-btn"
+                  :class="{ active: enableThinking }"
+                  :disabled="streaming"
+                  @click="enableThinking = !enableThinking"
+                >
+                  <i class="ri-brain-line" />
+                  <span class="thinking-label">{{ enableThinking ? '思考已开' : '深度思考' }}</span>
+                </NButton>
+              </template>
+              开启后 AI 会先展示推理过程再作答，适合复杂税务筹划与账务排查；日常简单记账保持关闭响应更快。
+            </NTooltip>
+            <div class="composer-input-wrap" @paste="onComposerPaste($event as ClipboardEvent)">
+              <NInput
+                v-model:value="input"
+                type="textarea"
+                :autosize="{ minRows: 1, maxRows: 6 }"
+                placeholder="例如：这个月赚了多少？这笔收入要交哪些税？"
+                :disabled="streaming"
+                @keydown.enter="onComposerKeydown($event as KeyboardEvent)"
+              />
+            </div>
+            <NButton v-if="streaming" type="warning" secondary @click="stopStream">停止</NButton>
+            <NButton v-else type="primary" :disabled="!canSend" @click="() => send()">发送</NButton>
+          </div>
         </div>
       </section>
 
@@ -1077,6 +1393,47 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
   height: auto;
   display: block;
 }
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+.message.user .msg-images {
+  align-self: flex-end;
+}
+.msg-image-item {
+  width: 160px;
+  height: 120px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--solo-border, #dde3ea);
+  background: #ffffff;
+}
+.msg-image-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.msg-image-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--solo-text-muted);
+  text-align: center;
+  word-break: break-all;
+}
+.msg-image-fallback i {
+  font-size: 20px;
+}
 .chat-messages {
   display: flex;
   flex-direction: column;
@@ -1189,6 +1546,11 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
   background: var(--solo-bg-page);
   color: var(--solo-text-primary);
   border-bottom-left-radius: 4px;
+}
+/* 额度卡片自己带边框和底色；纯额度气泡不再套一层气泡壳 */
+.message.assistant .msg-bubble.is-quota-only {
+  padding: 0;
+  background: transparent;
 }
 /* markdown 渲染内容：取消 pre-wrap，按块级排版 */
 .message.assistant .msg-bubble :deep(.md-body) {
@@ -1605,6 +1967,16 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
   .prompt-grid {
     grid-template-columns: 1fr;
   }
+  .thinking-label {
+    display: none;
+  }
+  .msg-image-item {
+    width: 104px;
+    height: 78px;
+  }
+  .input-bar {
+    gap: 6px;
+  }
 }
 
 .loading-indicator {
@@ -1617,10 +1989,78 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
 }
 
 /* 输入 */
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pending-images {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pending-image {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--solo-border, #dde3ea);
+  background: rgba(0, 0, 0, 0.04);
+}
+.pending-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #ffffff;
+  display: block;
+}
+.pending-image-mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.65);
+}
+.pending-image-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.pending-image-remove:hover {
+  background: rgba(0, 0, 0, 0.75);
+}
+.pending-image-count {
+  font-size: 11px;
+  color: var(--solo-text-muted);
+}
 .input-bar {
   display: flex;
   gap: 8px;
   align-items: flex-end;
+}
+.composer-input-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.composer-input-wrap .n-input {
+  flex: 1;
 }
 .input-bar .n-input {
   flex: 1;

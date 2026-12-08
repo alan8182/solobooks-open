@@ -2,11 +2,13 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NAlert, NCard, NButton, NModal, NForm, NFormItem, NInput, NSelect, NTag, NPopover, NTooltip, NDatePicker, useMessage, NSpace, NGrid, NGi } from 'naive-ui'
+import { NAlert, NCard, NCheckbox, NButton, NModal, NForm, NFormItem, NInput, NSelect, NTag, NPopover, NTooltip, NDatePicker, useMessage, NSpace, NGrid, NGi } from 'naive-ui'
 import { etaxRegionKey, etaxRegionSelectOptions } from '@/utils/etaxPortal'
 import { applyLicensePrefill } from '@/utils/companyLicense'
+import { canDeleteCompany, pickFallbackCompany } from '@/utils/companyDelete'
 import { useAuthStore } from '@/stores/auth'
 import { useCompanyStore } from '@/stores/company'
+import { useGuideStateStore } from '@/stores/guideState'
 import { useUsageStore } from '@/stores/usage'
 import {
   updateCompany as apiUpdateCompany,
@@ -14,6 +16,7 @@ import {
   recognizeCompanyLicense,
   requestStepUp,
 } from '@/api/auth'
+import { deleteDemoCompany } from '@/api/setup'
 import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
 import { listTaxRegistrations, type TaxRegistrationRow } from '@/api/tax-registration'
 import { reportErrorToast, errorSummary } from '@/utils/errorPresenter'
@@ -22,6 +25,7 @@ import {
   companyCreateLandingPath,
   createSuccessSwitchNotice,
   deriveStartDateFromIncorporation,
+  inferEntityTypeFromCompanyName,
   parseCompanyCreateQuery,
 } from '@/utils/companyOnboarding'
 import {
@@ -37,6 +41,7 @@ const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 const companyStore = useCompanyStore()
+const guideStore = useGuideStateStore()
 const usageStore = useUsageStore()
 
 const companies = ref<CompanyInfo[]>([])
@@ -63,6 +68,7 @@ function defaultCreateForm() {
     region: '',
     restrictedIndustry: 'no', industry: '', industryCode: '',
     industryTouched: false, legacyIndustryName: '',
+    auditCollectionConfirmed: false,
   }
 }
 const showCreate = ref(false)
@@ -110,6 +116,8 @@ async function runLicenseOcr(file: File) {
     // 识别不出受支持的主体类型时别把下拉清空：保留表单原值，提示里已要求手选
     if (!prefilled.form.type) prefilled.form.type = createForm.value.type
     createForm.value = prefilled.form
+    // 执照已明确回填主体类型：锁定为已确认状态，避免后续微调公司名把执照类型改掉
+    if (prefilled.filled.includes('主体类型')) createTypeTouched.value = true
     // 成立日期被带入后，启用日期按既有规则跟随（仅「新成立公司」）
     if (prefilled.filled.includes('公司成立日期')) syncStartDateFromIncorporation()
     if (prefilled.filled.includes('注册地')) regionSelectSync.value++
@@ -178,6 +186,33 @@ const startDateAutoHint = computed(() =>
   && !!createForm.value.startDate
   && createForm.value.startDate === createForm.value.incorporationDate,
 )
+
+function onCreateNameChange(value: string) {
+  createForm.value.name = value
+  if (createTypeTouched.value) return
+  const inferred = inferEntityTypeFromCompanyName(value)
+  if (!inferred) return
+  if (createForm.value.type !== inferred) {
+    createForm.value.type = inferred
+    if (inferred === '有限责任公司') {
+      createForm.value.auditCollectionConfirmed = false
+    }
+  }
+}
+
+function onCreateTypeChange(val: string) {
+  createForm.value.type = val
+  createTypeTouched.value = true
+  if (val === '有限责任公司') {
+    createForm.value.auditCollectionConfirmed = false
+  }
+}
+
+const entityTypeAutoHint = computed(() => {
+  if (createTypeTouched.value) return false
+  const inferred = inferEntityTypeFromCompanyName(createForm.value.name)
+  return inferred !== null && inferred === createForm.value.type
+})
 // 从建账引导（?create=new|migration）进入：创建后要切到新主体并去下一步，
 // 与页面右上角「新增主体」的既有行为区分开。
 const createFromOnboarding = ref(false)
@@ -220,18 +255,15 @@ const editForm = ref({
   restrictedIndustry: 'no', industry: '', industryCode: '', vatFilingCycle: '' as string,
   businessIncomeIitFilingCycle: '' as string,
   industryTouched: false, legacyIndustryName: '',
+  auditCollectionConfirmed: false,
 })
 const saving = ref(false)
 
 const companyTypes = [
   { label: '有限责任公司', value: '有限责任公司' },
-  { label: '个人独资企业（内测中）', value: '个人独资企业', disabled: true },
-  { label: '个体工商户（内测中）', value: '个体工商户', disabled: true },
+  { label: '个人独资企业', value: '个人独资企业' },
+  { label: '个体工商户', value: '个体工商户' },
 ]
-
-function openBetaContact() {
-  window.dispatchEvent(new CustomEvent('solo:open-beta-contact'))
-}
 
 // 注册地选项按省分组，计划单列市（深圳/宁波/厦门/青岛/大连）单列
 const regionOptions = etaxRegionSelectOptions()
@@ -468,6 +500,10 @@ async function handleCreate() {
     message.warning('请选择公司注册地（营业执照登记机关所在省市）')
     return
   }
+  if (createForm.value.type !== '有限责任公司' && !createForm.value.auditCollectionConfirmed) {
+    message.warning('请确认本主体为查账征收（定期定额/核定征收暂不适用）')
+    return
+  }
   await submitCreate(rawTaxId)
 }
 
@@ -494,6 +530,7 @@ async function submitCreate(rawTaxId: string) {
       startDate: createForm.value.startDate || undefined,
       incorporationDate: createForm.value.incorporationDate || undefined,
       industryCode: createForm.value.industryCode || undefined,
+      taxCollectionMethod: createForm.value.type !== '有限责任公司' ? 'audit' : undefined,
     })
     let switched = false
     try {
@@ -565,6 +602,7 @@ function openEdit(co: CompanyInfo) {
     businessIncomeIitFilingCycle: co.businessIncomeIitFilingCycle || '',
     industryTouched: false,
     legacyIndustryName: '',
+    auditCollectionConfirmed: co.taxCollectionMethod === 'audit' || (Boolean(co.type) && co.type !== '有限责任公司'),
   }
   syncEditIndustryFromCompany(co)
   showEdit.value = true
@@ -592,6 +630,10 @@ async function handleSaveEdit() {
     message.warning('纳税人识别号格式不正确（15/17/18/20 位字母数字）')
     return
   }
+  if (editForm.value.type !== '有限责任公司' && !editForm.value.auditCollectionConfirmed) {
+    message.warning('请确认本主体为查账征收（定期定额/核定征收暂不适用）')
+    return
+  }
   saving.value = true
   try {
     const industryChange = editForm.value.industryTouched
@@ -610,6 +652,7 @@ async function handleSaveEdit() {
       incorporationDate: editForm.value.incorporationDate || '',
       vatFilingCycle: editForm.value.vatFilingCycle || undefined,
       businessIncomeIitFilingCycle: editForm.value.businessIncomeIitFilingCycle || undefined,
+      taxCollectionMethod: editForm.value.type !== '有限责任公司' ? 'audit' : '',
       ...industryChange,
     })
     // Refresh profile to get updated company list
@@ -625,12 +668,13 @@ async function handleSaveEdit() {
   }
 }
 
-// ---- 删除主体：三步确认（风险提示 → 输入名称 → 最终确认） ----
+// ---- 删除主体：正式主体三步确认；演示账套单步提醒确认 ----
 const showDelete = ref(false)
 const deleteTarget = ref<CompanyInfo | null>(null)
 const deleteStep = ref(1)
 const deleteNameInput = ref('')
 const deleting = ref(false)
+const isDemoDelete = computed(() => Boolean(deleteTarget.value?.isDemo))
 // 永久删除不可恢复：名称确认之外再加一道短信二次认证（action=delete_company）。
 const boundPhone = computed(() => String(authStore.user?.phone || '').trim())
 const deleteCode = ref('')
@@ -643,10 +687,24 @@ const deleteNameMatches = computed(
 const deleteStepUpReady = computed(
   () => Boolean(boundPhone.value && deleteCode.value.trim()),
 )
+const deleteTargetIsCurrent = computed(
+  () => Boolean(deleteTarget.value && isCurrent(deleteTarget.value.company_id)),
+)
+const deleteFallbackCompany = computed(() => {
+  if (!deleteTarget.value || !deleteTargetIsCurrent.value) return null
+  return pickFallbackCompany(companies.value, deleteTarget.value.company_id, {
+    includeDemo: !deleteTarget.value.isDemo,
+  })
+})
+
+function deletePermission(co: CompanyInfo) {
+  return canDeleteCompany(co, companies.value, authStore.currentCompanyId)
+}
 
 function openDelete(co: CompanyInfo) {
-  if (isCurrent(co.company_id)) {
-    message.warning('请先切换到其他主体，再删除当前主体')
+  const perm = deletePermission(co)
+  if (!perm.allowed) {
+    message.warning(perm.reason)
     return
   }
   deleteTarget.value = co
@@ -671,6 +729,18 @@ async function sendDeleteCode() {
   }
 }
 
+async function applyNextCompanySession(nextCompanyId: string, accessToken?: string | null) {
+  if (accessToken) {
+    authStore.setSession({
+      access_token: accessToken,
+      user_id: authStore.userId || authStore.user?.user_id || '',
+      company_id: nextCompanyId,
+    })
+  } else {
+    await authStore.switchCompanyContext(nextCompanyId)
+  }
+}
+
 async function confirmDelete() {
   const target = deleteTarget.value
   if (!target) return
@@ -691,10 +761,21 @@ async function confirmDelete() {
       code: deleteCode.value.trim(),
       bizId: deleteBizId.value || undefined,
     })
-    await apiDeleteCompany(target.company_id, deleteNameInput.value.trim(), stepUp.stepUpToken)
+    const result = await apiDeleteCompany(
+      target.company_id,
+      deleteNameInput.value.trim(),
+      stepUp.stepUpToken,
+    )
     showDelete.value = false
     deleteTarget.value = null
-    message.success(`主体「${target.name}」已永久删除`)
+    if (result?.nextCompanyId) {
+      await applyNextCompanySession(result.nextCompanyId, result.accessToken)
+      message.success(
+        `主体「${target.name}」已永久删除，已切换至「${result.nextCompanyName || '其他账套'}」`,
+      )
+    } else {
+      message.success(`主体「${target.name}」已永久删除`)
+    }
     // 重新拉档案后必须回填页面本地列表：这里的 companies 是 fetchProfile 之前
     // 拷来的旧数组，不重取就还指着已删除的卡片，要整页刷新才消失。
     await authStore.fetchProfile()
@@ -703,6 +784,31 @@ async function confirmDelete() {
     if (authStore.companies.length === 0) {
       message.info('当前已无主体，请新建一个主体后继续使用')
     }
+  } catch (err) {
+    reportErrorToast(message, err, '删除失败')
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function confirmDemoDelete() {
+  const target = deleteTarget.value
+  if (!target || deleting.value) return
+  deleting.value = true
+  try {
+    const result = await deleteDemoCompany(target.company_id)
+    guideStore.patch({ demoCompanyId: null })
+    showDelete.value = false
+    deleteTarget.value = null
+    if (result.nextCompanyId) {
+      await applyNextCompanySession(result.nextCompanyId, result.accessToken)
+      message.success('演示账套已删除，已切换账套')
+    } else {
+      message.success(`演示账套「${target.name}」已删除`)
+    }
+    await authStore.fetchProfile()
+    loadCompanies()
+    void usageStore.ensureLoaded(true).catch(() => {})
   } catch (err) {
     reportErrorToast(message, err, '删除失败')
   } finally {
@@ -774,7 +880,7 @@ async function confirmDelete() {
                     circle
                     size="small"
                     class="icon-action is-danger"
-                    :disabled="isCurrent(co.company_id)"
+                    :disabled="!deletePermission(co).allowed"
                     aria-label="删除主体"
                     @click.stop="openDelete(co)"
                   >
@@ -787,7 +893,7 @@ async function confirmDelete() {
                   </NButton>
                 </span>
               </template>
-              {{ isCurrent(co.company_id) ? '当前主体需先切换' : '删除主体' }}
+              {{ deletePermission(co).allowed ? (co.isDemo ? '删除演示账套' : '删除主体') : deletePermission(co).reason }}
             </NTooltip>
           </div>
 
@@ -824,75 +930,104 @@ async function confirmDelete() {
       class="empty"
     />
 
-    <!-- Delete Modal：三步确认 -->
+    <!-- Delete Modal：演示账套单步确认 / 正式主体三步确认 -->
     <NModal
       v-model:show="showDelete"
       preset="card"
-      title="删除主体"
+      :title="isDemoDelete ? '删除演示账套' : '删除主体'"
       style="width: 560px; max-width: 92vw;"
       :mask-closable="false"
     >
       <div v-if="deleteTarget" class="delete-body">
-        <div class="delete-steps">
-          <span :class="{ active: deleteStep >= 1 }">1 风险确认</span>
-          <span :class="{ active: deleteStep >= 2 }">2 输入名称</span>
-          <span :class="{ active: deleteStep >= 3 }">3 最终确认</span>
-        </div>
-
-        <template v-if="deleteStep === 1">
+        <template v-if="isDemoDelete">
           <p class="delete-warning">
-            即将永久删除主体「{{ deleteTarget.name }}」，以下数据会一并删除，且<strong>无法恢复</strong>：
+            即将删除演示账套「{{ deleteTarget.name }}」，其中的演示样本数据会被全部清空。
           </p>
-          <ul class="delete-list">
-            <li>全部账目、凭证、期初余额与财务报表</li>
-            <li>银行流水、发票、工资社保、固定资产与折旧</li>
-            <li>税务作业包、征期记录、待办与 AI 草稿</li>
-            <li>公司画像、成员关系、MCP 访问令牌与调用日志</li>
-          </ul>
-        </template>
-
-        <template v-else-if="deleteStep === 2">
-          <p class="delete-warning">请输入主体名称以确认删除：</p>
-          <p class="delete-name-hint">{{ deleteTarget.name }}</p>
-          <NInput v-model:value="deleteNameInput" placeholder="请输入完整主体名称" />
+          <p v-if="deleteTargetIsCurrent && deleteFallbackCompany" class="delete-switch-note">
+            当前正在使用此演示账套，删除后将自动切换至「{{ deleteFallbackCompany.name }}」。
+          </p>
+          <p v-else-if="deleteTargetIsCurrent" class="delete-switch-note">
+            当前仅此一本演示账套，删除后将自动为您创建一本空白正式账套。
+          </p>
+          <p class="delete-demo-note">
+            不影响您的真实账套，后续可在「上手引导」随时重新生成。
+          </p>
         </template>
 
         <template v-else>
-          <p class="delete-final">
-            最后确认：主体「{{ deleteTarget.name }}」删除后不可恢复，确定继续吗？
-          </p>
-          <div class="delete-stepup">
-            <p class="delete-warning">短信二次验证（验证码发送至账号绑定手机号）</p>
-            <NSpace vertical :size="12">
-              <div v-if="boundPhone" class="bound-phone-pill">
-                <i class="ri-smartphone-line" aria-hidden="true" />
-                <span class="bound-phone-num">{{ maskPhone(boundPhone) }}</span>
-                <span class="bound-phone-tag">当前账号自动带入</span>
-              </div>
-              <div v-else class="bound-phone-missing">
-                当前账号尚未绑定手机号，请先前往「我的」绑定手机号后再操作。
-              </div>
-              <NSpace>
-                <NInput
-                  v-model:value="deleteCode"
-                  placeholder="6 位短信验证码"
-                  :maxlength="6"
-                  :disabled="deleting || !boundPhone"
-                />
-                <NButton
-                  :loading="deleteSending"
-                  :disabled="deleteSending || deleting || !boundPhone"
-                  @click="sendDeleteCode"
-                >
-                  发送验证码
-                </NButton>
-              </NSpace>
-            </NSpace>
+          <div class="delete-steps">
+            <span :class="{ active: deleteStep >= 1 }">1 风险确认</span>
+            <span :class="{ active: deleteStep >= 2 }">2 输入名称</span>
+            <span :class="{ active: deleteStep >= 3 }">3 最终确认</span>
           </div>
+
+          <template v-if="deleteStep === 1">
+            <p class="delete-warning">
+              即将永久删除主体「{{ deleteTarget.name }}」，以下数据会一并删除，且<strong>无法恢复</strong>：
+            </p>
+            <p v-if="deleteTargetIsCurrent && deleteFallbackCompany" class="delete-switch-note">
+              当前正在使用此主体，删除后将自动切换至「{{ deleteFallbackCompany.name }}」。
+            </p>
+            <ul class="delete-list">
+              <li>全部账目、凭证、期初余额与财务报表</li>
+              <li>银行流水、发票、工资社保、固定资产与折旧</li>
+              <li>税务作业包、征期记录、待办与 AI 草稿</li>
+              <li>公司画像、成员关系、MCP 访问令牌与调用日志</li>
+            </ul>
+          </template>
+
+          <template v-else-if="deleteStep === 2">
+            <p class="delete-warning">请输入主体名称以确认删除：</p>
+            <p class="delete-name-hint">{{ deleteTarget.name }}</p>
+            <NInput v-model:value="deleteNameInput" placeholder="请输入完整主体名称" />
+          </template>
+
+          <template v-else>
+            <p class="delete-final">
+              最后确认：主体「{{ deleteTarget.name }}」删除后不可恢复，确定继续吗？
+            </p>
+            <p v-if="deleteTargetIsCurrent && deleteFallbackCompany" class="delete-switch-note">
+              当前正在使用此主体，删除后将自动切换至「{{ deleteFallbackCompany.name }}」。
+            </p>
+            <div class="delete-stepup">
+              <p class="delete-warning">短信二次验证（验证码发送至账号绑定手机号）</p>
+              <NSpace vertical :size="12">
+                <div v-if="boundPhone" class="bound-phone-pill">
+                  <i class="ri-smartphone-line" aria-hidden="true" />
+                  <span class="bound-phone-num">{{ maskPhone(boundPhone) }}</span>
+                  <span class="bound-phone-tag">当前账号自动带入</span>
+                </div>
+                <div v-else class="bound-phone-missing">
+                  当前账号尚未绑定手机号，请先前往「我的」绑定手机号后再操作。
+                </div>
+                <NSpace>
+                  <NInput
+                    v-model:value="deleteCode"
+                    placeholder="6 位短信验证码"
+                    :maxlength="6"
+                    :disabled="deleting || !boundPhone"
+                  />
+                  <NButton
+                    :loading="deleteSending"
+                    :disabled="deleteSending || deleting || !boundPhone"
+                    @click="sendDeleteCode"
+                  >
+                    发送验证码
+                  </NButton>
+                </NSpace>
+              </NSpace>
+            </div>
+          </template>
         </template>
       </div>
       <template #footer>
-        <NSpace justify="end">
+        <NSpace v-if="isDemoDelete" justify="end">
+          <NButton :disabled="deleting" @click="showDelete = false">取消</NButton>
+          <NButton type="error" :loading="deleting" @click="confirmDemoDelete">
+            确认删除
+          </NButton>
+        </NSpace>
+        <NSpace v-else justify="end">
           <NButton @click="showDelete = false">取消</NButton>
           <NButton v-if="deleteStep > 1" @click="deleteStep -= 1">上一步</NButton>
           <NButton v-if="deleteStep === 1" type="error" @click="deleteStep = 2">继续</NButton>
@@ -1099,7 +1234,11 @@ async function confirmDelete() {
             </NGi>
           <NGi>
             <NFormItem label="公司名称" required>
-              <NInput v-model:value="createForm.name" placeholder="请输入公司全称" />
+              <NInput
+                :value="createForm.name"
+                placeholder="请输入公司全称"
+                @update:value="onCreateNameChange"
+              />
             </NFormItem>
           </NGi>
           <NGi>
@@ -1127,16 +1266,24 @@ async function confirmDelete() {
             <NFormItem label="主体类型">
               <div class="entity-type-stack">
                 <NSelect
-                  v-model:value="createForm.type"
+                  :value="createForm.type"
                   :options="companyTypes"
-                  @update:value="createTypeTouched = true"
+                  @update:value="onCreateTypeChange"
                 />
-                <div class="entity-type-hint">
-                  个体工商户 / 个人独资企业暂在内测中，如需优先体验请
-                  <button type="button" class="entity-beta-link" @click="openBetaContact">加微信申请内测</button>
+                <div v-if="entityTypeAutoHint" class="form-tip">
+                  <i class="ri-information-line" aria-hidden="true" />
+                  已根据公司名称自动匹配，可手动调整。
                 </div>
                 <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
-                  该主体不缴企业所得税，按经营所得缴纳个人所得税（5%–35%）；税务申报模块的企业所得税作业包不适用。
+                  该主体不缴企业所得税，按经营所得缴纳个人所得税（5%–35%）；税务申报模块的企业所得税作业包不适用，仅支持<strong>查账征收</strong>。
+                </div>
+                <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
+                  <NCheckbox v-model:checked="createForm.auditCollectionConfirmed">
+                    已确认本主体为查账征收（非定期定额 / 核定征收）
+                  </NCheckbox>
+                  <div style="margin-top: 2px; opacity: 0.85">
+                    可在电子税务局 →「税费种认定」查看征收方式；核定征收暂不适用本系统。
+                  </div>
                 </div>
               </div>
             </NFormItem>
@@ -1167,6 +1314,7 @@ async function confirmDelete() {
                 :formatted-value="createForm.incorporationDate"
                 value-format="yyyy-MM-dd"
                 type="date"
+                fast-month-select
                 clearable
                 style="width: 100%"
                 placeholder="选择公司成立日期（选填）"
@@ -1190,6 +1338,7 @@ async function confirmDelete() {
                 :formatted-value="createForm.startDate"
                 value-format="yyyy-MM-dd"
                 type="date"
+                fast-month-select
                 clearable
                 style="width: 100%"
                 placeholder="选择账套启用日期"
@@ -1287,7 +1436,12 @@ async function confirmDelete() {
         </div>
         <NSpace v-else justify="end">
           <NButton @click="showCreate = false">取消</NButton>
-          <NButton type="primary" :loading="creating" @click="handleCreate">确认创建</NButton>
+          <NButton
+            type="primary"
+            :loading="creating"
+            :disabled="createForm.type !== '有限责任公司' && !createForm.auditCollectionConfirmed"
+            @click="handleCreate"
+          >确认创建</NButton>
         </NSpace>
       </template>
     </NModal>
@@ -1320,14 +1474,22 @@ async function confirmDelete() {
           <NGi>
             <NFormItem label="主体类型">
               <div class="entity-type-stack">
-                <NSelect v-model:value="editForm.type" :options="companyTypes" />
-                <div class="entity-type-hint">
-                  个体工商户 / 个人独资企业暂在内测中，如需优先体验请
-                  <button type="button" class="entity-beta-link" @click="openBetaContact">加微信申请内测</button>
-                </div>
+                <NSelect
+                  v-model:value="editForm.type"
+                  :options="companyTypes"
+                  @update:value="() => { editForm.auditCollectionConfirmed = false }"
+                />
                 <div v-if="editForm.type !== '有限责任公司'" class="entity-type-hint">
                   该主体不缴企业所得税，按经营所得缴纳个人所得税（5%–35%）；企业所得税作业包不适用，
                   经营所得 A 表预缴与 B 表汇算作业包见税务申报页。
+                </div>
+                <div v-if="editForm.type !== '有限责任公司'" class="entity-type-hint">
+                  <NCheckbox v-model:checked="editForm.auditCollectionConfirmed">
+                    已确认本主体为查账征收（非定期定额 / 核定征收）
+                  </NCheckbox>
+                  <div style="margin-top: 2px; opacity: 0.85">
+                    可在电子税务局 →「税费种认定」查看征收方式；核定征收暂不适用本系统。
+                  </div>
                 </div>
                 <div
                   v-if="editForm.type !== '有限责任公司' && !iitCycleSynced"
@@ -1396,6 +1558,7 @@ async function confirmDelete() {
                 v-model:formatted-value="editForm.incorporationDate"
                 value-format="yyyy-MM-dd"
                 type="date"
+                fast-month-select
                 clearable
                 style="width: 100%"
                 placeholder="选择公司成立日期（选填）"
@@ -1418,6 +1581,7 @@ async function confirmDelete() {
                 v-model:formatted-value="editForm.startDate"
                 value-format="yyyy-MM-dd"
                 type="date"
+                fast-month-select
                 clearable
                 style="width: 100%"
                 placeholder="选择账套启用日期"
@@ -1909,6 +2073,22 @@ async function confirmDelete() {
 .delete-warning {
   margin: 0 0 8px;
   font-size: 14px;
+  color: var(--solo-text-primary);
+}
+.delete-demo-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--solo-text-secondary);
+}
+.delete-switch-note {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: var(--solo-radius-control);
+  border: 1px solid var(--solo-border);
+  background: var(--solo-bg-blue-soft);
+  font-size: 13px;
+  line-height: 1.5;
   color: var(--solo-text-primary);
 }
 .delete-list {

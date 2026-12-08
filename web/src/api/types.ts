@@ -152,6 +152,8 @@ export interface CompanyInfo {
   vatFilingCycle?: string
   /** 经营所得 A 表预缴周期（个体户/个独按税局核定） */
   businessIncomeIitFilingCycle?: string
+  /** 征收方式（个体户/个独建账前置确认：audit = 查账征收） */
+  taxCollectionMethod?: string
   /** 演示账套标记：由 onboarding 生成，可一键删除，永不与真实账套混用 */
   isDemo?: boolean
   created_at: string
@@ -177,6 +179,7 @@ export interface CreateCompanyRequest {
   restrictedIndustry?: boolean
   vatFilingCycle?: string
   businessIncomeIitFilingCycle?: string
+  taxCollectionMethod?: string
 }
 
 export interface SwitchCompanyRequest {
@@ -324,6 +327,7 @@ export interface RdProject {
   manager?: string
   startDate: string
   endDate?: string
+  capitalizationStartDate?: string | null
   status: 'draft' | 'active' | 'completed' | 'archived'
   initiationDocumentStatus: 'missing' | 'partial' | 'complete'
   notes?: string
@@ -365,6 +369,7 @@ export interface Entry {
   vatRate?: number
   vatAmount?: Money
   taxDeductible?: boolean
+  mixedUsePersonalBusiness?: boolean
   riskTags?: string[]
   sourceType?: string
   voucherStatus?: string
@@ -421,6 +426,7 @@ export interface EntryUpdateRequest {
   occurDate?: string
   paymentDate?: string | null
   taxDeductible?: boolean
+  mixedUsePersonalBusiness?: boolean
   riskTags?: string[]
   remark?: string
   businessContext?: string

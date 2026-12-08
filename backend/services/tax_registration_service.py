@@ -474,7 +474,12 @@ def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
 
     默认带出的只是**产品默认值**，正式申报以税局认定表为准——页面上必须标明。
     文化事业建设费不默认带：只有广告/娱乐服务收入才核定，硬塞给用户会变成噪音。
+    个体工商户默认仅带出增值税及附加、经营所得个税、印花税（买卖合同）；
+    工资薪金个税仅公司制企业默认带出，营业账簿印花税与残保金不在个体户默认模板中带出。
     """
+    from services import company_entity_service
+
+    normalized_type = company_entity_service.normalize_entity_type(entity_type)
     rows: List[Dict[str, Any]] = [
         {
             "levyItem": "增值税",
@@ -513,14 +518,41 @@ def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
             "mainFlag": "增值税附税",
             "collectionMethod": "自行申报",
         },
-        {
-            "levyItem": "个人所得税",
-            "levyCategory": "工资薪金所得",
-            "filingCycle": "月",
-            "deadlineText": "期满之日起15日内",
-            "mainFlag": "主税",
-            "collectionMethod": "代扣代缴",
-        },
+    ]
+    if normalized_type == company_entity_service.ENTITY_LTD:
+        rows.extend(
+            [
+                {
+                    "levyItem": "企业所得税",
+                    "levyCategory": "应纳税所得额",
+                    "filingCycle": "季",
+                    "deadlineText": "期满之日起15日内",
+                    "taxRate": 0.25,
+                    "mainFlag": "主税",
+                    "collectionMethod": "自行申报",
+                },
+                {
+                    "levyItem": "个人所得税",
+                    "levyCategory": "工资薪金所得",
+                    "filingCycle": "月",
+                    "deadlineText": "期满之日起15日内",
+                    "mainFlag": "主税",
+                    "collectionMethod": "代扣代缴",
+                },
+            ]
+        )
+    else:
+        rows.append(
+            {
+                "levyItem": "个人所得税",
+                "levyCategory": "经营所得",
+                "filingCycle": "季",
+                "deadlineText": "期满之日起15日内",
+                "mainFlag": "主税",
+                "collectionMethod": "自行申报",
+            }
+        )
+    rows.append(
         {
             "levyItem": "印花税",
             "levyCategory": "买卖合同",
@@ -529,50 +561,30 @@ def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
             "taxRate": 0.0003,
             "mainFlag": "主税",
             "collectionMethod": "自行申报",
-        },
-        {
-            "levyItem": "印花税",
-            "levyCategory": "营业账簿",
-            "filingCycle": "年",
-            "deadlineText": "期满之日起15日内",
-            "taxRate": 0.00025,
-            "mainFlag": "主税",
-            "collectionMethod": "自行申报",
-        },
-        {
-            "levyItem": "残疾人就业保障金",
-            "levyCategory": "残疾人就业保障金",
-            "levySubItem": "按比例",
-            "filingCycle": "年",
-            "deadlineText": "次年9月30号",
-            "mainFlag": "主税",
-            "collectionMethod": "自行申报",
-        },
-    ]
-    if entity_type == "ltd":
-        rows.insert(
-            4,
-            {
-                "levyItem": "企业所得税",
-                "levyCategory": "应纳税所得额",
-                "filingCycle": "季",
-                "deadlineText": "期满之日起15日内",
-                "taxRate": 0.25,
-                "mainFlag": "主税",
-                "collectionMethod": "自行申报",
-            },
-        )
-    else:
-        rows.insert(
-            4,
-            {
-                "levyItem": "个人所得税",
-                "levyCategory": "经营所得",
-                "filingCycle": "季",
-                "deadlineText": "期满之日起15日内",
-                "mainFlag": "主税",
-                "collectionMethod": "自行申报",
-            },
+        }
+    )
+    if normalized_type != company_entity_service.ENTITY_INDIVIDUAL_BUSINESS:
+        rows.extend(
+            [
+                {
+                    "levyItem": "印花税",
+                    "levyCategory": "营业账簿",
+                    "filingCycle": "年",
+                    "deadlineText": "期满之日起15日内",
+                    "taxRate": 0.00025,
+                    "mainFlag": "主税",
+                    "collectionMethod": "自行申报",
+                },
+                {
+                    "levyItem": "残疾人就业保障金",
+                    "levyCategory": "残疾人就业保障金",
+                    "levySubItem": "按比例",
+                    "filingCycle": "年",
+                    "deadlineText": "次年9月30号",
+                    "mainFlag": "主税",
+                    "collectionMethod": "自行申报",
+                },
+            ]
         )
     return [normalize_row({**row}) for row in rows]
 

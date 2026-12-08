@@ -658,3 +658,58 @@ def test_demo_book_closure_and_full_module_scenarios(client, auth_headers):
         for t in todos
     )
 
+
+def test_deleting_current_demo_switches_to_invited_company(client, auth_headers):
+    """用户只有当前演示账套 + 一本受邀协作正式账套时，删演示账套直接切到受邀账套，不新建空账套。"""
+    from db.models import AuthUser, Company, CompanyMember
+    from db.session import session_scope
+
+    uid = "u_demo_invited_only"
+    run_as(uid)
+    demo_id = client.post("/api/setup/demo", headers=auth_headers).json()["companyId"]
+
+    async def seed_invited_and_switch() -> None:
+        now = "2026-01-01T00:00:00+00:00"
+        async with session_scope() as session:
+            session.add(
+                Company(
+                    company_id="c_invited_real",
+                    owner_user_id="u_other_boss",
+                    payload={"name": "受邀协作正式账套"},
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                CompanyMember(
+                    company_id="c_invited_real",
+                    user_id=uid,
+                    role="accountant",
+                    status="active",
+                )
+            )
+            user = await session.get(AuthUser, uid)
+            if user is not None:
+                user.current_company_id = demo_id
+
+    asyncio.run(seed_invited_and_switch())
+
+    response = client.delete(f"/api/setup/demo/{demo_id}", headers=auth_headers)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["deleted"] is True
+    assert body["nextCompanyId"] == "c_invited_real"
+    assert body.get("accessToken")
+
+    async def count_owned_companies() -> int:
+        from sqlalchemy import select
+
+        async with session_scope() as session:
+            rows = (
+                await session.execute(select(Company).where(Company.owner_user_id == uid))
+            ).scalars().all()
+            return len(rows)
+
+    assert asyncio.run(count_owned_companies()) == 0
+

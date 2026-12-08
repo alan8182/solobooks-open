@@ -62,6 +62,45 @@ describe('copilot chat storage helpers', () => {
     expect(loadCopilotChat('c1').map((r) => r.content)).toEqual(['ok'])
   })
 
+  // 根因回归：图片消息可以没有文字，旧的「content 必须非空」过滤会在刷新后丢掉它
+  it('keeps image-only records and drops records with neither text nor images', () => {
+    localStorage.setItem(
+      copilotChatStorageKey('c1'),
+      JSON.stringify([
+        { role: 'user', content: '', images: [{ id: 'img_1', name: '发票.png' }] },
+        { role: 'user', content: '' },
+        { role: 'assistant', content: '' },
+      ]),
+    )
+
+    const records = loadCopilotChat('c1')
+    expect(records).toHaveLength(1)
+    expect(records[0].images).toEqual([{ id: 'img_1', name: '发票.png' }])
+  })
+
+  // 额度耗尽卡片没有正文，刷新后仍应保留，否则用户会只看到自己的提问
+  it('keeps quota-only records so the quota card survives reload', () => {
+    localStorage.setItem(
+      copilotChatStorageKey('c1'),
+      JSON.stringify([
+        {
+          role: 'assistant',
+          content: '',
+          quotaExceeded: { planCode: 'trial', promoEligible: true, isCompanyOwner: true },
+        },
+        { role: 'assistant', content: '' },
+      ]),
+    )
+
+    const records = loadCopilotChat('c1')
+    expect(records).toHaveLength(1)
+    expect(records[0].quotaExceeded).toMatchObject({
+      planCode: 'trial',
+      promoEligible: true,
+      isCompanyOwner: true,
+    })
+  })
+
   it('returns empty for corrupted json', () => {
     localStorage.setItem(copilotChatStorageKey('c1'), '{broken')
     expect(loadCopilotChat('c1')).toEqual([])

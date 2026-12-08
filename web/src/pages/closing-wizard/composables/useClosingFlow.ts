@@ -16,6 +16,7 @@ import apiClient from '@/api/client'
 import { createLedgerPdfArchive } from '@/api/backup'
 import { getAIDiagnosis, getIncomeStatement } from '@/api/report'
 import { getTodos } from '@/api/todo'
+import { syncTodoBadgeIfActive } from '@/stores/todoBadge'
 import { buildClosingTodoSummary, type ClosingTodoSummary } from '@/utils/closingTodos'
 import { getClosingReadiness, canBatchPostDrafts, summarizeClosedIncomeStatement } from '@/utils/closingReadiness'
 import { reportErrorToast } from '@/utils/errorPresenter'
@@ -121,7 +122,9 @@ export function useClosingFlow(options: {
   async function fetchClosingTodos() {
     try {
       const resp = await getTodos()
-      closingTodos.value = buildClosingTodoSummary(resp.todos || [])
+      const todos = resp.todos || []
+      syncTodoBadgeIfActive(todos)
+      closingTodos.value = buildClosingTodoSummary(todos)
     } catch {
       closingTodos.value = { pendingCount: 0, topItems: [] }
     }

@@ -20,11 +20,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, Set
 
-from sqlalchemy import text
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from config import TENANT_PURGE_DATABASE_URL
-from db.models import AdminAuditLog, AuthUser, Company
+from db.models import AdminAuditLog, AuthUser, Company, CompanyMember
 from db.session import database_url, session_scope
 
 logger = logging.getLogger(__name__)
@@ -239,3 +239,119 @@ async def purge_company(
             "companyName": company_name,
             "deletedRows": counts,
         }
+
+
+def _fallback_priority(row: Company, user_id: str) -> int:
+    payload = row.payload or {}
+    if payload.get("isDemo"):
+        return 2
+    return 0 if row.owner_user_id == user_id else 1
+
+
+async def find_fallback_company(
+    session: AsyncSession,
+    user_id: str,
+    exclude_company_id: str,
+    *,
+    include_demo: bool = True,
+) -> Company | None:
+    """按优先级查找用户可接替的另一本账套（自建正式 > 受邀协作 > 演示账套）。"""
+    stmt = (
+        select(Company)
+        .outerjoin(
+            CompanyMember,
+            and_(
+                CompanyMember.company_id == Company.company_id,
+                CompanyMember.user_id == user_id,
+            ),
+        )
+        .where(
+            Company.company_id != exclude_company_id,
+            or_(
+                and_(CompanyMember.user_id.is_not(None), CompanyMember.status == "active"),
+                and_(CompanyMember.user_id.is_(None), Company.owner_user_id == user_id),
+            ),
+        )
+        .order_by(Company.created_at.asc())
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    if not include_demo:
+        rows = [row for row in rows if not (row.payload or {}).get("isDemo")]
+    if not rows:
+        return None
+    return min(rows, key=lambda row: _fallback_priority(row, user_id))
+
+
+async def delete_company_for_user(
+    user_id: str,
+    company_id: str,
+    confirm_name: str,
+    *,
+    jwt_company_id: str | None = None,
+) -> Dict[str, Any]:
+    """删除用户主体；若为当前账套且名下另有账套，则自动切换并签发新 JWT。"""
+    from services.token_service import create_access_token
+
+    next_company_id: str | None = None
+    next_company_name: str | None = None
+    switched_from_current = False
+
+    async with session_scope() as session:
+        company = await session.get(Company, company_id)
+        if company is None or company.owner_user_id != user_id:
+            raise CompanyNotFoundError("主体不存在或无权删除")
+
+        company_name = str((company.payload or {}).get("name") or "").strip()
+        if (confirm_name or "").strip() != company_name:
+            raise CompanyDeleteError("主体名称不匹配，请输入完整名称后再试")
+
+        user = await session.get(AuthUser, user_id)
+        is_current = user is not None and user.current_company_id == company_id
+        if is_current:
+            fallback = await find_fallback_company(
+                session,
+                user_id,
+                exclude_company_id=company_id,
+                include_demo=True,
+            )
+            if fallback is None:
+                raise CurrentCompanyDeleteError("这是您唯一的账套，请先新建其他主体后再删除")
+            next_company_id = fallback.company_id
+            next_company_name = str((fallback.payload or {}).get("name") or "").strip()
+            user.current_company_id = next_company_id
+            switched_from_current = True
+        elif jwt_company_id == company_id and user is not None and user.current_company_id:
+            cur_co = await session.get(Company, user.current_company_id)
+            if cur_co is not None:
+                next_company_id = cur_co.company_id
+                next_company_name = str((cur_co.payload or {}).get("name") or "").strip()
+
+    try:
+        result = await purge_company(user_id, company_id, confirm_name)
+    except Exception:
+        if switched_from_current and next_company_id:
+            try:
+                async with session_scope() as restore_session:
+                    restore_user = await restore_session.get(AuthUser, user_id)
+                    if (
+                        restore_user is not None
+                        and restore_user.current_company_id == next_company_id
+                    ):
+                        restore_user.current_company_id = company_id
+            except Exception:  # noqa: BLE001 - 恢复失败不掩盖原始异常
+                logger.exception(
+                    "恢复用户当前主体失败 user=%s original=%s", user_id, company_id
+                )
+        raise
+
+    access_token = (
+        create_access_token({"sub": user_id, "company_id": next_company_id})
+        if next_company_id
+        else None
+    )
+    return {
+        **result,
+        "nextCompanyId": next_company_id,
+        "nextCompanyName": next_company_name,
+        "accessToken": access_token,
+    }

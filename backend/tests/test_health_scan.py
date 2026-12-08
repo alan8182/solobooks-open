@@ -228,3 +228,43 @@ def test_api_validation_does_not_coerce_answer_and_preserves_zero():
     assert response.status_code == 422
     rows = [{**ROWS[0], "debit_balance": 0}, {**ROWS[1], "credit_balance": 0}]
     assert client.post("/api/health-scan/analyze", json={"mode": "balance", "rows": rows}).status_code == 200
+
+
+def test_health_scan_non_ltd_no_dividend_20pct_or_rd_warning():
+    """个体户/个独体检不报 20% 视同分红与研发加计扣除风险；LTD 仍保留既有口径。"""
+    for ctype in ("INDIVIDUAL", "SOLE_PROPRIETOR"):
+        quiz_report = scan_quiz(
+            {**QUIZ, "q1": "C", "q6": "B"},
+            profile={"companyType": ctype},
+            use_ai=False,
+        )
+        checks_by_code = {c["code"]: c for c in quiz_report["checks"]}
+        flags_by_code = {f["code"]: f for f in quiz_report["flags"]}
+        assert checks_by_code["Q-06"]["status"] == "NA"
+        assert "Q-06" not in flags_by_code
+        assert "无 20%" in checks_by_code["Q-01"]["observed"]
+        assert "20% 个人所得税红线" not in flags_by_code["Q-01"]["painTitle"]
+
+        bal_rows = [
+            {"account_code": "1002", "account_name": "银行存款", "debit_balance": 100000, "credit_balance": 0},
+            {"account_code": "1221", "account_name": "其他应收款", "debit_balance": 60000, "credit_balance": 0},
+            {"account_code": "3001", "account_name": "实收资本", "debit_balance": 0, "credit_balance": 160000},
+        ]
+        bal_report = scan_balance(
+            bal_rows,
+            answers={"loanCounterparty": "SHAREHOLDER", "rdActivities": "YES", "rdAuxiliaryLedger": "NO"},
+            profile={"companyType": ctype},
+            use_ai=False,
+        )
+        bal_by_code = {c["code"]: c for c in bal_report["checks"]}
+        bal_flags = {f["code"]: f for f in bal_report["flags"]}
+        assert bal_by_code["R-05"]["status"] == "NA"
+        assert "R-05" not in bal_flags
+        assert bal_flags["R-01"]["estimatedExposure"] == ""
+        assert "20% 股东借款" not in bal_flags["R-01"]["painTitle"]
+
+    # LTD 保持原有口径不变
+    ltd_quiz = scan_quiz({**QUIZ, "q1": "C", "q6": "B"}, profile={"companyType": "LTD"}, use_ai=False)
+    ltd_checks = {c["code"]: c for c in ltd_quiz["checks"]}
+    assert ltd_checks["Q-06"]["status"] == "RISK"
+    assert "20%" in ltd_checks["Q-01"]["observed"]

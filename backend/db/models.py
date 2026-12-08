@@ -25,6 +25,7 @@ from sqlalchemy import (
     false,
     func,
     text,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -268,6 +269,7 @@ class RdProject(Base):
     manager: Mapped[str | None] = mapped_column(String(255))
     start_date: Mapped[date] = mapped_column(Date, nullable=False)
     end_date: Mapped[date | None] = mapped_column(Date)
+    capitalization_start_date: Mapped[date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
     initiation_document_status: Mapped[str] = mapped_column(String(24), nullable=False, default="missing")
     notes: Mapped[str | None] = mapped_column(Text)
@@ -1240,6 +1242,42 @@ class Attachment(Base):
     )
 
 
+class CopilotAttachment(Base):
+    """Copilot 对话临时图片（不进入会计附件台账）。
+
+    只保存视觉模型可读的归一化副本（长边 ≤1600 的 JPEG），原图不落盘；
+    过期后由清理任务删除，避免聊天图片占用持久卷。图片触发的记账动作在
+    审批通过后会把对应副本归档到 ``attachments``，聊天临时行仍按 TTL 清理。
+    """
+
+    __tablename__ = "copilot_attachments"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    file_ext: Mapped[str] = mapped_column(String(16), nullable=False, default="jpg", server_default="jpg")
+    mime_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="image/jpeg", server_default="image/jpeg"
+    )
+    # 归一化副本尺寸；original_size_bytes 仅用于排查/限额，不保存原图
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    original_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    stored_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    height: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("company_id", "content_sha256", name="uq_copilot_attachment_company_sha256"),
+        Index("ix_copilot_attachments_company_expires", "company_id", "expires_at"),
+    )
+
+
 # ── 辅助核算主数据 ────────────────────────────────────────────────────────────
 # 行级辅助核算继续存 journal_lines.auxiliary JSON（管道已全通），这里只做维度主数据。
 # id 引用主数据 + name 冗余显示名（对齐 account_name 冗余惯例）：主数据改名/停用后
@@ -1443,7 +1481,7 @@ class BankAccount(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (
-        CheckConstraint("account_type IN ('basic','general')", name="ck_bank_account_type"),
+        CheckConstraint("account_type IN ('basic','general','personal_biz')", name="ck_bank_account_type"),
         Index("ix_bank_account_company_active", "company_id", "is_active"),
         Index(
             "uq_bank_accounts_company_name_active",
@@ -2394,4 +2432,132 @@ class BillingRefund(Base):
         ),
         CheckConstraint("refund_amount > 0", name="ck_billing_refund_amount_positive"),
         Index("ix_billing_refunds_out_trade_no", "out_trade_no"),
+    )
+
+
+class NotificationPreference(Base):
+    """用户-账套粒度的主动提醒偏好（微信小程序订阅 / 群机器人 Webhook / 邮箱）。"""
+
+    __tablename__ = "notification_preferences"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    tax_remind_days: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="7,3,1", server_default="7,3,1"
+    )
+    remind_pending_actions: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    remind_high_todos: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    webhook_url: Mapped[str] = mapped_column(String(512), nullable=False, default="", server_default="")
+    webhook_type: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="auto", server_default="auto"
+    )
+    email: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    wx_subscribe_credits: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "company_id", name="uq_notification_pref_user_company"),
+    )
+
+
+class NotificationLog(Base):
+    """主动提醒发送审计流水：只增不改，同 (user, company, dedupe_key, channel) 幂等去重。"""
+
+    __tablename__ = "notification_logs"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False
+    )
+    dedupe_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "company_id",
+            "dedupe_key",
+            "channel",
+            name="uq_notification_log_dedupe",
+        ),
+        Index(
+            "ix_notification_logs_user_company_created",
+            "user_id",
+            "company_id",
+            "created_at",
+        ),
+    )
+
+
+class PlatformBillReviewItem(Base):
+    """三方支付资金账单待确认动账暂存（与 1002 bank_statements 隔离）。"""
+
+    __tablename__ = "platform_bill_review_items"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    platform: Mapped[str] = mapped_column(String(32), nullable=False, default="alipay", server_default="alipay")
+    dedup_fingerprint: Mapped[str] = mapped_column(String(160), nullable=False)
+    occurred_on: Mapped[str] = mapped_column(String(16), nullable=False)
+    occurred_at: Mapped[str] = mapped_column(String(32), nullable=False, default="", server_default="")
+    business_type: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    product_name: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    counterparty: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    remark: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    channel: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    account_log_no: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    trade_no: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    merchant_order_no: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    signed_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2, asdecimal=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending", server_default="pending")
+    user_note: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    suggestion_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    matched_entry_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id",
+            "dedup_fingerprint",
+            name="uq_platform_bill_review_company_fp",
+        ),
+        Index(
+            "ix_platform_bill_review_company_date",
+            "company_id",
+            "occurred_on",
+        ),
     )

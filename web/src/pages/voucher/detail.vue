@@ -23,6 +23,7 @@ import { saveBlobFile } from '@/utils/download'
 import { assignEntryAuxiliary, getAuxiliaryOptions } from '@/api/auxiliary'
 import type { AuxiliaryItem } from '@/api/auxiliary'
 import VoucherSheet from '@/components/business/VoucherSheet.vue'
+import SignerNameBanner from '@/components/business/SignerNameBanner.vue'
 import { SoloErrorState } from '@/components/ui'
 import { SoloSkeleton } from '@/components/ui'
 import { errorSummary } from '@/utils/errorPresenter'
@@ -331,6 +332,16 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === 'ArrowRight' && nextId.value) goToVoucher(nextId.value)
 }
 
+async function refreshEntryAfterProfileUpdate() {
+  if (!entry.value) return
+  try {
+    await entryStore.fetchEntries()
+    entry.value = entryStore.activeEntries.find((item) => item.id === entry.value?.id) ?? entry.value
+  } catch {
+    // 刷新失败不影响本地已保存的姓名状态
+  }
+}
+
 async function resolveEntry(id: string) {
   loading.value = true
   loadError.value = ''
@@ -430,6 +441,8 @@ onBeforeUnmount(() => {
         <NButton type="primary" :loading="savingAuxiliary" @click="saveAuxiliary">挂到凭证</NButton>
       </div>
     </NCard>
+
+    <SignerNameBanner @saved="refreshEntryAfterProfileUpdate" />
 
     <VoucherSheet
       :entry="entry as unknown as Record<string, any>"

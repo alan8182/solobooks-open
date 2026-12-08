@@ -1,12 +1,14 @@
 # Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司
 # Licensed under the SoloBooks License v2.0.
 
-"""研发官方 12 列辅助账 / 审计底稿导出回归。
+"""研发官方 14 列辅助账 / 17 列汇总表 / 审计底稿导出回归。
 
 针对根因的回归点：
 - 官方辅助账只列「活动凭证」：被冲销原凭证与冲销凭证不得重复出现（唯一活凭证）；
 - 委托境内/境外按 is_overseas 拆列，折旧/摊销按凭证贷方科目（1602/1702）拆列；
 - 「合计」列由分项两位小数重算，不允许 float 累加尾巴；
+- 汇总表包含 17 列、税号/属期/4个汇总行及 2021 年第 28 号公告限额计算；
+- 跨年资本化项目分设「-资本化」sheet，并在跨年年度显示「期初余额」行；
 - 审计底稿必须把未归集行与资本化（4301002）亮出来，不得静默吞掉口径差异。
 
 HTTP 用例（client fixture 跑在共享测试库上）只做**本项目内**断言；
@@ -25,8 +27,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from db.base import Base
-from db.models import RdJournalLineDetail
+from db.models import Company, RdJournalLineDetail
 from services.accounting_core_service import create_entry
+from services.intangible_asset_service import create_asset, submit_asset
 from services.rd_export_service import build_audit_papers_workbook, build_official_auxiliary_workbook
 from services.rd_service import create_evidence_document, create_project
 
@@ -83,10 +86,10 @@ def _workbook_from_response(response):
 
 def _detail_rows(sheet):
     return [
-        [cell.value for cell in row[:12]]
-        for row in sheet.iter_rows(min_row=4)
+        [cell.value for cell in row[:14]]
+        for row in sheet.iter_rows(min_row=7)
         if row[0].value not in (None, "合计金额") and not str(row[0].value or "").startswith("会计主管")
-        and row[3].value is not None
+        and row[5].value is not None
     ]
 
 
@@ -173,44 +176,54 @@ def test_official_auxiliary_export_splits_columns_and_excludes_reversals(client,
 
     code_a, code_b = project_a["code"], project_b["code"]
     # 共享测试库上可能有其他用例的项目，只要求本用例的两个项目 sheet + 固定 sheet 存在
-    assert {"项目汇总", "填写说明", f"{code_a}（2026年）", f"{code_b}（2026年）"} <= set(wb.sheetnames)
-
-    headers = [cell.value for cell in wb[f"{code_a}（2026年）"][3][:12]]
-    assert headers == [
-        "日期", "号数", "摘要", "合计", "人员人工费用", "直接投入费用", "折旧费用",
-        "无形资产摊销", "新产品设计费等", "其他相关费用",
-        "委托境内机构或个人进行研发活动所发生的费用", "委托境外机构进行研发活动所发生的费用",
-    ]
+    assert {"汇总表（2026）", "填写说明", f"{code_a}（2026年）", f"{code_b}（2026年）"} <= set(wb.sheetnames)
 
     sheet_a = wb[f"{code_a}（2026年）"]
+    assert sheet_a.cell(4, 1).value == "凭证信息"
+    assert sheet_a.cell(4, 5).value == "会计凭证记载金额"
+    assert sheet_a.cell(4, 6).value == "税法规定的归集金额"
+    assert [sheet_a.cell(5, col).value for col in range(1, 5)] == ["日期", "种类", "号数", "摘要"]
+    assert [sheet_a.cell(5, col).value for col in range(7, 13)] == [
+        "人员人工费用", "直接投入费用", "折旧费用", "无形资产摊销", "新产品设计费等", "其他相关费用",
+    ]
+    assert [sheet_a.cell(6, 13).value, sheet_a.cell(6, 14).value] == [
+        "委托境内机构或个人进行研发活动所发生的费用",
+        "委托境外机构进行研发活动所发生的费用",
+    ]
+
     rows_a = _detail_rows(sheet_a)
-    domestic_row = next(row for row in rows_a if row[10] is not None)
-    assert domestic_row[10] == 800.0 and domestic_row[3] == 800.0
-    depreciation_row = next(row for row in rows_a if row[6] is not None)
-    assert depreciation_row[6] == 60.0 and depreciation_row[3] == 60.0
-    assert all(row[4] is None for row in rows_a), "被冲销的人员人工行不得出现"
+    domestic_row = next(row for row in rows_a if row[12] is not None)
+    assert domestic_row[1] == "记"
+    assert domestic_row[12] == 800.0 and domestic_row[4] == 800.0 and domestic_row[5] == 800.0
+    depreciation_row = next(row for row in rows_a if row[8] is not None)
+    assert depreciation_row[8] == 60.0 and depreciation_row[5] == 60.0
+    assert all(row[6] is None for row in rows_a), "被冲销的人员人工行不得出现"
 
     total_row = next(
         row for row in sheet_a.iter_rows(min_row=1) if row[0].value == "合计金额"
     )
-    total_cells = [cell.value for cell in total_row[:12]]
-    assert total_cells[3] == 860.0  # 800 + 60，两位小数无 float 尾巴
-    assert total_cells[10] == 800.0 and total_cells[6] == 60.0
+    total_cells = [cell.value for cell in total_row[:14]]
+    assert total_cells[4] == 860.0 and total_cells[5] == 860.0  # 800 + 60，两位小数无 float 尾巴
+    assert total_cells[12] == 800.0 and total_cells[8] == 60.0
 
     sheet_b = wb[f"{code_b}（2026年）"]
     rows_b = _detail_rows(sheet_b)
-    overseas_row = next(row for row in rows_b if row[11] is not None)
-    assert overseas_row[11] == 600.0
-    amortization_row = next(row for row in rows_b if row[7] is not None)
-    assert amortization_row[7] == 25.0  # 600 × 50% ÷ 12
+    overseas_row = next(row for row in rows_b if row[13] is not None)
+    assert overseas_row[13] == 600.0
+    amortization_row = next(row for row in rows_b if row[9] is not None)
+    assert amortization_row[9] == 25.0  # 600 × 50% ÷ 12
 
-    summary_rows = [
-        [cell.value for cell in row[:4]]
-        for row in wb["项目汇总"].iter_rows(min_row=4)
-        if row[0].value
+    summary_sheet = wb["汇总表（2026）"]
+    assert summary_sheet.cell(1, 1).value == "2021版研发支出辅助账汇总表"
+    assert [cell.value for cell in summary_sheet[5][5:17]] == [
+        "1", "2", "3", "4", "5", "6", "7.1", "7.2", "8.1", "8.2", "8.3", "8.4",
     ]
-    summary_codes = [row[0] for row in summary_rows]
+    summary_codes = [row[0].value for row in summary_sheet.iter_rows(min_row=6) if row[0].value]
     assert code_a in summary_codes and code_b in summary_codes
+    assert "资本化金额小计" in summary_codes
+    assert "费用化金额小计" in summary_codes
+    assert "    其中：其他事项" in summary_codes
+    assert "金额合计" in summary_codes
 
 
 @pytest.fixture
@@ -397,8 +410,8 @@ async def test_audit_papers_surface_unallocated_and_capitalized(export_sessions)
         [cell.value for cell in row[:7]] for row in unallocated_sheet.iter_rows(min_row=6)
         if row[3].value is not None  # 只取明细行（合计行 col4 为空，结论行整行只有 A 列）
     ]
-    assert len(unallocated_rows) == 1
-    assert unallocated_rows[0][3] == "4301" and unallocated_rows[0][5] == 300.0
+    assert len(unallocated_rows) == 2
+    assert {(row[3], row[5]) for row in unallocated_rows} == {("4301", 300.0), ("4301002", 500.0)}
 
     summary_sheet = workbook["研发费用汇总审定表"]
     summary_values = [cell.value for row in summary_sheet.iter_rows() for cell in row if cell.value is not None]
@@ -409,12 +422,13 @@ async def test_audit_papers_surface_unallocated_and_capitalized(export_sessions)
     year_row = next(
         row for row in summary_sheet.iter_rows(min_row=6) if row[0].value == "2026年"
     )
-    # 账面（4301 净额）= 1000 + 300 + 500；归集 = 1000；差异 = 未归集 300 + 资本化 500
+    # 账面（4301 净额）= 1000 + 300 + 500；归集 = 1000；差异 = 未归集 300 + 资本化未归集 500
     assert float(year_row[1].value) == 1800.0
     assert float(year_row[2].value) == 1000.0
     assert float(year_row[3].value) == 800.0
+    assert year_row[4].value == 2
 
-    # 勾稽汇总同样要把资本化边界亮出来（4301002 有净额 → note 非空）
+    # 勾稽汇总同样要把资本化边界亮出来（4301002 有未归集净额 → note 非空）
     from services.rd_service import rd_reconciliation_summary
 
     async with export_sessions() as session:
@@ -424,6 +438,7 @@ async def test_audit_papers_surface_unallocated_and_capitalized(export_sessions)
             policy_version="cn-rd-subsidy-generic-2026-v1",
         )
     assert reconciliation["capitalizedExpenseAmount"] == "500.00"
+    assert reconciliation["capitalizedUnallocatedAmount"] == "500.00"
     assert "500.00" in reconciliation["capitalizedExpenseNote"]
     assert "未纳入研发费用归集" in reconciliation["capitalizedExpenseNote"]
 
@@ -471,3 +486,103 @@ async def test_rd_detail_is_overseas_roundtrip(export_sessions):
         )).scalars().all()
     flags = {detail.expense_type: bool(detail.is_overseas) for detail in details}
     assert flags == {"outsourced": True, "direct_input": False}, "非委外类别的境外标志必须被强制归一为 False"
+
+
+@pytest.mark.asyncio
+async def test_official_export_summary_and_capitalized_opening_balance(export_sessions):
+    """独立内存库：验证汇总表纳税人识别号/限额/4个汇总行，以及跨年资本化表期初余额行。"""
+    company_id = "c-rd-export-cap"
+    user_id = "owner-rd-export-cap"
+    async with export_sessions() as session:
+        async with session.begin():
+            project = await create_project(
+                session, company_id, user_id,
+                {
+                    "code": "RD-CAP-EXP",
+                    "name": "跨年资本化导出测试",
+                    "startDate": date(2025, 1, 1),
+                    "endDate": date(2026, 12, 31),
+                    "capitalizationStartDate": date(2025, 6, 1),
+                    "status": "active",
+                    "initiationDocumentStatus": "complete",
+                },
+                request_id="create-cap-exp-prj",
+            )
+            comp = await session.get(Company, company_id)
+            comp.payload = {"name": "汇总导出测试公司", "taxId": "91330100MA20269999"}
+            await session.flush()
+
+            await create_entry(
+                session,
+                {
+                    "id": "cap-exp-2025",
+                    "direction": "expense",
+                    "amount": "900.00",
+                    "title": "2025资本化",
+                    "category": "研发支出-费用化支出",
+                    "occurDate": "2025-10-15",
+                    "payer": "company_account",
+                    "rdProjectId": project["id"],
+                    "rdExpenseType": "personnel",
+                },
+                company_id=company_id, user_id=user_id, request_id="cap-exp-2025", confirm=True,
+            )
+            await create_entry(
+                session,
+                {
+                    "id": "cap-exp-2026",
+                    "direction": "expense",
+                    "amount": "200.00",
+                    "title": "2026资本化其他费用",
+                    "category": "研发支出-费用化支出",
+                    "occurDate": "2026-03-10",
+                    "payer": "company_account",
+                    "rdProjectId": project["id"],
+                    "rdExpenseType": "other",
+                },
+                company_id=company_id, user_id=user_id, request_id="cap-exp-2026", confirm=True,
+            )
+            asset = await create_asset(
+                session,
+                {
+                    "name": "自研软件",
+                    "category": "software",
+                    "acquisitionType": "self_developed",
+                    "acquisitionDate": "2026-06-20",
+                    "availableForUseDate": "2026-06-20",
+                    "originalValue": "1100.00",
+                    "usefulLifeMonths": 36,
+                    "rdProjectId": project["id"],
+                    "rdUseRate": "1.0",
+                    "rdAllocationBasis": "资本化形成自研无形资产",
+                },
+                company_id=company_id, user_id=user_id, request_id="create-cap-exp-ia",
+            )
+            await submit_asset(session, asset.id, company_id=company_id, user_id=user_id, request_id="submit-cap-exp-ia")
+
+    async with export_sessions() as session:
+        wb, _ = await build_official_auxiliary_workbook(
+            session,
+            company_id=company_id,
+            user_id=user_id,
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            project_id=None,
+            company_name="汇总导出测试公司",
+        )
+
+    assert "汇总表（2026）" in wb.sheetnames
+    cap_sheet_name = "RD-CAP-EXP-资本化（2026年）"
+    assert cap_sheet_name in wb.sheetnames
+
+    summary_ws = wb["汇总表（2026）"]
+    assert "91330100MA20269999" in str(summary_ws.cell(2, 1).value)
+    total_row = next(r for r in summary_ws.iter_rows(min_row=6) if r[0].value == "金额合计")
+    assert total_row[4].value == 1000.0  # 前五项 900 + 其他限额 100
+    assert total_row[12].value == 100.0  # 第 7.2 列 = min(200, 900/9) = 100
+
+    cap_ws = wb[cap_sheet_name]
+    opening_row = next(r for r in cap_ws.iter_rows(min_row=7) if r[0].value == "期初余额")
+    assert opening_row[5].value == 900.0 and opening_row[6].value == 900.0
+    cap_total_row = next(r for r in cap_ws.iter_rows(min_row=7) if r[0].value == "合计金额")
+    assert cap_total_row[5].value == 1100.0

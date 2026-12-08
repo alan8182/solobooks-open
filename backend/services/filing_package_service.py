@@ -363,21 +363,49 @@ async def _cross_check(
     }
 
 
-def _preferences(vat: Dict[str, Any], cit: Optional[Dict[str, Any]], cit_applicable: bool = True) -> List[Dict[str, Any]]:
+def _preferences(
+    vat: Dict[str, Any],
+    cit: Optional[Dict[str, Any]],
+    cit_applicable: bool = True,
+    *,
+    entity_type: str = "ltd",
+    iit: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
     """优惠勾选建议：应享尽享。"""
     out: List[Dict[str, Any]] = []
     if vat.get("isBelowThreshold"):
-        out.append(
-            {
-                "code": "vat_exemption",
-                "title": "增值税免征（季度销售额未超 30 万元）",
-                "detail": (
-                    f"本期销售额 {vat.get('totalSales')} 元，未超过小规模季度 30 万元免征标准，"
-                    "申报表选择'免税销售额'列填报，增值税及附加均为 0。"
-                ),
-                "action": "在申报表勾选/填写免税销售额列",
-            }
-        )
+        special_sales = _d2(vat.get("specialInvoiceSales") or 0)
+        vat_payable = _d2(vat.get("totalVatPayable") or vat.get("vatPayable") or 0)
+        if special_sales > ZERO or vat_payable > ZERO:
+            detail = (
+                f"本期销售额 {vat.get('totalSales')} 元，未超过小规模季度 30 万元免征标准，"
+                + (
+                    f"但含专票销售额 {money_text(special_sales)} 元（专票不免税），"
+                    if special_sales > ZERO
+                    else "但存在应税部分，"
+                )
+                + f"预计应纳增值税 {money_text(vat_payable)} 元；普票部分填报'免税销售额'列。"
+            )
+            out.append(
+                {
+                    "code": "vat_exemption",
+                    "title": "增值税普票免征（季度销售额未超 30 万元，专票仍需缴税）",
+                    "detail": detail,
+                    "action": "普票部分填写免税销售额列，专票/应税部分按规定征收率申报缴税",
+                }
+            )
+        else:
+            out.append(
+                {
+                    "code": "vat_exemption",
+                    "title": "增值税免征（季度销售额未超 30 万元）",
+                    "detail": (
+                        f"本期销售额 {vat.get('totalSales')} 元，未超过小规模季度 30 万元免征标准，"
+                        "申报表选择'免税销售额'列填报，增值税及附加均为 0。"
+                    ),
+                    "action": "在申报表勾选/填写免税销售额列",
+                }
+            )
     else:
         out.append(
             {
@@ -407,6 +435,29 @@ def _preferences(vat: Dict[str, Any], cit: Optional[Dict[str, Any]], cit_applica
                     f"{cit.get('taxPayable', cit.get('preferentialTax'))} 元。"
                 ),
                 "action": "预缴申报表第 28 行'减免所得税额'自动体现；从业人数自动取自员工名册、资产总额取自报表，补充所属行业即可",
+            }
+        )
+    if not cit_applicable and entity_type == "individual_business":
+        if iit:
+            taxable_income = iit.get("taxableIncome", 0)
+            halving_reduction = iit.get("halvingReduction", 0)
+            suggested_payable = iit.get("suggestedPayable", 0)
+            detail = (
+                f"本年累计应纳税所得额 {taxable_income} 元；按个体工商户年应纳税所得额不超过 200 万元部分"
+                f"减半征收政策（有效期至 2027-12-31，无需额外备案）测算，减免税额 {halving_reduction} 元，"
+                f"本期预缴应补（退） {suggested_payable} 元。"
+            )
+        else:
+            detail = (
+                "个体工商户年应纳税所得额不超过 200 万元部分减半征收个人所得税"
+                "（有效期至 2027-12-31，无需额外备案）。"
+            )
+        out.append(
+            {
+                "code": "iit_individual_halving",
+                "title": "个体工商户经营所得减半征收（≤200 万元部分）",
+                "detail": detail,
+                "action": "在自然人电子税务局申报经营所得（A 表）时自动享受减半优惠，无需额外办理备案",
             }
         )
     out.append(
@@ -463,25 +514,38 @@ def _checklist(
 
     def _enabled(tax_kind: str) -> bool:
         return active_groups is None or tax_kind in active_groups
-    items.append(
-        {
-            "taxKind": "fin_statements",
-            "name": filing_deadline_service.TAX_KINDS["fin_statements"]["name"],
-            "guide": filing_deadline_service.TAX_KINDS["fin_statements"]["guide"],
-            "hint": "可直接在本页导出官方 XLS 模板（资产负债表/利润表/现金流量表，小企业会计准则）。",
-            "canExport": True,
-        }
-    )
+
+    if entity_type == "ltd" or _enabled("fin_statements"):
+        items.append(
+            {
+                "taxKind": "fin_statements",
+                "name": filing_deadline_service.TAX_KINDS["fin_statements"]["name"],
+                "guide": filing_deadline_service.TAX_KINDS["fin_statements"]["guide"],
+                "hint": "可直接在本页导出官方 XLS 模板（资产负债表/利润表/现金流量表，小企业会计准则）。",
+                "canExport": True,
+            }
+        )
     if _enabled("stamp_duty"):
         items.append(
             {
                 "taxKind": "stamp_duty",
                 "name": filing_deadline_service.TAX_KINDS["stamp_duty"]["name"],
                 "guide": filing_deadline_service.TAX_KINDS["stamp_duty"]["guide"],
-                "hint": "本期无应税合同/增资可零申报（确认后本项即完成）。",
+                "hint": (
+                    "本期无应税合同/增资可零申报（确认后本项即完成）。"
+                    if entity_type == "ltd"
+                    else "本期无应税合同可零申报（确认后本项即完成）。"
+                ),
             }
         )
-    if _enabled("iit_withholding"):
+    # 未同步税种且非公司制主体无雇工（raw == 0）时，不展开 3 条月度工资薪金个税扣缴待办
+    skip_unregistered_zero_iit = (
+        active_groups is None
+        and not cit_applicable
+        and headcount is not None
+        and headcount.raw == 0
+    )
+    if _enabled("iit_withholding") and not skip_unregistered_zero_iit:
         iit_hint, needs_employee_setup = _iit_hint(headcount, entity_type)
         # 个税扣缴按月申报：季度作业包展开为该季度逐月，各自截止与状态，
         # 避免用季度末月代表式折叠，把前两月的逾期/待办藏起来
@@ -533,15 +597,6 @@ def _checklist(
                     "actionLabel": None if paid else "去工资表",
                 }
             )
-    if entity_type != "ltd" and _enabled("business_income_iit_prepay"):
-        items.append(
-            {
-                "taxKind": "business_income_iit_prepay",
-                "name": filing_deadline_service.TAX_KINDS["business_income_iit_prepay"]["name"],
-                "guide": filing_deadline_service.TAX_KINDS["business_income_iit_prepay"]["guide"],
-                "hint": "查账征收适用；累计收入、应纳税所得额与应纳税额见上方经营所得卡片，核定征收不适用。",
-            }
-        )
     if quarter and quarter.endswith("-Q2"):
         items.append(
             {
@@ -579,6 +634,16 @@ def _checklist(
                 "name": filing_deadline_service.TAX_KINDS["cit_annual"]["name"],
                 "guide": filing_deadline_service.TAX_KINDS["cit_annual"]["guide"],
                 "hint": f"{year} 年度汇算清缴，次年 5 月 31 日截止；提前整理费用票据。",
+            }
+        )
+    if not cit_applicable and quarter and quarter.endswith("-Q4"):
+        items.append(
+            {
+                "taxKind": "business_income_iit_annual",
+                "itemPeriod": str(year),
+                "name": filing_deadline_service.TAX_KINDS["business_income_iit_annual"]["name"],
+                "guide": filing_deadline_service.TAX_KINDS["business_income_iit_annual"]["guide"],
+                "hint": f"{year} 年度经营所得汇算清缴（B 表），次年 3 月 31 日截止；在自然人电子税务局 WEB 端办理，业主本人工资不得税前扣除需调增。",
             }
         )
     return items
@@ -748,7 +813,13 @@ async def build_filing_package(
         ),
         "crossCheck": cross,
         "deductionMaterials": deduction,
-        "preferences": _preferences(vat, cit, cit_applicable),
+        "preferences": _preferences(
+            vat,
+            cit,
+            cit_applicable,
+            entity_type=entity_type,
+            iit=iit if iit_applicable else None,
+        ),
         "checklist": [
             {**item, **_item_state(item["taxKind"], item.get("itemPeriod") or _item_period_for(item["taxKind"]))}
             for item in _checklist(

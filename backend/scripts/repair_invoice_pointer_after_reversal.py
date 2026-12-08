@@ -39,6 +39,7 @@ from sqlalchemy import select  # noqa: E402
 
 from db.models import AuditEvent, Invoice, JournalEntry  # noqa: E402
 from db.session import session_scope  # noqa: E402
+from scripts.repair_invoice_projection_numbers import apply_projection_invoice_backfill  # noqa: E402
 
 
 def _payload(raw: object) -> dict:
@@ -111,6 +112,8 @@ async def repair(company_id: str, apply: bool) -> int:
             )
             for cand in candidates:
                 print(f"    候选: {cand.id} {cand.status} {cand.occurred_on} {_payload(cand.metadata_json).get('payer')}")
+            proj_before: dict = {}
+            proj_after: dict = {}
             if len(candidates) == 0:
                 if not apply:
                     print("    [dry-run] 将置空指针（回到未入账，可重新导入回绑）")
@@ -121,17 +124,26 @@ async def repair(company_id: str, apply: bool) -> int:
             elif len(candidates) == 1:
                 target = candidates[0]
                 if not apply:
-                    print(f"    [dry-run] 将迁移指针 -> {target.id}")
+                    print(f"    [dry-run] 将迁移指针 -> {target.id}（并同步回填发票号到目标凭证投影）")
                     pending += 1
                     continue
                 invoice.entry_id = target.id
                 after = target.id
+                if invoice_number:
+                    proj_before, proj_after = await apply_projection_invoice_backfill(
+                        session, target.id, invoice_number, invoice.invoice_type or ""
+                    )
             else:
                 print("    [跳过] 多张替代候选，请人工确认后用 --invoice-id/--target-entry 指定")
                 continue
             changed += 1
             pending += 1
             print(f"    已迁移：{dead_entry.id} -> {after}")
+            audit_before: dict = {"entryId": dead_entry.id}
+            audit_after: dict = {"entryId": after}
+            if proj_after:
+                audit_before["projection"] = proj_before
+                audit_after["projection"] = proj_after
             session.add(
                 AuditEvent(
                     id=f"audit-{uuid.uuid4()}",
@@ -140,8 +152,8 @@ async def repair(company_id: str, apply: bool) -> int:
                     action="repair_invoice_pointer",
                     entity_type="invoice",
                     entity_id=invoice.id,
-                    before={"entryId": dead_entry.id},
-                    after={"entryId": after},
+                    before=audit_before,
+                    after=audit_after,
                     reason="红冲后发票指针悬空修复（repair_invoice_pointer_after_reversal）",
                     request_id=f"repair-{datetime.now(timezone.utc).isoformat()}",
                 )
@@ -170,7 +182,21 @@ async def repair_target(company_id: str, invoice_id: str, target_entry: str, app
         if not apply:
             return 0
         invoice.entry_id = target_entry
+        proj_before: dict = {}
+        proj_after: dict = {}
+        if str(invoice.invoice_number or "").strip():
+            proj_before, proj_after = await apply_projection_invoice_backfill(
+                session,
+                target_entry,
+                str(invoice.invoice_number or "").strip(),
+                invoice.invoice_type or "",
+            )
         await session.flush()
+        audit_before: dict = {"entryId": before}
+        audit_after: dict = {"entryId": target_entry}
+        if proj_after:
+            audit_before["projection"] = proj_before
+            audit_after["projection"] = proj_after
         session.add(
             AuditEvent(
                 id=f"audit-{uuid.uuid4()}",
@@ -179,8 +205,8 @@ async def repair_target(company_id: str, invoice_id: str, target_entry: str, app
                 action="repair_invoice_pointer",
                 entity_type="invoice",
                 entity_id=invoice.id,
-                before={"entryId": before},
-                after={"entryId": target_entry},
+                before=audit_before,
+                after=audit_after,
                 reason="红冲后发票指针悬空修复（显式指定目标）",
                 request_id=f"repair-{datetime.now(timezone.utc).isoformat()}",
             )

@@ -345,6 +345,7 @@ async function handleSubmit() {
                   v-model:formatted-value="form.acquisitionDate"
                   value-format="yyyy-MM-dd"
                   type="date"
+                  fast-month-select
                   style="width: 100%;"
                   placeholder="成本发生日/合同生效日"
                   @update:formatted-value="handleAcquisitionDateChange"
@@ -358,6 +359,7 @@ async function handleSubmit() {
                   v-model:formatted-value="form.availableForUseDate"
                   value-format="yyyy-MM-dd"
                   type="date"
+                  fast-month-select
                   style="width: 100%;"
                   placeholder="默认与取得日期一致"
                 />
@@ -438,7 +440,7 @@ async function handleSubmit() {
                 </NGridItem>
                 <NGridItem>
                   <NFormItem label="权利到期日">
-                    <NDatePicker v-model:formatted-value="form.expiryDate" value-format="yyyy-MM-dd" type="date" clearable style="width: 100%;" placeholder="专利/商标/土地/合同到期日" />
+                    <NDatePicker v-model:formatted-value="form.expiryDate" value-format="yyyy-MM-dd" type="date" fast-month-select clearable style="width: 100%;" placeholder="专利/商标/土地/合同到期日" />
                   </NFormItem>
                 </NGridItem>
                 <NGridItem>

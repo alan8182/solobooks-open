@@ -75,7 +75,9 @@ function viewShell(target: Component | undefined, name: unknown): Component | nu
 
 /** 手动刷新某页时 token 变化 → key 变化 → 页面重新挂载、重新拉数据 */
 function viewKey(name: unknown, path: string): string {
-  return `${String(name ?? path)}:${tabsStore.reloadToken(resolveActiveTab(path))}`
+  // scopeEpoch 由切换公司推进：当前页（含详情页/设置页）必须换 key 重挂载，
+  // 否则 reset()+open() 同 tick 完成，KeepAlive 复用旧实例，页面还是上一套账的数据
+  return `${String(name ?? path)}:${tabsStore.reloadToken(resolveActiveTab(path))}:${tabsStore.scopeEpoch}`
 }
 
 /**

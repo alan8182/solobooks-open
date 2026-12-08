@@ -102,6 +102,13 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: false },
   },
   {
+    // 独立窄窗待确认页：供 WorkBuddy 等 MCP 客户端内置浏览器同窗确认草稿（无侧边栏）
+    path: '/pending-actions',
+    name: 'PendingActions',
+    component: () => import('@/pages/pending-actions/index.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
     // 根路径按登录态分流：未登录在 / 直接呈现官网落地页（对外官网地址即根域名），
     // 已登录透传给 AppLayout 工作台。/landing 保留为兼容旧链接的公开路由。
     // 注意：AppLayout 下沉一级后所有业务子路径不变（仍是 /reports 等绝对路径）。
@@ -498,6 +505,11 @@ export const routes: RouteRecordRaw[] = [
         name: 'McpTokens',
         meta: { workspace: ['accounting'] },
         component: () => import('@/pages/mine/mcp-tokens.vue'),
+      },
+      {
+        path: 'mine/notifications',
+        name: 'Notifications',
+        component: () => import('@/pages/mine/notifications.vue'),
       },
       {
         // 通用归集（T01 建路由与占位页，页面实现在 T02–T05）

@@ -129,6 +129,7 @@ function confirmArchive(project: RdProject) {
                 <th style="width: 240px;">项目名称</th>
                 <th style="width: 110px;">负责人</th>
                 <th style="width: 220px;">研发周期</th>
+                <th style="width: 170px;">核算阶段</th>
                 <th style="width: 100px;">项目状态</th>
                 <th style="width: 130px;">立项资料状态</th>
                 <th>备注</th>
@@ -146,6 +147,19 @@ function confirmArchive(project: RdProject) {
                 <td>{{ project.manager || '未指定' }}</td>
                 <td class="font-mono text-secondary">
                   {{ project.startDate }} 至 {{ project.endDate || '进行中' }}
+                </td>
+                <td>
+                  <NTag
+                    size="small"
+                    :type="project.capitalizationStartDate ? 'warning' : 'info'"
+                    :bordered="false"
+                  >
+                    {{
+                      project.capitalizationStartDate
+                        ? `资本化阶段（自 ${project.capitalizationStartDate}）`
+                        : '费用化阶段'
+                    }}
+                  </NTag>
                 </td>
                 <td>
                   <NTag size="small" :type="statusTagType(project.status)" :bordered="false">

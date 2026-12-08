@@ -9,6 +9,7 @@ import { getRdProjects } from '@/api/rd'
 import { getAttachmentCountsByEntries } from '@/api/voucherBook'
 import { getCurrentMonth } from '@/utils/format'
 import VoucherSheet from '@/components/business/VoucherSheet.vue'
+import SignerNameBanner from '@/components/business/SignerNameBanner.vue'
 import { SoloEmpty, SoloMonthPicker } from '@/components/ui'
 
 const route = useRoute()
@@ -109,6 +110,8 @@ onMounted(load)
         打印
       </NButton>
     </div>
+
+    <SignerNameBanner class="toolbar-banner" @saved="entryStore.fetchEntries()" />
 
     <div v-if="!loading && entries.length === 0" class="empty no-print">
       <SoloEmpty

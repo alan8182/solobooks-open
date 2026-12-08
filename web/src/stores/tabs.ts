@@ -51,6 +51,13 @@ export const useTabsStore = defineStore('tabs', () => {
   const activePath = ref<string>(HOME_TAB_PATH)
   /** 手动「刷新本页」：值变化会让对应标签重新挂载 */
   const reloadTokens = ref<Record<string, number>>({})
+  /**
+   * 账套作用域代际。切换公司后自增，AppLayout 的 viewKey 带上它，
+   * 当前页面（含详情页、设置页这类不占标签的页面）都会换 key 重新挂载。
+   * 只靠 reset()+open() 不行：两次修改在同一 tick 内完成，KeepAlive 的 include
+   * 不会经历中间态，当前页实例被复用、onMounted 不重跑，页面继续显示旧账套数据。
+   */
+  const scopeEpoch = ref(0)
 
   /**
    * 同一个标签可能同时挂着几个守卫：列表页被 KeepAlive 缓存在后台，详情页在前台，
@@ -190,6 +197,16 @@ export const useTabsStore = defineStore('tabs', () => {
     reloadTokens.value = { ...reloadTokens.value, [path]: (reloadTokens.value[path] ?? 0) + 1 }
   }
 
+  /**
+   * 切换账套：关掉上一套账的全部标签，重新打开当前页，并推进作用域代际，
+   * 让当前页（无论是否占标签）强制重新挂载、重新拉新账套的数据。
+   */
+  function resetForCompanySwitch(route: RouteLocationNormalizedLoaded) {
+    reset()
+    open(route)
+    scopeEpoch.value += 1
+  }
+
   function reloadToken(path: string | null): number {
     return path ? reloadTokens.value[path] ?? 0 : 0
   }
@@ -241,6 +258,7 @@ export const useTabsStore = defineStore('tabs', () => {
     activePath,
     activeTab,
     reloadTokens,
+    scopeEpoch,
     maxTabs: MAX_TABS,
     isFull,
     open,
@@ -250,6 +268,7 @@ export const useTabsStore = defineStore('tabs', () => {
     closeRight,
     reload,
     reloadToken,
+    resetForCompanySwitch,
     isClosable,
     registerGuard,
     dirtyGuard,

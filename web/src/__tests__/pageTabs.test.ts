@@ -173,3 +173,35 @@ describe('tabs store', () => {
     expect(store.dirtyGuard('/vouchers')).toBeNull()
   })
 })
+
+describe('切换账套', () => {
+  let store: ReturnType<typeof useTabsStore>
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    store = useTabsStore()
+  })
+
+  it('关掉旧账套标签、重开当前页，并推进作用域代际强制重挂载', () => {
+    openPage(store, '/vouchers', 'Vouchers')
+    openPage(store, '/bank', 'Bank')
+    const epoch = store.scopeEpoch
+
+    store.resetForCompanySwitch(makeRoute('/bank', 'Bank', '/bank?month=2026-11'))
+
+    expect(store.tabs.map((tab) => tab.path)).toEqual(['/', '/bank'])
+    expect(store.activePath).toBe('/bank')
+    expect(store.tabs.find((tab) => tab.path === '/bank')?.fullPath).toBe('/bank?month=2026-11')
+    expect(store.scopeEpoch).toBe(epoch + 1)
+  })
+
+  it('停在设置页这类不占标签的页面时，代际照样推进（页面 key 变化才会重拉）', () => {
+    openPage(store, '/vouchers', 'Vouchers')
+    const epoch = store.scopeEpoch
+
+    store.resetForCompanySwitch(makeRoute('/mine/companies', 'Companies'))
+
+    expect(store.scopeEpoch).toBe(epoch + 1)
+    expect(store.tabs).toHaveLength(1)
+  })
+})

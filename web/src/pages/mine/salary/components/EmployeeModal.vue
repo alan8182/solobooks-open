@@ -16,6 +16,8 @@ const props = defineProps<{
   departmentOptions: Array<{ label: string; value: string }>
   selectedMonth?: string
   isDraftSheet?: boolean
+  /** 选中月份工资表状态；null/undefined 表示该月尚未创建工资表 */
+  sheetStatus?: string | null
   payrollRates?: PayrollRates | null
 }>()
 
@@ -151,22 +153,24 @@ async function handleSave() {
     if (!isEditing.value || bankAccountTouched.value) {
       payload.bank_account_no = bank_account_no.trim() || null
     }
+    const syncDraft = Boolean(props.isDraftSheet && props.selectedMonth && syncDraftRecalc.value)
+    const syncOpts = props.isDraftSheet && props.selectedMonth
+      ? { month: props.selectedMonth, recalculate: syncDraftRecalc.value }
+      : undefined
     if (isEditing.value && props.employee?.id) {
-      await updateEmployee(
-        props.employee.id,
-        payload,
-        props.isDraftSheet && props.selectedMonth
-          ? { month: props.selectedMonth, recalculate: syncDraftRecalc.value }
-          : undefined,
-      )
+      await updateEmployee(props.employee.id, payload, syncOpts)
       message.success(
-        props.isDraftSheet && syncDraftRecalc.value && props.selectedMonth
-          ? `员工信息已更新，已同步重算 ${props.selectedMonth} 草稿社保、公积金与个税`
+        syncDraft
+          ? `员工信息已更新，已同步到 ${props.selectedMonth} 草稿工资表`
           : '员工信息已更新',
       )
     } else {
-      await addEmployee(payload)
-      message.success('新增员工成功')
+      await addEmployee(payload, syncOpts)
+      message.success(
+        syncDraft
+          ? `新增员工成功，已同步到 ${props.selectedMonth} 草稿工资表`
+          : '新增员工成功',
+      )
     }
     emit('saved')
     closeModal()
@@ -230,6 +234,7 @@ async function handleSave() {
             v-model:formatted-value="form.hire_date"
             value-format="yyyy-MM-dd"
             type="date"
+            fast-month-select
             clearable
             size="medium"
             style="width: 100%"
@@ -340,10 +345,22 @@ async function handleSave() {
         </NFormItem>
       </div>
 
-      <div v-if="isEditing && isDraftSheet && selectedMonth" class="draft-sync-row">
+      <div v-if="isDraftSheet && selectedMonth" class="draft-sync-row">
         <NSwitch v-model:value="syncDraftRecalc" size="small" />
         <span class="draft-sync-hint">
-          保存后同步重算 {{ selectedMonth }} 草稿工资表的社保、公积金与个税（仅更新该员工）
+          {{ isEditing ? '保存后同步更新' : '保存后同步加入' }} {{ selectedMonth }} 草稿工资表（基本工资、社保公积金与个税）
+        </span>
+      </div>
+      <div v-else-if="selectedMonth && sheetStatus" class="draft-sync-row draft-sync-locked">
+        <i class="ri-lock-line" />
+        <span class="draft-sync-hint">
+          {{ selectedMonth }} 工资表已计提或已发放，花名册变更不会改动该月；未计提月份可在工资表点「按花名册刷新」同步。
+        </span>
+      </div>
+      <div v-else-if="selectedMonth" class="draft-sync-row draft-sync-locked">
+        <i class="ri-information-line" />
+        <span class="draft-sync-hint">
+          {{ selectedMonth }} 尚未创建工资表，保存的员工会在创建该月工资表时按花名册带入。
         </span>
       </div>
 
@@ -566,6 +583,12 @@ async function handleSave() {
   background: var(--solo-bg-soft);
   border-radius: var(--solo-radius-sm);
 }
+.draft-sync-locked {
+  color: var(--solo-text-muted);
+  border: 1px dashed var(--solo-border-light);
+  background: transparent;
+}
+.draft-sync-locked i { color: var(--solo-text-muted); }
 .draft-sync-hint {
   font-size: 12px;
   color: var(--solo-text-secondary);

@@ -2,14 +2,16 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NCard, NButton, NTag, NSpace, NInput, NInputNumber, NSelect, NDatePicker, useMessage, NModal, NForm, NFormItem, NDivider, NTooltip } from 'naive-ui'
+import { NCard, NButton, NTag, NSpace, NInput, NInputNumber, NSelect, NDatePicker, NSwitch, useMessage, NModal, NForm, NFormItem, NDivider, NTooltip } from 'naive-ui'
 import { useEntryStore } from '@/stores/entry'
+import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { moneyPresentation, generateVoucherLines, normalizeVoucherLines } from '@/utils/accounting'
 import { toCents } from '@/utils/aggregation'
 import { formatMoney, formatDate } from '@/utils/format'
 import { getCategoriesByDirection } from '@/utils/constants'
 import { getEntryNaturePresentation } from '@/utils/entryNature'
+import { isIndividualBusinessType } from '@/utils/entityTerms'
 import { payerDisplayLabel, joinPayer, splitPayer, type PayerKind } from '@/utils/fundsChannel'
 import { usePayeeEmployees } from '@/composables/usePayeeEmployees'
 import { reportErrorToast } from '@/utils/errorPresenter'
@@ -35,7 +37,10 @@ const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const entryStore = useEntryStore()
+const authStore = useAuthStore()
 const viewStore = useWorkspaceViewStore()
+const isIndividualBusiness = computed(() => isIndividualBusinessType(authStore.currentCompany?.type))
+const togglingMixedUse = ref(false)
 
 const entry = ref<Entry | null>(null)
 const loading = ref(true)
@@ -505,6 +510,22 @@ async function confirmBackfillInvoice() {
   }
 }
 
+async function toggleMixedUse(val: boolean) {
+  if (!entry.value) return
+  togglingMixedUse.value = true
+  try {
+    const updated = await entryStore.updateEntryField(entry.value.id, {
+      mixedUsePersonalBusiness: val,
+    })
+    entry.value = updated || { ...entry.value, mixedUsePersonalBusiness: val }
+    message.success(val ? '已标记为家商混用费用（按 40% 税前扣除，60% B 表调增）' : '已取消家商混用费用标记')
+  } catch (err) {
+    reportErrorToast(message, err, '更新家商混用标记失败')
+  } finally {
+    togglingMixedUse.value = false
+  }
+}
+
 function rdProjectLabel(projectId: string) {
   const project = rdProjects.value.find(item => item.id === projectId)
   return project ? `${project.code} · ${project.name}` : projectId
@@ -877,6 +898,18 @@ async function deleteEntry() {
             <span class="label">关联发票</span>
             <span class="value">{{ entry.invoiceType || '发票' }} · {{ entry.invoiceNumber }}</span>
           </div>
+          <div class="info-item" v-if="isIndividualBusiness && entry.direction === 'expense' && !isReversed && !isReversalEntry">
+            <span class="label">家商混用费用</span>
+            <span class="value doc-status-row">
+              <NSwitch
+                :value="Boolean(entry.mixedUsePersonalBusiness)"
+                :loading="togglingMixedUse"
+                size="small"
+                @update:value="toggleMixedUse"
+              />
+              <span style="font-size: 12px; color: var(--color-text-secondary);">按 40% 税前扣除（60% B 表调增）</span>
+            </span>
+          </div>
           <div class="info-item" v-if="entry.riskTags?.length">
             <span class="label">风险标签</span>
             <NSpace size="small">
@@ -955,6 +988,7 @@ async function deleteEntry() {
                 v-model:formatted-value="editForm.paymentDate"
                 value-format="yyyy-MM-dd"
                 type="date"
+                fast-month-select
                 clearable
                 style="width: 100%;"
               />
@@ -1336,6 +1370,7 @@ async function deleteEntry() {
           <NDatePicker
             v-model:value="reverseForm.reversalDate"
             type="date"
+            fast-month-select
             clearable
             :is-date-disabled="reversalDateDisabled"
             style="width: 100%;"
@@ -1395,7 +1430,7 @@ async function deleteEntry() {
           <NInput v-model:value="backfillInvoiceForm.invoiceNumber" placeholder="请输入发票号码（如全电20位或普票8位）" />
         </NFormItem>
         <NFormItem label="开票日期">
-          <NDatePicker v-model:value="backfillInvoiceForm.invoiceDate" type="date" style="width: 100%;" />
+          <NDatePicker v-model:value="backfillInvoiceForm.invoiceDate" type="date" fast-month-select style="width: 100%;" />
         </NFormItem>
       </NForm>
       <template #footer>

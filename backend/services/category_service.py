@@ -26,7 +26,7 @@ _DIRECTION_MAP = {
 
     # ── 资本与往来 / 资产负债表科目 ──
     "股东投入": "owner_transfer", "资本公积": "owner_transfer",
-    "股东垫付": "owner_transfer", "股东取现": "owner_transfer",
+    "股东垫付": "owner_transfer", "股东取现": "owner_transfer", "经营所得个税缴纳": "owner_transfer",
     "股东垫付报销": "owner_transfer", "员工垫付报销": "owner_transfer",
     "其他应收款": "owner_transfer", "其他应付款": "owner_transfer", "往来款": "owner_transfer",
     "老板投入": "owner_transfer", "老板垫付": "owner_transfer", "老板取现": "owner_transfer",

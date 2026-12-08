@@ -103,6 +103,17 @@ def _round_tax(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _is_special_invoice(invoice_type: str) -> bool:
+    normalized = invoice_type.strip()
+    if not normalized:
+        return False
+    return (
+        "专用发票" in normalized
+        or "专票" in normalized
+        or "special" in normalized.lower()
+    )
+
+
 def build_small_scale_vat_assist(
     entries: list[dict[str, Any]],
     period: str,
@@ -118,7 +129,12 @@ def build_small_scale_vat_assist(
     threshold = MONTH_THRESHOLD if period_type == "month" else QUARTER_THRESHOLD
     goods_sales = ZERO
     service_sales = ZERO
+    special_goods_sales = ZERO
+    special_service_sales = ZERO
+    exempt_candidate_goods = ZERO
+    exempt_candidate_service = ZERO
     booked_vat_total = ZERO
+    exempt_booked_vat = ZERO
     source_items: list[dict[str, Any]] = []
     missing_invoice_count = 0
     inferred_category_count = 0
@@ -152,11 +168,15 @@ def build_small_scale_vat_assist(
             continue
         # 申报表销售额一律是不含税口径
         net_revenue, separated = _net_sales(entry, revenue, rate_value)
-        booked_vat_total += _booked_vat(entry)
+        entry_booked_vat = _booked_vat(entry)
+        booked_vat_total += entry_booked_vat
         bucket = _sales_bucket(entry)
         if not entry.get("vatSalesCategory"):
             inferred_category_count += 1
         invoice_type = str(entry.get("invoiceType") or "").strip()
+        is_special = _is_special_invoice(invoice_type)
+        if not is_special:
+            exempt_booked_vat += entry_booked_vat
         invoice_number = str(entry.get("invoiceNumber") or "").strip()
         billing_status = str(entry.get("billingStatus") or "").strip()
         # billingStatus 是老板在待办「开票状态确认」里给出的结论（未开票收入/已开票）：
@@ -177,8 +197,16 @@ def build_small_scale_vat_assist(
             negative_sales += net_revenue
         if bucket == "goods_labor":
             goods_sales += net_revenue
+            if is_special:
+                special_goods_sales += net_revenue
+            else:
+                exempt_candidate_goods += net_revenue
         else:
             service_sales += net_revenue
+            if is_special:
+                special_service_sales += net_revenue
+            else:
+                exempt_candidate_service += net_revenue
         source_items.append({
             "entryId": str(entry.get("id") or ""),
             "occurDate": occurred_on.isoformat(),
@@ -192,30 +220,57 @@ def build_small_scale_vat_assist(
 
     goods_sales = _d2(goods_sales)
     service_sales = _d2(service_sales)
+    special_goods_sales = _d2(special_goods_sales)
+    special_service_sales = _d2(special_service_sales)
+    exempt_candidate_goods = _d2(exempt_candidate_goods)
+    exempt_candidate_service = _d2(exempt_candidate_service)
+    special_total = _d2(special_goods_sales + special_service_sales)
+    exempt_candidate_total = _d2(exempt_candidate_goods + exempt_candidate_service)
     total_sales = _d2(goods_sales + service_sales)
     booked_vat_total = _d2(booked_vat_total)
-    below_threshold = total_sales < threshold
+    exempt_booked_vat = _d2(exempt_booked_vat)
+    below_threshold = total_sales <= threshold
 
     if below_threshold:
-        # 销售额未达起征点：全额免征。免税额优先取账面已计提的增值税
-        # （新凭证已做价税分离），历史含税凭证退化为按 3% 征收率还原。
-        taxable_base = total_sales
+        # 销售额未超起征点（含本数）：普票及未开票收入免征；
+        # 但开具增值税专用发票部分不享受免税，按公司配置的征收率（默认 1% 减按，或 3% 法定）计税。
+        taxable_base = special_total if special_total > ZERO else total_sales
         vat_before_relief = _round_tax(taxable_base * STATUTORY_RATE)
-        vat_reduction = ZERO
-        vat_exemption = booked_vat_total if booked_vat_total > ZERO else vat_before_relief
-        vat_payable = ZERO
+        if special_total > ZERO:
+            special_vat_before_relief = _round_tax(special_total * STATUTORY_RATE)
+            relief_rate = max(ZERO, STATUTORY_RATE - rate_value)
+            vat_reduction = _round_tax(special_total * relief_rate)
+            vat_payable = _round_tax(special_vat_before_relief - vat_reduction)
+        else:
+            vat_reduction = ZERO
+            vat_payable = ZERO
+        if exempt_candidate_total > ZERO:
+            vat_exemption = (
+                exempt_booked_vat
+                if exempt_booked_vat > ZERO
+                else _round_tax(exempt_candidate_total * STATUTORY_RATE)
+            )
+        else:
+            vat_exemption = ZERO
     else:
         taxable_base = total_sales
         vat_before_relief = _round_tax(taxable_base * STATUTORY_RATE)
-        vat_reduction = _round_tax(taxable_base * (STATUTORY_RATE - REDUCED_RATE))
+        relief_rate = max(ZERO, STATUTORY_RATE - rate_value)
+        vat_reduction = _round_tax(taxable_base * relief_rate)
         vat_exemption = ZERO
         vat_payable = _round_tax(vat_before_relief - vat_reduction)
 
     # Hangzhou urban rate 7%; small-scale taxpayers receive the 50% "six taxes
-    # and two fees" reduction through 2027. When VAT is zero, all additions are zero.
+    # and two fees" reduction through 2027.
     city_maintenance_tax = _round_tax(vat_payable * Decimal("0.07") * Decimal("0.5"))
-    education_surcharge = _round_tax(vat_payable * Decimal("0.03") * Decimal("0.5"))
-    local_education_surcharge = _round_tax(vat_payable * Decimal("0.02") * Decimal("0.5"))
+    if below_threshold:
+        # 财税〔2016〕12 号：月销售额不超过10万元（按季不超过30万元）的缴纳义务人，
+        # 免征教育费附加、地方教育附加。
+        education_surcharge = ZERO
+        local_education_surcharge = ZERO
+    else:
+        education_surcharge = _round_tax(vat_payable * Decimal("0.03") * Decimal("0.5"))
+        local_education_surcharge = _round_tax(vat_payable * Decimal("0.02") * Decimal("0.5"))
     surcharge_total = _d2(city_maintenance_tax + education_surcharge + local_education_surcharge)
 
     warnings: list[str] = []
@@ -224,22 +279,39 @@ def build_small_scale_vat_assist(
         blocking_issues.append(
             f"{missing_invoice_count}笔销售缺少发票类型或号码，需确认是否开具专票、放弃免税或未开票"
         )
+    if below_threshold and special_total > ZERO:
+        rate_label = "3%" if rate_value >= STATUTORY_RATE else "1% 减按"
+        warnings.append(
+            f"本期未超免征起征点，但包含增值税专用发票销售额 {special_total:.2f} 元，"
+            f"专票部分不享受免税，需按 {rate_label} 征收并计缴城建税（教育费附加与地方教育附加免征）"
+        )
     if inferred_category_count:
         warnings.append(f"{inferred_category_count}笔销售按业务名称推断为服务类，请申报前复核")
     if total_sales < ZERO:
         blocking_issues.append("本期销售额为负数，请核对跨期退款和红字发票")
 
-    goods_input_sales = goods_sales
-    service_input_sales = service_sales
-    exempt_goods_sales = goods_input_sales if below_threshold else ZERO
-    exempt_service_sales = service_input_sales if below_threshold else ZERO
+    # 混合开票（未超起征点但含专票）时，应税行只填专票销售额、免税行只填普票及未开票销售额，
+    # 避免两行金额重叠；纯免税或超起征点维持原口径。
+    use_3pct = rate_value >= STATUTORY_RATE
+    if below_threshold and special_total > ZERO:
+        goods_rate_1 = ZERO if use_3pct else special_goods_sales
+        goods_rate_3 = special_goods_sales if use_3pct else ZERO
+        service_rate_1 = ZERO if use_3pct else special_service_sales
+        service_rate_3 = special_service_sales if use_3pct else ZERO
+    else:
+        goods_rate_1 = ZERO if (use_3pct and not below_threshold) else goods_sales
+        goods_rate_3 = goods_sales if (use_3pct and not below_threshold) else ZERO
+        service_rate_1 = ZERO if (use_3pct and not below_threshold) else service_sales
+        service_rate_3 = service_sales if (use_3pct and not below_threshold) else ZERO
+    exempt_goods_sales = exempt_candidate_goods if below_threshold else ZERO
+    exempt_service_sales = exempt_candidate_service if below_threshold else ZERO
 
     filing_fields = [
-        {"code": "simple.goods.rate_1", "section": "货物及劳务", "label": "1%征收率", "amount": goods_input_sales, "editable": True},
-        {"code": "simple.goods.rate_3", "section": "货物及劳务", "label": "3%征收率", "amount": ZERO, "editable": True},
+        {"code": "simple.goods.rate_1", "section": "货物及劳务", "label": "1%征收率", "amount": goods_rate_1, "editable": True},
+        {"code": "simple.goods.rate_3", "section": "货物及劳务", "label": "3%征收率", "amount": goods_rate_3, "editable": True},
         {"code": "simple.goods.exempt", "section": "货物及劳务", "label": "免税销售额", "amount": exempt_goods_sales, "editable": False},
-        {"code": "simple.services.rate_1", "section": "服务、不动产和无形资产", "label": "1%征收率", "amount": service_input_sales, "editable": True},
-        {"code": "simple.services.rate_3", "section": "服务、不动产和无形资产", "label": "3%征收率", "amount": ZERO, "editable": True},
+        {"code": "simple.services.rate_1", "section": "服务、不动产和无形资产", "label": "1%征收率", "amount": service_rate_1, "editable": True},
+        {"code": "simple.services.rate_3", "section": "服务、不动产和无形资产", "label": "3%征收率", "amount": service_rate_3, "editable": True},
         {"code": "simple.services.rate_5", "section": "服务、不动产和无形资产", "label": "5%征收率", "amount": ZERO, "editable": True},
         {"code": "simple.services.property", "section": "服务、不动产和无形资产", "label": "其中：销售不动产", "amount": ZERO, "editable": True},
         {"code": "simple.services.housing_1_5", "section": "服务、不动产和无形资产", "label": "其中：出租住房减按1.5%", "amount": ZERO, "editable": True},
@@ -264,6 +336,7 @@ def build_small_scale_vat_assist(
         "exemptionApplied": below_threshold,
         "goodsLaborSales": goods_sales,
         "serviceSales": service_sales,
+        "specialInvoiceSales": special_total,
         "totalSales": total_sales,
         # 填表式申报拆分口径：已确认开票 + 未开票 <= totalSales，
         # 差额是尚未确认开票状态的销售（会进入 blockingIssues，不允许直接申报）。

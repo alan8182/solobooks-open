@@ -67,7 +67,10 @@ from services.account_mapper import (
     COUNTERPARTY_ACCOUNTS,
     get_voucher_hint,
     is_custom_account_override,
+    normalize_entry_income_tax_payload,
+    normalize_income_tax_category,
 )
+from services.company_entity_service import normalize_entity_type, pays_corporate_income_tax
 from services.account_classification import is_profit_loss_code
 from services.reversal_pairs import same_period_reversal_exclusions
 from services.platform_bill_common import SETTLEMENT_SOURCES
@@ -122,10 +125,59 @@ RD_ACCOUNT_NAMES = {
     "outsourced": "研发支出-费用化支出-委外研发费",
     "other": "研发支出-费用化支出-其他研发费用",
 }
+RD_CAPITALIZED_ACCOUNT = ("4301002", "研发支出-资本化支出")
 RD_EXPENSE_TYPE_BY_ACCOUNT = {code: expense_type for expense_type, code in RD_ACCOUNT_BY_TYPE.items()}
+RD_STAGE_SOURCE_CODES = frozenset(RD_ACCOUNT_BY_TYPE.values()) | {RD_CAPITALIZED_ACCOUNT[0]}
 RD_ALLOCATION_METHODS = {"direct", "timesheet", "usage", "area", "quantity", "other"}
 # 计征增值税的销售收入科目（与 vat_filing_service 保持一致）
 VAT_REVENUE_ACCOUNT_CODES = {"5001", "5051"}
+
+
+async def _normalize_rd_stage_lines(
+    session: AsyncSession,
+    company_id: str,
+    occurred_on: date,
+    lines: list[dict[str, Any]],
+) -> None:
+    """根据研发项目资本化开始日期统一决定研发明细行落费用化(4301001xx)还是资本化(4301002)。"""
+    target_lines = [
+        line
+        for line in lines
+        if line.get("rdDetail") and str(line.get("accountCode") or "") in RD_STAGE_SOURCE_CODES
+    ]
+    if not target_lines:
+        return
+    project_ids = {
+        str((line.get("rdDetail") or {}).get("projectId") or "").strip()
+        for line in target_lines
+    } - {""}
+    if not project_ids:
+        return
+    project_rows = (
+        await session.execute(
+            select(RdProject).where(
+                RdProject.company_id == company_id,
+                RdProject.id.in_(project_ids),
+            )
+        )
+    ).scalars().all()
+    projects = {project.id: project for project in project_rows}
+    for line in target_lines:
+        rd_detail = line.get("rdDetail") or {}
+        project_id = str(rd_detail.get("projectId") or "").strip()
+        expense_type = str(rd_detail.get("expenseType") or "").strip()
+        project = projects.get(project_id)
+        if project is None or expense_type not in RD_ACCOUNT_BY_TYPE:
+            continue
+        capitalized = (
+            project.capitalization_start_date is not None
+            and occurred_on >= project.capitalization_start_date
+        )
+        if capitalized:
+            line["accountCode"], line["accountName"] = RD_CAPITALIZED_ACCOUNT
+        else:
+            line["accountCode"] = RD_ACCOUNT_BY_TYPE[expense_type]
+            line["accountName"] = RD_ACCOUNT_NAMES[expense_type]
 
 
 def apply_rd_detail_to_voucher(payload: dict[str, Any], voucher: dict[str, Any]) -> dict[str, Any]:
@@ -1012,6 +1064,8 @@ async def _add_lines(
     enforce_leaf: bool = True,
     meta: dict[str, Any] | None = None,
 ) -> None:
+    if entry.entry_type not in {"reversal", "closing", "opening"}:
+        await _normalize_rd_stage_lines(session, entry.company_id, entry.occurred_on, raw_lines)
     accounts = await _load_accounts(
         session, entry.company_id, [line["accountCode"] for line in raw_lines], enforce_leaf=enforce_leaf
     )
@@ -1151,18 +1205,26 @@ async def _add_lines(
         await session.flush()
         rd_detail = line.get("rdDetail") or {}
         expected_type = RD_EXPENSE_TYPE_BY_ACCOUNT.get(account.code)
-        if expected_type:
+        is_cap_account = account.code == RD_CAPITALIZED_ACCOUNT[0]
+        if expected_type or (is_cap_account and rd_detail):
             if not rd_detail:
                 if not require_rd_detail:
                     continue
                 raise AccountingError("RD_DETAIL_REQUIRED", "研发费用分录必须选择研发项目和费用类别", 422)
             expense_type = str(rd_detail.get("expenseType") or "")
-            if expense_type != expected_type:
+            if expected_type and expense_type != expected_type:
                 raise AccountingError(
                     "RD_EXPENSE_TYPE_MISMATCH",
                     "研发费用类别与会计科目不一致",
                     422,
                     {"accountCode": account.code, "expectedExpenseType": expected_type},
+                )
+            if is_cap_account and expense_type not in RD_ACCOUNT_BY_TYPE:
+                raise AccountingError(
+                    "RD_EXPENSE_TYPE_MISMATCH",
+                    "研发费用类别无效",
+                    422,
+                    {"accountCode": account.code, "expenseType": expense_type},
                 )
             project_id = str(rd_detail.get("projectId") or "").strip()
             project = await session.get(RdProject, project_id)
@@ -1365,6 +1427,21 @@ async def _post_existing(
     return entry
 
 
+def _assert_not_owner_personal_business_iit(entity_type: str, category: Any, payer: Any) -> None:
+    """非有限公司业主用个人账户自缴经营所得个税，属业主个人收支，不得错记入公司账面 1002。"""
+    if pays_corporate_income_tax(entity_type):
+        return
+    if str(category or "").strip() != "经营所得个税缴纳":
+        return
+    payer_text = str(payer or "").strip()
+    if payer_text == "boss_personal" or payer_text.startswith("shareholder_personal:"):
+        raise AccountingError(
+            "OWNER_PERSONAL_IIT_NO_BOOK",
+            "个体工商户/个人独资企业业主从个人账户缴纳经营所得个税属于个人收支，不涉及对公账户且无需计入企业账套",
+            422,
+        )
+
+
 async def create_entry(
     session: AsyncSession,
     payload: dict[str, Any],
@@ -1421,6 +1498,10 @@ async def create_entry(
     amount_value = money(payload.get("amount") or ZERO)
     if amount_value == ZERO:
         raise AccountingError("ZERO_AMOUNT", "记账金额不能为零")
+    if not payload.get("voucherLines"):
+        entity_type = normalize_entity_type((company.payload or {}).get("type") if company else None)
+        payload = normalize_entry_income_tax_payload(payload, entity_type)
+        _assert_not_owner_personal_business_iit(entity_type, payload.get("category"), payload.get("payer"))
     if not payload.get("voucherLines") and payload.get("accountCode"):
         resolved_acct = await _resolve_custom_account_override(
             session,
@@ -1658,6 +1739,7 @@ PROJECTION_BACKFILL_KEYS = (
     "invoiceType",
     "linkedInvoiceEntryId",
     "linkedExpenseEntryId",
+    "mixedUsePersonalBusiness",
 )
 
 
@@ -1953,6 +2035,7 @@ POSTED_PROJECTION_FIELDS = {
     "linkedExpenseEntryId",
     "is_archive_only",
     "isArchiveOnly",
+    "mixedUsePersonalBusiness",
 }
 NON_BANK_PAYERS = {"boss_personal", "employee_personal", "prepaid_deduct", "platform_balance", "advance_offset"}
 
@@ -2013,7 +2096,10 @@ async def _update_posted_projection_fields(
     except (json.JSONDecodeError, TypeError):
         payload = {}
     for key, value in updates.items():
-        if value:
+        if key == "mixedUsePersonalBusiness":
+            # 显式保留 False 布尔值，使之覆盖 metadata_json 里的历史 True
+            payload[key] = bool(value)
+        elif value:
             payload[key] = value
         else:
             payload.pop(key, None)
@@ -2309,6 +2395,8 @@ async def update_draft(
                     for k, v in updates.items():
                         if k == "category":
                             new_payload[k] = v
+                        elif k == "mixedUsePersonalBusiness":
+                            new_payload[k] = bool(v)
                         elif v:
                             new_payload[k] = v
                         else:
@@ -2330,6 +2418,11 @@ async def update_draft(
                             legacy_payload = {}
                         for key in PROJECTION_BACKFILL_KEYS:
                             if key in ("payer", "paymentStatus", "invoiceNumber"):
+                                continue
+                            if key == "mixedUsePersonalBusiness":
+                                # 过账后切换 True -> False 只落在投影中；若本次未显式传值，重记时以投影最新布尔为准
+                                if key not in updates and legacy_payload.get(key) is not None:
+                                    new_payload[key] = bool(legacy_payload[key])
                                 continue
                             if key not in new_payload and legacy_payload.get(key) is not None:
                                 new_payload[key] = legacy_payload[key]
@@ -2397,6 +2490,24 @@ async def update_draft(
     if "category" in updates and "accountCode" not in updates:
         metadata.pop("accountCode", None)
         metadata.pop("accountName", None)
+    company_row_for_norm = await session.get(Company, company_id)
+    entity_type_for_norm = normalize_entity_type(
+        (company_row_for_norm.payload or {}).get("type") if company_row_for_norm else None
+    )
+    if "voucherLines" not in updates:
+        normalized_meta = normalize_entry_income_tax_payload(metadata, entity_type_for_norm)
+        if normalized_meta is not metadata:
+            metadata = normalized_meta
+            updates = {
+                **updates,
+                "category": normalized_meta["category"],
+                "direction": normalized_meta["direction"],
+            }
+            updates.pop("accountCode", None)
+            updates.pop("accountName", None)
+    _assert_not_owner_personal_business_iit(
+        entity_type_for_norm, metadata.get("category"), metadata.get("payer")
+    )
     if "amount" in updates:
         metadata["amount"] = money_text(updates["amount"])
     if "title" in updates and updates["title"]:
@@ -2825,8 +2936,9 @@ async def preview_voucher_lines(
         )
         lines = _normalize_voucher_lines({"voucherLines": preview_voucher})
         _assert_no_self_offset(lines)
-    # 与落账同一套科目校验：草稿改单按 enforce_leaf=False 重放，
+    # 与落账同一套阶段路由与科目校验：草稿改单按 enforce_leaf=False 重放，
     # 已过账重记走 create_entry 按末级科目校验，预览不能比落账更宽松。
+    await _normalize_rd_stage_lines(session, company_id, entry.occurred_on, lines)
     accounts = await _load_accounts(
         session,
         company_id,
@@ -3666,6 +3778,15 @@ async def correct_entry_category(
     payer = str(meta.get("payer") or "company_account")
     if not new_category or not new_category.strip():
         raise AccountingError("INVALID_CATEGORY", "请选择更正后的分类", 422, {"entryId": entry_id})
+    company_row_for_corr = await session.get(Company, company_id)
+    entity_type_for_corr = normalize_entity_type(
+        (company_row_for_corr.payload or {}).get("type") if company_row_for_corr else None
+    )
+    normalized_corr_cat = normalize_income_tax_category(new_category, entity_type_for_corr)
+    if normalized_corr_cat != str(new_category).strip():
+        new_category = normalized_corr_cat
+        direction = "owner_transfer"
+    _assert_not_owner_personal_business_iit(entity_type_for_corr, new_category, payer)
     # 结算侧必须先落到内存：更正只允许改分类，付款去向沿用原凭证。
     original_lines = await _entry_lines(session, entry_id)
 
@@ -3736,6 +3857,10 @@ async def correct_entry_category(
     )
     for key in PROJECTION_BACKFILL_KEYS:
         if key in ("payer", "paymentStatus", "invoiceNumber"):
+            continue
+        if key == "mixedUsePersonalBusiness":
+            if legacy_payload.get(key) is not None:
+                new_payload[key] = bool(legacy_payload[key])
             continue
         if key not in new_payload and legacy_payload.get(key) is not None:
             new_payload[key] = legacy_payload[key]
@@ -3834,11 +3959,18 @@ async def available_periods(
     def below_floor(key: str) -> bool:
         return bool(floor_key) and key < floor_key
 
-    entry_months = (
+    entry_rows = (
         await session.execute(
-            select(JournalEntry.period_start).where(JournalEntry.company_id == company_id).distinct()
+            select(
+                JournalEntry.period_start,
+                JournalEntry.status,
+                JournalEntry.entry_type,
+                func.count(),
+            )
+            .where(JournalEntry.company_id == company_id)
+            .group_by(JournalEntry.period_start, JournalEntry.status, JournalEntry.entry_type)
         )
-    ).scalars().all()
+    ).all()
     period_rows = (
         await session.execute(
             select(AccountingPeriod.period_start, AccountingPeriod.status).where(
@@ -3848,10 +3980,20 @@ async def available_periods(
     ).all()
 
     months: dict[str, str | None] = {}
-    for period_start in entry_months:
+    posted_counts: dict[str, int] = {}
+    active_counts: dict[str, int] = {}
+    for period_start, entry_status, entry_type, cnt in entry_rows:
         key = period_start.strftime("%Y-%m")
-        if not below_floor(key):
-            months[key] = None
+        if below_floor(key):
+            continue
+        months.setdefault(key, None)
+        if entry_type == "reversal" or entry_status == "reversed":
+            continue
+        count_val = int(cnt or 0)
+        if entry_status == "posted":
+            posted_counts[key] = posted_counts.get(key, 0) + count_val
+        if entry_status in ("draft", "pending_review", "posted"):
+            active_counts[key] = active_counts.get(key, 0) + count_val
     for period_start, status in period_rows:
         key = period_start.strftime("%Y-%m")
         if below_floor(key):
@@ -3890,7 +4032,12 @@ async def available_periods(
 
     return {
         "months": [
-            {"month": month, "status": months[month]}
+            {
+                "month": month,
+                "status": months[month],
+                "postedCount": posted_counts.get(month, 0),
+                "activeCount": active_counts.get(month, 0),
+            }
             for month in sorted(months, reverse=True)
         ]
     }

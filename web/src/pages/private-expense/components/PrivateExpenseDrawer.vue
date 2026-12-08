@@ -498,6 +498,7 @@ async function handleSave() {
               v-model:formatted-value="form.occur_date"
               value-format="yyyy-MM-dd"
               type="date"
+              fast-month-select
               placeholder="发生日期"
               style="width: 100%;"
             />

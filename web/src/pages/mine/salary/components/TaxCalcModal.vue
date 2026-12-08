@@ -129,7 +129,11 @@ function handleApply() {
 
     <NSpin :show="loading">
       <div v-if="taxPreview" class="tax-breakdown">
-        <p v-if="taxPreview.hireDateMissing" class="tax-warn">
+        <p v-if="taxPreview.ownerIitExempt" class="owner-exempt-banner">
+          <i class="ri-information-line" />
+          {{ taxPreview.ownerIitNotice }}
+        </p>
+        <p v-if="taxPreview.hireDateMissing && !taxPreview.ownerIitExempt" class="tax-warn">
           <i class="ri-error-warning-line" />
           该员工未设置入职日期，累计减除费用按 {{ taxPreview.startMonth }} 起算（{{ taxPreview.months }} 个月）。若实际入职更早，此处测算可能偏低。
         </p>
@@ -247,6 +251,18 @@ function handleApply() {
   display: flex;
   align-items: flex-start;
   gap: 4px;
+}
+.owner-exempt-banner {
+  font-size: 12px;
+  color: var(--solo-primary);
+  background: var(--solo-primary-soft, rgba(37, 99, 235, 0.08));
+  border-radius: var(--solo-radius);
+  padding: 8px 10px;
+  line-height: 1.5;
+  margin: 0 0 8px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
 }
 .tax-line {
   display: flex;

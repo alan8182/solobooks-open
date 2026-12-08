@@ -263,3 +263,33 @@ QUOTA_ENFORCEMENT_ENABLED = os.getenv("QUOTA_ENFORCEMENT_ENABLED", "0").strip().
     "on",
 )
 
+# ── 主动提醒引擎（微信小程序订阅消息 / 群机器人 Webhook / SMTP 邮件）──────────
+WECHAT_SUBSCRIBE_TAX_TEMPLATE_ID = os.getenv("WECHAT_SUBSCRIBE_TAX_TEMPLATE_ID", "").strip()
+WECHAT_SUBSCRIBE_TODO_TEMPLATE_ID = os.getenv("WECHAT_SUBSCRIBE_TODO_TEMPLATE_ID", "").strip()
+
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "465") or 465)
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM", "").strip() or SMTP_USER
+SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "1").strip().lower() in ("1", "true", "yes", "on")
+
+# 定时扫描间隔（秒）；0 表示关闭后台轮询（生产建议 3600）
+NOTIFICATION_POLL_SECONDS = max(int(os.getenv("NOTIFICATION_POLL_SECONDS", "0") or 0), 0)
+# 每日提醒起始小时（北京时间 0-23）
+NOTIFICATION_SEND_HOUR = min(max(int(os.getenv("NOTIFICATION_SEND_HOUR", "9") or 9), 0), 23)
+
+
+def smtp_enabled() -> bool:
+    """SMTP 服务器、账号、密码齐全时邮件通道可用。"""
+    return bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD)
+
+
+def wechat_subscribe_templates() -> list[str]:
+    """返回已配置的微信小程序订阅消息模板 ID 列表（去重保序）。"""
+    seen: list[str] = []
+    for tid in (WECHAT_SUBSCRIBE_TAX_TEMPLATE_ID, WECHAT_SUBSCRIBE_TODO_TEMPLATE_ID):
+        if tid and tid not in seen:
+            seen.append(tid)
+    return seen
+

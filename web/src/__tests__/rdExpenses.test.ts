@@ -137,6 +137,45 @@ vi.mock('@/api/rd', () => ({
   updateRdProject: vi.fn().mockResolvedValue({ id: 'prj-1' }),
   correctRdUnallocated: vi.fn().mockResolvedValue({ originalEntryId: 'ent-unalloc-1' }),
   createRdEvidence: vi.fn().mockResolvedValue({ id: 'doc-new' }),
+  getRdDeductionSummary: vi.fn().mockResolvedValue({
+    year: 2026,
+    startDate: '2026-01-01',
+    endDate: '2026-12-31',
+    taxId: '91330100MA20260001',
+    companyName: '测试企业',
+    policyBasis: '财税〔2015〕119号；国家税务总局公告2021年第28号',
+    warnings: [],
+    rows: [],
+    capitalizedSubtotal: {
+      personnel: '0.00', directInput: '0.00', depreciation: '0.00', amortization: '0.00',
+      design: '0.00', firstFiveSubtotal: '0.00', otherRelated: '0.00', otherRelatedAdjusted: '0.00',
+      outsourcedDomestic: '0.00', outsourcedDomesticAllowed: '0.00', outsourcedOverseas: '0.00',
+      outsourcedOverseasAdjusted: '0.00', allowedTotal: '0.00',
+    },
+    expensedSubtotal: {
+      personnel: '0.00', directInput: '0.00', depreciation: '0.00', amortization: '0.00',
+      design: '0.00', firstFiveSubtotal: '0.00', otherRelated: '0.00', otherRelatedAdjusted: '0.00',
+      outsourcedDomestic: '0.00', outsourcedDomesticAllowed: '0.00', outsourcedOverseas: '0.00',
+      outsourcedOverseasAdjusted: '0.00', allowedTotal: '0.00',
+    },
+    otherItems: {
+      personnel: '0.00', directInput: '0.00', depreciation: '0.00', amortization: '0.00',
+      design: '0.00', firstFiveSubtotal: '0.00', otherRelated: '0.00', otherRelatedAdjusted: '0.00',
+      outsourcedDomestic: '0.00', outsourcedDomesticAllowed: '0.00', outsourcedOverseas: '0.00',
+      outsourcedOverseasAdjusted: '0.00', allowedTotal: '0.00',
+    },
+    total: {
+      personnel: '0.00', directInput: '0.00', depreciation: '0.00', amortization: '0.00',
+      design: '0.00', firstFiveSubtotal: '0.00', otherRelated: '0.00', otherRelatedAdjusted: '0.00',
+      outsourcedDomestic: '0.00', outsourcedDomesticAllowed: '0.00', outsourcedOverseas: '0.00',
+      outsourcedOverseasAdjusted: '0.00', allowedTotal: '0.00',
+    },
+    limits: {
+      otherRelated: { actual: '0.00', cap: '0.00', adjusted: '0.00', isLimited: false },
+      overseas: { actual: '0.00', base80: '0.00', cap: '0.00', adjusted: '0.00', isLimited: false },
+    },
+    projectCount: 0,
+  }),
   exportRdOfficialAuxiliary: vi.fn().mockResolvedValue(new Blob(['aux'], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })),
   exportRdAuditPapers: vi.fn().mockResolvedValue(new Blob(['papers'], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })),
 }))
@@ -213,6 +252,7 @@ describe('研发费用模块（/rd-expenses）重构优化', () => {
 
     // 检查分段标签栏
     expect(wrapper.text()).toContain('研发辅助账')
+    expect(wrapper.text()).toContain('加计扣除汇总')
     expect(wrapper.text()).toContain('研发项目')
     expect(wrapper.text()).toContain('待补充归集')
     expect(wrapper.text()).toContain('总账勾稽与证据')

@@ -3939,3 +3939,263 @@ async def test_salary_sheet_month_before_book_start_rejected():
     current = await get_or_create_salary_sheet(company_id, "2026-10")
     assert current["month"] == "2026-10"
     assert [r["employee_name"] for r in current["records"]] == ["王五"]
+
+
+@pytest.mark.asyncio
+async def test_roster_edit_syncs_draft_base_salary_and_keeps_manual_items():
+    """花名册改基本工资后草稿工资表跟随更新；奖金/补助/考勤扣款保留人工值。"""
+    from deps.auth import AuthContext
+    from routers.salary import EmployeeUpdate, update_employee
+    from services.salary_service import (
+        create_employee, get_or_create_salary_sheet, save_payroll_rates, update_salary_records,
+    )
+
+    company_id = "c-sal-roster-base"
+    await _setup_company(company_id)
+    await save_payroll_rates(company_id, {
+        "socialPersonal": "0.10",
+        "socialCompany": "0.20",
+        "housingPersonal": "0.10",
+        "housingCompany": "0.10",
+    })
+    emp = await create_employee(company_id, "赵六", "行政部", 8000, 4000)
+    sheet = await get_or_create_salary_sheet(company_id, "2027-09")
+    rec = sheet["records"][0]
+    await update_salary_records(company_id, "2027-09", [{
+        "id": rec["id"],
+        "base_salary": "8000.00",
+        "bonus": "1500.00",
+        "allowance": "500.00",
+        "deduction": "100.00",
+        "personal_social_insurance": "400.00",
+        "personal_housing_fund": "400.00",
+        "company_social_insurance": "800.00",
+        "company_housing_fund": "400.00",
+        "personal_tax": "0.00",
+    }])
+
+    ctx = AuthContext(user_id="owner-1", company_id=company_id)
+    await update_employee(
+        emp["id"],
+        EmployeeUpdate(base_salary=Decimal("10000.00")),
+        month="2027-09",
+        recalculate=True,
+        ctx=ctx,
+    )
+
+    after = await get_or_create_salary_sheet(company_id, "2027-09")
+    row = after["records"][0]
+    # 基本工资跟随花名册，人工录入项不被覆盖
+    assert Decimal(row["base_salary"]) == Decimal("10000.00")
+    assert Decimal(row["bonus"]) == Decimal("1500.00")
+    assert Decimal(row["allowance"]) == Decimal("500.00")
+    assert Decimal(row["deduction"]) == Decimal("100.00")
+    # 个人 4000*10% + 4000*10% = 800；单位 4000*20% + 4000*10% = 1200
+    assert Decimal(row["personal_social_security"]) == Decimal("800.00")
+    assert Decimal(row["company_social_security"]) == Decimal("1200.00")
+    gross = Decimal("10000") + Decimal("1500") + Decimal("500") - Decimal("100")
+    assert Decimal(row["net_salary"]) == gross - Decimal("800.00") - Decimal(row["personal_tax"])
+    assert Decimal(row["total_cost"]) == gross + Decimal("1200.00")
+
+
+@pytest.mark.asyncio
+async def test_archive_employee_removes_draft_row_but_not_accrued_sheet():
+    """离职归档只从草稿移除；已计提月份的工资行保持原样。"""
+    from services.salary_service import (
+        accrue_salary_sheet, archive_employee, create_employee, get_or_create_salary_sheet,
+        remove_employee_from_draft_sheet,
+    )
+
+    company_id = "c-sal-roster-archive"
+    await _setup_company(company_id)
+    emp_keep = await create_employee(company_id, "在职甲", "行政部", 8000, 4000)
+    emp_leave = await create_employee(company_id, "离职乙", "行政部", 7000, 4000)
+
+    draft = await get_or_create_salary_sheet(company_id, "2027-11")
+    assert {r["employee_id"] for r in draft["records"]} == {emp_keep["id"], emp_leave["id"]}
+
+    # 已计提月份在归档前生成，归档后不得被改动
+    await get_or_create_salary_sheet(company_id, "2027-12")
+    await accrue_salary_sheet(company_id, "owner-1", "2027-12")
+
+    await archive_employee(company_id, emp_leave["id"])
+    result = await remove_employee_from_draft_sheet(company_id, "2027-11", emp_leave["id"])
+    assert result == "removed"
+
+    draft_after = await get_or_create_salary_sheet(company_id, "2027-11")
+    assert [r["employee_id"] for r in draft_after["records"]] == [emp_keep["id"]]
+
+    # 已计提月份不受影响
+    await archive_employee(company_id, emp_keep["id"])
+    assert await remove_employee_from_draft_sheet(company_id, "2027-12", emp_keep["id"]) == "not_draft"
+    accrued = await get_or_create_salary_sheet(company_id, "2027-12")
+    assert {r["employee_id"] for r in accrued["records"]} == {emp_keep["id"], emp_leave["id"]}
+
+
+@pytest.mark.asyncio
+async def test_roster_sync_preview_and_bulk_apply():
+    """按花名册刷新：预览出基本工资变更与离职移除，应用后工资表与花名册一致。"""
+    from services.salary_service import (
+        archive_employee, create_employee, get_or_create_salary_sheet,
+        preview_roster_sync, sync_draft_sheet_roster, update_employee,
+    )
+
+    company_id = "c-sal-roster-preview"
+    await _setup_company(company_id)
+    emp_a = await create_employee(company_id, "员工甲", "行政部", 8000, 4000)
+    emp_b = await create_employee(company_id, "员工乙", "行政部", 7000, 4000)
+    sheet = await get_or_create_salary_sheet(company_id, "2027-09")
+    assert sheet["rosterSync"] == {"stale": False, "count": 0}
+
+    # 绕过联动直接改档案，模拟历史遗留的不一致
+    await update_employee(company_id, emp_a["id"], {"base_salary": Decimal("9000.00")})
+    await archive_employee(company_id, emp_b["id"])
+
+    stale_sheet = await get_or_create_salary_sheet(company_id, "2027-09")
+    assert stale_sheet["rosterSync"]["stale"] is True
+    assert stale_sheet["rosterSync"]["count"] == 2
+
+    preview = await preview_roster_sync(company_id, "2027-09")
+    assert preview["canSync"] is True
+    assert preview["total"] >= 2
+    change = next(c for c in preview["changes"] if c["employeeId"] == emp_a["id"])
+    assert any(
+        f["key"] == "base_salary" and f["to"] == "9000.00" for f in change["fields"]
+    )
+    assert any(r["employeeId"] == emp_b["id"] for r in preview["removals"])
+
+    synced = await sync_draft_sheet_roster(company_id, "2027-09")
+    assert [r["employee_id"] for r in synced["records"]] == [emp_a["id"]]
+    assert Decimal(synced["records"][0]["base_salary"]) == Decimal("9000.00")
+    assert synced["rosterSync"] == {"stale": False, "count": 0}
+
+    assert (await preview_roster_sync(company_id, "2027-09"))["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_owner_salary_and_bonus_iit_exempt_for_non_ltd_only():
+    """非有限公司业主工资/年终奖免代扣综合所得个税（避免与经营所得 B 表重复缴税）；有限公司照常计税。"""
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+    from services.annual_bonus_service import create_annual_bonus_sheet
+    from services.salary_iit_service import (
+        preview_annual_bonus_tax,
+        preview_individual_income_tax,
+        preview_sheet_individual_income_tax,
+    )
+    from services.salary_service import create_employee
+
+    async def _set_entity_type(cid: str, raw_type: str) -> None:
+        async with session_scope() as session:
+            row = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+            row.payload = {**(row.payload or {}), "type": raw_type}
+
+    # 1) 个体工商户 + 个人独资企业：业主免代扣，普通雇工正常计税
+    for cid, label in (("c-sal-iit-ind", "个体工商户"), ("c-sal-iit-sole", "个人独资企业")):
+        await _setup_company(cid)
+        await _set_entity_type(cid, label)
+        owner = await create_employee(cid, "张老板", "管理部", 20000, 5000, is_owner=True, hire_date="2027-01-01")
+        staff = await create_employee(cid, "李员工", "业务部", 20000, 5000, is_owner=False, hire_date="2027-01-01")
+
+        single_owner = await preview_individual_income_tax(cid, owner["id"], "2027-03", gross=20000, withheld=0)
+        assert single_owner["ownerIitExempt"] is True
+        assert single_owner["taxDue"] == "0.00"
+        assert "经营所得" in single_owner["ownerIitNotice"]
+
+        single_staff = await preview_individual_income_tax(cid, staff["id"], "2027-03", gross=20000, withheld=0)
+        assert single_staff["ownerIitExempt"] is False
+        assert Decimal(single_staff["taxDue"]) > Decimal("0.00")
+
+        batch = await preview_sheet_individual_income_tax(
+            cid,
+            "2027-03",
+            [
+                {"employeeId": owner["id"], "gross": 20000, "withheld": 0},
+                {"employeeId": staff["id"], "gross": 20000, "withheld": 0},
+            ],
+        )
+        by_id = {item["employeeId"]: item for item in batch["items"]}
+        assert by_id[owner["id"]]["taxDue"] == "0.00"
+        assert by_id[owner["id"]]["ownerIitExempt"] is True
+        assert Decimal(by_id[staff["id"]]["taxDue"]) > Decimal("0.00")
+        assert Decimal(batch["totalTaxDue"]) == Decimal(by_id[staff["id"]]["taxDue"])
+
+        bonus_owner = await preview_annual_bonus_tax(cid, owner["id"], 2027, "2027-12", 50000)
+        assert bonus_owner["ownerIitExempt"] is True
+        assert bonus_owner["separate"]["tax"] == "0.00"
+        assert bonus_owner["combined"]["tax"] == "0.00"
+        assert bonus_owner["separate"]["blindSpot"] is None
+
+        ab_sheet = await create_annual_bonus_sheet(cid, 2027, accrual_month="2027-12")
+        ab_by_id = {r["employee_id"]: r for r in ab_sheet["records"]}
+        assert ab_by_id[owner["id"]]["ownerIitExempt"] is True
+        assert ab_by_id[staff["id"]]["ownerIitExempt"] is False
+
+    # 2) 有限责任公司：即使标记 is_owner 也照常按工资薪金代扣个税（零回归）
+    await _setup_company("c-sal-iit-ltd")
+    await _set_entity_type("c-sal-iit-ltd", "有限责任公司")
+    ltd_owner = await create_employee("c-sal-iit-ltd", "王总", "管理部", 20000, 5000, is_owner=True, hire_date="2027-01-01")
+
+    ltd_single = await preview_individual_income_tax("c-sal-iit-ltd", ltd_owner["id"], "2027-03", gross=20000, withheld=0)
+    assert ltd_single["ownerIitExempt"] is False
+    assert Decimal(ltd_single["taxDue"]) > Decimal("0.00")
+
+    ltd_bonus = await preview_annual_bonus_tax("c-sal-iit-ltd", ltd_owner["id"], 2027, "2027-12", 50000)
+    assert ltd_bonus["ownerIitExempt"] is False
+    assert Decimal(ltd_bonus["separate"]["tax"]) > Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_non_ltd_owner_salary_and_bonus_reject_nonzero_withheld_tax_on_save():
+    """非有限公司业主工资/年终奖保存接口兜底拦截非零代扣个税；雇员及有限公司放行。"""
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+    from services.annual_bonus_service import create_annual_bonus_sheet, update_annual_bonus_sheet
+    from services.salary_service import (
+        create_employee,
+        get_or_create_salary_sheet,
+        update_salary_records,
+    )
+
+    cid = "c-sal-owner-guard"
+    await _setup_company(cid)
+    async with session_scope() as session:
+        row = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+        row.payload = {**(row.payload or {}), "type": "个体工商户"}
+
+    owner = await create_employee(cid, "张业主", "管理部", 15000, 0, is_owner=True, hire_date="2027-01-01")
+    staff = await create_employee(cid, "王员工", "业务部", 15000, 0, is_owner=False, hire_date="2027-01-01")
+
+    sheet = await get_or_create_salary_sheet(cid, "2027-04")
+    rec_by_emp = {r["employee_id"]: r for r in sheet["records"]}
+
+    with pytest.raises(ValueError, match="业主不适用工资薪金"):
+        await update_salary_records(
+            cid,
+            "2027-04",
+            [{**rec_by_emp[owner["id"]], "personal_tax": "100.00"}],
+        )
+
+    # 雇员正常保存、业主税额=0 正常保存
+    updated_sheet = await update_salary_records(
+        cid,
+        "2027-04",
+        [
+            {**rec_by_emp[owner["id"]], "personal_tax": "0.00"},
+            {**rec_by_emp[staff["id"]], "personal_tax": "50.00"},
+        ],
+    )
+    upd_by_emp = {r["employee_id"]: r for r in updated_sheet["records"]}
+    assert Decimal(upd_by_emp[owner["id"]]["personal_tax"]) == Decimal("0.00")
+    assert Decimal(upd_by_emp[staff["id"]]["personal_tax"]) == Decimal("50.00")
+
+    ab_sheet = await create_annual_bonus_sheet(cid, 2027, accrual_month="2027-12")
+    ab_by_emp = {r["employee_id"]: r for r in ab_sheet["records"]}
+    with pytest.raises(ValueError, match="业主年终奖不适用"):
+        await update_annual_bonus_sheet(
+            cid,
+            ab_sheet["id"],
+            records=[{**ab_by_emp[owner["id"]], "bonus_amount": "20000.00", "personal_tax": "300.00"}],
+        )

@@ -43,6 +43,8 @@ logs/
 downloads/
 
 # ── 开源前隐私/版权隔离 ──
+# 公众号内容与运营素材（文章原稿、配图、发布文案，本地维护不入库）
+/content/
 # 运行日志
 backend/data/*.log
 # 真实业务数据与版权材料（勿入库）
@@ -65,9 +67,6 @@ design-audit/
 findings.md
 progress.md
 task_plan.md
-DESIGN.md
-DESIGN_SYSTEM.md
-PRODUCT.md
 design-qa.md
 opc_llm记账工具_prd_v_2.md
 页面原型设计.md
@@ -108,13 +107,16 @@ tmp/
 ~$*
 
 # 本地归档（过期工作文件与历史备份，仅留本机，不入库）
-archive/
+/archive/
 
 # 编辑器/构建残留备份文件
 *.bak
 
 # 本地引入的外部技能库
 .vendor/
+
+# 第三方微信支付技能包只保留根目录 skills/ 一份，.agents/ 下副本不重复入库
+/.agents/skills/wechatpay-payment-integration/
 
 # 赛事与商业材料的大体积成品与字体（本地保留，不入库；archive/ 整体规则兜底其余归档内容）
 *.ttc
@@ -123,3 +125,12 @@ __MACOSX/
 
 # 支付宝开放平台密钥工具产物（应用私钥绝不能进 git）
 支付宝密钥/
+
+# 本地商业/申报资料与视频渲染产物（仅本机保留，不入库）
+/business/
+/软件著作权申请资料/
+/promo-video/out/
+/promo-video-v2/out/
+
+# 本地开发补充说明虽匹配用户级 *.local.md 规则，但仍需入库
+!/README.local.md

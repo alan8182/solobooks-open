@@ -9,7 +9,9 @@ import { mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia, setActivePinia } from 'pinia'
 import Sidebar from '@/pages/layout/Sidebar.vue'
+import { useTodoBadgeStore } from '@/stores/todoBadge'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
+import { summarizeTodoCounts } from '@/utils/todoAction'
 import type { WorkspaceView } from '@/utils/workspace'
 
 function makeRouter() {
@@ -17,6 +19,7 @@ function makeRouter() {
     history: createMemoryHistory(),
     routes: [
       { path: '/', component: { template: '<div />' } },
+      { path: '/todos', component: { template: '<div />' } },
       { path: '/invoices', component: { template: '<div />' } },
       { path: '/vouchers', component: { template: '<div />' } },
       { path: '/ledger/books', component: { template: '<div />' } },
@@ -107,13 +110,13 @@ describe('sidebar accordion behavior', () => {
 
     const flyout = wrapper.find('.settings-flyout')
     const columns = flyout.findAll('.settings-column')
-    // 一组一列：四列后最高一列有 9 项
+    // 一组一列：四列后最高一列有 10 项（设置组含新增的「消息提醒」）
     expect(columns.map((column) => column.find('.subnav-title').text())).toEqual([
       '账务', '账簿与归档', '专项核算', '设置',
     ])
-    expect(columns.map((column) => column.findAll('button.subnav-item').length)).toEqual([2, 3, 6, 9])
+    expect(columns.map((column) => column.findAll('button.subnav-item').length)).toEqual([2, 3, 6, 10])
     // 换布局不丢入口
-    expect(flyout.findAll('button.subnav-item')).toHaveLength(20)
+    expect(flyout.findAll('button.subnav-item')).toHaveLength(21)
     expect(wrapper.findAll('.settings-column + .settings-column')).toHaveLength(3)
   })
 
@@ -257,5 +260,85 @@ describe('sidebar workspace filtering', () => {
 
     // 已有导航入口，左下角图标不再重复
     expect(wrapper.find('.settings-btn').exists()).toBe(false)
+  })
+})
+
+describe('sidebar todo badge', () => {
+  it('hides the badge when there are no pending todos', async () => {
+    const { wrapper } = await mountSidebar({ mode: 'boss' })
+    const store = useTodoBadgeStore()
+    store.pendingCount = 0
+    store.highCount = 0
+    await nextTick()
+
+    const todoBtn = navButton(wrapper, '待办')!
+    expect(todoBtn.find('.todo-badge').exists()).toBe(false)
+    expect(todoBtn.find('.todo-dot').exists()).toBe(false)
+  })
+
+  it('renders a neutral pill for normal pending todos and caps display at 99+', async () => {
+    const { wrapper } = await mountSidebar({ mode: 'boss' })
+    const store = useTodoBadgeStore()
+    store.pendingCount = 7
+    store.highCount = 0
+    await nextTick()
+
+    const todoBtn = navButton(wrapper, '待办')!
+    const badge = todoBtn.find('.todo-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.classes()).toContain('neutral')
+    expect(badge.text()).toBe('7')
+    expect(todoBtn.attributes('title')).toBe('共 7 项待办')
+
+    store.pendingCount = 128
+    await nextTick()
+    expect(todoBtn.find('.todo-badge').text()).toBe('99+')
+  })
+
+  it('switches to warning style when high-priority todos exist', async () => {
+    const { wrapper } = await mountSidebar({ mode: 'boss' })
+    const store = useTodoBadgeStore()
+    store.pendingCount = 5
+    store.highCount = 2
+    await nextTick()
+
+    const todoBtn = navButton(wrapper, '待办')!
+    const badge = todoBtn.find('.todo-badge')
+    expect(badge.classes()).toContain('warning')
+    expect(badge.text()).toBe('5')
+    expect(todoBtn.attributes('title')).toContain('其中 2 项需优先处理')
+  })
+
+  it('renders a status dot instead of a pill when the sidebar is collapsed', async () => {
+    const { wrapper } = await mountSidebar({ collapsed: true, mode: 'boss' })
+    const store = useTodoBadgeStore()
+    store.pendingCount = 3
+    store.highCount = 1
+    await nextTick()
+
+    const todoBtn = wrapper
+      .findAll('button.nav-item')
+      .find((btn) => (btn.attributes('title') || '').includes('待办'))!
+    expect(todoBtn.find('.todo-badge').exists()).toBe(false)
+    const dot = todoBtn.find('.todo-dot')
+    expect(dot.exists()).toBe(true)
+    expect(dot.classes()).toContain('warning')
+  })
+
+  it('keeps syncFromTodos aligned with summarizeTodoCounts', async () => {
+    await mountSidebar({ mode: 'boss' })
+    const store = useTodoBadgeStore()
+    const items = [
+      { done: false, dismissed: false, priority: 'high' as const },
+      { done: false, dismissed: false, priority: 'medium' as const },
+      { done: true, dismissed: false, priority: 'high' as const },
+      { done: false, dismissed: true, priority: 'high' as const },
+    ]
+    store.syncFromTodos(items)
+    const counts = summarizeTodoCounts(items)
+    expect(store.pendingCount).toBe(counts.pendingCount)
+    expect(store.highCount).toBe(counts.highCount)
+    expect(store.pendingCount).toBe(2)
+    expect(store.highCount).toBe(1)
   })
 })

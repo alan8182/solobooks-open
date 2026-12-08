@@ -23,6 +23,7 @@ const props = withDefaults(
     scrollX?: number | string
     maxHeight?: number | string
     pagination?: PaginationProps | false
+    remote?: boolean
     clickable?: boolean
     emptyTitle?: string
     emptyDescription?: string
@@ -38,6 +39,7 @@ const props = withDefaults(
     scrollX: undefined,
     maxHeight: undefined,
     pagination: false,
+    remote: false,
     clickable: false,
     emptyTitle: '暂无数据',
     emptyDescription: '',
@@ -49,6 +51,14 @@ const props = withDefaults(
 const emit = defineEmits<{
   'row-click': [row: any, event: MouseEvent]
 }>()
+
+const computedPagination = computed<PaginationProps | false>(() => {
+  if (!props.pagination) return false
+  return {
+    prefix: ({ itemCount }) => `共 ${itemCount ?? 0} 条`,
+    ...props.pagination,
+  }
+})
 
 const computedRowProps = computed(() => {
   return (row: any, index: number) => {
@@ -82,7 +92,8 @@ const computedRowProps = computed(() => {
       :row-props="computedRowProps"
       :scroll-x="scrollX"
       :max-height="maxHeight"
-      :pagination="pagination"
+      :pagination="computedPagination"
+      :remote="remote"
       class="solo-table"
     >
       <template #empty>
@@ -154,6 +165,12 @@ const computedRowProps = computed(() => {
 
 .solo-table :deep(.mono) {
   font-family: 'Inter', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.solo-table :deep(.n-pagination-prefix) {
+  color: var(--solo-text-muted);
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 </style>

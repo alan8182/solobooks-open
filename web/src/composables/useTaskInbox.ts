@@ -8,6 +8,7 @@ import apiClient from '@/api/client'
 import { listAgentActions, type AgentActionItem } from '@/api/agent'
 import { getTodos } from '@/api/todo'
 import { getPeriodCloseChecks } from '@/api/accounting'
+import { syncTodoBadgeIfActive } from '@/stores/todoBadge'
 import { periodToQuarter } from '@/utils/taxFiling'
 import { deriveClosingTasks, type PeriodCloseChecks } from '@/utils/closingReadiness'
 import type { TodoItem } from '@/api/types'
@@ -212,13 +213,18 @@ export function useTaskInbox() {
       partialFailure.value = true
     }
 
+    const todoList = todoResult.status === 'fulfilled' ? (todoResult.value.todos || []) : []
+    if (todoResult.status === 'fulfilled') {
+      syncTodoBadgeIfActive(todoList)
+    }
+
     tasks.value = buildTaskInbox({
       pendingActions: actionsResult.status === 'fulfilled' ? actionsResult.value : [],
       closingChecks: closingResult.status === 'fulfilled'
         ? (closingResult.value as unknown as PeriodCloseChecks)
         : null,
       taxDeadlines: taxResult.status === 'fulfilled' ? taxResult.value : [],
-      todos: todoResult.status === 'fulfilled' ? (todoResult.value.todos || []) : [],
+      todos: todoList,
     })
     loading.value = false
   }

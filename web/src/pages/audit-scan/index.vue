@@ -28,13 +28,14 @@ const reportSerial = ref('')
 const companyTypes = [
   { val: 'OPC', label: '一人有限责任公司' },
   { val: 'LTD', label: '多股东公司' },
-  { val: 'INDIVIDUAL', label: '个体工商户（内测中）', disabled: true },
+  { val: 'INDIVIDUAL', label: '个体工商户' },
+  { val: 'SOLE_PROPRIETOR', label: '个人独资企业' },
   { val: 'UNKNOWN', label: '暂不确定' },
 ]
 
-function openBetaContact() {
-  window.dispatchEvent(new CustomEvent('solo:open-beta-contact'))
-}
+const isNonLtdSelected = computed(() =>
+  companyType.value === 'INDIVIDUAL' || companyType.value === 'SOLE_PROPRIETOR',
+)
 
 interface QuizQuestion {
   key: string
@@ -44,83 +45,106 @@ interface QuizQuestion {
   options: { val: string; label: string; hint?: string }[]
 }
 
-const quizQuestions: QuizQuestion[] = [
-  {
-    key: 'q1',
-    topic: '公私资金隔离',
-    title: '公司公户往老板或个人卡转钱，平时通常怎么走账？',
-    why: '公转私长期挂“借款”跨年未还，税局可按 20% 税率视同分红追缴个税。',
-    options: [
-      { val: 'A', label: '依法代扣个税走工资/分红，或极少公转私' },
-      { val: 'B', label: '先备注“借款/备用金”转出，年底前会平掉账' },
-      { val: 'C', label: '常备注“借款/往来款”转个人卡，跨年也没归还' },
-    ],
-  },
-  {
-    key: 'q2',
-    topic: '个人垫资报销',
-    title: '用自己微信/支付宝垫付公司花销后，账上怎么处理？',
-    why: '私卡垫付不留痕，不仅利润虚高多交税，以后公户有钱也难合规转回个人。',
-    options: [
-      { val: 'A', label: '全公对公付款，或垫付后按单据及时报销入账' },
-      { val: 'B', label: '平时直接付，年底再集中找票/凑数冲一笔' },
-      { val: 'C', label: '经常私卡垫付，账上根本没记或长期挂在往来里' },
-    ],
-  },
-  {
-    key: 'q3',
-    topic: '无票与成本票',
-    title: '遇到没有发票的支出或个人外包，一般怎么入账？',
-    why: '找加油/餐饮等无关票顶账是金税四期高危红线，直接漏记又会多交企业所得税。',
-    options: [
-      { val: 'A', label: '合规代开或按小额零星/代扣代缴规范处理' },
-      { val: 'B', label: '挂在往来账里一直不平，或者干脆不算成本' },
-      { val: 'C', label: '找其他加油票、餐饮票等无关发票顶替冲成本' },
-    ],
-  },
-  {
-    key: 'q4',
-    topic: '账表与利润透明度',
-    title: '现在能随时看清自己公司的账本和真实利润吗？',
-    why: '长期做成“零利润/微亏”不仅触发税务预警，银行经营贷初筛也会直接拒贷。',
-    options: [
-      { val: 'A', label: '随时能看到真实盈亏，也能导出标准财务三表' },
-      { val: 'B', label: '只收到过报税截图，从没见过自己的账本和利润表' },
-      { val: 'C', label: '报表长期做成零利润或微亏，或者拿不出完整三表' },
-    ],
-  },
-  {
-    key: 'q5',
-    topic: '开票与往来对账',
-    title: '开出去的发票、客户回款和银行流水，平时对得上吗？',
-    why: '银票不对账，容易出现没收到钱先交税、漏开发票滞纳金或坏账忘催。',
-    options: [
-      { val: 'A', label: '开票、收款与银行流水月月对平，往来清楚' },
-      { val: 'B', label: '平时只看银行卡余额，开票回款全靠脑子记' },
-      { val: 'C', label: '账面应收应付乱成一团，陈年往来一直对不上' },
-    ],
-  },
-  {
-    key: 'q6',
-    topic: '研发与减税红利',
-    title: '公司有软件开发、技术外包或算力等研发投入吗？',
-    why: '有研发投入却没单独建辅助账，会白白错失 100% 研发费用加计扣除节税。',
-    options: [
-      { val: 'A', label: '有研发投入，已按规范建立研发辅助账享受优惠' },
-      { val: 'B', label: '有技术/研发支出，但全混在管理费用里没建辅助账' },
-      { val: 'C', label: '目前没有研发投入，暂不涉及此项' },
-    ],
-  },
-]
+const quizQuestions = computed<QuizQuestion[]>(() => {
+  const nonLtd = isNonLtdSelected.value
+  return [
+    {
+      key: 'q1',
+      topic: '公私资金隔离',
+      title: nonLtd
+        ? '经营账户向个人卡转钱，平时通常怎么记录用途？'
+        : '公司公户往老板或个人卡转钱，平时通常怎么走账？',
+      why: nonLtd
+        ? '个体户/个独税后利润提款无 20% 分红个税，但需明确区分业主提款与个人消费，避免私费混入成本费用。'
+        : '公转私长期挂“借款”跨年未还，税局可按 20% 税率视同分红追缴个税。',
+      options: nonLtd
+        ? [
+            { val: 'A', label: '清晰区分经营支出与业主提款，个人消费不入经营账' },
+            { val: 'B', label: '先备注“借款/备用金”转出，年底前会梳理平账' },
+            { val: 'C', label: '经常混记往来或把个人/家庭开销挂在经营账里' },
+          ]
+        : [
+            { val: 'A', label: '依法代扣个税走工资/分红，或极少公转私' },
+            { val: 'B', label: '先备注“借款/备用金”转出，年底前会平掉账' },
+            { val: 'C', label: '常备注“借款/往来款”转个人卡，跨年也没归还' },
+          ],
+    },
+    {
+      key: 'q2',
+      topic: '个人垫资报销',
+      title: '用自己微信/支付宝垫付公司花销后，账上怎么处理？',
+      why: '私卡垫付不留痕，不仅利润虚高多交税，以后公户有钱也难合规转回个人。',
+      options: [
+        { val: 'A', label: '全公对公付款，或垫付后按单据及时报销入账' },
+        { val: 'B', label: '平时直接付，年底再集中找票/凑数冲一笔' },
+        { val: 'C', label: '经常私卡垫付，账上根本没记或长期挂在往来里' },
+      ],
+    },
+    {
+      key: 'q3',
+      topic: '无票与成本票',
+      title: '遇到没有发票的支出或个人外包，一般怎么入账？',
+      why: nonLtd
+        ? '找加油/餐饮等无关票顶账是金税四期高危红线，直接漏记又会多交经营所得个人所得税。'
+        : '找加油/餐饮等无关票顶账是金税四期高危红线，直接漏记又会多交企业所得税。',
+      options: [
+        { val: 'A', label: '合规代开或按小额零星/代扣代缴规范处理' },
+        { val: 'B', label: '挂在往来账里一直不平，或者干脆不算成本' },
+        { val: 'C', label: '找其他加油票、餐饮票等无关发票顶替冲成本' },
+      ],
+    },
+    {
+      key: 'q4',
+      topic: '账表与利润透明度',
+      title: '现在能随时看清自己公司的账本和真实利润吗？',
+      why: '长期做成“零利润/微亏”不仅触发税务预警，银行经营贷初筛也会直接拒贷。',
+      options: [
+        { val: 'A', label: '随时能看到真实盈亏，也能导出标准财务三表' },
+        { val: 'B', label: '只收到过报税截图，从没见过自己的账本和利润表' },
+        { val: 'C', label: '报表长期做成零利润或微亏，或者拿不出完整三表' },
+      ],
+    },
+    {
+      key: 'q5',
+      topic: '开票与往来对账',
+      title: '开出去的发票、客户回款和银行流水，平时对得上吗？',
+      why: '银票不对账，容易出现没收到钱先交税、漏开发票滞纳金或坏账忘催。',
+      options: [
+        { val: 'A', label: '开票、收款与银行流水月月对平，往来清楚' },
+        { val: 'B', label: '平时只看银行卡余额，开票回款全靠脑子记' },
+        { val: 'C', label: '账面应收应付乱成一团，陈年往来一直对不上' },
+      ],
+    },
+    {
+      key: 'q6',
+      topic: '研发与减税红利',
+      title: '有软件开发、技术外包或算力等研发投入吗？',
+      why: nonLtd
+        ? '个体工商户/个人独资企业不适用企业所得税研发费用加计扣除，本题可直接选 C 或跳过。'
+        : '有研发投入却没单独建辅助账，会白白错失 100% 研发费用加计扣除节税。',
+      options: nonLtd
+        ? [
+            { val: 'A', label: '按普通项目成本归集，了解不适用加计扣除' },
+            { val: 'B', label: '有研发投入（仅作内部项目成本参考）' },
+            { val: 'C', label: '不适用 / 暂不涉及此项' },
+          ]
+        : [
+            { val: 'A', label: '有研发投入，已按规范建立研发辅助账享受优惠' },
+            { val: 'B', label: '有技术/研发支出，但全混在管理费用里没建辅助账' },
+            { val: 'C', label: '目前没有研发投入，暂不涉及此项' },
+          ],
+    },
+  ]
+})
 
 const answers = ref<Record<string, string>>({})
 const currentStep = ref(0)
-const activeQuestion = computed(() => quizQuestions[currentStep.value]!)
-const answeredCount = computed(() => quizQuestions.filter(q => answers.value[q.key]).length)
+const activeQuestion = computed(() => quizQuestions.value[currentStep.value]!)
+const answeredCount = computed(() => quizQuestions.value.filter(q => answers.value[q.key]).length)
 
 function selectQuizOption(key: string, val: string) {
   answers.value = { ...answers.value, [key]: val }
-  if (currentStep.value < quizQuestions.length - 1) {
+  if (currentStep.value < quizQuestions.value.length - 1) {
     currentStep.value += 1
   }
 }
@@ -175,7 +199,7 @@ async function handleFileUpload(e: Event) {
 
 function canSubmit(): boolean {
   if (currentMode.value === 'quiz') {
-    const meaningful = quizQuestions.filter(q => answers.value[q.key] && answers.value[q.key] !== 'UNKNOWN').length
+    const meaningful = quizQuestions.value.filter(q => answers.value[q.key] && answers.value[q.key] !== 'UNKNOWN').length
     return meaningful >= 3
   }
   return parsedRows.value.length > 0
@@ -352,15 +376,13 @@ function goAction(route?: string) {
               type="button"
               class="pill-btn"
               :class="{ active: companyType === item.val }"
-              :disabled="Boolean(item.disabled)"
-              @click="!item.disabled && (companyType = item.val)"
+              @click="companyType = item.val"
             >
               {{ item.label }}
             </button>
           </div>
-          <span class="strip-beta-note">
-            个体户 / 个独内测中，
-            <button type="button" class="strip-beta-link" @click="openBetaContact">加微信申请体验</button>
+          <span v-if="isNonLtdSelected" class="strip-beta-note">
+            仅适用查账征收（核定征收/定期定额暂不适用）
           </span>
         </div>
 

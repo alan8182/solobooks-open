@@ -161,6 +161,55 @@ async def _dangling_reconciled(conn, company_id: str) -> list[dict]:
     return conflicts
 
 
+async def _missing_projection_invoice_numbers(conn, company_id: str) -> list[dict]:
+    """只读检查：权威发票已绑定活凭证，但 entries 读投影 payload 缺少该发票号。"""
+    rows = (
+        await conn.execute(
+            text(
+                """
+                SELECT i.id AS invoice_id, i.invoice_number, i.entry_id,
+                       j.summary, e.payload
+                FROM invoices i
+                JOIN journal_entries j ON j.id = i.entry_id
+                JOIN entries e ON e.id = i.entry_id
+                WHERE i.company_id = :company
+                  AND i.invoice_status = 'normal'
+                  AND i.entry_id IS NOT NULL
+                  AND i.invoice_number != ''
+                  AND j.status != 'reversed'
+                  AND j.entry_type != 'reversal'
+                ORDER BY i.invoice_date, i.id
+                """
+            ),
+            {"company": company_id},
+        )
+    ).fetchall()
+    conflicts = []
+    for row in rows:
+        mapping = row._mapping
+        invoice_number = str(mapping["invoice_number"] or "").strip()
+        if not invoice_number:
+            continue
+        payload = _payload(mapping["payload"])
+        proj_numbers = {
+            part.strip()
+            for part in str(payload.get("invoiceNumber") or "").split(",")
+            if part.strip()
+        }
+        if invoice_number not in proj_numbers:
+            conflicts.append(
+                {
+                    "invoice_id": mapping["invoice_id"],
+                    "invoice_number": invoice_number,
+                    "entry_id": mapping["entry_id"],
+                    "summary": mapping["summary"],
+                    "billingStatus": payload.get("billingStatus"),
+                    "projection_invoice_number": payload.get("invoiceNumber"),
+                }
+            )
+    return conflicts
+
+
 async def diagnose(company: str | None) -> int:
     engine = get_engine()
     total = 0
@@ -170,7 +219,8 @@ async def diagnose(company: str | None) -> int:
                 invoice_conflicts = await _invoice_conflicts(conn, company_id)
                 statement_conflicts = await _statement_conflicts(conn, company_id)
                 dangling = await _dangling_reconciled(conn, company_id)
-                if not (invoice_conflicts or statement_conflicts or dangling):
+                missing_proj_numbers = await _missing_projection_invoice_numbers(conn, company_id)
+                if not (invoice_conflicts or statement_conflicts or dangling or missing_proj_numbers):
                     continue
                 print(f"\n=== 账套 {company_id} ===")
                 if invoice_conflicts:
@@ -213,7 +263,26 @@ async def diagnose(company: str | None) -> int:
                                 payer=row["payer"],
                             )
                         )
-                total += len(invoice_conflicts) + len(statement_conflicts) + len(dangling)
+                if missing_proj_numbers:
+                    print("[4] 发票已绑定活凭证但凭证投影缺少发票号：" + str(len(missing_proj_numbers)) + " 条")
+                    for row in missing_proj_numbers:
+                        print(
+                            "    - 发票 {invoice_id} 号 {number} -> 凭证 {entry_id}（{summary}） "
+                            "billingStatus={billing} 投影发票号={proj_num}".format(
+                                invoice_id=row["invoice_id"],
+                                number=row["invoice_number"],
+                                entry_id=row["entry_id"],
+                                summary=row["summary"],
+                                billing=row["billingStatus"] or "(空)",
+                                proj_num=row["projection_invoice_number"] or "(空)",
+                            )
+                        )
+                total += (
+                    len(invoice_conflicts)
+                    + len(statement_conflicts)
+                    + len(dangling)
+                    + len(missing_proj_numbers)
+                )
     finally:
         await engine.dispose()
     if total == 0:

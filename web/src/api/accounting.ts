@@ -90,6 +90,17 @@ export function adjustEntryVoucherLines(
   return apiClient.patch(`/api/record/entries/${entryId}/voucher-lines`, payload, { headers: headers() })
 }
 
+export interface AvailablePeriodItem {
+  month: string
+  status: string | null
+  postedCount?: number
+  activeCount?: number
+}
+
+export function getAvailablePeriods(): Promise<{ months: AvailablePeriodItem[] }> {
+  return apiClient.get('/api/periods/available')
+}
+
 export function getPeriodCloseChecks(month: string): Promise<PeriodCloseChecks> {
   return apiClient.get(`/api/periods/${month}/close-checks`)
 }

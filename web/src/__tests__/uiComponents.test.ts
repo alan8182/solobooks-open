@@ -1,7 +1,7 @@
 // Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0.
 
-import { describe, it, expect } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, it, expect, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import {
   SoloStatusBadge,
   SoloButton,
@@ -145,6 +145,86 @@ describe('SoloDesignSystem UI Components', () => {
       expect(wrapper.text()).toContain('暂无记录')
       expect(wrapper.text()).toContain('请先导入数据')
       expect(wrapper.find('#import-btn').exists()).toBe(true)
+    })
+
+    it('renders total item count and allows navigating pages in remote pagination mode', async () => {
+      const onChange = vi.fn()
+      const page1Data = [
+        { id: '1', name: '用户1', amount: '10.00' },
+        { id: '2', name: '用户2', amount: '20.00' },
+      ]
+      const page2Data = [
+        { id: '3', name: '用户3', amount: '30.00' },
+        { id: '4', name: '用户4', amount: '40.00' },
+      ]
+
+      const wrapper = mount(SoloTable, {
+        props: {
+          columns,
+          data: page1Data,
+          remote: true,
+          pagination: {
+            page: 1,
+            pageSize: 2,
+            itemCount: 5,
+            onChange,
+          },
+        },
+      })
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('共 5 条')
+      const pageButtons = wrapper
+        .findAll('.n-pagination-item')
+        .filter((item) => !item.classes().includes('n-pagination-item--button'))
+        .map((item) => item.text().trim())
+      expect(pageButtons).toEqual(['1', '2', '3'])
+
+      const page2Btn = wrapper
+        .findAll('.n-pagination-item')
+        .find((item) => item.text().trim() === '2')
+      expect(page2Btn).toBeTruthy()
+      await page2Btn!.trigger('click')
+      await flushPromises()
+
+      expect(onChange).toHaveBeenCalledWith(2)
+
+      await wrapper.setProps({
+        data: page2Data,
+        pagination: {
+          page: 2,
+          pageSize: 2,
+          itemCount: 5,
+          onChange,
+        },
+      })
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('用户3')
+      expect(wrapper.text()).toContain('用户4')
+    })
+
+    it('keeps client-side pagination slicing when remote is false', async () => {
+      const data = [
+        { id: '1', name: '条目1', amount: '10.00' },
+        { id: '2', name: '条目2', amount: '20.00' },
+        { id: '3', name: '条目3', amount: '30.00' },
+        { id: '4', name: '条目4', amount: '40.00' },
+        { id: '5', name: '条目5', amount: '50.00' },
+      ]
+      const wrapper = mount(SoloTable, {
+        props: {
+          columns,
+          data,
+          pagination: { pageSize: 2 },
+        },
+      })
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('共 5 条')
+      expect(wrapper.text()).toContain('条目1')
+      expect(wrapper.text()).toContain('条目2')
+      expect(wrapper.text()).not.toContain('条目3')
     })
   })
 })

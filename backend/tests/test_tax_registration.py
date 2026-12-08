@@ -199,8 +199,17 @@ def test_template_follows_entity_type():
     individual = svc.build_template("individual_business")
 
     assert any(row["levy_item"] == "企业所得税" for row in ltd)
+    assert any(row["return_group"] == "iit_withholding" for row in ltd)
+    assert any(row["levy_item"] == "印花税" and row["levy_category"] == "营业账簿" for row in ltd)
+    assert any(row["levy_item"] == "残疾人就业保障金" for row in ltd)
+
     assert not any(row["levy_item"] == "企业所得税" for row in individual)
     assert any(row["return_group"] == "business_income_iit_prepay" for row in individual)
+    assert any(row["levy_item"] == "印花税" and row["levy_category"] == "买卖合同" for row in individual)
+    # 个体工商户默认模板不带出工资薪金个税、营业账簿印花税、残保金
+    assert not any(row["return_group"] == "iit_withholding" for row in individual)
+    assert not any(row["levy_item"] == "印花税" and row["levy_category"] == "营业账簿" for row in individual)
+    assert not any(row["levy_item"] == "残疾人就业保障金" for row in individual)
     # 文化事业建设费不默认带出：只有广告/娱乐收入才核定
     assert not any(row["levy_item"] == "文化事业建设费" for row in ltd)
 
@@ -460,3 +469,33 @@ async def test_diff_clears_after_refresh_for_mid_year_onboarding():
     # Q1 的 4-20 早于建档日 7-8，不物化
     assert ("vat", "2026-Q1") not in by_key
     assert ("vat", "2026-Q3") in by_key
+
+
+@pytest.mark.asyncio
+async def test_fin_statements_materialization_for_individual_business():
+    """个体户已同步认定表且未列财报时不强制物化 fin_statements；未同步时保留；有限公司始终保留。"""
+    await _ensure_schema()
+    await _create_company("c-taxreg-ib-fin", {"type": "个体工商户"})
+    await _create_company("c-taxreg-ltd-fin", {"type": "有限责任公司"})
+
+    from services import filing_deadline_service as svc
+    from services import tax_registration_service as reg_svc
+
+    # 未同步认定表时，个体户暂物化 fin_statements
+    unsynced_ib = await svc.expected_schedule("c-taxreg-ib-fin", year=2026)
+    assert ("fin_statements", "2026-Q1") in unsynced_ib["items"]
+    assert ("annual_report", "2026") in unsynced_ib["items"]
+
+    # 同步个体户默认认定表（不含 fin_statements）后，不再强制物化 fin_statements，工商年报仍保留
+    ib_rows = reg_svc.build_template("individual_business")
+    await reg_svc.import_registrations("c-taxreg-ib-fin", "u-taxreg", ib_rows)
+    synced_ib = await svc.expected_schedule("c-taxreg-ib-fin", year=2026)
+    assert not any(kind == "fin_statements" for kind, _ in synced_ib["items"])
+    assert ("annual_report", "2026") in synced_ib["items"]
+
+    # 有限公司即使认定表不含 fin_statements，仍始终物化
+    ltd_rows = reg_svc.build_template("ltd")
+    await reg_svc.import_registrations("c-taxreg-ltd-fin", "u-taxreg", ltd_rows)
+    synced_ltd = await svc.expected_schedule("c-taxreg-ltd-fin", year=2026)
+    assert ("fin_statements", "2026-Q1") in synced_ltd["items"]
+    assert ("annual_report", "2026") in synced_ltd["items"]

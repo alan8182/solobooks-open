@@ -11,19 +11,20 @@
   action      产生了待确认动作（含完整 action 卡片数据）
   final       回合最终回复全文
   done        会话结束
-  error       出错（会话终止）
+  error       出错（会话终止）；额度耗尽时额外带 code="QUOTA_EXCEEDED" 与 context
 """
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from agent.memory import get_profile
 from agent.prompts import AGENT_SYSTEM_PROMPT, MAX_STEPS, TOOL_RESULT_MAX_CHARS
 from config import APP_PUBLIC_URL
+from core.errors import QuotaExceededError
 from agent.tools import (
     PRODUCT_AGENT_DISABLED_TOOLS,
     PRODUCT_AGENT_TOOL_SCHEMAS,
@@ -56,6 +57,8 @@ class LoopContext:
     conversation_id: Optional[str] = None
     workspace_view: Optional[str] = None
     role: str = "owner"
+    # 本轮用户消息附带的临时图片 id：记账动作创建时写入 evidence，审批时归档为凭证附件
+    source_images: List[str] = field(default_factory=list)
 
     def tool_ctx(self) -> ToolContext:
         return ToolContext(
@@ -63,6 +66,7 @@ class LoopContext:
             company_id=self.company_id,
             source="product",
             conversation_id=self.conversation_id,
+            source_images=list(self.source_images),
         )
 
 
@@ -218,14 +222,32 @@ def _tool_result_content(result: object) -> str:
 
 
 def _normalize_history(messages: List[dict]) -> List[dict]:
-    """仅保留 user/assistant 消息，各取最近一半，防止历史膨胀。"""
-    valid = [
-        {"role": m["role"], "content": str(m.get("content") or "")}
-        for m in messages
-        if isinstance(m, dict)
-        and m.get("role") in ("user", "assistant")
-        and str(m.get("content") or "").strip()
-    ]
+    """仅保留 user/assistant 消息，各取最近一半，防止历史膨胀。
+
+    content 可能是字符串，也可能是包含 text/image_url 的 content parts
+    （Copilot 图片消息）；后者必须原样保留，否则模型看不到图片。
+    """
+    valid: List[dict] = []
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            has_text = any(
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and str(part.get("text") or "").strip()
+                for part in content
+            )
+            has_image = any(
+                isinstance(part, dict) and part.get("type") == "image_url" for part in content
+            )
+            if has_text or has_image:
+                valid.append({"role": message["role"], "content": content})
+            continue
+        text = str(content or "").strip()
+        if text:
+            valid.append({"role": message["role"], "content": text})
     keep = 12
     return valid[-keep:]
 
@@ -279,6 +301,22 @@ async def run_agent_stream(
                 elif chunk["type"] == "final":
                     final_content = chunk["content"]
                     tool_calls = chunk["tool_calls"]
+        except QuotaExceededError as exc:
+            # 额度耗尽是业务状态，不是 LLM 故障：保留 code/context 给前端做明确提示。
+            logger.warning(
+                "agent quota exceeded user=%s company=%s plan=%s step=%s",
+                ctx.user_id,
+                ctx.company_id,
+                (exc.context or {}).get("planCode"),
+                step,
+            )
+            yield {
+                "type": "error",
+                "code": exc.code,
+                "message": exc.message,
+                "context": exc.context or {},
+            }
+            return
         except Exception as exc:  # LLM 网络层失败
             logger.exception("agent llm round failed at step %s", step)
             yield {"type": "error", "message": f"AI 服务暂时不可用，请稍后重试（{exc.__class__.__name__}）"}

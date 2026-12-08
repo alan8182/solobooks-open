@@ -5,10 +5,12 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { NFormItem, NModal, NSelect } from 'naive-ui'
+import { NCheckbox, NFormItem, NModal, NSelect } from 'naive-ui'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
 import Companies from '@/pages/mine/companies.vue'
+import { canDeleteCompany, pickFallbackCompany } from '@/utils/companyDelete'
+import type { CompanyInfo } from '@/api/types'
 
 const harness = vi.hoisted(() => ({
   route: null as any,
@@ -20,6 +22,7 @@ const harness = vi.hoisted(() => ({
   success: vi.fn(),
   dialogWarning: vi.fn(),
   deleteCompany: vi.fn(),
+  deleteDemoCompany: vi.fn(),
   requestStepUp: vi.fn(),
   recognizeLicense: vi.fn(),
   sendVerificationCode: vi.fn(),
@@ -37,6 +40,9 @@ vi.mock('@/api/auth', () => ({
   deleteCompany: (...args: unknown[]) => harness.deleteCompany(...args),
   recognizeCompanyLicense: (...args: unknown[]) => harness.recognizeLicense(...args),
   requestStepUp: (...args: unknown[]) => harness.requestStepUp(...args),
+}))
+vi.mock('@/api/setup', () => ({
+  deleteDemoCompany: (...args: unknown[]) => harness.deleteDemoCompany(...args),
 }))
 vi.mock('@/utils/verificationCode', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/utils/verificationCode')>(),
@@ -73,13 +79,15 @@ function makeRoute(query: Record<string, string>) {
 async function mountPage(
   query: Record<string, string>,
   companies: Array<Record<string, unknown>> = [{ company_id: 'c_demo', name: '演示账套', isDemo: true }],
+  currentCompanyId = 'c_demo',
 ) {
   harness.route = makeRoute(query)
   harness.auth = {
     companies,
     user: { companies, phone: '13900001111' },
-    currentCompanyId: 'c_demo',
+    currentCompanyId,
     switchCompanyContext: vi.fn(),
+    setSession: vi.fn(),
   }
   harness.company = { setCompanies: vi.fn(), create: vi.fn() }
   harness.auth.fetchProfile = vi.fn(async () => undefined)
@@ -124,6 +132,14 @@ beforeEach(() => {
   harness.dialogWarning.mockClear()
   harness.warning.mockClear()
   harness.deleteCompany.mockReset()
+  harness.deleteCompany.mockResolvedValue({
+    deleted: true,
+    companyId: 'c_old',
+    companyName: '待删除公司',
+    nextCompanyId: null,
+    accessToken: null,
+  })
+  harness.deleteDemoCompany.mockReset()
   harness.requestStepUp.mockReset()
   harness.requestStepUp.mockResolvedValue({ stepUpToken: 'su-token', expiresIn: 300 })
   harness.sendVerificationCode.mockReset()
@@ -495,6 +511,196 @@ describe('删除主体后列表即时更新', () => {
     expect(lastCall).toEqual([expect.objectContaining({ company_id: 'c_demo' })])
     expect(lastCall.some((co: { company_id: string }) => co.company_id === 'c_old')).toBe(false)
   })
+
+  it('演示账套删除只需单步提醒确认，不走名称输入与短信二次验证', async () => {
+    const wrapper = await mountPage(
+      {},
+      [
+        { company_id: 'c_real', name: '我的正式公司', isDemo: false },
+        { company_id: 'c_demo', name: '【演示】杭州南山科技有限公司', isDemo: true },
+      ],
+      'c_real',
+    )
+    harness.deleteDemoCompany.mockResolvedValue({
+      deleted: true,
+      companyId: 'c_demo',
+      nextCompanyId: null,
+      accessToken: null,
+    })
+    harness.auth.fetchProfile = vi.fn(async () => {
+      const remaining = [{ company_id: 'c_real', name: '我的正式公司', isDemo: false }]
+      harness.auth.companies = remaining
+      harness.auth.user.companies = remaining
+    })
+
+    const demoCard = wrapper
+      .findAll('.company-card')
+      .find((node) => node.text().includes('【演示】杭州南山科技有限公司'))
+    expect(demoCard).toBeTruthy()
+    await demoCard!.find('button[aria-label="删除主体"]').trigger('click')
+    await flushPromises()
+
+    const modal = wrapper
+      .findAllComponents(NModal)
+      .find((item) => item.props('title') === '删除演示账套')
+    expect(modal).toBeTruthy()
+    expect(wrapper.text()).not.toContain('1 风险确认')
+    expect(wrapper.find('input[placeholder="请输入完整主体名称"]').exists()).toBe(false)
+    expect(wrapper.find('input[placeholder="6 位短信验证码"]').exists()).toBe(false)
+
+    await clickButton(wrapper, '确认删除')
+
+    expect(harness.deleteDemoCompany).toHaveBeenCalledWith('c_demo')
+    expect(harness.requestStepUp).not.toHaveBeenCalled()
+    expect(harness.deleteCompany).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('【演示】杭州南山科技有限公司')
+    expect(wrapper.text()).toContain('我的正式公司')
+  })
+
+  it('当前正式主体且另有账套时，可直接删除并按新令牌自动切换', async () => {
+    const wrapper = await mountPage(
+      {},
+      [
+        { company_id: 'c_demo', name: '演示账套', isDemo: true },
+        { company_id: 'c_old', name: '待删除公司', isDemo: false },
+        { company_id: 'c_next', name: '接替正式公司', isDemo: false },
+      ],
+      'c_old',
+    )
+    harness.deleteCompany.mockResolvedValue({
+      deleted: true,
+      companyId: 'c_old',
+      companyName: '待删除公司',
+      nextCompanyId: 'c_next',
+      nextCompanyName: '接替正式公司',
+      accessToken: 'jwt-next',
+    })
+    harness.auth.fetchProfile = vi.fn(async () => {
+      const remaining = [
+        { company_id: 'c_demo', name: '演示账套', isDemo: true },
+        { company_id: 'c_next', name: '接替正式公司', isDemo: false },
+      ]
+      harness.auth.currentCompanyId = 'c_next'
+      harness.auth.companies = remaining
+      harness.auth.user.companies = remaining
+    })
+
+    const card = wrapper.findAll('.company-card').find((node) => node.text().includes('待删除公司'))
+    expect(card).toBeTruthy()
+    const deleteBtn = card!.find('button[aria-label="删除主体"]')
+    expect(deleteBtn.attributes('disabled')).toBeUndefined()
+    await deleteBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('删除后将自动切换至「接替正式公司」')
+    await clickButton(wrapper, '继续')
+    await wrapper.find('input[placeholder="请输入完整主体名称"]').setValue('待删除公司')
+    await flushPromises()
+    await clickButton(wrapper, '下一步')
+    expect(wrapper.text()).toContain('删除后将自动切换至「接替正式公司」')
+    await clickButton(wrapper, '发送验证码')
+    await wrapper.find('input[placeholder="6 位短信验证码"]').setValue('123456')
+    await flushPromises()
+    await clickButton(wrapper, '永久删除')
+
+    expect(harness.deleteCompany).toHaveBeenCalledWith('c_old', '待删除公司', 'su-token')
+    expect(harness.auth.setSession).toHaveBeenCalledWith({
+      access_token: 'jwt-next',
+      user_id: '',
+      company_id: 'c_next',
+    })
+    expect(wrapper.text()).not.toContain('待删除公司')
+    expect(wrapper.text()).toContain('接替正式公司')
+  })
+
+  it('仅剩唯一正式主体时，删除按钮保持禁用且不弹窗', async () => {
+    const wrapper = await mountPage(
+      {},
+      [{ company_id: 'c_only', name: '唯一正式公司', isDemo: false }],
+      'c_only',
+    )
+
+    const deleteBtn = wrapper.find('button[aria-label="删除主体"]')
+    expect(deleteBtn.attributes('disabled')).toBeDefined()
+    await deleteBtn.trigger('click')
+    await flushPromises()
+
+    const modal = wrapper
+      .findAllComponents(NModal)
+      .find((item) => item.props('title') === '删除主体')
+    expect(modal?.props('show')).toBe(false)
+  })
+
+  it('仅剩唯一演示账套且正在使用时，也可单步删除并提示自动建空账套', async () => {
+    const wrapper = await mountPage(
+      {},
+      [{ company_id: 'c_demo', name: '【演示】杭州南山科技有限公司', isDemo: true }],
+      'c_demo',
+    )
+    harness.deleteDemoCompany.mockResolvedValue({
+      deleted: true,
+      companyId: 'c_demo',
+      nextCompanyId: 'c_empty',
+      accessToken: 'jwt-empty',
+    })
+    harness.auth.fetchProfile = vi.fn(async () => {
+      const remaining = [{ company_id: 'c_empty', name: '我的账套', isDemo: false }]
+      harness.auth.currentCompanyId = 'c_empty'
+      harness.auth.companies = remaining
+      harness.auth.user.companies = remaining
+    })
+
+    const deleteBtn = wrapper.find('button[aria-label="删除主体"]')
+    expect(deleteBtn.attributes('disabled')).toBeUndefined()
+    await deleteBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('删除后将自动为您创建一本空白正式账套')
+    await clickButton(wrapper, '确认删除')
+
+    expect(harness.deleteDemoCompany).toHaveBeenCalledWith('c_demo')
+    expect(harness.auth.setSession).toHaveBeenCalledWith({
+      access_token: 'jwt-empty',
+      user_id: '',
+      company_id: 'c_empty',
+    })
+    expect(wrapper.text()).toContain('我的账套')
+  })
+})
+
+describe('companyDelete 工具函数', () => {
+  it('pickFallbackCompany 按自建正式 > 受邀协作 > 演示账套排序', () => {
+    const list = [
+      { company_id: 'c_demo', name: '演示', isDemo: true, is_owner: true },
+      { company_id: 'c_invited', name: '受邀', isDemo: false, is_owner: false },
+      { company_id: 'c_cur', name: '当前', isDemo: false, is_owner: true },
+      { company_id: 'c_self', name: '自建', isDemo: false, is_owner: true },
+    ] as unknown as CompanyInfo[]
+
+    expect(pickFallbackCompany(list, 'c_cur')?.company_id).toBe('c_self')
+    expect(pickFallbackCompany(list.filter((c) => c.company_id !== 'c_self'), 'c_cur')?.company_id).toBe(
+      'c_invited',
+    )
+    expect(
+      pickFallbackCompany(list.filter((c) => c.company_id === 'c_demo'), 'c_cur', {
+        includeDemo: false,
+      }),
+    ).toBeNull()
+  })
+
+  it('canDeleteCompany 允许唯一演示账套，拦截唯一正式账套', () => {
+    const onlyFormal = [{ company_id: 'c_1', name: '正式', isDemo: false }] as unknown as CompanyInfo[]
+    expect(canDeleteCompany(onlyFormal[0], onlyFormal, 'c_1')).toEqual({
+      allowed: false,
+      reason: '这是您唯一的账套，请先新建其他主体后再删除',
+    })
+
+    const onlyDemo = [{ company_id: 'c_d', name: '演示', isDemo: true }] as unknown as CompanyInfo[]
+    expect(canDeleteCompany(onlyDemo[0], onlyDemo, 'c_d')).toEqual({
+      allowed: true,
+      reason: '',
+    })
+  })
 })
 
 describe('编辑主体：税费种认定接管申报周期', () => {
@@ -541,5 +747,69 @@ describe('编辑主体：税费种认定接管申报周期', () => {
     const vatItem = modal.findAllComponents(NFormItem).find((item) => item.text().includes('增值税申报周期'))
     expect(vatItem!.find('.n-select').exists()).toBe(true)
     expect(vatItem!.text()).toContain('按主管税务机关核定的纳税期限填写')
+  })
+})
+
+describe('新建主体公司名称与主体类型联动', () => {
+  function typeSelectIn(modal: NonNullable<ReturnType<typeof createModal>>) {
+    const typeItem = modal.findAllComponents(NFormItem).find((item) => item.text().includes('主体类型'))!
+    return {
+      item: typeItem,
+      select: typeItem.findComponent(NSelect),
+    }
+  }
+
+  it('按名称自动切换主体类型，并在非有限公司时展示查账征收确认；切回有限公司自动复位勾选', async () => {
+    const wrapper = await mountPage({ create: 'new' })
+    const modal = createModal(wrapper)!
+    const nameInput = modal.find('input[placeholder="请输入公司全称"]')
+
+    await nameInput.setValue('余杭个体工商')
+    expect(typeSelectIn(modal).select.props('value')).toBe('个体工商户')
+    expect(typeSelectIn(modal).item.text()).toContain('已根据公司名称自动匹配，可手动调整')
+    expect(typeSelectIn(modal).item.text()).toContain('已确认本主体为查账征收')
+
+    const checkbox = typeSelectIn(modal).item.findComponent(NCheckbox)
+    await checkbox.vm.$emit('update:checked', true)
+    expect(checkbox.props('checked')).toBe(true)
+
+    await nameInput.setValue('星辰咨询个人独资')
+    expect(typeSelectIn(modal).select.props('value')).toBe('个人独资企业')
+
+    await nameInput.setValue('张三餐饮个体户')
+    expect(typeSelectIn(modal).select.props('value')).toBe('个体工商户')
+
+    await nameInput.setValue('杭州芥子星辰科技有限公司')
+    expect(typeSelectIn(modal).select.props('value')).toBe('有限责任公司')
+    expect(typeSelectIn(modal).item.text()).not.toContain('已确认本主体为查账征收')
+
+    // 再切回个体户：查账确认勾选已被复位为 false
+    await nameInput.setValue('杭州个体工商户')
+    expect(typeSelectIn(modal).item.findComponent(NCheckbox).props('checked')).toBe(false)
+  })
+
+  it('无明确关键词（如工作室）保持当前主体类型不动', async () => {
+    const wrapper = await mountPage({ create: 'new' })
+    const modal = createModal(wrapper)!
+    const nameInput = modal.find('input[placeholder="请输入公司全称"]')
+
+    await nameInput.setValue('杭州星辰个体户')
+    expect(typeSelectIn(modal).select.props('value')).toBe('个体工商户')
+
+    await nameInput.setValue('某某创意工作室')
+    expect(typeSelectIn(modal).select.props('value')).toBe('个体工商户')
+    expect(typeSelectIn(modal).item.text()).not.toContain('已根据公司名称自动匹配')
+  })
+
+  it('用户手动选择主体类型后，再修改公司名称不再覆盖，也不显示自动匹配提示', async () => {
+    const wrapper = await mountPage({ create: 'new' })
+    const modal = createModal(wrapper)!
+    const nameInput = modal.find('input[placeholder="请输入公司全称"]')
+
+    await typeSelectIn(modal).select.vm.$emit('update:value', '个人独资企业')
+    await nameInput.setValue('杭州某餐饮个体工商户')
+
+    expect(typeSelectIn(modal).select.props('value')).toBe('个人独资企业')
+    expect(typeSelectIn(modal).item.text()).not.toContain('已根据公司名称自动匹配')
   })
 })

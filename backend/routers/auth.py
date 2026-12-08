@@ -1130,7 +1130,7 @@ async def auth_delete_company(
         CompanyDeleteError,
         CompanyNotFoundError,
         CurrentCompanyDeleteError,
-        purge_company,
+        delete_company_for_user,
     )
 
     # 二次认证令牌必须先独立提交：purge 在专用连接/会话里执行，
@@ -1153,7 +1153,12 @@ async def auth_delete_company(
         )
 
     try:
-        return await purge_company(ctx.user_id, company_id, req.confirmName)
+        return await delete_company_for_user(
+            ctx.user_id,
+            company_id,
+            req.confirmName,
+            jwt_company_id=ctx.company_id,
+        )
     except CompanyNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except CurrentCompanyDeleteError as exc:

@@ -1045,10 +1045,15 @@ async def update_company(user_id: str, company_id: str, updates: dict) -> Dict:
                 )
                 if key in updates
             }
-            normalized_updates = await normalize_company_industry_payload(
-                industry_updates,
-                previous=previous,
-            )
+            normalized_updates = {
+                **updates,
+                **(
+                    await normalize_company_industry_payload(
+                        industry_updates,
+                        previous=previous,
+                    )
+                ),
+            }
     conn = await get_conn()
     try:
         cursor = await conn.execute(
@@ -1076,7 +1081,7 @@ async def update_company(user_id: str, company_id: str, updates: dict) -> Dict:
             "restrictedIndustry", "industry", "industryCode",
             "industryTemplateVersion", "industryTemplateAppliedAt",
             "vatRate", "vatFilingCycle", "businessIncomeIitFilingCycle",
-            "onboardingType",
+            "taxCollectionMethod", "onboardingType",
             # 注册地：决定跳转哪个省的电子税务局、社保费率口径。缺省不影响记账，
             # 因此允许为空，但一旦提交就按字符串存（前端只给固定选项）。
             "province", "city",

@@ -48,7 +48,7 @@ services:
   frontend:
     build:
       context: ..
-      dockerfile: deploy/nginx/Dockerfile
+      dockerfile: ${FRONTEND_DOCKERFILE:-deploy/nginx/Dockerfile}
       args:
         VITE_API_BASE: ""
         NPM_REGISTRY: https://registry.npmmirror.com

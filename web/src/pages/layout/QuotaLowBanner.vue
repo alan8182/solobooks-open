@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useUsageStore } from '@/stores/usage'
+import { triggerPromoCheckout } from '@/utils/promoCheckout'
 
 const DISMISS_KEY = 'solo:promo-banner-dismissed'
 
@@ -31,13 +32,22 @@ const visible = computed(() => {
   return quota.value?.promoLowQuota === true
 })
 
-const remainingText = computed(() => {
+const isExhausted = computed(() => (quota.value?.remainingTokens ?? 0) <= 0)
+
+const headlineText = computed(() => {
+  if (isOwner.value) {
+    return isExhausted.value ? '本期免费体验额度已用完' : '本期免费体验额度即将用完'
+  }
+  return isExhausted.value ? '当前企业 AI 额度已用完' : '当前企业 AI 额度即将用完'
+})
+
+const remainingBadge = computed(() => {
+  if (isExhausted.value) return '已耗尽'
   const remaining = quota.value?.remainingTokens ?? 0
-  if (remaining <= 0) return '本期免费体验额度已用完'
   const label = remaining >= 10_000
     ? `${(remaining / 10_000).toFixed(1)} 万`
     : remaining.toLocaleString('zh-CN')
-  return `本期免费体验额度即将用完（仅剩 ${label} Token）`
+  return `仅剩 ${label} Token`
 })
 
 function dismiss() {
@@ -49,24 +59,43 @@ function dismiss() {
 </script>
 
 <template>
-  <div v-if="visible" class="quota-low-banner" role="status">
+  <div
+    v-if="visible"
+    class="quota-low-banner"
+    :class="{ 'is-exhausted': isExhausted }"
+    role="status"
+  >
     <div class="banner-copy">
-      <i class="ri-flashlight-line" aria-hidden="true" />
-      <span v-if="isOwner">
-        {{ remainingText }}，新人可享 <strong>¥1 解锁 80 万 Token（30 天有效）</strong>，或直接升级云端标准版。
-      </span>
-      <span v-else>
-        当前企业 AI 额度即将用完（{{ remainingText }}），请联系企业所有者扩容或充值。
-      </span>
+      <p class="banner-title">
+        <span v-if="isOwner" class="banner-badge">新人首月限时</span>
+        <span class="banner-headline">{{ headlineText }}</span><span
+          v-if="!isExhausted"
+          class="banner-remaining"
+        >（{{ remainingBadge }}）</span>
+      </p>
+      <p class="banner-desc">
+        <template v-if="isOwner">
+          ¥1 解锁 80 万 Token（30 天有效），或升级云端标准版。
+        </template>
+        <template v-else>
+          请联系企业所有者扩容或充值，以免影响 AI 记账与分析功能。
+        </template>
+      </p>
     </div>
-    <div class="banner-actions">
+    <div class="banner-offer" :class="{ 'is-plain': !isOwner }">
       <template v-if="isOwner">
+        <div class="banner-price" aria-label="新人首月 ¥1，原价 ¥80">
+          <span class="banner-price-currency">¥</span>
+          <span class="banner-price-amount">1</span>
+          <del class="banner-price-original">原价 ¥80</del>
+        </div>
         <button
           type="button"
           class="banner-button primary"
-          @click="router.push('/mine/plan?promo=first_month')"
+          @click="triggerPromoCheckout((to) => router.push(to))"
         >
-          ¥1 解锁 80 万
+          立即解锁
+          <i class="ri-arrow-right-line" aria-hidden="true" />
         </button>
         <button
           type="button"
@@ -86,60 +115,143 @@ function dismiss() {
 <style scoped>
 .quota-low-banner {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: space-between;
-  gap: 16px;
   max-width: var(--page-width);
   margin: 0 auto 16px;
-  padding: 10px 14px;
+  overflow: hidden;
   border: 1px solid var(--solo-border);
   border-radius: var(--solo-radius);
-  background: var(--solo-warning-bg);
+  background: var(--solo-bg-blue-soft);
+}
+
+.quota-low-banner.is-exhausted {
+  background: var(--solo-expense-bg);
 }
 
 .banner-copy {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  flex: 1;
   min-width: 0;
+  padding: 11px 16px;
+}
+
+.banner-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
   color: var(--solo-text-primary);
-  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.banner-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--solo-radius-pill);
+  background: var(--solo-warning-bg);
+  color: var(--solo-warning);
+  font-size: 11px;
+  font-weight: 600;
   line-height: 1.5;
 }
 
-.banner-copy i {
-  color: var(--solo-warning);
-  font-size: 16px;
-  flex-shrink: 0;
+.banner-headline {
+  font-weight: 600;
 }
 
-.banner-actions {
+.banner-remaining {
+  color: var(--solo-warning);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-low-banner.is-exhausted .banner-remaining {
+  color: var(--solo-expense);
+}
+
+.banner-desc {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+  line-height: 1.5;
+}
+
+.banner-offer {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-shrink: 0;
+  padding: 0 12px 0 14px;
+  border-left: 1px dashed var(--solo-border);
+  background: var(--solo-bg-card);
+}
+
+.banner-offer.is-plain {
+  border-left: 0;
+  background: transparent;
+  padding-left: 0;
+}
+
+.banner-price {
+  display: flex;
+  align-items: baseline;
+  gap: 1px;
+  padding-right: 2px;
+  color: var(--solo-primary);
+  white-space: nowrap;
+}
+
+.banner-price-currency {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.banner-price-amount {
+  font-size: 26px;
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.banner-price-original {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--solo-text-muted);
 }
 
 .banner-button {
-  border: 1px solid var(--solo-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
   border-radius: var(--solo-radius);
-  background: var(--solo-bg-card);
+  background: transparent;
   color: var(--solo-text-secondary);
-  padding: 5px 10px;
   font: inherit;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
 .banner-button:hover,
 .banner-button:focus-visible {
-  border-color: var(--solo-primary);
+  background: var(--solo-bg-blue-soft);
   color: var(--solo-primary);
 }
 
 .banner-button.primary {
-  border-color: var(--solo-primary);
+  padding: 0 12px;
   background: var(--solo-primary);
   color: var(--solo-bg-card);
 }
@@ -147,36 +259,54 @@ function dismiss() {
 .banner-button.primary:hover,
 .banner-button.primary:focus-visible {
   background: var(--solo-primary-light);
-  border-color: var(--solo-primary-light);
   color: var(--solo-bg-card);
+}
+
+.banner-button.primary i {
+  font-size: 14px;
 }
 
 .banner-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border: 0;
   border-radius: var(--solo-radius-sm);
   background: transparent;
   color: var(--solo-text-muted);
+  font-size: 15px;
   cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.banner-close:hover {
-  background: var(--solo-bg-card);
+.banner-close:hover,
+.banner-close:focus-visible {
+  background: var(--solo-bg-soft);
   color: var(--solo-text-primary);
 }
 
-@media (max-width: 768px) {
+@media (max-width: 960px) {
   .quota-low-banner {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 10px;
+    flex-wrap: wrap;
   }
-  .banner-actions {
+
+  .banner-copy {
+    flex-basis: 100%;
+  }
+
+  .banner-offer {
     width: 100%;
+    justify-content: flex-end;
+    padding: 8px 12px;
+    border-top: 1px dashed var(--solo-border);
+    border-left: 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .banner-offer {
     flex-wrap: wrap;
   }
 }

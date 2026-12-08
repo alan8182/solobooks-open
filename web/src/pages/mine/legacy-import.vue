@@ -25,7 +25,7 @@ import {
   sheetToRows,
   type StatementPeriod,
 } from '@/utils/openingBalanceImport'
-import { companyInception, openingCutoffOptions } from '@/utils/openingPeriod'
+import { openingCutoffOptions } from '@/utils/openingPeriod'
 import { useAuthStore } from '@/stores/auth'
 
 type Mode = 'balance' | 'voucher'
@@ -103,18 +103,6 @@ const expectedPeriod = computed(() =>
 )
 const expectedPeriodLabel = computed(() => describeExpectedPeriod(expectedPeriod.value))
 const zeroOpening = computed(() => expectedPeriod.value.zeroOpening)
-const hasIncorporationDate = computed(() => Boolean(companyIncorporationDate()))
-const inceptionLabel = computed(() => {
-  const inception = companyInception(companyIncorporationDate() || companyStartDate())
-  return inception ? `${inception.year}-${String(inception.month).padStart(2, '0')}` : ''
-})
-const zeroOpeningHint = computed(() => {
-  const book = `${effectiveStart.value.year}-${effectiveStart.value.month}`
-  if (hasIncorporationDate.value) {
-    return `公司 ${inceptionLabel.value} 成立，${book} 启用无需期初余额；直接录入业务，或把启用月改到有历史账的月份。`
-  }
-  return `账套 ${book} 启用，无需期初余额；直接录入业务。若公司成立早于启用月，请先到「主体管理」补填公司成立日期。`
-})
 
 const periodCheck = computed(() => {
   if (mode.value !== 'balance' || !periodChecked.value) return null
@@ -609,10 +597,7 @@ onMounted(loadAccounts)
                     @update:value="applyCutoff"
                   />
                 </div>
-                <div v-if="zeroOpening" class="period-help">
-                  {{ zeroOpeningHint }}
-                </div>
-                <div v-else class="period-help">
+                <div v-if="!zeroOpening" class="period-help">
                   建账期间 {{ effectiveStart.year }}-{{ effectiveStart.month }} 需要 {{ expectedPeriodLabel }} 的科目余额表。
                 </div>
               </template>

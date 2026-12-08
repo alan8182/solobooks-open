@@ -3,6 +3,8 @@
  * Licensed under the SoloBooks License v2.0.
  */
 
+import type { SupportedCompanyType } from './companyLicense'
+
 export type CompanyOnboardingType = 'new' | 'migration'
 
 /** 路由 `?create=` 只认这两个建账场景，脏链接一律忽略，避免弹窗被开成错误场景。 */
@@ -68,4 +70,22 @@ export function deriveStartDateFromIncorporation(
   // 自动值已与成立日期一致：无需重复写入（避免无谓触发重渲染）
   if (input.startDateAuto && current === incorporation) return null
   return { startDate: incorporation, startDateAuto: true }
+}
+
+/**
+ * 根据公司全称关键词推断主体类型（仅用于新建主体辅助预选）。
+ *
+ * 只认组织形式明确无歧义的关键词，匹配优先级由窄到宽：
+ * 1. 个体工商 / 个体户 → 个体工商户
+ * 2. 个人独资 → 个人独资企业
+ * 3. 有限责任公司 / 有限公司（排除股份有限公司）→ 有限责任公司
+ * 无法仅凭名称唯一区分的（如工作室、商行、经营部等）返回 null，保持原值由用户手动确认。
+ */
+export function inferEntityTypeFromCompanyName(name?: string | null): SupportedCompanyType | null {
+  const text = String(name || '').trim()
+  if (!text) return null
+  if (/个体工商|个体户/.test(text)) return '个体工商户'
+  if (/个人独资/.test(text)) return '个人独资企业'
+  if (/有限责任公司|有限公司/.test(text) && !/股份有限公司/.test(text)) return '有限责任公司'
+  return null
 }

@@ -33,6 +33,7 @@ EDUCATION_SALARY_CAP_CIT = Decimal("0.08")
 EDUCATION_SALARY_CAP_IIT = Decimal("0.025")
 DONATION_PROFIT_CAP_CIT = Decimal("0.12")
 DONATION_TAXABLE_CAP_IIT = Decimal("0.30")
+MIXED_USE_ADD_BACK_RATE = Decimal("0.60")
 SMALL_MICRO_CIT_RATE = Decimal("0.05")
 STANDARD_CIT_RATE = Decimal("0.25")
 
@@ -166,6 +167,7 @@ def build_cit_adjustments(
     exclude_salary: Decimal = ZERO,
     donation_base: Decimal | None = None,
     pre_deductions: Decimal = ZERO,
+    prior_year_loss: Decimal = ZERO,
     carryforward_ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """根据已过账分录与利润表科目余额计算纳税调增明细。
@@ -195,8 +197,10 @@ def build_cit_adjustments(
     }
     undocumented = ZERO
     fine_amount = ZERO
+    mixed_use_addback = ZERO
     fine_detail: list[dict[str, Any]] = []
     no_document_detail: list[dict[str, Any]] = []
+    mixed_use_detail: list[dict[str, Any]] = []
 
     for entry in entries:
         if entry.get("direction") != "expense" or not _in_period(entry, period_start, period_end):
@@ -223,6 +227,21 @@ def build_cit_adjustments(
                 "occurDate": str(entry.get("occurDate") or "")[:10],
                 "amount": amount,
             })
+            continue
+        if entity_type == "individual_business" and bool(entry.get("mixedUsePersonalBusiness")):
+            # 个体户家商混用费用仅 40% 准予税前扣除（60% 纳税调增），限额类费用只将 40% 计入可扣基数
+            addback = money(amount * MIXED_USE_ADD_BACK_RATE)
+            deductible_part = money(amount - addback)
+            mixed_use_addback += addback
+            mixed_use_detail.append({
+                "entryId": str(entry.get("id") or ""),
+                "title": str(entry.get("title") or ""),
+                "occurDate": str(entry.get("occurDate") or "")[:10],
+                "amount": amount,
+                "addback": addback,
+            })
+            if kind in documented:
+                documented[kind] += deductible_part
             continue
         if kind in documented:
             documented[kind] += amount
@@ -337,6 +356,16 @@ def build_cit_adjustments(
             detail=no_document_detail,
         ))
 
+    # 7.5 个人经营与家庭混用费用（个体工商户专用）：40% 税前扣除，60% 纳税调增
+    if mixed_use_addback > ZERO:
+        items.append(CitAdjustmentItem(
+            code="IIT-MIXED-40",
+            label="生产经营与家庭混用费用 60% 调增",
+            amount=money(mixed_use_addback),
+            basis="《个体工商户个人所得税计税办法》第十六条：难以划分的混用费用按 40% 税前扣除，60% 纳税调增",
+            detail=mixed_use_detail,
+        ))
+
     # 8. 公益性捐赠支出：企税利润总额 12%（可结转 3 年）/ 个体户及个独扣除前应纳税所得额 30%
     donation = documented["donation"] if entries else money(profit.get("donation") or ZERO)
     ledger_by_kind = (carryforward_ledger or {}).get("byKind") or {}
@@ -347,15 +376,17 @@ def build_cit_adjustments(
                 base = max(ZERO, money(donation_base))
             else:
                 non_donation_increase = money(sum((item.amount for item in items), ZERO))
+                adjusted_before_donation = money(
+                    total_profit
+                    + donation
+                    + non_donation_increase
+                    + max(ZERO, money(exclude_salary))
+                )
+                # 法定 B 表顺序：先用纳税调整后所得弥补以前年度亏损，再扣减减除费用与专项扣除
+                loss_for_cap = min(max(ZERO, money(prior_year_loss)), max(ZERO, adjusted_before_donation))
                 base = max(
                     ZERO,
-                    money(
-                        total_profit
-                        + donation
-                        + non_donation_increase
-                        + max(ZERO, money(exclude_salary))
-                        - max(ZERO, money(pre_deductions))
-                    ),
+                    money(adjusted_before_donation - loss_for_cap - max(ZERO, money(pre_deductions))),
                 )
             allowed = money(base * DONATION_TAXABLE_CAP_IIT)
             increase = money(donation - allowed)

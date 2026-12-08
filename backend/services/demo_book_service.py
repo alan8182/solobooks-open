@@ -42,7 +42,7 @@ from db.models import (
 from db.session import session_scope
 from services.account_service import create_company, set_user_current_company
 from services.bank_service import ensure_bank_schema, import_statements_core, import_statements_json
-from services.company_delete_service import purge_company
+from services.company_delete_service import find_fallback_company, purge_company
 from services.entry_service import list_entries, save_entry
 from services import tax_registration_service
 
@@ -2139,15 +2139,16 @@ async def delete_demo_company(user_id: str, company_id: str) -> dict[str, Any]:
         name = str(payload.get("name") or DEMO_NAME)
         user = await session.get(AuthUser, user_id)
         is_current = user is not None and user.current_company_id == company_id
-        others = [
-            row
-            for row in (
-                await session.execute(
-                    select(Company).where(Company.owner_user_id == user_id)
-                )
-            ).scalars().all()
-            if row.company_id != company_id and not (row.payload or {}).get("isDemo")
-        ]
+        fallback = (
+            await find_fallback_company(
+                session,
+                user_id,
+                exclude_company_id=company_id,
+                include_demo=False,
+            )
+            if is_current
+            else None
+        )
 
     if not is_current:
         await purge_company(user_id, company_id, name)
@@ -2160,14 +2161,24 @@ async def delete_demo_company(user_id: str, company_id: str) -> dict[str, Any]:
 
     # 删掉当前演示账套后必须仍有账可用：没有真实账套时补一本空白正式账套，
     # 而不是把用户留在无账套状态（登录签发不出带 company_id 的令牌）。
-    if others:
-        next_company_id = others[0].company_id
+    if fallback is not None:
+        next_company_id = fallback.company_id
     else:
         replacement = await create_company(user_id, EMPTY_COMPANY_NAME)
         next_company_id = str(replacement["company_id"])
     # purge_company 拒绝删除「当前公司」，所以必须先切走再删，并签发指向新主体的 JWT
     await set_user_current_company(user_id, next_company_id)
-    await purge_company(user_id, company_id, name)
+    try:
+        await purge_company(user_id, company_id, name)
+    except Exception:
+        try:
+            async with session_scope() as restore_session:
+                restore_user = await restore_session.get(AuthUser, user_id)
+                if restore_user is not None and restore_user.current_company_id == next_company_id:
+                    restore_user.current_company_id = company_id
+        except Exception:  # noqa: BLE001 - 恢复失败不掩盖原始异常
+            logger.exception("恢复用户当前演示账套失败 user=%s demo=%s", user_id, company_id)
+        raise
     access_token = create_access_token({"sub": user_id, "company_id": next_company_id})
     return {
         "deleted": True,

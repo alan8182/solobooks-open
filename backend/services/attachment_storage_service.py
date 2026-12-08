@@ -116,6 +116,7 @@ def _serialize(
     *,
     with_import_rows: bool = False,
     relation: str | None = None,
+    company: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     parsed = row.parsed_json if isinstance(row.parsed_json, dict) else None
     is_xml_invoice = row.document_type == "einvoice_xml" or bool(parsed and "items" in parsed)
@@ -142,7 +143,15 @@ def _serialize(
     if relation:
         data["relation"] = relation
     if with_import_rows and parsed and is_xml_invoice:
-        data["importRows"] = einvoice_xml_service.build_import_rows(parsed, direction="expense")
+        import_rows, import_warnings = _attachment_import_rows(parsed, company)
+        data["importRows"] = import_rows
+        if import_warnings and data.get("parsedSummary"):
+            summary = data["parsedSummary"]
+            warnings = list(summary.get("warnings") or [])
+            for warning in import_warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
+            data["parsedSummary"] = {**summary, "warnings": warnings}
     return data
 
 
@@ -156,6 +165,25 @@ def _detect_direction(parsed: dict[str, Any], company: dict[str, Any] | None) ->
     if tax_id and seller_tax_id == tax_id:
         return "income", None
     return "expense", "未能按公司税号判定方向，默认按进项（费用票）处理，请在预览中确认"
+
+
+RED_INVOICE_DRAFT_WARNING = "红字发票暂不支持一键生成凭证草稿，请用 Excel 导入红冲行"
+
+
+def _attachment_import_rows(
+    parsed: dict[str, Any], company: dict[str, Any] | None
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """原件 → 导入行（单一口径）：红字不生成草稿；方向按公司税号判定。
+
+    上传当次预览与「未匹配原件 → 生成凭证草稿」必须共用本函数，否则两处口径会漂移：
+    红字票在暂存区被当成正数草稿、销项票被固定成进项。
+    """
+    if not parsed.get("isBlue", True):
+        return [], [RED_INVOICE_DRAFT_WARNING]
+    direction, direction_warning = _detect_direction(parsed, company)
+    rows = einvoice_xml_service.build_import_rows(parsed, direction=direction)
+    warnings = [direction_warning] if direction_warning else []
+    return rows, warnings
 
 
 def _match_warnings(parsed: dict[str, Any], invoice: Invoice) -> list[str]:
@@ -263,14 +291,8 @@ async def _persist_one(
         if matched is not None:
             warnings.extend(_match_warnings(parsed, matched))
         else:
-            direction, direction_warning = _detect_direction(parsed, company)
-            if direction_warning:
-                warnings.append(direction_warning)
-            if not parsed.get("isBlue", True):
-                warnings.append("红字发票暂不支持一键生成草稿，请走 Excel 导入的红冲行")
-                import_rows = []
-            else:
-                import_rows = einvoice_xml_service.build_import_rows(parsed, direction=direction)
+            import_rows, import_warnings = _attachment_import_rows(parsed, company)
+            warnings.extend(import_warnings)
 
     attachment_id = f"att-{uuid4().hex[:24]}"
     stored_name = f"{attachment_id}.{ext}"
@@ -439,7 +461,8 @@ async def list_attachments(
                 .order_by(Attachment.created_at.desc(), Attachment.id.desc())
             )
         ).scalars().all()
-    items = [_serialize(row, with_import_rows=parked) for row in rows]
+    company = await get_company(company_id) if parked else None
+    items = [_serialize(row, with_import_rows=parked, company=company) for row in rows]
     return {"items": items, "total": len(items)}
 
 

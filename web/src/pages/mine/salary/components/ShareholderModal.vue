@@ -6,6 +6,8 @@ import {
 } from 'naive-ui'
 import { addShareholder, updateShareholder } from '@/api/shareholders'
 import type { Shareholder, ShareholderInput } from '@/api/shareholders'
+import { useAuthStore } from '@/stores/auth'
+import { getEntityTerms } from '@/utils/entityTerms'
 
 const props = defineProps<{
   show: boolean
@@ -19,6 +21,8 @@ const emit = defineEmits<{
 }>()
 
 const message = useMessage()
+const authStore = useAuthStore()
+const ownerLabel = computed(() => getEntityTerms(authStore.currentCompany?.type).ownerRole)
 const saving = ref(false)
 
 const form = ref({
@@ -77,7 +81,7 @@ const canSyncEmployee = computed(() =>
 async function handleSave() {
   const name = form.value.name.trim()
   if (!name) {
-    message.warning('请填写股东姓名')
+    message.warning(`请填写${ownerLabel.value}姓名`)
     return
   }
   saving.value = true
@@ -98,11 +102,11 @@ async function handleSave() {
     if (payload.syncEmployeeOwner) {
       message.success(
         (saved as any).employeeOwnerSynced
-          ? '股东已保存，已同步员工档案的「是否是老板」'
-          : '股东已保存；员工档案里没有同名在职员工，未同步税务标记',
+          ? `${ownerLabel.value}已保存，已同步员工档案的「是否是老板」`
+          : `${ownerLabel.value}已保存；员工档案里没有同名在职员工，未同步税务标记`,
       )
     } else {
-      message.success('股东已保存')
+      message.success(`${ownerLabel.value}已保存`)
     }
     emit('update:show', false)
     emit('saved')
@@ -123,16 +127,16 @@ defineExpose({ form, handleSave })
     preset="card"
     class="shareholder-modal"
     style="width: 480px; max-width: 96vw;"
-    title="股东"
+    :title="ownerLabel"
     :mask-closable="!saving"
     @update:show="(val: boolean) => emit('update:show', val)"
   >
     <NForm label-placement="top" :show-feedback="false">
       <div class="sh-form-grid">
-        <NFormItem label="股东姓名">
+        <NFormItem :label="`${ownerLabel}姓名`">
           <NInput v-model:value="form.name" placeholder="个人姓名或法人名称" maxlength="50" />
         </NFormItem>
-        <NFormItem label="股东类型">
+        <NFormItem :label="`${ownerLabel}类型`">
           <NSelect v-model:value="form.entityType" :options="entityOptions" />
         </NFormItem>
         <NFormItem label="认缴出资（元）">

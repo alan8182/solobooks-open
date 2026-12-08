@@ -14,6 +14,8 @@ const props = withDefaults(defineProps<{
   employees: Employee[]
   departments: DepartmentItem[]
   canImport?: boolean
+  /** 当前选中的工资月份：离职归档时同步移除该月草稿行 */
+  selectedMonth?: string
 }>(), {
   canImport: true,
 })
@@ -53,8 +55,18 @@ function handleArchive(emp: Employee) {
     positiveText: '确认归档',
     onConfirm: async () => {
       try {
-        await deleteEmployee(emp.id!)
-        message.success(`员工“${emp.name}”已离职归档`)
+        const result = await deleteEmployee(
+          emp.id!,
+          props.selectedMonth ? { month: props.selectedMonth } : undefined,
+        )
+        const note = result?.sheetSync === 'removed'
+          ? '，并从本月草稿工资表移除'
+          : result?.sheetSync === 'not_draft'
+            ? '；本月工资表已计提，未改动（如需调整请先冲销计提）'
+            : result?.sheetSync === 'read_only'
+              ? '；当前月份早于账套启用月，未改动'
+              : ''
+        message.success(`员工“${emp.name}”已离职归档${note}`)
         emit('archived')
       } catch (err: any) {
         message.error(err.response?.data?.detail || '归档员工失败')
@@ -87,7 +99,7 @@ function handleArchive(emp: Employee) {
       <div class="toolbar-left">
         <span class="toolbar-hint">
           <i class="ri-information-line" />
-          花名册是月度工资表的基准数据源，修改后将自动联动同步至当月草稿工资表。
+          花名册是月度工资表的基准数据源，修改后会自动同步至当月草稿工资表；已计提月份不受影响。
         </span>
       </div>
       <div class="toolbar-right">

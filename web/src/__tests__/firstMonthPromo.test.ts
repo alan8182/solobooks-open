@@ -161,6 +161,9 @@ describe('新人首月 AI 体验包前端流转', () => {
     const wrapper = mount(QuotaLowBanner)
     mountedWrapper = wrapper
     expect(wrapper.find('.quota-low-banner').exists()).toBe(true)
+    expect(wrapper.find('.banner-badge').text()).toContain('新人首月限时')
+    expect(wrapper.find('.banner-price-amount').text()).toBe('1')
+    expect(wrapper.find('.banner-price-original').text()).toContain('原价 ¥80')
     expect(wrapper.text()).toContain('¥1 解锁 80 万')
     expect(wrapper.text()).toContain('升级标准版 ¥598/年')
 

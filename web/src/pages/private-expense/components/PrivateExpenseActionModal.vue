@@ -263,6 +263,7 @@ async function handleSettle() {
                 v-model:formatted-value="transferForm.occur_date"
                 value-format="yyyy-MM-dd"
                 type="date"
+                fast-month-select
                 style="width: 100%;"
               />
             </NFormItem>
@@ -355,6 +356,7 @@ async function handleSettle() {
               v-model:formatted-value="settleForm.settled_at"
               value-format="yyyy-MM-dd"
               type="date"
+              fast-month-select
               style="width: 100%;"
             />
           </NFormItem>

@@ -20,7 +20,8 @@ from db.base import Base
 from db.session import get_engine, session_scope
 import db.models  # noqa: F401
 from db.models import JournalEntry, SourceTransaction
-from services.account_mapper import get_voucher_hint
+from services.account_mapper import get_voucher_hint, normalize_entry_income_tax_payload
+from services.company_entity_service import normalize_entity_type
 from services.accounting_core_service import (
     _resolve_custom_account_override,
     _sync_projection,
@@ -84,7 +85,10 @@ async def save_entry(
     backfill_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     async with session_scope() as session:
-        await ensure_tenant(session, company_id, user_id)
+        company, _ = await ensure_tenant(session, company_id, user_id)
+        if not trusted_voucher:
+            entity_type = normalize_entity_type((company.payload or {}).get("type") if company else None)
+            entry = normalize_entry_income_tax_payload(entry, entity_type)
         if not trusted_voucher and entry.get("accountCode"):
             resolved_acct = await _resolve_custom_account_override(
                 session,

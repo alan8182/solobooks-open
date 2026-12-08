@@ -101,18 +101,18 @@ const statusText = computed(() =>
 )
 
 // ── 主体建账信息确认卡 ──────────────────────────────────────────
-const BETA_RESTRICTED_ENTITY_TYPES = new Set(['个体工商户', '个人独资企业'])
 const rawEntityType = String(payload.value.type || '有限责任公司')
 const companyForm = reactive({
   onboardingType: String(payload.value.onboardingType || 'new'),
   name: String(payload.value.name || ''),
   taxId: String(payload.value.taxId || ''),
-  type: local.status === 'pending' && BETA_RESTRICTED_ENTITY_TYPES.has(rawEntityType) ? '有限责任公司' : rawEntityType,
+  type: rawEntityType,
   taxpayerType: String(payload.value.taxpayerType || '小规模纳税人'),
   startDate: String(payload.value.startDate || ''),
   incorporationDate: String(payload.value.incorporationDate || ''),
   industry: String(payload.value.industry || ''),
   vatFilingCycle: String(payload.value.vatFilingCycle || 'quarter'),
+  auditCollectionConfirmed: String(payload.value.taxCollectionMethod || '') === 'audit',
 })
 
 const ONBOARDING_OPTIONS = [
@@ -121,12 +121,9 @@ const ONBOARDING_OPTIONS = [
 ]
 const ENTITY_TYPE_OPTIONS = [
   { label: '有限责任公司', value: '有限责任公司' },
-  { label: '个人独资企业（内测中）', value: '个人独资企业', disabled: true },
-  { label: '个体工商户（内测中）', value: '个体工商户', disabled: true },
+  { label: '个人独资企业', value: '个人独资企业' },
+  { label: '个体工商户', value: '个体工商户' },
 ]
-function openBetaContact() {
-  window.dispatchEvent(new CustomEvent('solo:open-beta-contact'))
-}
 const TAXPAYER_OPTIONS = [
   { label: '小规模纳税人', value: '小规模纳税人' },
   { label: '一般纳税人', value: '一般纳税人' },
@@ -453,6 +450,10 @@ async function approveSingle() {
       message.warning('公司成立日期不能晚于账套启用日期')
       return
     }
+    if (companyForm.type !== '有限责任公司' && !companyForm.auditCollectionConfirmed) {
+      message.warning('请确认本主体为查账征收（定期定额/核定征收暂不适用）')
+      return
+    }
     return doApprove({
       edits: {
         '0': {
@@ -465,6 +466,7 @@ async function approveSingle() {
           incorporationDate: companyForm.incorporationDate.trim(),
           industry: companyForm.industry.trim(),
           vatFilingCycle: companyForm.vatFilingCycle,
+          ...(companyForm.type !== '有限责任公司' ? { taxCollectionMethod: 'audit' } : {}),
         },
       },
     })
@@ -585,6 +587,11 @@ async function reject() {
 const batchResults = computed(() => {
   const items = (local.result as Record<string, unknown> | null)?.items
   return Array.isArray(items) ? (items as Record<string, unknown>[]) : null
+})
+// 来源图片归档失败不回滚已入账凭证，但必须在结果卡片上明确提示
+const imageArchiveWarnings = computed(() => {
+  const warnings = (local.result as Record<string, unknown> | null)?.imageArchiveWarnings
+  return Array.isArray(warnings) && warnings.length ? warnings.map(String).join('；') : ''
 })
 function resultLine(r: Record<string, unknown>): string {
   if (r.status === 'booked') return `已入账 ${(r.voucherRef as string) || ''}`.trim()
@@ -731,10 +738,13 @@ const approveText = computed(() => {
               v-model:value="companyForm.type"
               :options="ENTITY_TYPE_OPTIONS"
               size="tiny"
+              @update:value="companyForm.auditCollectionConfirmed = false"
             />
-            <div class="field-beta-hint">
-              个体户 / 个独内测中，
-              <button type="button" class="field-beta-link" @click="openBetaContact">加微信申请内测</button>
+            <div v-if="companyForm.type !== '有限责任公司'" class="field-beta-hint">
+              <NCheckbox v-model:checked="companyForm.auditCollectionConfirmed" size="small">
+                已确认本主体为查账征收（非定期定额/核定征收）
+              </NCheckbox>
+              <div style="margin-top: 2px">可在电子税务局 → 税费种认定查看征收方式</div>
             </div>
           </template>
           <span v-else class="field-value">{{ companyForm.type }}</span>
@@ -1074,6 +1084,9 @@ const approveText = computed(() => {
     <div class="card-result" v-else-if="local.status === 'approved' && isBatch && !batchResults?.some((r) => r.status === 'booked')">
       未入账任何一笔
     </div>
+    <div class="card-result warning" v-if="local.status === 'approved' && imageArchiveWarnings">
+      {{ imageArchiveWarnings }}
+    </div>
 
     <div class="card-actions" v-if="local.status === 'pending'">
       <div class="card-actions-left">
@@ -1096,6 +1109,7 @@ const approveText = computed(() => {
           size="small"
           type="primary"
           :loading="busy.approving"
+          :disabled="isCompanySetup && companyForm.type !== '有限责任公司' && !companyForm.auditCollectionConfirmed"
           @click="isBatch ? approveBatch() : approveSingle()"
         >
           {{ approveText }}
@@ -1357,6 +1371,9 @@ const approveText = computed(() => {
 }
 .card-result.rejected {
   color: var(--solo-text-muted, #636e7c);
+}
+.card-result.warning {
+  color: var(--solo-warning, #a05c10);
 }
 .card-actions {
   display: flex;

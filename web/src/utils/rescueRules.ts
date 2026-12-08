@@ -293,6 +293,87 @@ export const RESCUE_RULES: Record<string, RescueRule> = {
       { label: '知道了', kind: 'ghost' },
     ],
   },
+
+  BANK_STATEMENT_MATCHED: {
+    code: 'BANK_STATEMENT_MATCHED',
+    title: '无法删除：流水已匹配凭证',
+    severity: 'blocker',
+    reason: (ctx) => {
+      const count = typeof ctx.count === 'number' && ctx.count > 0 ? ctx.count : 1
+      const voucherNos = Array.isArray(ctx.voucherNos)
+        ? (ctx.voucherNos as unknown[]).map((v) => text(v)).filter(Boolean)
+        : []
+      const singleNo = text(ctx.voucherNo)
+      const voucherHint = voucherNos.length
+        ? voucherNos.slice(0, 3).join('、')
+        : singleNo
+      const statements = Array.isArray(ctx.statements)
+        ? (ctx.statements as Array<Record<string, unknown>>)
+        : []
+      const firstStmt = statements[0]
+      const stmtSummary = firstStmt
+        ? `（如 ${[text(firstStmt.date), text(firstStmt.description)].filter(Boolean).join(' ')}）`
+        : ''
+      const refText = voucherHint ? `（关联凭证 ${voucherHint}）` : ''
+      return `选中的流水中有 ${count} 条已匹配凭证${refText}${stmtSummary}。请先在银行对账页点击该流水的「取消匹配」，解除核销后再删除`
+    },
+    actions: (ctx) => {
+      const entryId = entryIdOf(ctx)
+      const actions: RescueAction[] = []
+      if (entryId) {
+        actions.push({ label: '查看关联凭证', kind: 'primary', path: `/vouchers/${entryId}` })
+      }
+      actions.push({ label: '返回去取消匹配', kind: 'ghost' })
+      return actions
+    },
+  },
+
+  BANK_STATEMENT_HAS_VOUCHER: {
+    code: 'BANK_STATEMENT_HAS_VOUCHER',
+    title: '无法删除：流水已生成凭证',
+    severity: 'blocker',
+    reason: (ctx) => {
+      const voucherNo = text(ctx.voucherNo)
+      const status = text(ctx.status)
+      const refText = voucherNo ? `凭证「${voucherNo}」` : '关联凭证'
+      const statusText = status === 'draft' || status === 'pending_review'
+        ? '目前为草稿/待复核状态，请先删除该凭证后再删除流水'
+        : '已经过账锁定，请先冲销该凭证后再删除流水'
+      return `该银行流水已直接生成${refText}，${statusText}`
+    },
+    actions: (ctx) => {
+      const entryId = entryIdOf(ctx)
+      const actions: RescueAction[] = []
+      if (entryId) {
+        actions.push({ label: '定位这张凭证', kind: 'primary', path: `/vouchers/${entryId}` })
+      }
+      actions.push({
+        label: '看凭证列表',
+        kind: entryId ? 'secondary' : 'primary',
+        path: '/vouchers',
+      })
+      actions.push({ label: '返回', kind: 'ghost' })
+      return actions
+    },
+  },
+
+  BANK_STATEMENT_PERIOD_CLOSED: {
+    code: 'BANK_STATEMENT_PERIOD_CLOSED',
+    title: '无法删除：所属月份已结账',
+    severity: 'recoverable',
+    reason: (ctx) => {
+      const periods = Array.isArray(ctx.periods)
+        ? (ctx.periods as unknown[]).map((p) => text(p)).filter(Boolean)
+        : []
+      const period = periods.length ? periods.slice(0, 3).join('、') : (text(ctx.period) || '该月份')
+      const count = typeof ctx.count === 'number' && ctx.count > 0 ? ctx.count : 1
+      return `${period} 期间已结账锁定（涉及 ${count} 条流水），为保证账簿一致性不允许直接删除。如尚未对外报税，可先到「月末结账」反结账后再删除`
+    },
+    actions: () => [
+      { label: '去月末结账', kind: 'primary', path: '/closing-wizard' },
+      { label: '返回', kind: 'ghost' },
+    ],
+  },
 }
 
 /**

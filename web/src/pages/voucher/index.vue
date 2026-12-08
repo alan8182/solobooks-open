@@ -878,6 +878,7 @@ onMounted(() => {
           <NDatePicker
             v-model:formatted-value="accrualForm.businessDate"
             type="date"
+            fast-month-select
             value-format="yyyy-MM-dd"
             style="width: 100%;"
           />
@@ -887,6 +888,7 @@ onMounted(() => {
           <NDatePicker
             v-model:formatted-value="accrualForm.expectedInvoiceDate"
             type="date"
+            fast-month-select
             value-format="yyyy-MM-dd"
             style="width: 100%;"
           />

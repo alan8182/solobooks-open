@@ -297,3 +297,28 @@ class TestHttpWriteToolCall:
         actions = asyncio.run(_pending_actions("mcp_m1_http"))
         assert len(actions) == 1
         assert actions[0].payload["title"] == "咨询服务收入"
+
+
+async def test_propose_tools_return_confirm_url(monkeypatch):
+    """propose_voucher / propose_vouchers 必须返回不含令牌的窄窗 confirmUrl。"""
+    import config
+    from agent.mcp_server import _mcp_identity, mcp
+
+    monkeypatch.setattr(config, "APP_PUBLIC_URL", "https://solobooks.example.com/")
+    raw = await _issue_raw_token("mcp_m1_confirm_url", scopes="read,write:draft")
+    identity = await _validate(raw)
+    assert identity is not None
+    token = _mcp_identity.set(identity)
+    try:
+        single = await _call_mcp_tool(mcp, "propose_voucher", dict(PROPOSAL_ARGS))
+        batch = await _call_mcp_tool(mcp, "propose_vouchers", {"proposals": [dict(PROPOSAL_ARGS)]})
+    finally:
+        _mcp_identity.reset(token)
+
+    for payload in (single, batch):
+        url = payload.get("confirmUrl") or ""
+        assert url.startswith("https://solobooks.example.com/pending-actions?")
+        assert f"actionId={payload['actionId']}" in url
+        assert f"companyId={identity.context.company_id}" in url
+        assert "sbk_" not in url
+        assert raw not in url

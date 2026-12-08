@@ -372,10 +372,13 @@ def _build_prompts(mcp: FastMCP) -> None:
                 "4. 只有令牌具备 write:draft 时，才可按 findingId 调用 propose_match、propose_statement_vouchers、"
                 "propose_accrual 或 propose_asset_closure（后者引用 ASSET_CLOSURE finding）；"
                 "这些只创建待确认草稿，绝不表示已执行；\n"
-                "5. 修复动作确认后重新运行 run_close_checks；最终锁账必须由用户在梭罗记账的「月度结账」向导中完成；\n"
-                "6. 回复时必须原样展示工具返回的 manualClose.url，并渲染为可点击 Markdown 链接；说明该链接会要求登录，"
+                "5. 如果本轮创建了待确认草稿，且当前客户端支持内置浏览器/侧边网页预览，优先用内置浏览器直接打开工具返回的 confirmUrl，"
+                "并在回复中保留原样可点击 Markdown 链接，方便用户在同窗一次点确认；\n"
+                "6. 确认后可重新运行 run_close_checks；最终锁账必须由用户在梭罗记账的「月度结账」向导中完成，"
+                "若客户端支持内置浏览器，也可直接用内置浏览器打开工具返回的 manualClose.url；\n"
+                "7. 回复时必须原样展示工具返回的 manualClose.url，并渲染为可点击 Markdown 链接；说明该链接会要求登录，"
                 "打开后仍会重新检查。禁止把链接说成已经锁账，也禁止寻找或调用任何锁账工具。\n"
-                "最后用老板看得懂的语言汇总：本月当前能否结账、还差什么、哪些草稿待确认，并附上网页锁账入口。"
+                "最后用老板看得懂的语言汇总：本月当前能否结账、还差什么、哪些草稿待确认，并附上网页确认/锁账入口。"
             ),
         )
     )
@@ -392,7 +395,9 @@ def _build_prompts(mcp: FastMCP) -> None:
                 "3. 已有凭证的匹配使用 propose_match；需要新凭证的流水使用 propose_statement_vouchers，"
                 "金额、方向、日期和摘要由服务端从原始流水填充；\n"
                 "4. 只有 write:draft 令牌可以创建草稿；创建后明确说明“待确认、尚未执行”；\n"
-                "5. 输出简表：可生成草稿 / 存在重复风险 / 需要人工核对；把 run_close_checks 返回的 "
+                "5. 若本轮创建了草稿且客户端支持内置浏览器，优先用内置浏览器打开工具返回的 confirmUrl 让用户同窗集中确认；"
+                "若无需继续对账可直接引导结账，也可按需在内置浏览器打开 manualClose.url；\n"
+                "6. 输出简表：可生成草稿 / 存在重复风险 / 需要人工核对；把确认入口与 run_close_checks 返回的 "
                 "manualClose.url 原样展示为可点击 Markdown 链接，锁账仍由用户在「月度结账」向导确认。"
             ),
         )
@@ -405,10 +410,16 @@ def build_mcp_server(name: str = "solobooks") -> FastMCP:
     mcp = FastMCP(
         name,
         instructions=(
-            "梭罗记账 SoloBooks：一人公司及小微企业的 AI 财务官。工具按令牌绑定的公司隔离。"
-            "查询类工具可任意调用；propose_* 写入工具只产生待确认草稿，"
-            "需要用户在梭罗记账产品内确认后才入账。最终锁账不对 MCP 暴露；"
-            "结账检查结果中的 manualClose.url 是登录后网页入口。"
+            "梭罗记账 SoloBooks：一人公司及小微企业的 AI 财务官。工具按令牌绑定的公司隔离。\n"
+            "工作定位与单窗体验指引：\n"
+            "1. 只读查账与经营问数（收支利润、流水、发票、账龄、结账体检）直接在对话中回答，无需跳转页面；\n"
+            "2. 连续多笔单据优先合并调用 propose_vouchers 打包成一张待确认清单，减少打断；\n"
+            "3. propose_* 写入工具只产生待确认草稿，绝不直接入账，最终锁账也不对 MCP 暴露；"
+            "严禁在用户确认前宣称草稿已入账或账期已锁账；\n"
+            "4. 写入工具返回的 confirmUrl（窄窗待确认页）和结账检查返回的 manualClose.url（月度结账向导）"
+            "均为需要登录的网页入口：如果当前客户端（如 WorkBuddy）支持内置浏览器/侧边网页预览，"
+            "一轮起草或结账体检结束后优先直接用内置浏览器打开该 URL，并在回复中保留原样可点击 Markdown 链接，"
+            "让用户在同一个窗口内完成确认或锁账。"
         ),
     )
 

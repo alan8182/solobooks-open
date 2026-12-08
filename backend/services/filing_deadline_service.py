@@ -46,8 +46,9 @@ DYNAMIC_CYCLE_TAX_KINDS = frozenset({"vat", "business_income_iit_prepay"})
 # 无认定表的历史公司仍走 TAX_KINDS 默认清单，行为不变。
 REGISTRATION_ONLY_KINDS = frozenset({"culture_fee", "disability_fund", "other"})
 
-# 不属于税费种认定、但同属法定申报义务的事项：认定表接管征期后仍必须保留，
-# 否则财务报表报送会在用户同步认定表后凭空消失。
+# 认定表不体现的法定申报义务：工商年报全主体必报；财务报表对公司制企业（cit_applicable）
+# 必报，个体户/个独未同步认定表时暂物化，已同步认定表时仅在认定表显式包含 fin_statements 时物化
+# （是否需报送财报取决于主管税局要求）。
 NON_REGISTRATION_OBLIGATIONS = ("fin_statements", "annual_report")
 
 # 申报事项展示顺序（结账向导/税报页按此排序，避免字典序把附加税排到增值税前面）
@@ -82,17 +83,17 @@ TAX_KINDS: Dict[str, Dict[str, str]] = {
     "fin_statements": {
         "name": "财务报表报送",
         "freq": "quarter",
-        "guide": "电子税务局 → 税费申报及缴纳 → 财务报表报送。利润表/资产负债表/现金流量表可在经营报表页导出后上传。",
+        "guide": "电子税务局 → 税费申报及缴纳 → 财务报表报送。利润表/资产负债表/现金流量表可在经营报表页导出后上传；个体工商户是否需报送以主管税局要求为准。",
     },
     "stamp_duty": {
         "name": "印花税",
         "freq": "quarter",
-        "guide": "有买卖合同、租赁合同或股东实缴出资到账时按季申报；没有就做零申报。",
+        "guide": "有买卖合同、租赁合同等应税凭证（公司制企业含实收资本/资本公积增加）时按期申报；个体户/小微企业减半征收，无应税凭证可零申报。",
     },
     "iit_withholding": {
         "name": "个税扣缴",
         "freq": "month",
-        "guide": "每月必须申报；没有员工或没发工资时，也要做零申报。具体步骤看「个税怎么申报？」。",
+        "guide": "有雇员或税局已认定工资薪金扣缴的，需每月在自然人电子税务局（扣缴端）申报；无雇工的个体户如未认定此项可不申报。",
     },
     # 社保费只由 expected_schedule 按工资表逐月物化，内置清单不铺（_legacy_periods 不认这个 freq）。
     "social_insurance": {
@@ -115,12 +116,12 @@ TAX_KINDS: Dict[str, Dict[str, str]] = {
         # freq 仅作 compute_due_date 的解析占位：月报公司按月度期间物化（回落月度规则），
         # 季报公司按季度期间物化。实际周期来自公司配置 businessIncomeIitFilingCycle。
         "freq": "quarter",
-        "guide": "自然人电子税务局 → 经营所得个人所得税月（季）度预缴申报（A 表）。按作业包的累计应纳税所得额核对后申报，查账征收适用。",
+        "guide": "请登录自然人电子税务局（WEB 端 / 扣缴端，非企业电子税务局）→ 经营所得个人所得税月（季）度预缴申报（A 表）。按作业包的累计应纳税所得额核对后申报，查账征收适用。",
     },
     "business_income_iit_annual": {
         "name": "经营所得个税汇算清缴（B 表）",
         "freq": "annual_iit",
-        "guide": "次年 3 月 31 日前完成上一年度经营所得汇算清缴（B 表）。需准备成本费用票据，业主本人工资不得税前扣除需调增；两处以上取得经营所得的需合并办理汇总申报（C 表）。",
+        "guide": "次年 3 月 31 日前通过自然人电子税务局（WEB 端，非企业电子税务局）完成上一年度经营所得汇算清缴（B 表），查账征收适用。需准备成本费用票据，业主本人工资不得税前扣除需调增；两处以上取得经营所得的需合并办理汇总申报（C 表）。",
     },
     "culture_fee": {
         "name": "文化事业建设费",
@@ -627,8 +628,11 @@ async def expected_schedule(company_id: str, year: Optional[int] = None) -> Dict
                 key = (group, period)
                 if key not in items or due < items[key]:
                     items[key] = due
-        # 认定表不体现的法定申报义务：财报报送、工商年报、汇算清缴
-        extra_kinds = list(NON_REGISTRATION_OBLIGATIONS)
+        # 认定表不体现的法定申报义务：工商年报、汇算清缴；财报报送对有限公司必报，
+        # 个体户/个独在已同步认定表且未列明 fin_statements 时不强制物化（视主管税局要求而定）。
+        extra_kinds = ["annual_report"]
+        if cit_applicable:
+            extra_kinds.append("fin_statements")
         extra_kinds.append("cit_annual" if cit_applicable else "business_income_iit_annual")
         for tax_kind in extra_kinds:
             meta = TAX_KINDS.get(tax_kind)
@@ -639,8 +643,20 @@ async def expected_schedule(company_id: str, year: Optional[int] = None) -> Dict
                 if due:
                     items.setdefault((tax_kind, period), due)
     else:
+        include_iit_withholding = True
+        if not cit_applicable:
+            try:
+                from services import headcount_service
+
+                headcount = await headcount_service.get_headcount(company_id, entity_type)
+                if headcount.raw == 0:
+                    include_iit_withholding = False
+            except Exception:  # noqa: BLE001 —— 员工名册读取失败时保守保留个税扣缴待办
+                logger.exception("headcount lookup failed company=%s", company_id)
         for tax_kind, meta in TAX_KINDS.items():
             if tax_kind in REGISTRATION_ONLY_KINDS:
+                continue
+            if tax_kind == "iit_withholding" and not include_iit_withholding:
                 continue
             if not cit_applicable and tax_kind in CORPORATE_INCOME_TAX_KINDS:
                 continue
@@ -928,14 +944,27 @@ async def waive_deadline(
     return result
 
 
-def deadline_todos(deadlines: List[Dict[str, Any]], *, window_days: int = 14) -> List[Dict[str, Any]]:
-    """把临近征期（默认 14 天内/逾期 60 天内）转成 todo 形态，供 todo_service 注入。
+ANNUAL_SETTLEMENT_TAX_KINDS = frozenset({"business_income_iit_annual", "cit_annual"})
+
+
+def deadline_todos(
+    deadlines: List[Dict[str, Any]],
+    *,
+    window_days: int = 14,
+    annual_window_days: int = 60,
+) -> List[Dict[str, Any]]:
+    """把临近征期（默认 14 天内、年度汇算 60 天内 / 逾期 60 天内）转成 todo 形态，供 todo_service 注入。
 
     逾期超过 60 天的历史征期不再制造待办噪音（在税报页仍可见，可手动补记/豁免）。
     """
     todos: List[Dict[str, Any]] = []
     for d in deadlines:
-        if d["status"] != "pending" or d["daysLeft"] > window_days or d["daysLeft"] < -60:
+        effective_window = (
+            max(window_days, annual_window_days)
+            if d.get("taxKind") in ANNUAL_SETTLEMENT_TAX_KINDS
+            else window_days
+        )
+        if d["status"] != "pending" or d["daysLeft"] > effective_window or d["daysLeft"] < -60:
             continue
         overdue = d["daysLeft"] < 0
         days_text = f"已逾期 {-d['daysLeft']} 天" if overdue else f"剩 {d['daysLeft']} 天"

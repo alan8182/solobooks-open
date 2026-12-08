@@ -66,12 +66,12 @@ watch(
 
 /* ── 切换账套 ──────────────────────────────────────────────────── */
 
-// 换公司必须清空：标签里缓存的是上一套账的页面实例，留着就是串账
+// 换公司必须清空：标签里缓存的是上一套账的页面实例，留着就是串账；
+// 同时推进作用域代际，让当前页重新挂载、用新账套数据重拉（见 tabs.scopeEpoch）
 watch(
   () => authStore.currentCompanyId,
   () => {
-    tabsStore.reset()
-    tabsStore.open(route)
+    tabsStore.resetForCompanySwitch(route)
   },
 )
 

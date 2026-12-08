@@ -63,22 +63,22 @@ def test_vat_assist_marks_complete_below_threshold_sales_ready_for_review():
 
 def test_vat_assist_applies_one_percent_rate_above_threshold():
     entries = [entry(
-        "sale", "2026-06-10", "1002", "5001", "101000.00",
+        "sale", "2026-06-10", "1002", "5001", "202000.00",
         invoiceType="增值税普通发票", invoiceNumber="INV-002", vatSalesCategory="services",
     )]
 
     result = build_small_scale_vat_assist(entries, "2026-06", "month")
 
     assert result["isBelowThreshold"] is False
-    assert result["taxableBase"] == Decimal("100000.00")
-    assert result["vatBeforeRelief"] == Decimal("3000.00")
-    assert result["vatReduction"] == Decimal("2000.00")
-    assert result["totalVatPayable"] == Decimal("1000.00")
-    assert result["cityMaintenanceTax"] == Decimal("35.00")
-    assert result["educationSurcharge"] == Decimal("15.00")
-    assert result["localEducationSurcharge"] == Decimal("10.00")
+    assert result["taxableBase"] == Decimal("200000.00")
+    assert result["vatBeforeRelief"] == Decimal("6000.00")
+    assert result["vatReduction"] == Decimal("4000.00")
+    assert result["totalVatPayable"] == Decimal("2000.00")
+    assert result["cityMaintenanceTax"] == Decimal("70.00")
+    assert result["educationSurcharge"] == Decimal("30.00")
+    assert result["localEducationSurcharge"] == Decimal("20.00")
     fields = {field["code"]: field for field in result["filingFields"]}
-    assert fields["simple.services.rate_1"]["amount"] == Decimal("100000.00")
+    assert fields["simple.services.rate_1"]["amount"] == Decimal("200000.00")
     assert fields["simple.services.exempt"]["amount"] == Decimal("0.00")
 
 
@@ -139,3 +139,114 @@ def test_vat_assist_splits_invoiced_and_uninvoiced_sales_for_form_mode():
     assert result["totalSales"] == Decimal("70.00")
     assert result["readyToFile"] is False
     assert "1笔销售缺少发票类型或号码" in result["blockingIssues"][0]
+
+
+def test_small_scale_vat_exact_threshold_300k_is_exempt():
+    """季度不含税销售额恰好等于 300,000.00（含本数）应免征增值税及附加。"""
+    entries = [
+        entry(
+            "exact-300k", "2026-06-15", "1002", "5001", "300000.00",
+            invoiceType="增值税普通发票", invoiceNumber="INV-300K",
+            vatSalesCategory="services", vatSeparated=True,
+        ),
+    ]
+
+    result = build_small_scale_vat_assist(entries, "2026-Q2", "quarter")
+
+    assert result["totalSales"] == Decimal("300000.00")
+    assert result["isBelowThreshold"] is True
+    assert result["exemptionApplied"] is True
+    assert result["specialInvoiceSales"] == Decimal("0.00")
+    assert result["vatExemption"] == Decimal("9000.00")
+    assert result["vatReduction"] == Decimal("0.00")
+    assert result["totalVatPayable"] == Decimal("0.00")
+    assert result["cityMaintenanceTax"] == Decimal("0.00")
+    assert result["educationSurcharge"] == Decimal("0.00")
+    assert result["localEducationSurcharge"] == Decimal("0.00")
+    fields = {field["code"]: field for field in result["filingFields"]}
+    assert fields["simple.services.exempt"]["amount"] == Decimal("300000.00")
+
+
+def test_small_scale_vat_below_threshold_with_special_invoice_taxes_special_only():
+    """未超起征点但开具专票：仅专票部分按 1% 计税并缴城建税，普票/未开票仍免征，两项教育附加免征。"""
+    entries = [
+        entry(
+            "special-sale", "2026-05-10", "1002", "5001", "100000.00",
+            invoiceType="数电专票", invoiceNumber="SP-001",
+            vatSalesCategory="services", vatSeparated=True,
+        ),
+        entry(
+            "general-sale", "2026-05-20", "1002", "5001", "50000.00",
+            invoiceType="增值税普通发票", invoiceNumber="GP-001",
+            vatSalesCategory="services", vatSeparated=True,
+        ),
+        entry(
+            "unbilled-goods", "2026-06-05", "1002", "5001", "30000.00",
+            billingStatus="no_invoice",
+            vatSalesCategory="goods_labor", vatSeparated=True,
+        ),
+    ]
+
+    result = build_small_scale_vat_assist(entries, "2026-Q2", "quarter")
+
+    assert result["totalSales"] == Decimal("180000.00")
+    assert result["specialInvoiceSales"] == Decimal("100000.00")
+    assert result["isBelowThreshold"] is True
+    assert result["vatReduction"] == Decimal("2000.00")
+    assert result["totalVatPayable"] == Decimal("1000.00")
+    assert result["vatExemption"] == Decimal("2400.00")
+    assert result["cityMaintenanceTax"] == Decimal("35.00")
+    assert result["educationSurcharge"] == Decimal("0.00")
+    assert result["localEducationSurcharge"] == Decimal("0.00")
+    assert result["surchargeTotal"] == Decimal("35.00")
+    fields = {field["code"]: field for field in result["filingFields"]}
+    assert fields["simple.services.rate_1"]["amount"] == Decimal("100000.00")
+    assert fields["simple.goods.rate_1"]["amount"] == Decimal("0.00")
+    assert fields["simple.services.exempt"]["amount"] == Decimal("50000.00")
+    assert fields["simple.goods.exempt"]["amount"] == Decimal("30000.00")
+    assert any("专用发票" in w for w in result["warnings"])
+
+
+def test_small_scale_vat_below_threshold_special_invoice_respects_3pct_rate():
+    """未超起征点但公司按 3% 征收率开具专票时，专票按 3% 计税且不计 1% 减税额。"""
+    entries = [
+        entry(
+            "special-3pct", "2026-05-10", "1002", "5001", "100000.00",
+            invoiceType="增值税专用发票", invoiceNumber="SP-3PCT",
+            vatSalesCategory="services", vatSeparated=True,
+        ),
+    ]
+
+    result = build_small_scale_vat_assist(entries, "2026-Q2", "quarter", rate_value=Decimal("0.03"))
+
+    assert result["isBelowThreshold"] is True
+    assert result["vatReduction"] == Decimal("0.00")
+    assert result["totalVatPayable"] == Decimal("3000.00")
+    assert result["cityMaintenanceTax"] == Decimal("105.00")
+    assert result["educationSurcharge"] == Decimal("0.00")
+    assert result["localEducationSurcharge"] == Decimal("0.00")
+    fields = {field["code"]: field for field in result["filingFields"]}
+    assert fields["simple.services.rate_3"]["amount"] == Decimal("100000.00")
+    assert fields["simple.services.rate_1"]["amount"] == Decimal("0.00")
+
+
+def test_small_scale_vat_above_threshold_applies_half_surcharges():
+    """超过起征点后全额按 1% 计税，且城建税/教育费附加/地方教育附加均按减半征收计提。"""
+    entries = [
+        entry(
+            "above-400k", "2026-06-15", "1002", "5001", "400000.00",
+            invoiceType="增值税普通发票", invoiceNumber="INV-400K",
+            vatSalesCategory="goods_labor", vatSeparated=True,
+        ),
+    ]
+
+    result = build_small_scale_vat_assist(entries, "2026-Q2", "quarter")
+
+    assert result["isBelowThreshold"] is False
+    assert result["totalVatPayable"] == Decimal("4000.00")
+    assert result["vatReduction"] == Decimal("8000.00")
+    assert result["vatExemption"] == Decimal("0.00")
+    assert result["cityMaintenanceTax"] == Decimal("140.00")
+    assert result["educationSurcharge"] == Decimal("60.00")
+    assert result["localEducationSurcharge"] == Decimal("40.00")
+    assert result["surchargeTotal"] == Decimal("240.00")

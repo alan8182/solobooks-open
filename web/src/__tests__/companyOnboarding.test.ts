@@ -8,6 +8,7 @@ import {
   companyCreateLandingPath,
   createSuccessSwitchNotice,
   deriveStartDateFromIncorporation,
+  inferEntityTypeFromCompanyName,
   parseCompanyCreateQuery,
 } from '@/utils/companyOnboarding'
 
@@ -86,5 +87,32 @@ describe('新成立公司启用日期默认带入成立日期', () => {
     expect(
       deriveStartDateFromIncorporation({ ...base, startDate: '2026-03-15' }),
     ).toBeNull()
+  })
+})
+
+describe('根据公司名称推断主体类型', () => {
+  it('含个体工商或个体户时推断为个体工商户', () => {
+    expect(inferEntityTypeFromCompanyName('杭州西湖区某餐饮个体工商户')).toBe('个体工商户')
+    expect(inferEntityTypeFromCompanyName('余杭个体工商')).toBe('个体工商户')
+    expect(inferEntityTypeFromCompanyName('张三餐饮个体户')).toBe('个体工商户')
+  })
+
+  it('含个人独资时推断为个人独资企业', () => {
+    expect(inferEntityTypeFromCompanyName('上海星辰设计个人独资企业')).toBe('个人独资企业')
+    expect(inferEntityTypeFromCompanyName('杭州某某个人独资')).toBe('个人独资企业')
+  })
+
+  it('含有限责任公司或有限公司（排除股份有限公司）时推断为有限责任公司', () => {
+    expect(inferEntityTypeFromCompanyName('杭州芥子星辰科技有限公司')).toBe('有限责任公司')
+    expect(inferEntityTypeFromCompanyName('浙江某供应链有限责任公司')).toBe('有限责任公司')
+    expect(inferEntityTypeFromCompanyName('某某股份有限公司')).toBeNull()
+  })
+
+  it('无明确组织形式关键词（工作室/商行/经营部/空值）时返回 null 不强猜', () => {
+    expect(inferEntityTypeFromCompanyName('某某创意工作室')).toBeNull()
+    expect(inferEntityTypeFromCompanyName('杭州城西建材商行')).toBeNull()
+    expect(inferEntityTypeFromCompanyName('张记百货经营部')).toBeNull()
+    expect(inferEntityTypeFromCompanyName('   ')).toBeNull()
+    expect(inferEntityTypeFromCompanyName(null)).toBeNull()
   })
 })

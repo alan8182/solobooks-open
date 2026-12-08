@@ -14,6 +14,7 @@ import {
 } from '@/api/salary'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { useAuthStore } from '@/stores/auth'
+import { getEntityTerms } from '@/utils/entityTerms'
 import { getRdProjects } from '@/api/rd'
 import type { RdProject } from '@/api/types'
 import SalarySheetTab from './salary/components/SalarySheetTab.vue'
@@ -31,6 +32,7 @@ const route = useRoute()
 const message = useMessage()
 const viewStore = useWorkspaceViewStore()
 const authStore = useAuthStore()
+const entityTerms = computed(() => getEntityTerms(authStore.currentCompany?.type))
 
 const activeTab = ref<'sheet' | 'annual-bonus' | 'roster' | 'shareholders'>('sheet')
 const bonusTabRef = ref<InstanceType<typeof AnnualBonusTab> | null>(null)
@@ -283,7 +285,7 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions(),
       <NTabs v-model:value="activeTab" type="segment" class="salary-tabs">
         <NTab name="sheet">月度工资表</NTab>
         <NTab name="roster">员工花名册 · {{ employees.length }}</NTab>
-        <NTab name="shareholders">股东</NTab>
+        <NTab name="shareholders">{{ entityTerms.ownerRole }}</NTab>
         <NTab name="annual-bonus">年终奖</NTab>
       </NTabs>
     </div>
@@ -318,6 +320,7 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions(),
         :employees="employees"
         :departments="departments"
         :can-import="authStore.canPost"
+        :selected-month="selectedMonth"
         @add="openAddEmployee"
         @edit="openEditEmployee"
         @import="showEmployeeImport = true"
@@ -350,6 +353,7 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions(),
       :department-options="departmentOptions"
       :selected-month="selectedMonth"
       :is-draft-sheet="sheet?.status === 'draft'"
+      :sheet-status="sheet?.status ?? null"
       :payroll-rates="payrollRates"
       @saved="onEmployeeChanged"
       @open-rates="showRates = true"

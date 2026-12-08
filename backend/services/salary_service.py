@@ -14,6 +14,7 @@ from decimal import Decimal
 from fractions import Fraction
 from typing import Any, Dict, List, Optional
 
+from services.company_entity_service import get_company_entity_type, pays_corporate_income_tax
 from services.database import get_conn
 from services.json_utils import json_dumps
 from services.entry_service import save_entry
@@ -653,6 +654,364 @@ async def recalculate_draft_withholdings(
     return await get_or_create_salary_sheet(company_id, month)
 
 
+async def sync_draft_sheet_roster(
+    company_id: str,
+    month: str,
+    *,
+    employee_ids: Optional[list[str]] = None,
+    ignore_non_draft: bool = False,
+) -> Dict[str, Any]:
+    """把花名册最新档案同步进指定月份的草稿工资表。
+
+    - 基本工资、姓名先对齐花名册，随后由 ``recalculate_draft_withholdings``
+      按最新基数重算五险一金、个税、实发与总成本；
+    - 奖金、补助、考勤扣款保留草稿里的人工值，不做覆盖；
+    - 花名册已归档、或入职日期晚于该月的员工，从草稿中移除（只删草稿行）；
+    - 花名册有、工资表缺失的在职员工按上月承接规则补行；
+    - 已计提/已发放的月份一律不动（凭证已入账，需先冲销计提）。
+    """
+    await _ensure_db_ready()
+    conn = await get_conn()
+    removed_ids: list[str] = []
+    try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
+        cursor = await conn.execute(
+            "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
+            (company_id, month),
+        )
+        sheet_row = await cursor.fetchone()
+        if not sheet_row:
+            if ignore_non_draft:
+                return {}
+            raise ValueError("该月工资表不存在")
+        sheet = await _sync_sheet_lifecycle(conn, dict(sheet_row))
+        if str(sheet.get("status") or "draft") != "draft":
+            if ignore_non_draft:
+                return await get_or_create_salary_sheet(company_id, month)
+            raise ValueError("已计提的工资表不能按花名册刷新，请先冲销计提凭证")
+        sheet_id = str(sheet["id"])
+        target = {str(eid) for eid in employee_ids} if employee_ids else None
+
+        cursor = await conn.execute(
+            "SELECT * FROM employees WHERE company_id = ?",
+            (company_id,),
+        )
+        employees = {str(emp["id"]): dict(emp) for emp in await cursor.fetchall()}
+
+        cursor = await conn.execute(
+            "SELECT * FROM salary_records WHERE sheet_id = ?",
+            (sheet_id,),
+        )
+        records = [dict(rec) for rec in await cursor.fetchall()]
+        existing_ids = {str(rec["employee_id"]) for rec in records}
+        now = _now_iso()
+
+        # 1) 既有行：对齐姓名/基本工资；已离职或未到入职月的从草稿移除
+        for record in records:
+            eid = str(record["employee_id"])
+            if target is not None and eid not in target:
+                continue
+            emp = employees.get(eid)
+            if emp is None or not bool(emp.get("is_active")) or not _employed_in_month(emp, month):
+                await conn.execute(
+                    "DELETE FROM salary_records WHERE id = ? AND sheet_id = ?",
+                    (record["id"], sheet_id),
+                )
+                removed_ids.append(eid)
+                continue
+            new_name = str(emp.get("name") or record.get("employee_name") or "")
+            new_base = money(emp.get("base_salary") or ZERO, allow_negative=False)
+            if (
+                new_name != str(record.get("employee_name") or "")
+                or money(record.get("base_salary") or ZERO, allow_negative=False) != new_base
+            ):
+                await conn.execute(
+                    "UPDATE salary_records SET employee_name = ?, base_salary = ?, updated_at = ? "
+                    "WHERE id = ? AND sheet_id = ?",
+                    (new_name, new_base, now, record["id"], sheet_id),
+                )
+
+        # 2) 花名册有、工资表缺失的在职员工按上月承接规则补行（幂等）
+        rates = await load_payroll_rates(conn, company_id)
+        prev_records: Dict[str, Dict[str, Any]] = {}
+        cursor_prev = await conn.execute(
+            "SELECT id FROM salary_sheets WHERE company_id = ? AND month < ? ORDER BY month DESC LIMIT 1",
+            (company_id, month),
+        )
+        prev_row = await cursor_prev.fetchone()
+        if prev_row:
+            cursor_prev_recs = await conn.execute(
+                "SELECT * FROM salary_records WHERE sheet_id = ?",
+                (prev_row["id"],),
+            )
+            prev_records = {
+                str(rec["employee_id"]): dict(rec) for rec in await cursor_prev_recs.fetchall()
+            }
+        for eid, emp in employees.items():
+            if target is not None and eid not in target:
+                continue
+            if eid in existing_ids:
+                continue
+            if not bool(emp.get("is_active")) or not _employed_in_month(emp, month):
+                continue
+            (
+                base_sal, bonus, allowance, deduction,
+                pers_ss, comp_ss, pers_tax, _gross,
+                pers_hf, comp_hf, _pers_si, _comp_si,
+                net_sal, tot_cost,
+            ) = _carry_forward_or_init_record(emp, prev_records.get(eid), rates)
+            rec_id = f"srec-{_uid()}"
+            await conn.execute(
+                "INSERT INTO salary_records (id, sheet_id, employee_id, employee_name, base_salary, bonus, allowance, deduction, personal_social_security, personal_tax, company_social_security, net_salary, total_cost, personal_housing_fund, company_housing_fund, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rec_id, sheet_id, eid, emp["name"], base_sal, bonus, allowance, deduction,
+                    pers_ss, pers_tax, comp_ss, net_sal, tot_cost, pers_hf, comp_hf, now, now,
+                ),
+            )
+        await conn.execute("UPDATE salary_sheets SET updated_at = ? WHERE id = ?", (now, sheet_id))
+
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    if removed_ids:
+        # 研发工时分配若仍挂在校外员工上，计提会直接报错；随草稿行一起清掉。
+        await _delete_rd_allocations_for_employees(company_id, month, removed_ids)
+
+    return await recalculate_draft_withholdings(
+        company_id,
+        month,
+        employee_ids=employee_ids,
+        ignore_non_draft=ignore_non_draft,
+    )
+
+
+async def _delete_rd_allocations_for_employees(
+    company_id: str,
+    month: str,
+    employee_ids: list[str],
+) -> None:
+    """删除指定月份、指定员工的研发工时分配（草稿行被移除后的清理）。"""
+    if not employee_ids:
+        return
+    from sqlalchemy import delete
+
+    from db.models import RdSalaryAllocation
+    from db.session import session_scope
+
+    async with session_scope() as session:
+        await session.execute(
+            delete(RdSalaryAllocation).where(
+                RdSalaryAllocation.company_id == company_id,
+                RdSalaryAllocation.month == month,
+                RdSalaryAllocation.employee_id.in_([str(eid) for eid in employee_ids]),
+            )
+        )
+
+
+async def _roster_sync_diff(
+    conn,
+    company_id: str,
+    month: str,
+    records: list[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """比对草稿工资表与花名册，返回待同步的变更、补入与移除清单（只读）。"""
+    rates = await load_payroll_rates(conn, company_id)
+    cursor = await conn.execute(
+        "SELECT * FROM employees WHERE company_id = ?",
+        (company_id,),
+    )
+    employees = {str(emp["id"]): dict(emp) for emp in await cursor.fetchall()}
+
+    changes: list[Dict[str, Any]] = []
+    removals: list[Dict[str, Any]] = []
+    covered: set[str] = set()
+    for record in records:
+        eid = str(record["employee_id"])
+        emp = employees.get(eid)
+        if emp is None or not bool(emp.get("is_active")) or not _employed_in_month(emp, month):
+            reason = "已离职归档" if emp is not None and not bool(emp.get("is_active")) else "不在本月在职范围"
+            removals.append({
+                "employeeId": eid,
+                "employeeName": str(record.get("employee_name") or ""),
+                "reason": reason,
+            })
+            continue
+        covered.add(eid)
+        fields: list[Dict[str, str]] = []
+        from_name = str(record.get("employee_name") or "")
+        to_name = str(emp.get("name") or "")
+        if from_name != to_name:
+            fields.append({"key": "employee_name", "label": "姓名", "from": from_name, "to": to_name})
+        from_base = money(record.get("base_salary") or ZERO, allow_negative=False)
+        to_base = money(emp.get("base_salary") or ZERO, allow_negative=False)
+        if from_base != to_base:
+            fields.append({
+                "key": "base_salary", "label": "基本工资",
+                "from": money_text(from_base), "to": money_text(to_base),
+            })
+        p_si, p_hf, c_si, c_hf = calculate_initial_withholdings(
+            emp.get("social_security_base") or ZERO,
+            rates,
+            housing_fund_base=emp.get("housing_fund_base"),
+        )
+        expected_personal = money(p_si + p_hf)
+        expected_company = money(c_si + c_hf)
+        current_personal = money(record.get("personal_social_security") or ZERO, allow_negative=False)
+        current_company = money(record.get("company_social_security") or ZERO, allow_negative=False)
+        if current_personal != expected_personal:
+            fields.append({
+                "key": "personal_social_security", "label": "个人五险一金",
+                "from": money_text(current_personal), "to": money_text(expected_personal),
+            })
+        if current_company != expected_company:
+            fields.append({
+                "key": "company_social_security", "label": "单位五险一金",
+                "from": money_text(current_company), "to": money_text(expected_company),
+            })
+        if fields:
+            changes.append({
+                "employeeId": eid,
+                "employeeName": to_name or from_name,
+                "fields": fields,
+            })
+
+    additions = [
+        {"employeeId": eid, "employeeName": str(emp.get("name") or "")}
+        for eid, emp in employees.items()
+        if eid not in covered
+        and bool(emp.get("is_active"))
+        and _employed_in_month(emp, month)
+    ]
+    return {
+        "changes": changes,
+        "additions": additions,
+        "removals": removals,
+        "total": len(changes) + len(additions) + len(removals),
+    }
+
+
+def _roster_structural_count(diff: Dict[str, Any]) -> int:
+    """只把姓名/基本工资/增删行算作「结构变化」，人工微调五险一金不算陈旧。"""
+    structural = len(diff.get("additions") or []) + len(diff.get("removals") or [])
+    for change in diff.get("changes") or []:
+        if any(f.get("key") in {"employee_name", "base_salary"} for f in change.get("fields") or []):
+            structural += 1
+    return structural
+
+
+async def _compute_roster_sync_summary(
+    conn, sheet: Dict[str, Any], records: list[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """草稿工资表相对花名册的陈旧摘要：结构变化数，用于提示「按花名册刷新」。"""
+    if str(sheet.get("status") or "draft") != "draft":
+        return None
+    company_id = str(sheet["company_id"])
+    month = str(sheet["month"])
+    start = await _book_start_month(conn, company_id)
+    if start and month[:7] < start:
+        return None
+    diff = await _roster_sync_diff(conn, company_id, month, records)
+    count = _roster_structural_count(diff)
+    return {"stale": count > 0, "count": count}
+
+
+async def preview_roster_sync(company_id: str, month: str) -> Dict[str, Any]:
+    """只读预览：本月草稿工资表按花名册刷新时会发生哪些变化。"""
+    await _ensure_db_ready()
+    conn = await get_conn()
+    try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
+        cursor = await conn.execute(
+            "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
+            (company_id, month),
+        )
+        sheet_row = await cursor.fetchone()
+        if not sheet_row:
+            return {
+                "canSync": False,
+                "status": "missing",
+                "reason": "该月工资表尚未创建",
+                "changes": [], "additions": [], "removals": [], "total": 0,
+            }
+        sheet = await _sync_sheet_lifecycle(conn, dict(sheet_row))
+        status = str(sheet.get("status") or "draft")
+        if status != "draft":
+            return {
+                "canSync": False,
+                "status": status,
+                "reason": "已计提或已发放的工资表不能按花名册刷新，请先冲销计提凭证",
+                "changes": [], "additions": [], "removals": [], "total": 0,
+            }
+        cursor_recs = await conn.execute(
+            "SELECT * FROM salary_records WHERE sheet_id = ?",
+            (sheet["id"],),
+        )
+        records = [dict(rec) for rec in await cursor_recs.fetchall()]
+        diff = await _roster_sync_diff(conn, company_id, month, records)
+        return {"canSync": True, "status": status, **diff}
+    finally:
+        await conn.close()
+
+
+async def remove_employee_from_draft_sheet(
+    company_id: str, month: str, employee_id: str
+) -> str:
+    """离职归档时从指定月份草稿工资表移除该员工行；非草稿不动。
+
+    返回 ``removed`` / ``not_in_sheet`` / ``not_draft`` / ``read_only`` / ``no_sheet``，
+    供前端给出「已从本月草稿移除」或「本月已计提未改动」的明确提示。
+    """
+    await _ensure_db_ready()
+    conn = await get_conn()
+    removed = False
+    result = "no_sheet"
+    try:
+        start = await _book_start_month(conn, company_id)
+        if start and month[:7] < start:
+            return "read_only"
+        cursor = await conn.execute(
+            "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
+            (company_id, month),
+        )
+        sheet_row = await cursor.fetchone()
+        if not sheet_row:
+            result = "no_sheet"
+        else:
+            sheet = await _sync_sheet_lifecycle(conn, dict(sheet_row))
+            if str(sheet.get("status") or "draft") != "draft":
+                result = "not_draft"
+            else:
+                deleted = await conn.execute(
+                    "DELETE FROM salary_records WHERE sheet_id = ? AND employee_id = ?",
+                    (sheet["id"], employee_id),
+                )
+                if deleted.rowcount == 0:
+                    result = "not_in_sheet"
+                else:
+                    removed = True
+                    cursor_recs = await conn.execute(
+                        "SELECT * FROM salary_records WHERE sheet_id = ?",
+                        (sheet["id"],),
+                    )
+                    records = [dict(rec) for rec in await cursor_recs.fetchall()]
+                    personal_hf, company_hf = await _housing_fund_totals(conn, sheet, records)
+                    await conn.execute(
+                        "UPDATE salary_sheets SET personal_housing_fund_total = ?, "
+                        "company_housing_fund_total = ?, updated_at = ? WHERE id = ?",
+                        (personal_hf, company_hf, _now_iso(), sheet["id"]),
+                    )
+                    await conn.commit()
+                    result = "removed"
+    finally:
+        await conn.close()
+
+    if removed:
+        await _delete_rd_allocations_for_employees(company_id, month, [employee_id])
+    return result
+
+
 
 def _expected_withholding(
     base: Decimal,
@@ -1177,6 +1536,8 @@ async def _enrich_salary_sheet(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
     sheet["missingEmployeesSignal"] = await _compute_missing_employees_signal(
         conn, str(sheet["company_id"]), str(sheet["month"]), records
     )
+    # 花名册是最新基本工资/缴费基数的唯一入口：草稿页提示哪些员工还没同步。
+    sheet["rosterSync"] = await _compute_roster_sync_summary(conn, sheet, records)
 
     return sheet
 
@@ -2706,6 +3067,7 @@ async def sync_draft_sheet_from_previous(
 
 async def update_salary_records(company_id: str, month: str, records: List[Dict[str, Any]]) -> Dict[str, Any]:
     await _ensure_db_ready()
+    is_non_ltd = not pays_corporate_income_tax(await get_company_entity_type(company_id))
     conn = await get_conn()
     try:
         await _assert_salary_month_in_book_range(conn, company_id, month)
@@ -2725,10 +3087,17 @@ async def update_salary_records(company_id: str, month: str, records: List[Dict[
         now = _now_iso()
 
         cursor_existing = await conn.execute(
-            "SELECT id, personal_social_security, personal_housing_fund, company_social_security, company_housing_fund, remark FROM salary_records WHERE sheet_id = ?",
+            "SELECT id, employee_id, personal_social_security, personal_housing_fund, company_social_security, company_housing_fund, remark FROM salary_records WHERE sheet_id = ?",
             (sheet_id,),
         )
         existing_recs = {dict(row)["id"]: dict(row) for row in await cursor_existing.fetchall()}
+        owner_emp_ids: set[str] = set()
+        if is_non_ltd:
+            cursor_owners = await conn.execute(
+                "SELECT id FROM employees WHERE company_id = ? AND is_owner = 1",
+                (company_id,),
+            )
+            owner_emp_ids = {str(r["id"]) for r in await cursor_owners.fetchall()}
         
         for r in records:
             # Recalculate net salary & total cost to be safe
@@ -2805,6 +3174,11 @@ async def update_salary_records(company_id: str, month: str, records: List[Dict[
                 c_hf = None
 
             p_tax = money(r.get("personal_tax") or ZERO, allow_negative=False)
+            emp_id = str(existing.get("employee_id") or r.get("employee_id") or "")
+            if is_non_ltd and emp_id in owner_emp_ids and p_tax > ZERO:
+                raise ValueError(
+                    "个体工商户/个人独资企业业主不适用工资薪金综合所得代扣个税，请将业主个人所得税保持为 0（年度通过经营所得汇算缴纳）"
+                )
 
             gross = base + bonus + allowance - deduction
             net = money(gross - p_ss - p_tax)

@@ -32,6 +32,13 @@ ALIYUN_API_VERSION = "2017-05-25"
 
 _SEND_CACHE: Dict[str, float] = {}
 
+# 阿里云号码认证服务把「验证码不正确 / 已过期 / 被新验证码覆盖」统一归为 ValidateFail。
+_VERIFY_FAILURE_CODES = {"isv.ValidateFail", "ValidateFail"}
+
+
+def _is_verify_code_failure(code: str, message: str) -> bool:
+    return code in _VERIFY_FAILURE_CODES or "验证失败" in message
+
 
 def _percent_encode(value: str) -> str:
     return urllib.parse.quote(value, safe="~")
@@ -86,11 +93,17 @@ async def _call_aliyun(params: Dict[str, str]) -> Dict:
 
     if resp.status_code >= 400:
         # 避免透出签名 URL 与敏感参数，只返回服务侧简要错误。
+        code = str(body.get("Code") or "") if isinstance(body, dict) else ""
         msg = body.get("Message") if isinstance(body, dict) else ""
+        if params.get("Action") == "CheckSmsVerifyCode" and _is_verify_code_failure(code, str(msg or "")):
+            raise HTTPException(status_code=400, detail="验证码不正确")
         raise HTTPException(status_code=400, detail=f"短信服务请求失败: {msg or 'HTTP 400'}")
 
     if body.get("Code") not in ("OK", "Success") and body.get("Success") is not True:
-        detail = body.get("Message") or body.get("Code") or "短信服务调用失败"
+        code = str(body.get("Code") or "")
+        detail = body.get("Message") or code or "短信服务调用失败"
+        if params.get("Action") == "CheckSmsVerifyCode" and _is_verify_code_failure(code, str(detail)):
+            raise HTTPException(status_code=400, detail="验证码不正确")
         raise HTTPException(status_code=400, detail=f"短信服务错误: {detail}")
     return body
 
@@ -160,4 +173,4 @@ async def check_verify_code(phone: str, code: str, biz_id: str | None = None) ->
     body = await _call_aliyun(params)
     model = body.get("Model") or {}
     if model.get("VerifyResult") != "PASS":
-        raise HTTPException(status_code=400, detail="验证码错误或已过期")
+        raise HTTPException(status_code=400, detail="验证码不正确")

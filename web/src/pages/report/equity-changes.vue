@@ -9,12 +9,16 @@ import { formatMoney, formatAmountPlain } from '@/utils/format'
 import StatementViewToggle from '@/components/business/StatementViewToggle.vue'
 import ProStatementHeader from '@/components/business/ProStatementHeader.vue'
 import { useStatementViewMode } from '@/composables/useStatementViewMode'
+import { useAuthStore } from '@/stores/auth'
+import { getEntityTerms, mapEquityRowLabel } from '@/utils/entityTerms'
 import { SoloEmpty } from '@/components/ui'
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const authStore = useAuthStore()
 const { mode } = useStatementViewMode()
+const entityTerms = computed(() => getEntityTerms(authStore.currentCompany?.type))
 
 const currentYear = new Date().getFullYear()
 const initialYear = Number(route.query.year) || currentYear
@@ -66,7 +70,7 @@ onMounted(query)
         </NButton>
         <div class="report-title-section">
           <h2>所有者权益变动表</h2>
-          <p class="report-subtitle">小企业会计准则简化年度口径：实收资本 / 资本公积 / 盈余公积 / 未分配利润（含本年利润）</p>
+          <p class="report-subtitle">{{ entityTerms.equitySubtitle }}</p>
         </div>
       </div>
       <div class="report-header-right">
@@ -116,7 +120,7 @@ onMounted(query)
               </thead>
               <tbody>
                 <tr v-for="row in result.rows" :key="row.key" :class="{ retained: row.isRetained }">
-                  <td class="col-item">{{ row.label }}</td>
+                  <td class="col-item">{{ mapEquityRowLabel(row.key, row.label, authStore.currentCompany?.type) }}</td>
                   <td class="amount-cell">{{ formatMoney(row.priorYearEnd) }}</td>
                   <td class="amount-cell">{{ formatMoney(row.increase) }}</td>
                   <td class="amount-cell">{{ formatMoney(row.decrease) }}</td>
@@ -134,7 +138,10 @@ onMounted(query)
               </tfoot>
             </table>
           </div>
-          <p class="simplify-note">
+          <p v-if="entityTerms.isNonLtd" class="simplify-note">
+            简化口径说明：未分配利润行含本年利润（净利润计入本年增加，亏损计入本年减少）；个体工商户/个人独资企业税后利润归业主所有，无需计提法定盈余公积。
+          </p>
+          <p v-else class="simplify-note">
             简化口径说明：未分配利润行含本年利润（净利润计入本年增加，亏损计入本年减少），
             与资产负债表「权益合计 − 实收资本 − 资本公积 − 盈余公积 − 本年利润」的列示口径一致。
           </p>

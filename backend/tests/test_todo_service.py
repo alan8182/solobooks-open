@@ -614,3 +614,191 @@ def test_personal_proxy_withholding_invoice_detection_and_tiers():
     assert t4["meta"]["dueDate"] == "2026-11-15"
     assert t4["meta"]["vatWithholdingApplicable"] is False
     assert "劳务报酬所得" in t4["desc"]
+
+
+def test_summarize_todos_counts_pending_and_high_only():
+    """轻量汇总口径：只统计未办结且未忽略条目，且不触发 autoResolved 的二次全量查询。"""
+    import asyncio
+    from unittest.mock import patch
+    from deps.auth import AuthContext
+    from routers import todo as todo_router
+    from services import todo_service
+
+    sample_todos = [
+        {"todoKey": "t1", "done": False, "dismissed": False, "priority": "high"},
+        {"todoKey": "t2", "done": False, "dismissed": False, "priority": "medium"},
+        {"todoKey": "t3", "done": True, "dismissed": False, "priority": "high"},
+        {"todoKey": "t4", "done": False, "dismissed": True, "priority": "high"},
+        {"todoKey": "t5", "done": False, "dismissed": False, "priority": "low"},
+    ]
+
+    async def fake_list_todos(_uid: str, _cid: str):
+        return sample_todos
+
+    with (
+        patch.object(todo_service, "list_todos", side_effect=fake_list_todos),
+        patch.object(todo_service, "list_entries", side_effect=AssertionError("should not query full entries")),
+    ):
+        summary = asyncio.run(todo_service.summarize_todos("u1", "c1"))
+        assert summary == {"pendingCount": 3, "highCount": 1}
+
+        ctx = AuthContext(user_id="u1", company_id="c1", role="owner")
+        route_res = asyncio.run(todo_router.get_todo_summary(ctx))
+        assert route_res == {"pendingCount": 3, "highCount": 1}
+
+
+def test_linked_invoice_entry_skips_missing_document_and_income_invoice_todos():
+    """权威 invoices 表已绑定活凭证时，即使投影缺 invoiceNumber 且 billingStatus=reconciled，也不得误报补充票据或待开票。"""
+    zhipu_entry = _entry(
+        id="e-zhipu",
+        title="发票-浙江智谱新篇科技有限公司",
+        direction="expense",
+        amount="693.84",
+        category="信息技术服务费",
+        source="manual",
+        billingStatus="reconciled",
+    )
+    income_entry = _entry(
+        id="e-sales",
+        title="技术服务收款",
+        direction="income",
+        amount="1200.00",
+        category="主营业务收入",
+        source="bank_import",
+        billingStatus="reconciled",
+    )
+
+    # 未绑定权威发票行时正常提示
+    assert _rule_ids(_derive_entry_todos([zhipu_entry])) == {"missing_document"}
+    assert _rule_ids(_derive_entry_todos([income_entry])) == {"income_invoice"}
+
+    # 绑定权威发票行后不再误报
+    todos = _derive_entry_todos(
+        [zhipu_entry, income_entry],
+        linked_invoice_entry_ids={"e-zhipu", "e-sales"},
+    )
+    assert todos == []
+
+
+def test_snake_case_invoice_type_and_invoice_payment_skip_document_todos():
+    """兼容蛇形键 invoice_type，且 invoice_payment 发票付款/收款结算凭证不触发补充票据或开票确认。"""
+    entries = [
+        _entry(
+            id="e-snake-exp",
+            direction="expense",
+            amount="500.00",
+            source="manual",
+            billingStatus="reconciled",
+            invoice_type="数电普票",
+        ),
+        _entry(
+            id="e-snake-inc",
+            direction="income",
+            amount="800.00",
+            category="主营业务收入",
+            source="manual",
+            billingStatus="reconciled",
+            invoice_type="数电专票",
+        ),
+        _entry(
+            id="e-pay-out",
+            title="付款-发票-浙江智谱新篇科技有限公司",
+            direction="expense",
+            amount="693.84",
+            category="发票付款",
+            source="invoice_payment",
+            billingStatus="reconciled",
+        ),
+        _entry(
+            id="e-pay-in",
+            title="收款-发票-客户",
+            direction="income",
+            amount="1200.00",
+            category="发票收款",
+            source="invoice_payment",
+            billingStatus="reconciled",
+        ),
+    ]
+    assert _derive_entry_todos(entries) == []
+
+
+def test_load_linked_invoice_entry_ids_filters_normal_invoices_only():
+    """_load_linked_invoice_entry_ids 仅返回 normal 且已绑定 entry_id 的发票凭证 ID，排除 red/reversed/未入账。"""
+    import asyncio
+    from datetime import date
+    from decimal import Decimal
+    from sqlalchemy import delete
+    from db.models import Invoice, JournalEntry
+    from db.session import session_scope
+    from services.accounting_core_service import ensure_tenant
+    from services.entry_service import _ensure_schema
+    from services.todo_service import _load_linked_invoice_entry_ids
+
+    company_id = "c-linked-inv-test"
+
+    async def scenario():
+        await _ensure_schema()
+        async with session_scope() as session:
+            await ensure_tenant(session, company_id, "u1")
+            await session.execute(delete(Invoice).where(Invoice.company_id == company_id))
+            await session.execute(delete(JournalEntry).where(JournalEntry.company_id == company_id))
+            for eid in ("e-normal", "e-red", "e-reversed"):
+                session.add(
+                    JournalEntry(
+                        id=eid,
+                        company_id=company_id,
+                        occurred_on=date(2026, 11, 5),
+                        period_start=date(2026, 11, 1),
+                        summary=f"测试凭证-{eid}",
+                        status="posted",
+                        entry_type="standard",
+                        created_by="u1",
+                    )
+                )
+            await session.flush()
+            session.add_all([
+                Invoice(
+                    id="inv-normal",
+                    company_id=company_id,
+                    entry_id="e-normal",
+                    direction="expense",
+                    invoice_number="INV-NORMAL-1",
+                    dedup_fingerprint="INV-NORMAL-1",
+                    invoice_status="normal",
+                    amount_incl_tax=Decimal("693.84"),
+                ),
+                Invoice(
+                    id="inv-red",
+                    company_id=company_id,
+                    entry_id="e-red",
+                    direction="expense",
+                    invoice_number="INV-RED-1",
+                    dedup_fingerprint="INV-RED-1",
+                    invoice_status="red",
+                    amount_incl_tax=Decimal("-100.00"),
+                ),
+                Invoice(
+                    id="inv-rev",
+                    company_id=company_id,
+                    entry_id="e-reversed",
+                    direction="expense",
+                    invoice_number="INV-REV-1",
+                    dedup_fingerprint="INV-REV-1",
+                    invoice_status="reversed",
+                    amount_incl_tax=Decimal("200.00"),
+                ),
+                Invoice(
+                    id="inv-unbound",
+                    company_id=company_id,
+                    entry_id=None,
+                    direction="expense",
+                    invoice_number="INV-UNBOUND-1",
+                    dedup_fingerprint="INV-UNBOUND-1",
+                    invoice_status="normal",
+                    amount_incl_tax=Decimal("300.00"),
+                ),
+            ])
+        return await _load_linked_invoice_entry_ids(company_id)
+
+    linked = asyncio.run(scenario())
+    assert linked == {"e-normal"}

@@ -102,14 +102,14 @@ def _has_document(entry: Dict[str, Any]) -> bool:
     status = str(entry.get("billingStatus") or "")
     if status in {"issued", "has_invoice", "has_receipt", "no_invoice"}:
         return True
-    return bool(entry.get("invoiceType") or entry.get("invoiceNumber"))
+    return bool(entry.get("invoiceType") or entry.get("invoice_type") or entry.get("invoiceNumber"))
 
 
 def _has_invoice(entry: Dict[str, Any]) -> bool:
     status = str(entry.get("billingStatus") or "")
     if status in {"issued", "has_invoice"}:
         return True
-    return bool(entry.get("invoiceType") or entry.get("invoiceNumber"))
+    return bool(entry.get("invoiceType") or entry.get("invoice_type") or entry.get("invoiceNumber"))
 
 
 # ponytail: 平台提现、银行结息、注资及往来款不属于增值税应税销售收入，静默豁免开票确认，避免误导无财务背景老板
@@ -401,6 +401,7 @@ def _derive_entry_todos(
     matched_entry_ids: Set[str] = None,
     linked_asset_entry_ids: Set[str] = None,
     linked_intangible_entry_ids: Set[str] = None,
+    linked_invoice_entry_ids: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     if matched_entry_ids is None:
         matched_entry_ids = set()
@@ -408,6 +409,8 @@ def _derive_entry_todos(
         linked_asset_entry_ids = set()
     if linked_intangible_entry_ids is None:
         linked_intangible_entry_ids = set()
+    if linked_invoice_entry_ids is None:
+        linked_invoice_entry_ids = set()
     todos: List[Dict[str, Any]] = []
     # 冲销红字凭证与原凭证完全抵消：红字本身不产生待办，原凭证也不再催办
     reversed_ids = {
@@ -441,9 +444,13 @@ def _derive_entry_todos(
 
         small_amount = abs(amount) < threshold
         is_archive_only = bool(entry.get("is_archive_only") or entry.get("isArchiveOnly"))
+        has_linked_invoice = entry_id in linked_invoice_entry_ids
 
-        # 1. 待补票据（支出缺少发票）候选：税费/罚款/银行费用/薪酬社保/内部划转免补票
-        if (direction == "expense" and source != "invoice_import"
+        # 1. 待补票据（支出缺少发票）候选：税费/罚款/银行费用/薪酬社保/内部划转免补票；
+        #    已绑定权威 invoices 行的凭证及 invoice_payment 付款结算凭证均已有票/为付款动作，不再催补票
+        if (direction == "expense"
+                and source not in ("invoice_import", "invoice_payment")
+                and not has_linked_invoice
                 and not _has_document(entry) and not small_amount
                 and not _silent_non_invoice_expense_reason(entry)):
             missing_doc_candidates.append(entry)
@@ -469,8 +476,12 @@ def _derive_entry_todos(
             invoice_unpaid_candidates.append(entry)
 
         # 3. 待开票（经营性收入确认）：静默豁免平台提现、银行结息、股东注资及往来款
-        if direction == "income" and not _has_invoice(entry) \
-                and str(entry.get("billingStatus") or "") != "no_invoice" and not small_amount:
+        if (direction == "income"
+                and source != "invoice_payment"
+                and not has_linked_invoice
+                and not _has_invoice(entry)
+                and str(entry.get("billingStatus") or "") != "no_invoice"
+                and not small_amount):
             # 若属于非经营性流入，静默跳过不生成待办，防无财务背景老板误点开票
             if not _silent_non_invoice_income_reason(entry):
                 t = _todo(entry, "income_invoice", "tax", "medium",
@@ -718,6 +729,30 @@ async def _load_linked_fixed_asset_entry_ids(company_id: str) -> Set[str]:
     return {str(row["source_entry_id"]) for row in rows if row["source_entry_id"]}
 
 
+async def _load_linked_invoice_entry_ids(company_id: str) -> Set[str]:
+    """查询本账套已绑定有效发票主数据的凭证 ID（权威真相源，防投影缺票号时误报补票）。"""
+    from sqlalchemy import select
+
+    from db.models import Invoice
+    from db.session import session_scope
+
+    try:
+        async with session_scope() as session:
+            rows = (
+                await session.execute(
+                    select(Invoice.entry_id).where(
+                        Invoice.company_id == company_id,
+                        Invoice.entry_id.isnot(None),
+                        Invoice.invoice_status == "normal",
+                    )
+                )
+            ).scalars().all()
+    except Exception as exc:
+        logger.debug("发票主数据关联查询失败，按无关联处理 company=%s: %s", company_id, exc)
+        return set()
+    return {str(eid) for eid in rows if eid}
+
+
 async def _load_linked_intangible_entry_ids(company_id: str) -> Set[str]:
     conn = await get_conn()
     try:
@@ -734,6 +769,30 @@ async def _load_linked_intangible_entry_ids(company_id: str) -> Set[str]:
     finally:
         await conn.close()
     return {str(row["source_entry_id"]) for row in rows if row["source_entry_id"]}
+
+
+async def _load_linked_invoice_entry_ids(company_id: str) -> Set[str]:
+    """查询本账套已绑定有效发票主数据的凭证 ID（权威真相源，防投影缺票号时误报补票）。"""
+    from sqlalchemy import select
+
+    from db.models import Invoice
+    from db.session import session_scope
+
+    try:
+        async with session_scope() as session:
+            rows = (
+                await session.execute(
+                    select(Invoice.entry_id).where(
+                        Invoice.company_id == company_id,
+                        Invoice.entry_id.isnot(None),
+                        Invoice.invoice_status == "normal",
+                    )
+                )
+            ).scalars().all()
+    except Exception as exc:
+        logger.debug("发票主数据关联查询失败，按无关联处理 company=%s: %s", company_id, exc)
+        return set()
+    return {str(eid) for eid in rows if eid}
 
 
 _CN_ID_RE = re.compile(r"^[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx]$")
@@ -972,6 +1031,7 @@ async def list_todos(user_id: str, company_id: str) -> List[Dict[str, Any]]:
     matched_entry_ids = await get_matched_entry_ids(company_id)
     linked_asset_entry_ids = await _load_linked_fixed_asset_entry_ids(company_id)
     linked_intangible_entry_ids = await _load_linked_intangible_entry_ids(company_id)
+    linked_invoice_entry_ids = await _load_linked_invoice_entry_ids(company_id)
     
     conn = await get_conn()
     try:
@@ -981,7 +1041,11 @@ async def list_todos(user_id: str, company_id: str) -> List[Dict[str, Any]]:
         await conn.close()
 
     derived = _derive_entry_todos(
-        entries, matched_entry_ids, linked_asset_entry_ids, linked_intangible_entry_ids
+        entries,
+        matched_entry_ids,
+        linked_asset_entry_ids,
+        linked_intangible_entry_ids,
+        linked_invoice_entry_ids=linked_invoice_entry_ids,
     )
 
     # 无形资产（P2）：待复核资产卡 + 权利即将到期提醒
@@ -996,7 +1060,9 @@ async def list_todos(user_id: str, company_id: str) -> List[Dict[str, Any]]:
 
         await filing_deadline_service.refresh_deadlines(company_id)
         deadlines = await filing_deadline_service.list_deadlines(company_id)
-        derived.extend(filing_deadline_service.deadline_todos(deadlines, window_days=30))
+        derived.extend(
+            filing_deadline_service.deadline_todos(deadlines, window_days=30, annual_window_days=60)
+        )
     except Exception as exc:
         logger.debug("征期待办刷新/派生失败，可能展示过期征期: %s", exc)  # 不阻塞账务待办
 
@@ -1092,6 +1158,16 @@ async def list_todos_bundle(user_id: str, company_id: str) -> Dict[str, Any]:
         "todos": todos,
         "autoResolved": auto_resolved,
         "autoResolvedCount": len(auto_resolved),
+    }
+
+
+async def summarize_todos(user_id: str, company_id: str) -> Dict[str, int]:
+    """返回轻量待办计数汇总，跳过静默已办结留痕（autoResolved）的二次全量凭证查询。"""
+    todos = await list_todos(user_id, company_id)
+    pending = [t for t in todos if not t.get("done") and not t.get("dismissed")]
+    return {
+        "pendingCount": len(pending),
+        "highCount": sum(1 for t in pending if t.get("priority") == "high"),
     }
 
 

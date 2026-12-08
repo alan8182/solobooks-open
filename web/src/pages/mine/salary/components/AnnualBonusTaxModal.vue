@@ -164,7 +164,11 @@ function handleApply() {
 
     <NSpin :show="loading">
       <div v-if="preview" class="preview-body">
-        <div v-if="preview.separate.blindSpot" class="blind-spot-banner">
+        <div v-if="preview.ownerIitExempt" class="owner-exempt-banner">
+          <i class="ri-information-line" />
+          <span>{{ preview.ownerIitNotice }}</span>
+        </div>
+        <div v-if="preview.separate.blindSpot && !preview.ownerIitExempt" class="blind-spot-banner">
           <div class="blind-spot-copy">
             <i class="ri-alarm-warning-line" />
             <span>
@@ -401,6 +405,17 @@ function handleApply() {
   gap: 6px;
   flex: 1;
   min-width: 240px;
+}
+.owner-exempt-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--solo-radius);
+  background: var(--solo-primary-soft, rgba(37, 99, 235, 0.08));
+  color: var(--solo-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 .used-warn,
 .hire-warn {

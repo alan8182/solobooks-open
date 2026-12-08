@@ -100,6 +100,7 @@ const PAGE_SEO: Record<string, SeoMeta> = {
   },
   // 协审链接是按 token 的私有财务视图，禁止收录（robots.txt 已同时 Disallow /share/）
   AuditShareView: { robots: 'noindex, nofollow' },
+  PendingActions: { title: '待确认草稿', robots: 'noindex, nofollow' },
 }
 
 function upsertMeta(attr: 'name' | 'property', key: string, content: string) {

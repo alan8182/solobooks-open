@@ -23,6 +23,8 @@ os.environ["WECOM_WEBHOOK_URL"] = ""
 os.environ["ALIYUN_ACCESS_KEY_ID"] = ""
 os.environ["ALIYUN_ACCESS_KEY_SECRET"] = ""
 os.environ["QUOTA_ENFORCEMENT_ENABLED"] = "0"
+os.environ["NOTIFICATION_POLL_SECONDS"] = "0"
+os.environ["SMTP_HOST"] = ""
 sqlite3.register_adapter(Decimal, lambda value: format(value, "f"))
 
 # Ensure backend/ is on sys.path so imports like `from main import app` work

@@ -15,8 +15,9 @@ import re
 import time
 from datetime import datetime
 from decimal import Decimal
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlencode
 
 from agent import actions as agent_actions
 from agent.memory import get_profile
@@ -51,12 +52,30 @@ def _set_analysis_cache(tool_name: str, company_id: str, key_arg: str, val: Any)
     _ANALYSIS_CACHE[(tool_name, company_id, key_arg)] = (now, val)
 
 
+def build_pending_actions_url(company_id: str, action_id: Optional[str] = None) -> str:
+    """Build the login-protected narrow-pane URL for confirming pending drafts."""
+    import config
+
+    public_url = str(config.APP_PUBLIC_URL or "").strip().rstrip("/")
+    params: list[tuple[str, str]] = []
+    clean_action_id = str(action_id or "").strip()
+    clean_company_id = str(company_id or "").strip()
+    if clean_action_id:
+        params.append(("actionId", clean_action_id))
+    if clean_company_id:
+        params.append(("companyId", clean_company_id))
+    query = urlencode(params)
+    return f"{public_url}/pending-actions?{query}" if query else f"{public_url}/pending-actions"
+
+
 @dataclass
 class ToolContext:
     user_id: str
     company_id: str
     source: str = "product"
     conversation_id: Optional[str] = None
+    # 本轮用户消息附带的临时图片 id（仅记账动作写 evidence，工具本身不读图）
+    source_images: List[str] = field(default_factory=list)
 
 
 ToolHandler = Callable[..., Awaitable[Any]]
@@ -1146,6 +1165,7 @@ async def _propose_match(
         "status": action["status"],
         "snapshotHash": snapshotHash,
         "findingId": findingId,
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
         "message": "对账草稿已创建，等待用户确认；当前尚未执行匹配",
     }
 
@@ -1227,6 +1247,7 @@ async def _propose_accrual(
         "snapshotHash": snapshotHash,
         "findingId": findingId,
         "preview": kind_preview,
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
         "message": "计提草稿已创建，等待用户确认；当前尚未执行计提",
     }
 
@@ -1360,6 +1381,7 @@ async def _propose_asset_closure(
         "snapshotHash": snapshotHash,
         "findingId": findingId,
         "preview": preview,
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
         "message": "资产处理草稿已创建，等待老板确认；当前尚未建卡或计提。",
     }
 
@@ -1523,6 +1545,11 @@ _VOUCHER_PROPOSAL_SCHEMA = {
         "project_id": {"type": "string", "description": "项目档案 ID，可选"},
         "employee_id": {"type": "string", "description": "职员档案 ID，可选"},
         "note": {"type": "string", "description": "给用户的备注，可选"},
+        "source_image_index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "本次用户消息中作为记账依据的图片序号（从 0 开始）；仅从图片记账时传",
+        },
         "statementId": {
             "type": "string",
             "description": "仅供服务端拒绝误用；银行流水必须调用 propose_statement_vouchers，不要使用本工具",
@@ -1595,6 +1622,8 @@ async def _propose_vouchers(ctx: ToolContext, proposals: List[dict], note: Optio
                 item[payload_key] = cleaned[optional_key]
         if cleaned.get("note"):
             item["note"] = cleaned["note"]
+        if cleaned.get("source_image_index") is not None:
+            item["sourceImageIndex"] = int(cleaned["source_image_index"])
         items.append(item)
     if not items:
         return {"error": "proposals 为空"}
@@ -1607,7 +1636,11 @@ async def _propose_vouchers(ctx: ToolContext, proposals: List[dict], note: Optio
         action_type="propose_vouchers",
         title=f"批量记账（{len(items)} 笔）",
         payload={"items": items},
-        evidence={"note": note or "", "created_via": "agent_chat_batch"},
+        evidence={
+            "note": note or "",
+            "created_via": "agent_chat_batch",
+            "sourceImages": list(ctx.source_images),
+        },
     )
     income_total = sum(
         (Decimal(str(item.get("amount") or 0)) for item in items if item.get("direction") == "income"),
@@ -1635,6 +1668,7 @@ async def _propose_vouchers(ctx: ToolContext, proposals: List[dict], note: Optio
             }
             for index, item in enumerate(items)
         ],
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
         "message": "待确认清单已创建，尚未生成凭证，也未入账；用户确认后才执行",
     }
 
@@ -1836,6 +1870,7 @@ async def _propose_statement_vouchers(
             }
             for index, item in enumerate(items)
         ],
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
         "message": "待确认清单已创建，尚未生成凭证，也未入账",
         "onApproval": "仅在用户确认后生成凭证，并同步匹配清单内对应的银行流水；放弃则不生成凭证，流水保持未匹配",
     }
@@ -1860,6 +1895,7 @@ async def _propose_voucher(
     employee_id: Optional[str] = None,
     note: Optional[str] = None,
     evidence: Optional[dict] = None,
+    source_image_index: Optional[int] = None,
 ) -> Any:
     """创建凭证草稿（不入账），等待用户在界面上确认。"""
     from services.account_mapper import normalize_payer
@@ -1894,11 +1930,14 @@ async def _propose_voucher(
             "note": note or "",
             "user_request": evidence or "",
             "created_via": "agent_chat",
+            "sourceImages": list(ctx.source_images),
+            "sourceImageIndex": source_image_index,
         },
     )
     return {
         "actionId": action["id"],
         "status": action["status"],
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
         "message": "草稿已创建，等待用户确认后才会入账",
     }
 
@@ -2691,6 +2730,11 @@ TOOLS: List[Tool] = [
                 "employee_id": {"type": "string", "description": "职员档案 ID，可选"},
                 "note": {"type": "string", "description": "给用户的备注说明，可选"},
                 "evidence": {"type": "string", "description": "用户原话中与该笔相关的关键信息，可选"},
+                "source_image_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "本次用户消息中作为记账依据的图片序号（从 0 开始）；仅从图片记账时传",
+                },
             },
             ["direction", "amount", "title", "category"],
         ),

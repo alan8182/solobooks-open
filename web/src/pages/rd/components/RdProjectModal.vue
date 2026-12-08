@@ -42,6 +42,7 @@ const form = ref<RdProjectInput>({
   manager: '',
   startDate: dayjs().format('YYYY-MM-DD'),
   endDate: dayjs().endOf('year').format('YYYY-MM-DD'),
+  capitalizationStartDate: null,
   status: 'active',
   initiationDocumentStatus: 'missing',
   notes: '',
@@ -58,6 +59,7 @@ watch(
         manager: props.project.manager || '',
         startDate: props.project.startDate || dayjs().format('YYYY-MM-DD'),
         endDate: props.project.endDate || '',
+        capitalizationStartDate: props.project.capitalizationStartDate || '',
         status: (props.project.status === 'archived' ? 'completed' : (props.project.status || 'active')) as 'draft' | 'active' | 'completed',
         initiationDocumentStatus: props.project.initiationDocumentStatus || 'missing',
         notes: props.project.notes || '',
@@ -69,6 +71,7 @@ watch(
         manager: '',
         startDate: dayjs().format('YYYY-MM-DD'),
         endDate: dayjs().endOf('year').format('YYYY-MM-DD'),
+        capitalizationStartDate: '',
         status: 'active',
         initiationDocumentStatus: 'missing',
         notes: '',
@@ -85,6 +88,7 @@ async function handleSubmit() {
   }
   saving.value = true
   try {
+    const capDate = (form.value.capitalizationStartDate || '').trim() || null
     if (props.project?.id) {
       await updateRdProject(props.project.id, {
         code: form.value.code.trim(),
@@ -92,6 +96,7 @@ async function handleSubmit() {
         manager: form.value.manager?.trim() || undefined,
         startDate: form.value.startDate,
         endDate: form.value.endDate || undefined,
+        capitalizationStartDate: capDate,
         status: form.value.status,
         initiationDocumentStatus: form.value.initiationDocumentStatus,
         notes: form.value.notes?.trim() || undefined,
@@ -102,13 +107,20 @@ async function handleSubmit() {
         ...form.value,
         code: form.value.code.trim(),
         name: form.value.name.trim(),
+        capitalizationStartDate: capDate,
       })
       message.success('研发项目已创建')
     }
     emit('update:show', false)
     emit('success')
   } catch (error: any) {
-    message.error(error?.response?.data?.message || error?.response?.data?.detail || '保存失败')
+    const data = error?.response?.data
+    const conflictVouchers = data?.context?.voucherNos
+    if (Array.isArray(conflictVouchers) && conflictVouchers.length) {
+      message.error(`${data.message}（涉及凭证：${conflictVouchers.join('、')}）`)
+    } else {
+      message.error(data?.message || data?.detail || '保存失败')
+    }
   } finally {
     saving.value = false
   }
@@ -150,6 +162,12 @@ async function handleSubmit() {
         <NFormItem label="结束日期">
           <NInput v-model:value="form.endDate" placeholder="YYYY-MM-DD（选填）" />
         </NFormItem>
+        <NFormItem label="资本化开始日期（进入开发阶段，选填）">
+          <NInput v-model:value="form.capitalizationStartDate" placeholder="YYYY-MM-DD（留空表示全周期费用化）" clearable />
+          <template #feedback>
+            <span class="cap-hint">自该日期起，该项目研发支出记入「研发支出-资本化支出（4301002）」；已有分录的项目修改此日期可能被拒绝。</span>
+          </template>
+        </NFormItem>
         <NFormItem label="立项资料完整度">
           <NSelect
             v-model:value="form.initiationDocumentStatus"
@@ -177,6 +195,11 @@ async function handleSubmit() {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 0 16px;
+}
+.cap-hint {
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
+  line-height: 1.4;
 }
 @media (max-width: 600px) {
   .form-grid {

@@ -106,3 +106,46 @@ def test_chat_text_json_without_retry_raises(monkeypatch):
 
     with pytest.raises(ValueError):
         llm.chat_text_json("system", "原始问题")
+
+
+def test_non_ltd_income_tax_redirects_from_5801_to_owner_draw():
+    """个体户/个人独资企业不得将缴税记入 5801 所得税费用，须转为业主往来/提款（122102）；有限公司不变。"""
+    from services.account_mapper import get_voucher_hint, normalize_entry_income_tax_payload
+    from services.bank_service import _normalize_statement_classification
+
+    raw_cls = {
+        "direction": "expense",
+        "category": "所得税费用",
+        "accountCode": "5801",
+        "accountName": "所得税费用",
+        "title": "缴纳所得税",
+    }
+
+    for et in ("individual_business", "sole_proprietorship"):
+        norm = _normalize_statement_classification(raw_cls, entity_type=et)
+        assert norm["category"] == "经营所得个税缴纳"
+        assert norm["direction"] == "owner_transfer"
+        assert norm["accountCode"] == "122102"
+
+        entry_payload = normalize_entry_income_tax_payload(
+            {"direction": "expense", "category": "所得税费用", "amount": "1500.00"},
+            et,
+        )
+        assert entry_payload["category"] == "经营所得个税缴纳"
+        assert entry_payload["direction"] == "owner_transfer"
+        hint = get_voucher_hint(entry_payload["direction"], entry_payload["category"], "1500.00")
+        assert hint["debit"][0]["accountCode"] == "122102"
+        assert hint["credit"][0]["accountCode"] == "1002"
+
+    # 有限公司零回归：依然走 5801 / 2221006
+    ltd_norm = _normalize_statement_classification(raw_cls, entity_type="ltd")
+    assert ltd_norm["category"] == "所得税费用"
+    assert ltd_norm["accountCode"] == "5801"
+    ltd_payload = normalize_entry_income_tax_payload(
+        {"direction": "expense", "category": "所得税费用", "amount": "1500.00"},
+        "ltd",
+    )
+    assert ltd_payload["category"] == "所得税费用"
+    ltd_hint = get_voucher_hint(ltd_payload["direction"], ltd_payload["category"], "1500.00")
+    assert ltd_hint["debit"][0]["accountCode"] == "5801"
+    assert ltd_hint["credit"][0]["accountCode"] == "2221006"

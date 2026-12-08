@@ -9,6 +9,7 @@ from models.schemas import TodoStateUpdate
 from services.todo_service import (
     list_todos,
     list_todos_bundle,
+    summarize_todos,
     update_todo_state,
     advise_todos_with_llm,
     link_invoice_to_expense,
@@ -27,6 +28,12 @@ class LinkInvoiceExpenseRequest(BaseModel):
 async def get_todos(ctx: AuthContext = Depends(require_auth)):
     """Return current server-derived todos with persisted handling state and auto-resolved items."""
     return await list_todos_bundle(ctx.user_id, ctx.company_id)
+
+
+@router.get("/summary")
+async def get_todo_summary(ctx: AuthContext = Depends(require_auth)):
+    """Return lightweight pending/high todo counts for sidebar badge."""
+    return await summarize_todos(ctx.user_id, ctx.company_id)
 
 
 @router.post("/ai-advise")

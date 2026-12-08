@@ -23,7 +23,7 @@ import {
 } from '@/utils/invoiceImport'
 import type { PayerKind } from '@/utils/fundsChannel'
 import { formatMoney } from '@/utils/format'
-import { summarizeUploadResults } from '@/utils/invoiceAttachments'
+import { isMatchedOrDuplicateOnly, matchedUploadNotice, summarizeUploadResults } from '@/utils/invoiceAttachments'
 import { SoloDrawer } from '@/components/ui'
 import FileDropzone from '@/components/business/FileDropzone.vue'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
@@ -280,17 +280,36 @@ async function handleXmlFile(file: File) {
   loading.value = true
   try {
     const results = await uploadInvoiceAttachments([file])
-    const summary = summarizeUploadResults(results)
-    if (summary) message.info(summary)
     const importRows = results.flatMap(result => result.importRows || [])
+
     if (importRows.length === 0) {
-      // 全部 matched/duplicate/rejected：没有需要入账的行，留在上传步并提示
-      const allMatched = results.every(result => result.outcome === 'matched' || result.outcome === 'duplicate')
-      if (allMatched && results.length > 0) {
-        message.success('原件已挂接到台账对应发票，无需重复入账')
+      // 全部 matched/duplicate：台账已有同号票，本次只归档原件，不需要再走 Excel
+      if (isMatchedOrDuplicateOnly(results)) {
+        const notice = matchedUploadNotice(results)
+        if (notice.level === 'success') {
+          message.success(notice.text)
+        } else {
+          message.warning(notice.text)
+        }
+        emit('success')
+        emit('update:show', false)
+        return
+      }
+
+      // parked 但没有可入账行：红字、无明细或整包非 XML——把后端 warning 原样透出
+      const summary = summarizeUploadResults(results)
+      if (results.some(result => (result.warnings?.length || 0) > 0)) {
+        message.warning(summary || '原件已归档，但这张票暂不能生成凭证草稿')
+      } else {
+        message.warning(
+          `${summary ? `${summary}；` : ''}原件已归档，但没有可入账的发票行；请确认是数电票 XML，或改用 Excel 导入`,
+        )
       }
       return
     }
+
+    const summary = summarizeUploadResults(results)
+    if (summary) message.info(summary)
     await enterPreview(importRows)
   } catch {
     message.error('上传原件失败，请稍后重试')
@@ -454,6 +473,16 @@ const previewColumns = computed(() => [
 const validImportableRows = computed(() => classifiedRows.value.filter(r => !r.is_duplicate))
 const duplicatesCount = computed(() => classifiedRows.value.filter(r => r.is_duplicate).length)
 
+/** 本批发票涉及的月份（去重升序），用于导入成功后提示去哪个账期查看 */
+function importedInvoiceMonths(rows: Array<{ invoice_date?: unknown }>): string[] {
+  const months = new Set<string>()
+  for (const row of rows) {
+    const match = String(row.invoice_date || '').match(/^(\d{4})[-/](\d{1,2})/)
+    if (match) months.add(`${match[1]}-${match[2].padStart(2, '0')}`)
+  }
+  return [...months].sort()
+}
+
 async function handleImport() {
   if (validImportableRows.value.length === 0) {
     message.warning('预览中的发票均已存在于系统中，无需重复导入')
@@ -501,6 +530,10 @@ async function handleImport() {
       if (offsets.length > 0) {
         successText += `；已自动冲抵 ${offsets.length} 笔历史往来暂付款（${offsets.map((o: any) => `¥${o.amount}`).join('、')}）`
       }
+      const months = importedInvoiceMonths(rows)
+      if (months.length > 0) {
+        successText += `；发票月份 ${months.join('、')}，如台账当前筛选不在此月份，切换月份即可查看`
+      }
       message.success(successText)
       // 未匹配原件按发票号幂等回挂（本次导入可能正好补上了它们的发票）
       try {
@@ -543,16 +576,16 @@ async function handleImport() {
           <MailInboxCard collapsible :kinds="['invoice']" @import="handleInboxImport" @error="message.error($event)" />
           <FileDropzone
             accept=".xml,.zip"
-            title="数电票原件：XML 或打包 ZIP"
-            subtitle="电子税务局「发票批量下载」的原件（推荐）：自动解析、按发票号挂接台账，未匹配的先暂存待生成草稿"
+            title="电子发票 XML / 打包 ZIP（可直接入账）"
+            subtitle="从电子税务局「发票批量下载」获取：未入账的发票会进入预览，确认后写入台账；已在台账的只归档原件，不会重复。无需再准备 Excel。"
             :loading="loading"
             @file="handleXmlFile"
             @error="message.error($event)"
           />
           <FileDropzone
             accept=".xlsx,.xls"
-            title="选择或拖拽税务局发票 Excel 文件"
-            subtitle="支持全电发票导出文件（.xlsx / .xls），自动识别进销项与税额"
+            title="税务局导出的发票 Excel"
+            subtitle="从电子税务局「全量发票查询」导出（.xlsx / .xls），适合批量补录历史发票，自动识别进销项与税额。"
             :loading="loading"
             @file="handleFile"
             @error="message.error($event)"
@@ -561,9 +594,9 @@ async function handleImport() {
         <div class="upload-tip">
           <h4>💡 导入说明</h4>
           <ul>
-            <li>请使用税务局电子发票服务平台直接导出的 Excel 文件。</li>
-            <li>系统会自动通过购买方和销售方识别进项（支出）与销项（收入）。</li>
-            <li>系统自动根据发票号码进行防重拦截，已录入发票不会重复写入。</li>
+            <li>XML / ZIP 来自「发票批量下载」，Excel 来自「全量发票查询」导出，两种都能入账。</li>
+            <li>系统按发票号自动防重：已在台账的发票不会重复写入，只归档原件。</li>
+            <li>导入后先预览确认，确认前不会写入台账。</li>
           </ul>
           <p class="upload-tip-guide">
             还没导出过发票？

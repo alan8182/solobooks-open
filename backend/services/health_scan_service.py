@@ -155,6 +155,10 @@ R_DEFS = [
 ]
 
 
+def _is_non_ltd_company_type(company_type: Optional[str]) -> bool:
+    return str(company_type or "").strip().upper() in ("INDIVIDUAL", "SOLE_PROPRIETOR")
+
+
 def _money(value: Any) -> Decimal:
     if value is None or isinstance(value, bool):
         raise ValueError("余额必须是有效的两位小数金额")
@@ -261,21 +265,46 @@ def _make_check(
     }
 
 
-def evaluate_quiz_rules(answers: Dict[str, str]) -> Dict[str, Any]:
+def evaluate_quiz_rules(answers: Dict[str, str], *, company_type: Optional[str] = None) -> Dict[str, Any]:
     answers = _answers(answers)
+    non_ltd = _is_non_ltd_company_type(company_type or answers.get("companyType"))
     checks = []
     for rule in QUIZ_RULES:
         key, code, name, dim = rule["key"], rule["code"], rule["name"], rule["dimension"]
         val = answers.get(key, "UNKNOWN")
+        if non_ltd and key == "q6":
+            checks.append(_make_check(
+                code, name, dim, "NA",
+                "个体户/个人独资企业不适用企业所得税研发费用加计扣除政策",
+                [], "无需为加计扣除单独建研发辅助账；如确有研发项目，可按普通成本核算。", "经营快检问卷",
+            ))
+            continue
         if val in ("UNKNOWN", None):
             c = _make_check(code, name, dim, "UNKNOWN", "未提供该项回答", [key], "补充该项信息后可进一步判断。", "经营快检问卷")
         elif val == "NA" or (key == "q6" and val == "C"):
             c = _make_check(code, name, dim, "NA", "当前业务不涉及此项", [], "如后续新增此类业务再行关注。", "经营快检问卷")
         elif val in rule["cases"]:
             ded, sev, pain_title, desc, fix = rule["cases"][val]
+            legal_basis = rule["legalBasis"]
+            check_name = name
+            if non_ltd and key == "q1":
+                check_name = "公私往来与业主提款"
+                legal_basis = "《个体工商户个人所得税计税办法》（生产经营支出与个人消费应当清晰划清）"
+                if val == "B":
+                    ded, sev = 4, "MEDIUM"
+                    pain_title = "公私资金往来混记：建议明确区分业主提款"
+                    desc = "个体户/个独业主提款无 20% 分红个税，但用“借款/备用金”过渡容易混淆经营费用与个人消费。"
+                    fix = "经营支出直接入经营账、业主提取利润走“业主提款”，勿将个人消费挂入费用。"
+                else:
+                    ded, sev = 10, "MEDIUM"
+                    pain_title = "大额公私往来挂账：需划清业主提款与费用边界"
+                    desc = "个体户/个独税后利润归业主个人、无 20% 视同分红税，但长期挂往来不清易在查账时难以说明资金性质。"
+                    fix = "定期梳理往来，将真实利润分配确认为业主提款，避免个人家庭消费混入成本费用。"
+            elif non_ltd and key == "q3" and val == "B":
+                desc = desc.replace("企业所得税", "经营所得个人所得税")
             c = _make_check(
-                code, name, dim, "RISK", desc, [], fix, "经营快检问卷", ded,
-                severity=sev, pain_title=pain_title, legal_basis=rule["legalBasis"],
+                code, check_name, dim, "RISK", desc, [], fix, "经营快检问卷", ded,
+                severity=sev, pain_title=pain_title, legal_basis=legal_basis,
                 cta=rule["cta"], route=rule["route"],
             )
         else:
@@ -357,6 +386,8 @@ def evaluate_balance_rules(
     else:
         checks.append(_make_check("R-04", "账本借贷试算平衡", "credit", "PASS", f"借贷总额均平衡（{_fmt_yuan(total_debit)}）", [], "继续保持记账平衡。", "科目余额表"))
 
+    non_ltd = _is_non_ltd_company_type(company_type)
+
     # R-01: 其他应收款（公转私/股东借款）
     rec_amt = sum((max(Decimal(0), r["debit"] - r["credit"]) for r in rec), Decimal(0))
     counterparty = answers.get("loanCounterparty", "UNKNOWN")
@@ -368,23 +399,34 @@ def evaluate_balance_rules(
         or (rec_amt > Decimal("5000") and repayment in ("NO", "PARTIAL"))
     )
     if not nonzero:
-        checks.append(_make_check("R-01", "公私往来与股东借款", "capital", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+        checks.append(_make_check("R-01", "公私往来与业主提款" if non_ltd else "公私往来与股东借款", "capital", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
     elif r01_hit and not (counterparty == "EMPLOYEE" and repayment == "YES" and rec_amt <= Decimal("30000")):
-        tax_est = money(rec_amt * Decimal("0.20"))
-        is_shareholder_risk = counterparty == "SHAREHOLDER" or purpose == "PERSONAL" or rec_amt > Decimal("30000")
-        sev = "CRITICAL" if (counterparty == "SHAREHOLDER" or rec_amt >= Decimal("50000")) else "HIGH"
-        exposure = f"若属股东借款跨年未还，按 20% 股息红利个税口径测算潜在敞口约 {_fmt_yuan(tax_est)}" if is_shareholder_risk else ""
-        checks.append(_make_check(
-            "R-01", "公私往来与股东借款", "capital", "RISK",
-            f"「其他应收款/备用金」期末借方挂账 {_fmt_yuan(rec_amt)}。若涉及股东或老板长期借款未还，极易被税局认定为变相分红。",
-            [], "逐笔核对欠款对象与用途，通过合规费用报销冲销或转回公户清理挂账。", "科目余额表及补充说明", 16,
-            severity=sev, pain_title="其他应收款大额挂账：警惕 20% 股东借款个税雷",
-            amount_text=_fmt_yuan(rec_amt), exposure=exposure,
-            legal_basis="《个人所得税法》及财税〔2003〕158号（股东借款纳税年度终了未归还视同分红）",
-            cta="立即清理往来挂账", route="/mine/legacy-import",
-        ))
+        if non_ltd:
+            checks.append(_make_check(
+                "R-01", "公私往来与业主提款", "capital", "RISK",
+                f"「其他应收款/备用金」期末借方挂账 {_fmt_yuan(rec_amt)}。个体户/个独业主税后利润提款不缴 20% 分红个税，但需明确区分业主提款与个人消费支用，避免混入经营费用或无票挂账。",
+                [], "逐笔核对欠款对象与用途，属业主提取利润的转入业主提款，个人消费不得混入经营成本。", "科目余额表及补充说明", 8,
+                severity="MEDIUM", pain_title="其他应收款大额挂账：需厘清业主提款与费用边界",
+                amount_text=_fmt_yuan(rec_amt), exposure="",
+                legal_basis="《个体工商户个人所得税计税办法》（个人与家庭消费支出不得税前扣除）",
+                cta="立即清理往来挂账", route="/mine/legacy-import",
+            ))
+        else:
+            tax_est = money(rec_amt * Decimal("0.20"))
+            is_shareholder_risk = counterparty == "SHAREHOLDER" or purpose == "PERSONAL" or rec_amt > Decimal("30000")
+            sev = "CRITICAL" if (counterparty == "SHAREHOLDER" or rec_amt >= Decimal("50000")) else "HIGH"
+            exposure = f"若属股东借款跨年未还，按 20% 股息红利个税口径测算潜在敞口约 {_fmt_yuan(tax_est)}" if is_shareholder_risk else ""
+            checks.append(_make_check(
+                "R-01", "公私往来与股东借款", "capital", "RISK",
+                f"「其他应收款/备用金」期末借方挂账 {_fmt_yuan(rec_amt)}。若涉及股东或老板长期借款未还，极易被税局认定为变相分红。",
+                [], "逐笔核对欠款对象与用途，通过合规费用报销冲销或转回公户清理挂账。", "科目余额表及补充说明", 16,
+                severity=sev, pain_title="其他应收款大额挂账：警惕 20% 股东借款个税雷",
+                amount_text=_fmt_yuan(rec_amt), exposure=exposure,
+                legal_basis="《个人所得税法》及财税〔2003〕158号（股东借款纳税年度终了未归还视同分红）",
+                cta="立即清理往来挂账", route="/mine/legacy-import",
+            ))
     else:
-        checks.append(_make_check("R-01", "公私往来与股东借款", "capital", "PASS", f"其他应收款余额 {_fmt_yuan(rec_amt)}，处于正常经营往来区间", [], "保持备用金定期报销冲平。", "科目余额表"))
+        checks.append(_make_check("R-01", "公私往来与业主提款" if non_ltd else "公私往来与股东借款", "capital", "PASS", f"其他应收款余额 {_fmt_yuan(rec_amt)}，处于正常经营往来区间", [], "保持备用金定期报销冲平。", "科目余额表"))
 
     # R-02: 其他应付款（老板私卡垫资/外部拆借）
     pay_amt = sum((max(Decimal(0), r["credit"] - r["debit"]) for r in payable), Decimal(0))
@@ -464,12 +506,14 @@ def evaluate_balance_rules(
     elif used == "NO":
         checks.append(_make_check("R-06", "固定资产折旧计提", "voucher", "NA", "固定资产尚未投入使用", [], "投用次月起开始计提折旧。", "科目余额表及补充说明"))
     elif fixed and fixed_amt > Decimal("20000") and (not depreciation or dep_amt <= 0):
+        tax_label = "经营所得个人所得税" if non_ltd else "企业所得税"
+        dep_basis = "《个体工商户个人所得税计税办法》固定资产折旧税前扣除规定" if non_ltd else "《企业所得税法实施条例》固定资产折旧税前扣除规定"
         checks.append(_make_check(
             "R-06", "固定资产折旧计提", "voucher", "RISK",
-            f"账面固定资产 {_fmt_yuan(fixed_amt)}，但累计折旧为 0。漏提折旧会导致成本费用少计，企业所得税白白多交。",
+            f"账面固定资产 {_fmt_yuan(fixed_amt)}，但累计折旧为 0。漏提折旧会导致成本费用少计，{tax_label}白白多交。",
             [], "核实资产启用时间，在账套中开启自动按月计提折旧。", "科目余额表", 10,
             severity="MEDIUM", pain_title="大额固定资产零折旧：疑似漏提折旧多交所得税",
-            amount_text=_fmt_yuan(fixed_amt), legal_basis="《企业所得税法实施条例》固定资产折旧税前扣除规定",
+            amount_text=_fmt_yuan(fixed_amt), legal_basis=dep_basis,
             cta="开启自动折旧", route="/login",
         ))
     else:
@@ -482,13 +526,14 @@ def evaluate_balance_rules(
         checks.append(_make_check("R-08", "预收款未及时确认收入", "credit", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
     elif advance and adv_amt > Decimal("50000"):
         if perf in ("YES", "PARTIAL") or perf == "UNKNOWN":
+            rev_basis = "《个体工商户个人所得税计税办法》及《小企业会计准则》收入确认时点规定" if non_ltd else "《企业所得税法》及《小企业会计准则》收入确认时点规定"
             checks.append(_make_check(
                 "R-08", "预收款未及时确认收入", "credit", "RISK",
                 f"预收账款/合同负债挂账 {_fmt_yuan(adv_amt)}。若业务已交付或部分完成却一直不转收入，可能被认定为延迟确认收入、少计税款。",
                 [], "对照合同交付进度，将已履约部分及时结转为营业收入并配比成本。", "科目余额表", 12,
                 severity="HIGH" if perf in ("YES", "PARTIAL") else "MEDIUM",
                 pain_title="大额预收款长期挂账：小心延迟确认收入涉税风险",
-                amount_text=_fmt_yuan(adv_amt), legal_basis="《企业所得税法》及《小企业会计准则》收入确认时点规定",
+                amount_text=_fmt_yuan(adv_amt), legal_basis=rev_basis,
                 cta="梳理合同收入确认", route="/mine/legacy-import",
             ))
         else:
@@ -515,11 +560,17 @@ def evaluate_balance_rules(
     else:
         checks.append(_make_check("R-09", "实收资本实缴体现", "credit", "NA", "表内未明确区分实收资本明细", [], "可结合章程核对实缴情况。", "科目余额表"))
 
-    # R-05: 研发费用辅助账（仅在有线索或用户答复时评估，否则标 NA 不阻断出分）
+    # R-05: 研发费用辅助账（个体户/个独不适用企税研发加计扣除；其余仅在有线索或用户答复时评估）
     rd_act = answers.get("rdActivities", "UNKNOWN")
     rd_ledger = answers.get("rdAuxiliaryLedger", "UNKNOWN")
     has_rd_row = bool(select((), ("研发支出", "研发费用")))
-    if rd_act == "YES" and rd_ledger == "NO":
+    if non_ltd:
+        checks.append(_make_check(
+            "R-05", "研发费用辅助账归集", "governance", "NA",
+            "个体户/个人独资企业不适用企业所得税研发费用加计扣除政策，无需为加计扣除建研发辅助账",
+            [], "如确有研发支出，按正常经营成本费用或研发项目台账核算即可。", "科目余额表",
+        ))
+    elif rd_act == "YES" and rd_ledger == "NO":
         checks.append(_make_check(
             "R-05", "研发费用辅助账归集", "governance", "RISK",
             "存在研发投入但未建研发辅助账，导致无法合规申报研发费用 100% 加计扣除优惠。",
@@ -670,6 +721,11 @@ def _apply_llm_polish(
             for f in flags[:5]
         ],
     }
+    if _is_non_ltd_company_type(company_type):
+        summary_input["entityTaxRuleNote"] = (
+            "当前主体为个体工商户/个人独资企业，不缴纳企业所得税、无 20% 股东借款视同分红税、"
+            "不适用研发费用加计扣除，严禁在总结或建议中出现这三类表述。"
+        )
     polished = safe_chat_text_json(
         _SCAN_POLISH_PROMPT,
         json.dumps(summary_input, ensure_ascii=False),
@@ -758,7 +814,7 @@ def run_health_scan(
     is_opening = bool(balanceMeta and balanceMeta.get("balanceType") == "opening")
 
     raw_result = (
-        evaluate_quiz_rules(answers)
+        evaluate_quiz_rules(answers, company_type=company_type)
         if mode == "quiz"
         else evaluate_balance_rules(rows, answers, company_type=company_type, accounting_standard=standard)
     )

@@ -1,0 +1,19 @@
+# ---- 生产部署专用：直接使用本地 preflight 产出的静态文件 ----
+# 2026-12-04 事故：在生产机（3.9G 内存）上跑 vue-tsc + vite build，构建卡死
+# 30 分钟后拖垮整机，sshd 与站点均不可达。
+# 现在前端由本地 deploy/preflight.sh 构建并校验预渲染新鲜度，deploy.sh 把
+# web/dist 单独 rsync 上服务器，镜像只做 COPY，不再需要 node。
+# 需要完整构建时仍可用 deploy/nginx/Dockerfile（CI 或无本地 dist 的场景）。
+FROM nginx:alpine
+
+RUN rm -f /etc/nginx/conf.d/default.conf
+
+COPY web/dist/ /usr/share/nginx/html/
+# 预渲染静态 HTML 覆盖同名文件（index.html 等）并补齐目录式路由（/ai-connect/index.html …）
+COPY web/prerender/ /usr/share/nginx/html/
+COPY deploy/nginx/default.conf /etc/nginx/conf.d/default.conf
+COPY deploy/nginx/security-headers.conf /etc/nginx/security-headers.conf
+
+EXPOSE 80
+
+CMD ["nginx", "-g", "daemon off;"]

@@ -16,14 +16,13 @@ afterEach(() => {
 })
 
 describe('BetaContactWidget', () => {
-  it('shows the beta entry and opens the WeChat QR dialog', async () => {
+  it('不再渲染悬浮按钮，监听全局事件打开公测群弹窗', async () => {
     const wrapper = mount(BetaContactWidget, { attachTo: document.body })
     wrappers.push(wrapper)
 
-    expect(wrapper.text()).toContain('公测中')
-    expect(wrapper.text()).toContain('加群反馈')
+    expect(wrapper.find('.beta-contact-fab').exists()).toBe(false)
 
-    await wrapper.find('.beta-contact-fab').trigger('click')
+    window.dispatchEvent(new CustomEvent('solo:open-beta-contact'))
     await nextTick()
 
     expect(document.body.textContent).toContain('梭罗记账 · 公测群')

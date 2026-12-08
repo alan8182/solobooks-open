@@ -69,6 +69,7 @@ describe('sidebar navigation structure', () => {
       '/mine/opening',
       '/mine/backup',
       '/mine/mcp',
+      '/mine/notifications',
       '/mine',
     ])
     expect(NAV_ITEMS.some((item) => item.label === '财务工具')).toBe(false)
@@ -138,6 +139,7 @@ describe('sidebar navigation structure', () => {
       '/mine/opening',
       '/mine/backup',
       '/mine/mcp',
+      '/mine/notifications',
       '/mine',
     ]))
   })
@@ -163,6 +165,7 @@ describe('sidebar navigation structure', () => {
     expect(router.resolve('/mine/audit-share').meta.workspace).toBeUndefined()
     // 备份与归档收进老板「更多」，路由不能再拦成会计专属
     expect(router.resolve('/mine/backup').meta.workspace).toBeUndefined()
+    expect(router.resolve('/mine/notifications').meta.workspace).toBeUndefined()
   })
 
   it('exposes /bank as 资金流水 in boss view and maintains exactly 7 primary items in boss view (salary folded into closing-wizard)', () => {

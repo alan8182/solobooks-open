@@ -29,7 +29,7 @@ TAX_RULES = {
         "deductibilityLimit": 1.0,
         "requiredBilling": "invoice",
         "riskTags": [],
-        "taxNote": "办公费可按规定税前扣除企业所得税"
+        "taxNote": "办公费可按规定税前扣除所得税（企税/经营所得）"
     },
     "业务招待费": {
         "vatRate": 0.06,

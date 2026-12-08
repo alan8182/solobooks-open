@@ -43,11 +43,13 @@ OAUTH_USERINFO_URL = "https://api.weixin.qq.com/sns/userinfo"
 
 # 内嵌 qrconnect iframe 定制样式：去掉自带「微信登录」标题、内框线与重复应用名，收敛二维码尺寸
 _QR_IFRAME_CSS = (
+    "body{margin:0;background:transparent;overflow:hidden}"
     ".impowerBox .title{display:none}"
-    ".impowerBox .qrcode{width:200px;margin-top:8px;border:none}"
-    ".impowerBox .info{width:220px}"
-    ".impowerBox .status{padding:4px 8px}"
-    "#wx_default_tip p:nth-child(2){display:none}"
+    ".impowerBox .wrp_code{margin:0;padding:0}"
+    ".impowerBox .qrcode{width:152px;margin:6px auto 0;border:none;display:block}"
+    ".impowerBox .info{width:164px;margin:0 auto}"
+    ".impowerBox .status{padding:2px 4px;font-size:12px;line-height:1.4}"
+    "#wx_default_tip{display:none}"
 )
 _QR_IFRAME_HREF = "data:text/css;base64," + base64.b64encode(
     _QR_IFRAME_CSS.encode("ascii")

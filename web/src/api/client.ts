@@ -5,7 +5,10 @@
 
 import { h } from 'vue'
 import axios, { type AxiosRequestConfig } from 'axios'
-import { NButton, createDiscreteApi } from 'naive-ui'
+import { createDiscreteApi } from 'naive-ui'
+import type { QuotaExceededContext } from '@/api/agent'
+import QuotaExceededNotice from '@/components/business/QuotaExceededNotice.vue'
+import { isPromoCheckoutPath, triggerPromoCheckout } from '@/utils/promoCheckout'
 
 // 金额字段以字符串形式传输（Decimal 序列化），响应拦截器按此正则把命中字段的数值字符串转为 Number。
 // 不变量：凡是前端要做数值运算（求和/比较）的响应字段，命名必须命中此正则；绕过 apiClient 的裸 fetch 不做转换。
@@ -96,77 +99,51 @@ export function shouldClearSession(status: number | undefined, body: unknown): b
  * 这里用 naive-ui 离散 API 全局弹一次提示——调用方各自的错误处理仍会照常执行，
  * 对没有接 reportErrorToast 的调用点（如工具型页面）这是唯一可见出口。
  */
-let quotaNotifyApi: ReturnType<typeof createDiscreteApi>['notification'] | null = null
+let quotaCardNotifyApi: ReturnType<typeof createDiscreteApi>['notification'] | null = null
+let systemNotifyApi: ReturnType<typeof createDiscreteApi>['notification'] | null = null
 let quotaToastAt = 0
 
 function notifyQuotaExceeded(errorData?: unknown): void {
   const now = Date.now()
   if (now - quotaToastAt < 3000) return // 批量调用（如导入逐行分类）只弹一次
   quotaToastAt = now
-  if (!quotaNotifyApi) {
-    quotaNotifyApi = createDiscreteApi(['notification']).notification
+  if (!quotaCardNotifyApi) {
+    quotaCardNotifyApi = createDiscreteApi(['notification'], {
+      configProviderProps: {
+        themeOverrides: {
+          Notification: {
+            padding: '0px',
+            width: '396px',
+            borderRadius: '12px',
+            color: 'transparent',
+            boxShadow: 'none',
+          },
+        },
+      },
+    }).notification
   }
-  const detail = (
-    errorData as
-      | { detail?: { context?: { promoEligible?: unknown; isCompanyOwner?: unknown } } }
-      | undefined
-  )?.detail
-  const isCompanyOwner = detail?.context?.isCompanyOwner !== false
-  if (!isCompanyOwner) {
-    quotaNotifyApi.error({
-      title: '当前企业 AI 额度已用完',
-      content: '当前账套的 AI 额度归企业所有者账号统一配额，请联系企业所有者扩容或充值。',
-      duration: 8000,
-    })
-    return
-  }
-  const promoEligible = detail?.context?.promoEligible === true
-  const handle = quotaNotifyApi.error({
-    title: '本期体验额度已用完',
-    content: promoEligible
-      ? '免费体验版当期 AI Token 额度已耗尽。新人可 ¥1 解锁 80 万 Token（30 天有效），或直接升级云端标准版（598 元/年）。'
-      : '免费体验版当期 AI Token 额度已耗尽，升级云端标准版即可畅用并获注册会计师 1 对 1 旧账导入。',
-    duration: 8000,
-    action: () =>
-      promoEligible
-        ? h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
-            h(
-              NButton,
-              {
-                type: 'primary',
-                size: 'small',
-                onClick: () => {
-                  handle.destroy()
-                  window.location.assign('/mine/plan?promo=first_month')
-                },
-              },
-              { default: () => '¥1 解锁 80 万' },
-            ),
-            h(
-              NButton,
-              {
-                size: 'small',
-                secondary: true,
-                onClick: () => {
-                  handle.destroy()
-                  window.location.assign('/mine/plan?plan=standard')
-                },
-              },
-              { default: () => '升级标准版 ¥598/年' },
-            ),
-          ])
-        : h(
-            NButton,
-            {
-              type: 'primary',
-              size: 'small',
-              onClick: () => {
-                handle.destroy()
-                window.location.assign('/mine/plan?plan=standard')
-              },
-            },
-            { default: () => '去升级套餐' },
-          ),
+  const context = (
+    errorData as { detail?: { context?: QuotaExceededContext } } | undefined
+  )?.detail?.context
+  const handle = quotaCardNotifyApi.create({
+    type: 'default',
+    closable: false,
+    keepAliveOnHover: true,
+    duration: 10000,
+    content: () =>
+      h(QuotaExceededNotice, {
+        context,
+        variant: 'toast',
+        onSelect: (to: string) => {
+          handle.destroy()
+          if (isPromoCheckoutPath(to)) {
+            triggerPromoCheckout((fallback) => window.location.assign(fallback))
+          } else {
+            window.location.assign(to)
+          }
+        },
+        onClose: () => handle.destroy(),
+      }),
   })
 }
 
@@ -175,15 +152,15 @@ function notifyForbidden(errorData?: unknown): void {
   const now = Date.now()
   if (now - forbiddenToastAt < 2500) return
   forbiddenToastAt = now
-  if (!quotaNotifyApi) {
-    quotaNotifyApi = createDiscreteApi(['notification']).notification
+  if (!systemNotifyApi) {
+    systemNotifyApi = createDiscreteApi(['notification']).notification
   }
   const rawDetail = (errorData as { detail?: unknown } | undefined)?.detail
   const msg =
     typeof rawDetail === 'string'
       ? rawDetail
       : (rawDetail as { message?: string } | undefined)?.message || '当前角色无权执行此操作'
-  quotaNotifyApi.warning({
+  systemNotifyApi.warning({
     title: '权限提示',
     content: msg,
     duration: 4500,

@@ -19,14 +19,24 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import text
+from sqlalchemy import bindparam, delete as sa_delete, inspect as sa_inspect, select, text, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services.database import get_conn
-from services.account_mapper import get_voucher_hint, lookup as lookup_account
+from services.account_mapper import (
+    get_voucher_hint,
+    lookup as lookup_account,
+    normalize_income_tax_category,
+)
+from services.company_entity_service import get_company_entity_type, pays_corporate_income_tax
 from services.category_service import is_ambiguity_category
 from services.audit_service import log_action
-from core.errors import AccountingError
+from core.errors import (
+    AccountingError,
+    BANK_STATEMENT_HAS_VOUCHER,
+    BANK_STATEMENT_MATCHED,
+    BANK_STATEMENT_PERIOD_CLOSED,
+)
 from core.money import ZERO, money, money_text
 from services.json_utils import json_dumps
 from services.platform_bill_common import (
@@ -2656,47 +2666,321 @@ async def import_statements_core(
     }
 
 
-async def delete_statements(company_id: str, ids: List[str], user_id: str = "") -> int:
-    """Delete bank statements together with their matches and source facts.
+def _parse_statement_period_start(raw_date: Any) -> Optional[date]:
+    text_val = str(raw_date or "").strip()[:10]
+    if len(text_val) != 10:
+        return None
+    try:
+        parsed = date.fromisoformat(text_val)
+        return date(parsed.year, parsed.month, 1)
+    except ValueError:
+        return None
 
-    Match rows must go too: the unique index on (company_id, entry_id) would
-    otherwise keep blocking those entries from re-matching after a re-import.
-    All deletes run in one transaction on the raw connection.
+
+async def delete_statements(company_id: str, ids: List[str], user_id: str = "") -> int:
+    """Delete bank statements after validating accounting period, matches, and voucher links.
+
+    Validations (fail fast with structured AccountingError so the UI can explain why and how to fix):
+    1. Closed accounting period (A1): reject deletion and guide user to reverse closing if unfiled.
+    2. Matched to an active journal entry (A3): reject deletion and guide user to unmatch first.
+    3. Directly linked by an active JournalEntry.source_transaction_id: reject deletion until draft
+       is deleted or posted voucher is reversed.
+
+    Cleanup (foreign-key safe for PostgreSQL & SQLite):
+    - Delete void/reversed ReconciliationLink rows referencing the SourceTransaction first.
+    - Delete bank_statement_matches rows and clear attachments.bank_statement_id.
+    - Delete SourceTransaction (or void it if still referenced by a reversed JournalEntry).
+    - Delete bank_statements rows.
     """
     unique_ids = list(dict.fromkeys(str(item).strip() for item in ids if str(item or "").strip()))
     if not unique_ids:
         return 0
     await _ensure_schema()
-    conn = await get_conn()
-    try:
-        placeholders = ",".join("?" for _ in unique_ids)
-        cursor = await conn.execute(
-            f"SELECT id FROM bank_statements WHERE company_id = ? AND id IN ({placeholders})",
-            (company_id, *unique_ids),
-        )
-        existing = [str(row["id"]) for row in await cursor.fetchall()]
-        if not existing:
+
+    from db.models import (
+        AccountingPeriod,
+        Attachment,
+        JournalEntry,
+        ReconciliationLink,
+        SourceTransaction,
+    )
+    from db.session import session_scope
+
+    active_statuses = ("draft", "pending_review", "posted")
+    async with session_scope() as session:
+        stmt_rows: list[dict[str, Any]] = []
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start:start + 500]
+            res = await session.execute(
+                text(
+                    "SELECT id, transaction_date, description, amount, matched_entry_id "
+                    "FROM bank_statements WHERE company_id = :company_id AND id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True)),
+                {"company_id": company_id, "ids": chunk},
+            )
+            stmt_rows.extend(dict(r) for r in res.mappings().all())
+
+        if not stmt_rows:
             return 0
+
+        existing = [str(r["id"]) for r in stmt_rows]
+        stmt_by_id = {str(r["id"]): r for r in stmt_rows}
+
+        # 1. 已关账期间不允许直接删除银行流水（A1）
+        period_starts = sorted({
+            p for r in stmt_rows
+            if (p := _parse_statement_period_start(r.get("transaction_date"))) is not None
+        })
+        if period_starts:
+            closed_periods = (
+                await session.execute(
+                    select(AccountingPeriod).where(
+                        AccountingPeriod.company_id == company_id,
+                        AccountingPeriod.period_start.in_(period_starts),
+                        AccountingPeriod.status == "closed",
+                    )
+                )
+            ).scalars().all()
+            if closed_periods:
+                closed_set = {p.period_start for p in closed_periods}
+                closed_stmts = [
+                    {
+                        "id": str(r["id"]),
+                        "date": str(r.get("transaction_date") or "")[:10],
+                        "description": str(r.get("description") or ""),
+                    }
+                    for r in stmt_rows
+                    if _parse_statement_period_start(r.get("transaction_date")) in closed_set
+                ]
+                sorted_periods = sorted(p.isoformat()[:7] for p in closed_set)
+                period_text = "、".join(sorted_periods[:3]) + (
+                    f" 等 {len(sorted_periods)} 个" if len(sorted_periods) > 3 else ""
+                )
+                raise AccountingError(
+                    BANK_STATEMENT_PERIOD_CLOSED,
+                    f"无法删除：{period_text} 期间已结账锁定（涉及 {len(closed_stmts)} 条流水），请先前往「月末结账」反结账后再删除",
+                    409,
+                    context={
+                        "period": sorted_periods[0],
+                        "periods": sorted_periods,
+                        "count": len(closed_stmts),
+                        "statements": closed_stmts[:3],
+                    },
+                )
+
+        # 2. 查询权威来源事实（兼容历史 'bank_statement' 类型）
+        sources: list[SourceTransaction] = []
         for start in range(0, len(existing), 500):
             chunk = existing[start:start + 500]
-            chunk_placeholders = ",".join("?" for _ in chunk)
-            await conn.execute(
-                f"DELETE FROM bank_statement_matches "
-                f"WHERE company_id = ? AND statement_id IN ({chunk_placeholders})",
-                (company_id, *chunk),
+            rows = (
+                await session.execute(
+                    select(SourceTransaction).where(
+                        SourceTransaction.company_id == company_id,
+                        SourceTransaction.source_type.in_(("bank", "bank_statement")),
+                        SourceTransaction.external_key.in_(chunk),
+                    )
+                )
+            ).scalars().all()
+            sources.extend(rows)
+
+        source_ids = [s.id for s in sources]
+        source_to_stmt = {s.id: str(s.external_key or "") for s in sources}
+
+        # 3. 校验当前是否已匹配活凭证（A3）：先查权威对账链，再查兼容匹配表与指针
+        candidate_pairs: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+
+        def _add_pair(sid: str, eid: str) -> None:
+            pair = (sid, eid)
+            if sid and eid and pair not in seen_pairs:
+                seen_pairs.add(pair)
+                candidate_pairs.append(pair)
+
+        for start in range(0, len(source_ids), 500):
+            chunk = source_ids[start:start + 500]
+            confirmed_links = (
+                await session.execute(
+                    select(ReconciliationLink).where(
+                        ReconciliationLink.company_id == company_id,
+                        ReconciliationLink.source_transaction_id.in_(chunk),
+                        ReconciliationLink.status == "confirmed",
+                    )
+                )
+            ).scalars().all()
+            for link in confirmed_links:
+                _add_pair(source_to_stmt.get(link.source_transaction_id, ""), link.journal_entry_id)
+
+        for start in range(0, len(existing), 500):
+            chunk = existing[start:start + 500]
+            match_res = await session.execute(
+                text(
+                    "SELECT statement_id, entry_id FROM bank_statement_matches "
+                    "WHERE company_id = :company_id AND statement_id IN :sids"
+                ).bindparams(bindparam("sids", expanding=True)),
+                {"company_id": company_id, "sids": chunk},
             )
-            await conn.execute(
-                f"DELETE FROM source_transactions "
-                f"WHERE company_id = ? AND source_type = 'bank' AND external_key IN ({chunk_placeholders})",
-                (company_id, *chunk),
+            for row in match_res.mappings().all():
+                _add_pair(str(row["statement_id"]), str(row["entry_id"] or "").strip())
+
+        for r in stmt_rows:
+            legacy_eid = str(r.get("matched_entry_id") or "").strip()
+            if legacy_eid:
+                _add_pair(str(r["id"]), legacy_eid)
+
+        candidate_entry_ids = sorted({eid for _, eid in candidate_pairs})
+        active_entry_map: dict[str, JournalEntry] = {}
+        for start in range(0, len(candidate_entry_ids), 500):
+            chunk = candidate_entry_ids[start:start + 500]
+            entries = (
+                await session.execute(
+                    select(JournalEntry).where(
+                        JournalEntry.company_id == company_id,
+                        JournalEntry.id.in_(chunk),
+                        JournalEntry.status.in_(active_statuses),
+                    )
+                )
+            ).scalars().all()
+            for je in entries:
+                active_entry_map[je.id] = je
+
+        matched_pairs = [(sid, eid) for sid, eid in candidate_pairs if eid in active_entry_map]
+        if matched_pairs:
+            matched_stmt_ids = list(dict.fromkeys(sid for sid, _ in matched_pairs))
+            matched_stmts = [
+                {
+                    "id": sid,
+                    "date": str(stmt_by_id[sid].get("transaction_date") or "")[:10],
+                    "description": str(stmt_by_id[sid].get("description") or ""),
+                }
+                for sid in matched_stmt_ids
+                if sid in stmt_by_id
+            ]
+            first_entry = active_entry_map[matched_pairs[0][1]]
+            voucher_nos = list(
+                dict.fromkeys(
+                    active_entry_map[eid].voucher_no or active_entry_map[eid].id
+                    for _, eid in matched_pairs
+                )
             )
-            await conn.execute(
-                f"DELETE FROM bank_statements WHERE company_id = ? AND id IN ({chunk_placeholders})",
-                (company_id, *chunk),
+            voucher_hint = "、".join(voucher_nos[:3]) + (
+                f" 等 {len(voucher_nos)} 张" if len(voucher_nos) > 3 else ""
             )
-        await conn.commit()
-    finally:
-        await conn.close()
+            raise AccountingError(
+                BANK_STATEMENT_MATCHED,
+                f"无法删除：有 {len(matched_stmts)} 条银行流水已匹配凭证（{voucher_hint}），请先在银行对账页点击「取消匹配」后再删除",
+                409,
+                context={
+                    "count": len(matched_stmts),
+                    "entryId": first_entry.id,
+                    "voucherNo": first_entry.voucher_no or "",
+                    "voucherNos": voucher_nos[:3],
+                    "statements": matched_stmts[:3],
+                },
+            )
+
+        # 4. 校验是否被凭证直接以 source_transaction_id 引用
+        source_ids_with_je: set[str] = set()
+        if source_ids:
+            linked_entries: list[JournalEntry] = []
+            for start in range(0, len(source_ids), 500):
+                chunk = source_ids[start:start + 500]
+                rows = (
+                    await session.execute(
+                        select(JournalEntry).where(
+                            JournalEntry.company_id == company_id,
+                            JournalEntry.source_transaction_id.in_(chunk),
+                        )
+                    )
+                ).scalars().all()
+                linked_entries.extend(rows)
+
+            active_direct_entries = [je for je in linked_entries if je.status in active_statuses]
+            if active_direct_entries:
+                voucher_nos = list(
+                    dict.fromkeys(je.voucher_no or je.id for je in active_direct_entries)
+                )
+                voucher_hint = "、".join(voucher_nos[:3]) + (
+                    f" 等 {len(voucher_nos)} 张" if len(voucher_nos) > 3 else ""
+                )
+                raise AccountingError(
+                    BANK_STATEMENT_HAS_VOUCHER,
+                    f"无法删除：该银行流水已直接生成凭证（{voucher_hint}），请先删除草稿或冲销已过账凭证后再删除流水",
+                    409,
+                    context={
+                        "count": len(active_direct_entries),
+                        "entryId": active_direct_entries[0].id,
+                        "voucherNo": active_direct_entries[0].voucher_no or "",
+                        "status": active_direct_entries[0].status,
+                    },
+                )
+            source_ids_with_je = {
+                je.source_transaction_id
+                for je in linked_entries
+                if je.source_transaction_id
+            }
+
+        # 5. 按外键依赖顺序执行原子清理（先子表后父表，避免 PG 外键冲突）
+        for start in range(0, len(source_ids), 500):
+            chunk = source_ids[start:start + 500]
+            await session.execute(
+                sa_delete(ReconciliationLink).where(
+                    ReconciliationLink.company_id == company_id,
+                    ReconciliationLink.source_transaction_id.in_(chunk),
+                )
+            )
+
+        has_attachments = await session.run_sync(
+            lambda sync_session: sa_inspect(sync_session.connection()).has_table("attachments")
+        )
+        for start in range(0, len(existing), 500):
+            chunk = existing[start:start + 500]
+            await session.execute(
+                text(
+                    "DELETE FROM bank_statement_matches "
+                    "WHERE company_id = :company_id AND statement_id IN :sids"
+                ).bindparams(bindparam("sids", expanding=True)),
+                {"company_id": company_id, "sids": chunk},
+            )
+            if has_attachments:
+                await session.execute(
+                    sa_update(Attachment)
+                    .where(
+                        Attachment.company_id == company_id,
+                        Attachment.bank_statement_id.in_(chunk),
+                    )
+                    .values(bank_statement_id=None)
+                )
+
+        deletable_source_ids = [sid for sid in source_ids if sid not in source_ids_with_je]
+        voidable_source_ids = [sid for sid in source_ids if sid in source_ids_with_je]
+        for start in range(0, len(deletable_source_ids), 500):
+            chunk = deletable_source_ids[start:start + 500]
+            await session.execute(
+                sa_delete(SourceTransaction).where(
+                    SourceTransaction.company_id == company_id,
+                    SourceTransaction.id.in_(chunk),
+                )
+            )
+        for start in range(0, len(voidable_source_ids), 500):
+            chunk = voidable_source_ids[start:start + 500]
+            await session.execute(
+                sa_update(SourceTransaction)
+                .where(
+                    SourceTransaction.company_id == company_id,
+                    SourceTransaction.id.in_(chunk),
+                )
+                .values(status="void")
+            )
+
+        for start in range(0, len(existing), 500):
+            chunk = existing[start:start + 500]
+            await session.execute(
+                text(
+                    "DELETE FROM bank_statements WHERE company_id = :company_id AND id IN :sids"
+                ).bindparams(bindparam("sids", expanding=True)),
+                {"company_id": company_id, "sids": chunk},
+            )
+
     if user_id:
         await log_action(
             company_id, user_id, "delete", "bank_statement_batch",
@@ -4381,7 +4665,11 @@ def _try_multi_invoice_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
     }
 
 
-def _normalize_statement_classification(classification: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_statement_classification(
+    classification: Dict[str, Any],
+    *,
+    entity_type: str = "ltd",
+) -> Dict[str, Any]:
     """统一分类别名，按科目映射补齐缺失科目代码/名称及薪酬标记。"""
     result = dict(classification)
     category = str(result.get("category") or "").strip()
@@ -4389,11 +4677,17 @@ def _normalize_statement_classification(classification: Dict[str, Any]) -> Dict[
     if alias_reset:
         category = "税费缴纳"
         result["category"] = category
+    normalized_tax_cat = normalize_income_tax_category(category, entity_type)
+    tax_cat_reset = normalized_tax_cat != category
+    if tax_cat_reset:
+        category = normalized_tax_cat
+        result["category"] = category
+        result["direction"] = "owner_transfer"
     info = lookup_account(category) if category else None
     if info:
-        if alias_reset or not str(result.get("accountCode") or "").strip():
+        if alias_reset or tax_cat_reset or not str(result.get("accountCode") or "").strip():
             result["accountCode"] = info["accountCode"]
-        if alias_reset or not str(result.get("accountName") or "").strip():
+        if alias_reset or tax_cat_reset or not str(result.get("accountName") or "").strip():
             result["accountName"] = info["accountName"]
     if category == "社保公积金":
         result["requiresSalarySettlement"] = True
@@ -4476,6 +4770,7 @@ async def classify_single_statement(
 
     stmt_amount = safe_money(stmt["amount"])
     context = (business_context or "").strip()
+    entity_type = await get_company_entity_type(company_id)
 
     if not context:
         if stmt_amount < ZERO and is_payroll_liability_description(stmt["description"]):
@@ -4514,7 +4809,7 @@ async def classify_single_statement(
             }
         if stmt_amount < ZERO and is_ambiguous_tax_channel_description(stmt["description"]):
             # 无业务说明时也只给税费模糊组，交用户在候选里拍板；补充说明后走 LLM
-            return _normalize_statement_classification(_tax_channel_classification(stmt))
+            return _normalize_statement_classification(_tax_channel_classification(stmt), entity_type=entity_type)
         company_name, own_accounts = await _load_company_name_and_accounts(company_id)
         fast_rule = (
             identify_internal_transfer_rule(stmt, company_name=company_name, own_accounts=own_accounts)
@@ -4533,13 +4828,15 @@ async def classify_single_statement(
                 payload_rule["accountCode"] = fast_rule["accountCode"]
             if fast_rule.get("accountName"):
                 payload_rule["accountName"] = fast_rule["accountName"]
-            return _normalize_statement_classification(payload_rule)
+            return _normalize_statement_classification(payload_rule, entity_type=entity_type)
 
     classify_msg = f"""银行流水：
 - 日期：{stmt['transaction_date']}
 - 摘要：{stmt['description']}
 - 金额：{stmt['amount']}
 - 余额：{stmt['balance']}"""
+    if not pays_corporate_income_tax(entity_type):
+        classify_msg += "\n- 主体提示：本主体为个体工商户/个人独资企业，不缴纳企业所得税；如为业主缴纳经营所得个人所得税，请归入「经营所得个税缴纳」（122102，owner_transfer），不得归入「所得税费用」（5801）。"
     if context:
         classify_msg += f"""
 - 用户补充说明：{context}
@@ -4559,7 +4856,8 @@ async def classify_single_statement(
     )
     classify_result = _ensure_classification_direction(stmt, classify_result)
     return _normalize_statement_classification(
-        guard_statement_classification(stmt, classify_result, context)
+        guard_statement_classification(stmt, classify_result, context),
+        entity_type=entity_type,
     )
 
 

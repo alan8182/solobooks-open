@@ -22,6 +22,9 @@ reportlab>=4.2.5
 # 银行回单 PDF 切图、文本层读取与多页拆包（<1.26 无 onnxruntime 冗余依赖）
 pymupdf>=1.25.0,<1.26
 openai>=1.60.0
+# Copilot 图片归一化与 HEIC/HEIF 解码（pillow-heif wheel 自带 libheif）
+Pillow>=11.0.0
+pillow-heif>=1.0.0
 fastmcp==4.1.0
 # fastmcp-slim 4.x 的 client/server extra 要求 starlette>=1.0.1、uvicorn>=0.35、pydantic>=2.12，
 # 三者须与 fastapi 钉版联动（0.143.0 起放开 starlette<2.0），显式钉住防漂移

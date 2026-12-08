@@ -837,3 +837,357 @@ async def test_agent_filing_package_tool_includes_cit_cost_and_fields(monkeypatc
     assert cit["taxableIncome"] == 42000.0
     assert len(cit["fields"]) == 5
     assert cit["fields"][1]["label"] == "营业成本（本年累计）"
+
+
+@pytest.mark.asyncio
+async def test_prepayment_assist_auto_sums_prior_filed_receipts_and_opening_memo(monkeypatch):
+    """A 表自动汇总本年往期已申报回执 + 同年度期初预缴备忘（不含当期及未来期）。"""
+    from datetime import date
+    from db.models import CompanyProfile, FilingDeadline
+    from db.session import session_scope
+    from services import business_income_iit_service as svc
+
+    class _FakeStatement:
+        profit_ytd = {
+            "revenue": Decimal("100000.00"),
+            "total_profit": Decimal("40000.00"),
+            "net_profit": Decimal("40000.00"),
+        }
+
+    async def fake_statement(*_args, **_kwargs):
+        return _FakeStatement()
+
+    monkeypatch.setattr("services.tax_filing_export_service.build_statement_data", fake_statement)
+
+    await _ensure_schema()
+    await _create_company("c-iit-prepay-sum", "个体工商户")
+    async with session_scope() as session:
+        session.add(CompanyProfile(
+            company_id="c-iit-prepay-sum",
+            profile={"taxOpening": {"startPeriod": "2026-01", "prepaidCitTax": 100}},
+        ))
+        session.add_all([
+            FilingDeadline(
+                id="dl-q1", company_id="c-iit-prepay-sum", tax_kind="business_income_iit_prepay",
+                period="2026-Q1", due_date=date(2026, 4, 15), status="filed",
+                filed_evidence={"reportedMetrics": {"actualTaxPayable": 500}},
+            ),
+            FilingDeadline(
+                id="dl-q2", company_id="c-iit-prepay-sum", tax_kind="business_income_iit_prepay",
+                period="2026-Q2", due_date=date(2026, 7, 15), status="filed",
+                filed_evidence={"reportedAmount": "200.00"},
+            ),
+            # 未来期或当期已申报不得计入 Q3 往期已预缴
+            FilingDeadline(
+                id="dl-q4", company_id="c-iit-prepay-sum", tax_kind="business_income_iit_prepay",
+                period="2026-Q4", due_date=date(2027, 1, 15), status="filed",
+                filed_evidence={"reportedMetrics": {"actualTaxPayable": 999}},
+            ),
+        ])
+
+    card = await svc.build_prepayment_assist("u-iit", "c-iit-prepay-sum", "2026-Q3")
+    assert card["tax"] == Decimal("1250.00")
+    assert card["previouslyPaid"] == Decimal("800.00")
+    assert card["previouslyPaidSource"] == "filed_receipts+opening_memo"
+    assert card["suggestedPayable"] == Decimal("450.00")
+
+
+@pytest.mark.asyncio
+async def test_annual_settlement_assist_auto_sums_prepaid_and_5yr_loss_carryforward(monkeypatch):
+    """B 表自动汇总本年已预缴并扣减 5 年内以前年度亏损（封顶不出现负应税所得）。"""
+    from datetime import date
+    from db.models import CompanyProfile, FilingDeadline
+    from db.session import session_scope
+    from services import business_income_iit_service as svc
+
+    class _FakeStatement:
+        profit_ytd = {
+            "revenue": Decimal("500000.00"),
+            "total_profit": Decimal("120000.00"),
+            "net_profit": Decimal("120000.00"),
+        }
+
+    async def fake_statement(*_args, **_kwargs):
+        return _FakeStatement()
+
+    monkeypatch.setattr("services.tax_filing_export_service.build_statement_data", fake_statement)
+
+    await _ensure_schema()
+    await _create_company("c-iit-b-loss", "个体工商户")
+    async with session_scope() as session:
+        session.add(CompanyProfile(
+            company_id="c-iit-b-loss",
+            profile={"taxOpening": {"startPeriod": "2026-01", "priorYearLoss": 30000, "prepaidCitTax": 100}},
+        ))
+        session.add(FilingDeadline(
+            id="dl-b-q1", company_id="c-iit-b-loss", tax_kind="business_income_iit_prepay",
+            period="2026-Q1", due_date=date(2026, 4, 15), status="filed",
+            filed_evidence={"reportedMetrics": {"actualTaxPayable": 200}},
+        ))
+
+    # 120000 - 60000(减除) = 60000; 扣 30000 亏损 -> 30000 应税所得 -> 30000*5%*0.5 = 750; 减已预缴 300 = 450
+    auto_card = await svc.build_annual_settlement_assist("u-iit", "c-iit-b-loss", 2026)
+    assert auto_card["priorYearLoss"] == Decimal("30000.00")
+    assert auto_card["priorYearLossDeducted"] == Decimal("30000.00")
+    assert auto_card["priorYearLossSource"] == "auto"
+    assert auto_card["taxableIncome"] == Decimal("30000.00")
+    assert auto_card["tax"] == Decimal("750.00")
+    assert auto_card["prepaidTotal"] == Decimal("300.00")
+    assert auto_card["prepaidSource"] == "filed_receipts+opening_memo"
+    assert auto_card["finalPayable"] == Decimal("450.00")
+
+    # 手工填超额亏损 100000：B 表先弥亏后扣 6 万减除费用，120000 - 100000 - 60000 <= 0，实扣亏损 100000（而非旧顺序的 60000）
+    capped_card = await svc.build_annual_settlement_assist(
+        "u-iit", "c-iit-b-loss", 2026, prior_year_loss=Decimal("100000.00")
+    )
+    assert capped_card["priorYearLossDeducted"] == Decimal("100000.00")
+    assert capped_card["priorYearLossSource"] == "manual"
+    assert capped_card["taxableIncome"] == Decimal("0.00")
+    assert capped_card["tax"] == Decimal("0.00")
+    assert capped_card["finalRefund"] == Decimal("300.00")
+
+    # 若亏损超过纳税调整后所得 120000（如 150000），封顶只弥亏 120000
+    full_capped_card = await svc.build_annual_settlement_assist(
+        "u-iit", "c-iit-b-loss", 2026, prior_year_loss=Decimal("150000.00")
+    )
+    assert full_capped_card["priorYearLossDeducted"] == Decimal("120000.00")
+    assert full_capped_card["taxableIncome"] == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_posted_mixed_use_toggle_propagates_to_annual_b_table(monkeypatch):
+    """个体户已过账费用支持通过投影字段切换家商混用标记（True -> False）并实时反映到 B 表。"""
+    from db.session import session_scope
+    from services import business_income_iit_service as svc
+    from services.accounting_core_service import create_entry, seed_accounts, serialize_journal, update_draft
+
+    class _FakeStatement:
+        profit_ytd = {
+            "revenue": Decimal("200000.00"),
+            "total_profit": Decimal("100000.00"),
+            "net_profit": Decimal("100000.00"),
+        }
+
+    async def fake_statement(*_args, **_kwargs):
+        return _FakeStatement()
+
+    monkeypatch.setattr("services.tax_filing_export_service.build_statement_data", fake_statement)
+
+    await _ensure_schema()
+    await _create_company("c-iit-mixed-post", "个体工商户")
+    async with session_scope() as session:
+        await seed_accounts(session, "c-iit-mixed-post")
+        await create_entry(
+            session,
+            {
+                "id": "ent-mix-posted",
+                "direction": "expense",
+                "amount": "10000.00",
+                "title": "住宅兼办公宽带及水电",
+                "category": "房租物业",
+                "occurDate": "2026-06-15",
+                "sourceType": "manual",
+                "billingStatus": "has_invoice",
+                "invoiceType": "增值税电子普通发票",
+                "invoiceNumber": "25312000000999888",
+                "voucherLines": {
+                    "debit": [{"accountCode": "5602", "accountName": "管理费用", "amount": "10000.00"}],
+                    "credit": [{"accountCode": "1002", "accountName": "银行存款", "amount": "10000.00"}],
+                },
+            },
+            company_id="c-iit-mixed-post",
+            user_id="u-iit",
+            request_id="req-mix-create",
+            confirm=True,
+        )
+
+    # 1. 已过账凭证开启混用标记（不报错、不改分录行）
+    async with session_scope() as session:
+        updated = await update_draft(
+            session,
+            "ent-mix-posted",
+            {"mixedUsePersonalBusiness": True},
+            company_id="c-iit-mixed-post",
+            user_id="u-iit",
+            request_id="req-mix-on",
+        )
+        serialized = await serialize_journal(session, updated)
+        assert serialized["mixedUsePersonalBusiness"] is True
+        assert serialized["voucherStatus"] == "posted"
+
+    card_on = await svc.build_annual_settlement_assist("u-iit", "c-iit-mixed-post", 2026)
+    assert card_on["adjustments"]["mixedUseExcess"] == Decimal("6000.00")
+    assert any("40% 准予扣除" in n for n in card_on["notes"])
+
+    # 2. 关闭混用标记（False 覆盖投影并使 B 表调增归零）
+    async with session_scope() as session:
+        updated_off = await update_draft(
+            session,
+            "ent-mix-posted",
+            {"mixedUsePersonalBusiness": False},
+            company_id="c-iit-mixed-post",
+            user_id="u-iit",
+            request_id="req-mix-off",
+        )
+        serialized_off = await serialize_journal(session, updated_off)
+        assert serialized_off["mixedUsePersonalBusiness"] is False
+
+    card_off = await svc.build_annual_settlement_assist("u-iit", "c-iit-mixed-post", 2026)
+    assert card_off["adjustments"]["mixedUseExcess"] == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_b_table_loss_order_and_prepay_opening_start_period(monkeypatch):
+    """验证 B 表先弥亏后减除 6 万，且年中启用的期初已预缴不倒灌到启用前期间。"""
+    from db.models import CompanyProfile
+    from db.session import session_scope
+    from services import business_income_iit_service as svc
+
+    class _FakeStatement:
+        profit_ytd = {
+            "revenue": Decimal("300000.00"),
+            "total_profit": Decimal("100000.00"),
+            "net_profit": Decimal("100000.00"),
+        }
+
+    async def fake_statement(*_args, **_kwargs):
+        return _FakeStatement()
+
+    monkeypatch.setattr("services.tax_filing_export_service.build_statement_data", fake_statement)
+
+    await _ensure_schema()
+    await _create_company("c-iit-midyear", "个体工商户")
+    async with session_scope() as session:
+        session.add(
+            CompanyProfile(
+                company_id="c-iit-midyear",
+                profile={"taxOpening": {"startPeriod": "2026-07", "priorYearLoss": 50000, "prepaidCitTax": 3000}},
+            )
+        )
+
+    # 利润 10 万、亏损 5 万、6 万减除：法定先弥亏 5 万，剩余 5 万扣 6 万 -> 应税 0
+    b_card = await svc.build_annual_settlement_assist("u-iit", "c-iit-midyear", 2026)
+    assert b_card["priorYearLossDeducted"] == Decimal("50000.00")
+    assert b_card["taxableIncome"] == Decimal("0.00")
+
+    # 启用前期间（2026-Q1）不得抵减 2026-07 期初预缴税额；启用后期间（2026-Q3）正常抵减
+    q1 = await svc.build_prepayment_assist("u-iit", "c-iit-midyear", "2026-Q1")
+    assert q1["previouslyPaid"] == Decimal("0.00")
+    q3 = await svc.build_prepayment_assist("u-iit", "c-iit-midyear", "2026-Q3")
+    assert q3["previouslyPaid"] == Decimal("3000.00")
+
+
+@pytest.mark.asyncio
+async def test_income_tax_redirect_and_mixed_use_false_survive_draft_update_repost_and_correction():
+    """关闭绕过路径：改草稿/更正科目阻断 5801 与个人缴税，重记保留最新 mixedUsePersonalBusiness=False。"""
+    from core.errors import AccountingError
+    from db.session import session_scope
+    from services.accounting_core_service import (
+        correct_entry_category,
+        create_entry,
+        seed_accounts,
+        serialize_journal,
+        update_draft,
+    )
+
+    await _ensure_schema()
+    await _create_company("c-iit-bypass", "个体工商户")
+    async with session_scope() as session:
+        await seed_accounts(session, "c-iit-bypass")
+        # 1) 草稿创建后把分类改成 所得税费用 → 自动归一为 经营所得个税缴纳（122102）
+        draft = await create_entry(
+            session,
+            {
+                "id": "ent-draft-tax",
+                "direction": "expense",
+                "amount": "1200.00",
+                "title": "缴税草稿",
+                "category": "办公费",
+                "occurDate": "2026-06-10",
+                "payer": "company_account",
+                "sourceType": "manual",
+            },
+            company_id="c-iit-bypass",
+            user_id="u-iit",
+            request_id="req-draft-1",
+            confirm=False,
+        )
+        updated_draft = await update_draft(
+            session,
+            draft.id,
+            {"category": "所得税费用"},
+            company_id="c-iit-bypass",
+            user_id="u-iit",
+            request_id="req-draft-tax",
+        )
+        s_draft = await serialize_journal(session, updated_draft)
+        assert s_draft["category"] == "经营所得个税缴纳"
+        assert s_draft["direction"] == "owner_transfer"
+        assert s_draft["voucherLines"]["debit"][0]["accountCode"] == "122102"
+
+        # 2) 用业主个人账户入账 所得税费用/经营所得个税缴纳 → 直接拦截
+        with pytest.raises(AccountingError) as exc_personal:
+            await create_entry(
+                session,
+                {
+                    "id": "ent-boss-tax",
+                    "direction": "expense",
+                    "amount": "800.00",
+                    "title": "私卡缴个税",
+                    "category": "所得税费用",
+                    "occurDate": "2026-06-11",
+                    "payer": "boss_personal",
+                    "sourceType": "manual",
+                },
+                company_id="c-iit-bypass",
+                user_id="u-iit",
+                request_id="req-boss-tax",
+                confirm=True,
+            )
+        assert exc_personal.value.code == "OWNER_PERSONAL_IIT_NO_BOOK"
+
+        # 3) 已过账原为 mixedUsePersonalBusiness=True，后改为 False，再触发更正科目重记 → 新凭证保持 False 且若改为所得税费用也重定向
+        posted_mix = await create_entry(
+            session,
+            {
+                "id": "ent-mix-repost",
+                "direction": "expense",
+                "amount": "5000.00",
+                "title": "宽带费",
+                "category": "办公费",
+                "occurDate": "2026-06-12",
+                "payer": "company_account",
+                "sourceType": "manual",
+                "mixedUsePersonalBusiness": True,
+                "billingStatus": "has_invoice",
+            },
+            company_id="c-iit-bypass",
+            user_id="u-iit",
+            request_id="req-mix-p1",
+            confirm=True,
+        )
+        await update_draft(
+            session,
+            posted_mix.id,
+            {"mixedUsePersonalBusiness": False},
+            company_id="c-iit-bypass",
+            user_id="u-iit",
+            request_id="req-mix-p2",
+        )
+        corrected = await correct_entry_category(
+            session,
+            posted_mix.id,
+            "所得税费用",
+            company_id="c-iit-bypass",
+            user_id="u-iit",
+            request_id="req-mix-corr",
+            reason="测试更正",
+        )
+        from services.accounting_core_service import get_journal
+
+        new_entry = await get_journal(session, corrected["correctedId"], company_id="c-iit-bypass")
+        s_new = await serialize_journal(session, new_entry)
+        assert s_new["category"] == "经营所得个税缴纳"
+        assert s_new["direction"] == "owner_transfer"
+        assert s_new["voucherLines"]["debit"][0]["accountCode"] == "122102"
+        assert s_new.get("mixedUsePersonalBusiness") is False

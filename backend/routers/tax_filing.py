@@ -75,8 +75,10 @@ class IitAnnualRequest(BaseModel):
     specialDeductions: Optional[Decimal] = None
     specialAdditionalDeductions: Optional[Decimal] = None
     otherDeductions: Optional[Decimal] = None
-    # 年内 A 表已预缴合计（按申报回执填写）
+    # 年内 A 表已预缴合计（缺省自动汇总已申报回执与期初备忘；传值时覆盖）
     prepaidTotal: Optional[Decimal] = None
+    # 弥补以前年度亏损（5 年内有效；缺省取期初税务备忘 priorYearLoss）
+    priorYearLoss: Optional[Decimal] = None
 
 
 @router.post("/iit-annual-assist")
@@ -92,7 +94,8 @@ async def get_iit_annual_assist(req: IitAnnualRequest, ctx: AuthContext = Depend
             special_deductions=req.specialDeductions or Decimal("0"),
             special_additional_deductions=req.specialAdditionalDeductions or Decimal("0"),
             other_deductions=req.otherDeductions or Decimal("0"),
-            prepaid_total=req.prepaidTotal or Decimal("0"),
+            prepaid_total=req.prepaidTotal,
+            prior_year_loss=req.priorYearLoss,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

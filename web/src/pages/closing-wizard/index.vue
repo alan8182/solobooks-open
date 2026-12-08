@@ -22,10 +22,16 @@ import {
   NText,
   NTag,
   NTooltip,
+  type SelectOption,
   useDialog,
   useMessage,
 } from 'naive-ui'
 import { formatMoney } from '@/utils/format'
+import {
+  formatReviewVoucherLines,
+  getReviewSelectOptions,
+  resolvePlatformReviewCardState,
+} from '@/utils/platformBill'
 import { SETTLEMENT_TYPE_LABELS, settlementTypeLabel } from '@/utils/settlementType'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
 import GuideEntryLink from '@/components/business/GuideEntryLink.vue'
@@ -373,11 +379,22 @@ const {
   wechatBillImported,
   wechatBillImporting,
   wechatImportMode,
+  wechatBillParseError,
+  wechatBillParseWarnings,
+  wechatBillParseErrors,
+  wechatBillStagedReviewPreview,
+  platformBillReviewItems,
+  wechatBillReviewSuggestingAll,
   wechatBillFailures,
   wechatBillRecords,
   wechatBillRecordsSummary,
   loadWechatBillRecords,
+  loadPlatformBillReviewItems,
   processWechatBillFile,
+  suggestAllReviewItems,
+  suggestSingleReviewItem,
+  confirmSingleReviewItem,
+  toggleSkipReviewItem,
   removeWechatRow,
   confirmWechatBillImport,
   processInvoiceFile,
@@ -411,6 +428,46 @@ const platformBillLabel = computed(() => {
   if (platformBillPlatform.value === 'wechat') return '微信支付'
   return '平台账单'
 })
+
+function reviewSelectOptions(flowDirection: 'inflow' | 'outflow', currentValue?: string): SelectOption[] {
+  return getReviewSelectOptions(flowDirection, currentValue).map((o) => ({
+    label: o.label,
+    value: o.value,
+  }))
+}
+
+function reviewCardState(item: (typeof platformBillReviewItems.value)[number]) {
+  return resolvePlatformReviewCardState(item)
+}
+
+const showPlatformReviewDialog = ref(false)
+const platformReviewDialogFingerprint = ref<string | null>(null)
+const platformReviewAiOpen = ref(true)
+const platformReviewSummaryOpen = ref(false)
+const platformReviewDialogTarget = computed(() =>
+  platformBillReviewItems.value.find(
+    (item) => item.dedupFingerprint === platformReviewDialogFingerprint.value,
+  ) || null,
+)
+const platformReviewDialogState = computed(() =>
+  platformReviewDialogTarget.value ? reviewCardState(platformReviewDialogTarget.value) : null,
+)
+
+function openPlatformReviewDialog(dedupFingerprint: string) {
+  platformReviewDialogFingerprint.value = dedupFingerprint
+  platformReviewAiOpen.value = true
+  platformReviewSummaryOpen.value = false
+  showPlatformReviewDialog.value = true
+}
+
+async function handleConfirmPlatformReviewFromDialog() {
+  const target = platformReviewDialogTarget.value
+  if (!target) return
+  await confirmSingleReviewItem(target.dedupFingerprint)
+  if (!platformReviewDialogTarget.value || platformReviewDialogTarget.value.uiStatus === 'confirmed') {
+    showPlatformReviewDialog.value = false
+  }
+}
 
 // 邮件收件箱「导入」：附件构造 File 后路由到对应解析向导（与手动上传同一条链路，
 // 解析预览后仍由用户确认入账；重复防线在业务层去重）
@@ -882,10 +939,25 @@ async function handleRelinkBankReceipts() {
   }
 }
 
+const pendingPlatformReviewItems = computed(() =>
+  platformBillReviewItems.value.filter((item) => item.uiStatus === 'pending'),
+)
+const hasUnanalyzedPlatformReviewItems = computed(() =>
+  pendingPlatformReviewItems.value.some((item) => !item.suggestion),
+)
+const allPlatformReviewHighConf = computed(() =>
+  pendingPlatformReviewItems.value.length > 0
+  && pendingPlatformReviewItems.value.every((item) => reviewCardState(item).isHighConf),
+)
+const skippedPlatformReviewItems = computed(() =>
+  platformBillReviewItems.value.filter((item) => item.uiStatus === 'skipped'),
+)
+
 const readinessItems = computed(() => getClosingReadiness(periodCloseChecks.value))
 const closingTasks = computed(() => deriveClosingTasks(periodCloseChecks.value))
 const step2AllDone = computed(() =>
   unmatchedStatements.value.length === 0
+  && pendingPlatformReviewItems.value.length === 0
   && pendingEntryList.value.length === 0
   && !hasBlockingPayroll.value,
 )
@@ -1306,6 +1378,7 @@ async function loadAllData() {
   loadReconciliationHealth()
   loadSalarySheet()
   loadWechatBillRecords()
+  loadPlatformBillReviewItems()
   
   if (closed.value) {
     fetchClosedMetrics()
@@ -1686,7 +1759,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           </div>
           <FileDropzone
             v-else
-            v-show="wechatBillRows.length === 0"
+            v-show="wechatBillRows.length === 0 && wechatBillStagedReviewPreview.length === 0"
             ref="wechatDropzone"
             accept=".csv"
             icon="ri-file-chart-line"
@@ -1697,10 +1770,64 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             @error="onFileError"
           />
 
-          <div v-if="wechatBillRows.length === 0" class="step1-card-footer">
+          <div v-if="wechatBillRows.length === 0 && wechatBillStagedReviewPreview.length === 0" class="step1-card-footer">
             <span class="step1-optional-hint">可选 · 无商家账单可跳过</span>
             <NButton text size="tiny" @click="openBetaContactModal">其他平台？联系反馈</NButton>
           </div>
+
+          <NAlert
+            v-if="wechatBillParseError"
+            type="error"
+            title="账单文件无法导入"
+            closable
+            style="margin-top: 12px;"
+            @close="wechatBillParseError = ''"
+          >
+            <div style="font-size: 13px; line-height: 1.6;">{{ wechatBillParseError }}</div>
+            <div v-if="wechatBillParseError.includes('支付宝')" style="margin-top: 8px;">
+              <GuideTrigger guide="alipay-bill" label="查看支付宝交易账单导出步骤" />
+            </div>
+            <div v-else-if="wechatBillParseError.includes('微信')" style="margin-top: 8px;">
+              <GuideTrigger guide="wechat-bill" label="查看微信账单导出步骤" />
+            </div>
+          </NAlert>
+
+          <NAlert
+            v-if="wechatBillParseWarnings.length > 0"
+            type="info"
+            title="账单口径与处理说明"
+            closable
+            style="margin-top: 12px;"
+            @close="wechatBillParseWarnings = []"
+          >
+            <ul style="margin: 0; padding-left: 18px;">
+              <li v-for="(w, i) in wechatBillParseWarnings" :key="i" style="font-size: 13px; line-height: 1.7;">
+                {{ w }}
+              </li>
+            </ul>
+          </NAlert>
+
+          <NAlert
+            v-if="wechatBillParseErrors.length > 0"
+            type="warning"
+            title="以下记录未纳入自动记账，请人工核实处理"
+            closable
+            style="margin-top: 12px;"
+            @close="wechatBillParseErrors = []"
+          >
+            <ul style="margin: 0; padding-left: 18px;">
+              <li
+                v-for="(item, i) in wechatBillParseErrors.slice(0, 10)"
+                :key="i"
+                style="font-size: 13px; line-height: 1.7;"
+              >
+                第 {{ item.row }} 行：{{ item.reason }}
+              </li>
+            </ul>
+            <div v-if="wechatBillParseErrors.length > 10" style="margin-top: 4px; font-size: 12px; color: var(--text-tertiary);">
+              等共 {{ wechatBillParseErrors.length }} 条记录
+            </div>
+          </NAlert>
 
           <!-- Preview and Import Configuration -->
           <div v-if="wechatBillRows.length > 0">
@@ -1767,6 +1894,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     </td>
                     <td style="text-align: center;">
                       <NTag v-if="row.status === 'SUCCESS'" size="small" type="success" :bordered="false">收款</NTag>
+                      <NTag v-else-if="row.status === 'FEE'" size="small" type="info" :bordered="false">服务费</NTag>
                       <NTag v-else size="small" type="warning" :bordered="false">退款</NTag>
                     </td>
                     <td class="amount-cell" style="text-align: right;" :style="row.status === 'REFUND' ? 'color:var(--solo-expense)' : ''">
@@ -1780,6 +1908,12 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   </tr>
                 </tbody>
               </table>
+            </div>
+            <div
+              v-if="wechatBillStagedReviewPreview.length > 0"
+              style="margin-top: 10px; font-size: 12px; color: var(--solo-text-secondary);"
+            >
+              另有 {{ wechatBillStagedReviewPreview.length }} 笔非销售资金动账（转账/充值/返费等），点击导入后将转入「第二步 · 对账与确认」处理。
             </div>
             <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px;">
               <span style="font-size: 13px; color: var(--text-secondary);">
@@ -1800,11 +1934,36 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   type="primary"
                   @click="confirmWechatBillImport"
                   :loading="wechatBillImporting"
-                  :disabled="wechatBillImporting || (wechatImportMode === 'detail' && wechatBillRows.filter(r => !r.is_duplicate).length === 0)"
+                  :disabled="wechatBillImporting || (wechatImportMode === 'detail' && wechatBillRows.filter(r => !r.is_duplicate).length === 0 && wechatBillStagedReviewPreview.length === 0)"
                 >
                   {{ wechatImportMode === 'summary' ? '生成账单汇总凭证' : '确认逐笔导入' }}
                 </NButton>
               </div>
+            </div>
+          </div>
+
+          <!-- 纯资金动账文件的紧凑导入预览（实际 AI 识别与确认在 Step 2） -->
+          <div
+            v-if="wechatBillRows.length === 0 && wechatBillStagedReviewPreview.length > 0"
+            class="bank-upload-summary-bar"
+            style="margin-top: 12px; flex-wrap: wrap;"
+          >
+            <div class="bank-upload-summary-left">
+              <i class="ri-sparkling-line bank-upload-summary-icon" aria-hidden="true" />
+              <div>
+                <div class="bank-upload-summary-title">
+                  已解析 {{ wechatBillStagedReviewPreview.length }} 笔待确认资金动账（非直接销售/退款）
+                </div>
+                <div class="bank-upload-summary-stats">
+                  导入后将在「第二步 · 对账与确认」按银行流水同款模板展示，支持 AI 识别与补充说明后入账
+                </div>
+              </div>
+            </div>
+            <div class="bank-upload-summary-actions" style="display: flex; gap: 8px;">
+              <NButton size="small" ghost @click="wechatDropzone?.openPicker()">重新上传</NButton>
+              <NButton size="small" type="primary" :loading="wechatBillImporting" @click="confirmWechatBillImport">
+                导入待确认项（去第二步处理）
+              </NButton>
             </div>
           </div>
 
@@ -1892,8 +2051,8 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       {{ rec.title }}
                     </td>
                     <td style="text-align: center;">
-                      <NTag :type="rec.status === 'SUCCESS' ? 'success' : rec.status === 'SUMMARY' ? 'info' : 'warning'" size="small" :bordered="false">
-                        {{ rec.status === 'SUCCESS' ? '收款' : rec.status === 'SUMMARY' ? '账单汇总' : '退款' }}
+                      <NTag :type="rec.status === 'SUCCESS' ? 'success' : (rec.status === 'SUMMARY' || rec.status === 'REVIEW') ? 'info' : 'warning'" size="small" :bordered="false">
+                        {{ rec.status === 'SUCCESS' ? '收款' : rec.status === 'SUMMARY' ? '账单汇总' : rec.status === 'REVIEW' ? '资金确认' : '退款' }}
                       </NTag>
                     </td>
                     <td class="amount-cell" style="text-align: right;" :style="rec.orderAmount < 0 ? 'color: var(--solo-expense)' : ''">{{ formatMoney(rec.orderAmount) }}</td>
@@ -2322,7 +2481,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         </div>
 
         <!-- Empty state -->
-        <div v-if="unmatchedStatements.length === 0" class="feed-empty-box">
+        <div v-if="unmatchedStatements.length === 0 && pendingPlatformReviewItems.length === 0" class="feed-empty-box">
           <i class="ri-shield-check-line feed-empty-icon"></i>
           <div style="font-size: 15px; font-weight: 600; color: var(--solo-text-primary); margin-top: 8px;">
             本月所有银行流水已处理完成
@@ -2351,7 +2510,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         </div>
 
         <!-- Statement Cards List (Compact Reconcile Feed) -->
-        <div v-else class="feed-card-list">
+        <div v-if="unmatchedStatements.length > 0" class="feed-card-list">
           <template v-for="(stmt, idx) in filteredUnmatchedStatements" :key="stmt.id">
             <div
               v-if="statementTierFilter === 'all' && !isNeedsAttentionStatement(stmt) && idx === 0"
@@ -2849,6 +3008,227 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </div>
             </div>
           </template>
+        </div>
+
+        <!-- 支付宝资金账单待确认动账（与银行流水 feed-card reconcile-row 1:1 对齐；底层隔离 1002） -->
+        <div v-if="pendingPlatformReviewItems.length > 0" class="feed-card-list" style="margin-top: 16px;">
+          <div
+            class="feed-group-divider"
+            :class="allPlatformReviewHighConf ? 'ready' : 'attention'"
+            style="justify-content: space-between;"
+          >
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <span>
+                <i :class="allPlatformReviewHighConf ? 'ri-check-double-line' : 'ri-question-answer-line'"></i>
+                支付宝待确认资金动账（{{ pendingPlatformReviewItems.length }} 笔）
+              </span>
+              <span class="feed-group-sub">非销售/退款动账（资金侧固定 1012002 支付宝待结算），点「改分类」可补充说明并重判</span>
+            </div>
+            <NButton
+              size="tiny"
+              :type="hasUnanalyzedPlatformReviewItems ? 'primary' : 'default'"
+              :secondary="!hasUnanalyzedPlatformReviewItems"
+              :loading="wechatBillReviewSuggestingAll"
+              :disabled="wechatBillReviewSuggestingAll"
+              @click="suggestAllReviewItems"
+            >
+              <template #icon><i class="ri-magic-line" aria-hidden="true" /></template>
+              {{ hasUnanalyzedPlatformReviewItems ? 'AI 识别建议' : '重新识别全部' }}
+            </NButton>
+          </div>
+          <div
+            v-for="item in pendingPlatformReviewItems"
+            :key="item.dedupFingerprint"
+            class="feed-card reconcile-row"
+            :class="{
+              'high-conf': reviewCardState(item).isHighConf,
+              'needs-attention': reviewCardState(item).isNeedsAttention,
+            }"
+          >
+            <div class="reconcile-cell-fact">
+              <div class="fact-lead">
+                <NTag
+                  size="small"
+                  :type="item.signed_amount >= 0 ? 'success' : 'error'"
+                  :bordered="false"
+                  style="font-weight: 600; flex-shrink: 0;"
+                >
+                  {{ item.signed_amount >= 0 ? '收款' : '付款' }}
+                </NTag>
+                <span class="fact-desc" :title="item.remark || item.product_name">
+                  <template v-if="item.counterparty">
+                    <span class="fact-party">{{ item.counterparty }}</span>
+                    <template v-if="item.remark || item.product_name">
+                      <span class="fact-sep">·</span>
+                      <span class="fact-summary">{{ item.remark || item.product_name }}</span>
+                    </template>
+                  </template>
+                  <template v-else>{{ item.remark || item.product_name }}</template>
+                </span>
+              </div>
+              <div class="fact-meta">
+                <span class="fact-channel">支付宝 · {{ item.business_type || '动账' }}</span>
+                <span class="fact-date">{{ item.occurred_on }}</span>
+                <div class="fact-amount" :class="item.signed_amount >= 0 ? 'income' : 'expense'">
+                  {{ item.signed_amount >= 0 ? '+' : '-' }}{{ formatMoney(item.amount) }}
+                </div>
+              </div>
+            </div>
+
+            <div class="reconcile-row-detail no-checkbox">
+              <div class="reconcile-cell-plan">
+                <!-- Case A: 已推荐或已手动选定科目（与银行流水 Case 3b 同款单行 plan-badge） -->
+                <div
+                  v-if="reviewCardState(item).activeChoice"
+                  class="plan-badge"
+                  :class="reviewCardState(item).isNeedsAttention ? 'fallback' : 'standard'"
+                >
+                  <span class="plan-label">{{ reviewCardState(item).matchesSuggestion ? '建议分类：' : '已选分类：' }}</span>
+                  <strong class="plan-category">{{ reviewCardState(item).activeChoice!.category }}</strong>
+                  <span class="plan-account-preview">
+                    <i class="ri-arrow-right-line" style="font-size: 11px;"></i>
+                    {{ reviewCardState(item).activeChoice!.accountCode }} {{ reviewCardState(item).activeChoice!.accountName }}
+                  </span>
+                  <NTooltip
+                    v-if="item.suggestion?.reason || reviewCardState(item).badgeLabel"
+                    trigger="hover"
+                    placement="top"
+                    :style="{ maxWidth: '380px' }"
+                  >
+                    <template #trigger>
+                      <span
+                        class="plan-evidence-pill"
+                        :class="reviewCardState(item).isNeedsAttention ? 'attention' : 'verified'"
+                      >
+                        <i
+                          :class="reviewCardState(item).isNeedsAttention ? 'ri-alert-line' : 'ri-shield-check-line'"
+                          style="font-size: 11px;"
+                        ></i>
+                        <span>{{ reviewCardState(item).badgeLabel }}</span>
+                      </span>
+                    </template>
+                    <div style="font-size: 12px; line-height: 1.5; color: rgba(255, 255, 255, 0.82);">
+                      <div style="font-weight: 600; margin-bottom: 3px; color: var(--solo-bg-blue-soft);">记账依据分析</div>
+                      <div>
+                        {{
+                          reviewCardState(item).matchesSuggestion
+                            ? (item.suggestion?.reason || '系统根据交易对手与动账特征识别')
+                            : '已由你手动指定核算科目（资金侧固定 1012002 支付宝待结算）。'
+                        }}
+                      </div>
+                      <template v-if="reviewCardState(item).matchesSuggestion && item.suggestion?.voucherPreview">
+                        <div style="font-weight: 600; margin-top: 6px; margin-bottom: 3px; color: var(--solo-bg-blue-soft);">分录预览</div>
+                        <div>{{ formatReviewVoucherLines(item.suggestion.voucherPreview) }}</div>
+                      </template>
+                    </div>
+                  </NTooltip>
+                </div>
+
+                <!-- Case B: AI 建议跳过 -->
+                <div
+                  v-else-if="reviewCardState(item).isSkipSuggested"
+                  class="plan-badge fallback"
+                >
+                  <span class="plan-label">AI 建议跳过：</span>
+                  <strong class="plan-category">{{ item.suggestion?.category || '内部划转/无需入账' }}</strong>
+                  <NTooltip trigger="hover" placement="top" :style="{ maxWidth: '380px' }">
+                    <template #trigger>
+                      <span class="plan-evidence-pill attention">
+                        <i class="ri-alert-line" style="font-size: 11px;"></i>
+                        <span>{{ reviewCardState(item).badgeLabel }}</span>
+                      </span>
+                    </template>
+                    <div style="font-size: 12px; line-height: 1.5; color: rgba(255, 255, 255, 0.82);">
+                      <div style="font-weight: 600; margin-bottom: 3px; color: var(--solo-bg-blue-soft);">记账依据分析</div>
+                      <div>{{ item.suggestion?.reason || '建议跳过（如内部充值划转，避免与银行端重复入账）' }}</div>
+                    </div>
+                  </NTooltip>
+                </div>
+
+                <!-- Case C: 尚未 AI 识别且未手动指定科目（与银行流水 Case 4 同款） -->
+                <div v-else class="plan-alternatives">
+                  <div class="plan-badge none">
+                    <i :class="item.suggestLoading ? 'ri-loader-4-line' : 'ri-question-line'" style="font-size: 13px;"></i>
+                    <span class="plan-label">{{ item.suggestLoading ? 'AI 正在分析推荐分类...' : '待指定核算科目' }}</span>
+                  </div>
+                  <button
+                    v-if="!item.suggestLoading"
+                    type="button"
+                    class="plan-ask-ai"
+                    @click="suggestSingleReviewItem(item.dedupFingerprint)"
+                  >
+                    <i class="ri-magic-line" style="font-size: 12px;"></i> AI 识别
+                  </button>
+                </div>
+              </div>
+
+              <div class="reconcile-cell-action">
+                <NButton
+                  size="small"
+                  tertiary
+                  class="reconcile-modify-btn"
+                  :disabled="item.confirmLoading"
+                  @click="openPlatformReviewDialog(item.dedupFingerprint)"
+                >
+                  <template #icon><i class="ri-edit-line" /></template>
+                  改分类
+                </NButton>
+                <NButton
+                  v-if="!reviewCardState(item).isSkipSuggested"
+                  size="small"
+                  quaternary
+                  class="reconcile-detail-btn"
+                  :disabled="item.confirmLoading"
+                  @click="toggleSkipReviewItem(item.dedupFingerprint)"
+                >
+                  跳过
+                </NButton>
+                <NButton
+                  v-if="reviewCardState(item).activeChoice"
+                  size="small"
+                  type="primary"
+                  class="reconcile-primary-btn"
+                  :loading="item.confirmLoading"
+                  :disabled="item.confirmLoading"
+                  @click="confirmSingleReviewItem(item.dedupFingerprint)"
+                >
+                  <template #icon><i class="ri-check-line" /></template>
+                  认可入账
+                </NButton>
+                <NButton
+                  v-else-if="reviewCardState(item).isSkipSuggested"
+                  size="small"
+                  type="warning"
+                  secondary
+                  class="reconcile-primary-btn"
+                  :disabled="item.confirmLoading"
+                  @click="toggleSkipReviewItem(item.dedupFingerprint)"
+                >
+                  <template #icon><i class="ri-forbid-2-line" /></template>
+                  确认跳过
+                </NButton>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="skippedPlatformReviewItems.length > 0"
+          class="matched-pending-hint"
+          style="margin-top: 10px; justify-content: space-between; flex-wrap: wrap;"
+        >
+          <span>已跳过 {{ skippedPlatformReviewItems.length }} 笔支付宝非销售动账（如内部充值划转等）</span>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+            <NButton
+              v-for="item in skippedPlatformReviewItems"
+              :key="item.dedupFingerprint"
+              size="tiny"
+              quaternary
+              @click="toggleSkipReviewItem(item.dedupFingerprint)"
+            >
+              恢复 {{ item.occurred_on }} {{ formatMoney(item.amount) }}
+            </NButton>
+          </div>
         </div>
 
         <!-- 当全月单据均已被上方银行流水认领时的简短状态说明，避免误以为单据凭空消失 -->
@@ -4270,6 +4650,158 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           >
             <template #icon><i class="ri-check-line" /></template>
             确认记账并对账
+          </NButton>
+        </div>
+      </div>
+    </NModal>
+
+    <!-- ── Alipay Fund Review Classify Dialog（复用 manual-dialog 结构） ── -->
+    <NModal
+      v-model:show="showPlatformReviewDialog"
+      :mask-closable="true"
+      style="width: 480px; max-width: 96vw;"
+      :auto-focus="false"
+    >
+      <div v-if="platformReviewDialogTarget" class="manual-dialog">
+        <div class="manual-dialog-header">
+          <div class="manual-dialog-icon"><i class="ri-quill-pen-line"></i></div>
+          <div class="manual-dialog-title-wrap">
+            <div class="manual-dialog-title">修改分类与补充说明</div>
+          </div>
+          <button
+            type="button"
+            class="manual-dialog-close"
+            aria-label="关闭"
+            @click="showPlatformReviewDialog = false"
+          >
+            <i class="ri-close-line" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div class="manual-stmt-banner">
+          <div class="manual-stmt-banner-main">
+            <div class="manual-stmt-banner-title">
+              <NTag
+                size="tiny"
+                :type="platformReviewDialogTarget.signed_amount >= 0 ? 'success' : 'error'"
+                :bordered="false"
+                style="font-weight: 600; flex-shrink: 0;"
+              >
+                {{ platformReviewDialogTarget.signed_amount >= 0 ? '收款' : '付款' }}
+              </NTag>
+              <span class="ellipsis" :title="platformReviewDialogTarget.remark || platformReviewDialogTarget.product_name">
+                <template v-if="platformReviewDialogTarget.counterparty">
+                  <strong>{{ platformReviewDialogTarget.counterparty }}</strong>
+                  <template v-if="platformReviewDialogTarget.remark || platformReviewDialogTarget.product_name">
+                    · {{ platformReviewDialogTarget.remark || platformReviewDialogTarget.product_name }}
+                  </template>
+                </template>
+                <template v-else>{{ platformReviewDialogTarget.remark || platformReviewDialogTarget.product_name }}</template>
+              </span>
+            </div>
+            <div class="manual-stmt-banner-meta">
+              {{ platformReviewDialogTarget.occurred_on }} · 支付宝 · {{ platformReviewDialogTarget.business_type || '动账' }}
+            </div>
+          </div>
+          <div
+            class="manual-stmt-banner-amount"
+            :class="platformReviewDialogTarget.signed_amount >= 0 ? 'income' : 'expense'"
+          >
+            {{ platformReviewDialogTarget.signed_amount >= 0 ? '+' : '-' }}{{ formatMoney(platformReviewDialogTarget.amount) }}
+          </div>
+        </div>
+
+        <div class="manual-form">
+          <div class="manual-form-item">
+            <label class="manual-form-label">账目分类 <span style="color: var(--solo-expense);">*</span></label>
+            <NSelect
+              v-model:value="platformReviewDialogTarget.selectedOption"
+              :options="reviewSelectOptions(platformReviewDialogTarget.flow_direction, platformReviewDialogTarget.selectedOption)"
+              placeholder="选择或搜索记账分类/科目"
+              filterable
+            />
+            <div v-if="platformReviewDialogState?.activeChoice" class="manual-account-plain-hint">
+              资金侧固定 1012002 支付宝待结算；对方科目 {{ platformReviewDialogState.activeChoice.accountCode }} {{ platformReviewDialogState.activeChoice.accountName }}
+              <template v-if="platformReviewDialogState.activeChoice.entryMode === 'expense_offset'">（冲减费用，不计收入/增值税）</template>
+            </div>
+          </div>
+
+          <div class="manual-advanced-box">
+            <button
+              type="button"
+              class="manual-advanced-toggle"
+              @click="platformReviewAiOpen = !platformReviewAiOpen"
+            >
+              <i :class="platformReviewAiOpen ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
+              <span>不确定分类？写业务说明让 AI 帮判</span>
+            </button>
+            <div v-if="platformReviewAiOpen" class="manual-advanced-panel">
+              <div class="manual-form-item">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                  <label class="manual-form-label">补充业务说明</label>
+                  <NButton
+                    size="tiny"
+                    round
+                    type="primary"
+                    secondary
+                    style="font-weight: 500;"
+                    :loading="platformReviewDialogTarget.suggestLoading"
+                    :disabled="platformReviewDialogTarget.suggestLoading"
+                    @click="suggestSingleReviewItem(platformReviewDialogTarget.dedupFingerprint)"
+                  >
+                    {{ platformReviewDialogTarget.suggestion ? '根据说明更新 AI 建议' : 'AI 识别建议' }}
+                  </NButton>
+                </div>
+                <NInput
+                  v-model:value="platformReviewDialogTarget.userNote"
+                  type="textarea"
+                  placeholder="例如：淘宝退还软件服务费 / 老板个人垫付备用金"
+                  :autosize="{ minRows: 1, maxRows: 3 }"
+                  maxlength="200"
+                />
+                <div v-if="platformReviewDialogTarget.suggestion" class="manual-account-summary">
+                  <div>AI 分析：{{ platformReviewDialogTarget.suggestion.reason }}</div>
+                  <div v-if="platformReviewDialogTarget.suggestion.action !== 'skip' && platformReviewDialogTarget.suggestion.voucherPreview" style="margin-top: 4px;">
+                    {{ formatReviewVoucherLines(platformReviewDialogTarget.suggestion.voucherPreview) }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="manual-advanced-box">
+            <button
+              type="button"
+              class="manual-advanced-toggle"
+              @click="platformReviewSummaryOpen = !platformReviewSummaryOpen"
+            >
+              <i :class="platformReviewSummaryOpen ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
+              <span>修改凭证摘要标题</span>
+            </button>
+            <div v-if="platformReviewSummaryOpen" class="manual-advanced-panel">
+              <div class="manual-form-item">
+                <label class="manual-form-label">凭证摘要</label>
+                <NInput
+                  v-model:value="platformReviewDialogTarget.title"
+                  placeholder="输入入账凭证摘要标题"
+                  maxlength="50"
+                  show-count
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="manual-dialog-actions">
+          <NButton @click="showPlatformReviewDialog = false">取消</NButton>
+          <NButton
+            type="primary"
+            :loading="platformReviewDialogTarget.confirmLoading"
+            :disabled="platformReviewDialogTarget.confirmLoading || !platformReviewDialogState?.activeChoice"
+            @click="handleConfirmPlatformReviewFromDialog"
+          >
+            <template #icon><i class="ri-check-line" /></template>
+            确认记账
           </NButton>
         </div>
       </div>
@@ -7040,6 +7572,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   gap: 16px;
   /* 与第一行摘要文本对齐（跳过勾选框宽度） */
   padding-left: 30px;
+}
+
+.reconcile-row-detail.no-checkbox {
+  padding-left: 0;
 }
 
 .reconcile-row:hover {

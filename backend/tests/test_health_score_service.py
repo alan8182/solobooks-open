@@ -152,6 +152,20 @@ def test_period_close_checks_list_shape_does_not_crash():
     assert len([p for p in result["penalties"] if p["dimensionCode"] == "integrity"]) == 2
 
 
+def test_health_score_non_ltd_uses_business_iit_wording():
+    entries = [
+        {"id": "inc-1", "direction": "income", "amount": 20000, "category": "主营业务收入", "billingStatus": "has_invoice"},
+        {"id": "exp-1", "direction": "expense", "amount": 2500, "category": "办公费", "billingStatus": "missing"},
+    ]
+    ind_res = calculate_health_score(entries, target_month="2026-11", entity_type="individual_business")
+    ltd_res = calculate_health_score(entries, target_month="2026-11", entity_type="ltd")
+    ind_texts = " ".join(p["description"] for p in ind_res["penalties"])
+    ltd_texts = " ".join(p["description"] for p in ltd_res["penalties"])
+    assert "经营所得年度汇算清缴（B 表）" in ind_texts
+    assert "企业所得税汇算清缴" not in ind_texts
+    assert "企业所得税汇算清缴" in ltd_texts
+
+
 if __name__ == "__main__":
     test_clean_healthy_entries()
     test_unbilled_expenses_penalty()

@@ -102,8 +102,13 @@ async def get_employees(ctx: AuthContext = Depends(require_auth)):
     return await service.list_employees(ctx.company_id)
 
 @router.post("/employees")
-async def add_employee(req: EmployeeCreate, ctx: AuthContext = Depends(require_posting_role)):
-    """Create a new employee."""
+async def add_employee(
+    req: EmployeeCreate,
+    month: Optional[str] = None,
+    recalculate: bool = False,
+    ctx: AuthContext = Depends(require_posting_role),
+):
+    """Create a new employee; optionally sync the new row into that month's draft sheet."""
     try:
         created = await service.create_employee(
             company_id=ctx.company_id,
@@ -122,6 +127,13 @@ async def add_employee(req: EmployeeCreate, ctx: AuthContext = Depends(require_p
         raise HTTPException(status_code=400, detail=str(exc))
     if req.is_owner:
         await _ensure_shareholder_for_owner(ctx, req.name)
+    if recalculate and month:
+        await service.sync_draft_sheet_roster(
+            ctx.company_id,
+            month,
+            employee_ids=[str(created["id"])],
+            ignore_non_draft=True,
+        )
     return created
 
 
@@ -193,7 +205,7 @@ async def update_employee(
     recalculate: bool = False,
     ctx: AuthContext = Depends(require_posting_role),
 ):
-    """Update employee details; optionally recalculate that employee's draft salary row."""
+    """Update employee details; optionally sync that employee into the month's draft sheet."""
     try:
         updated = await service.update_employee(
             company_id=ctx.company_id,
@@ -207,7 +219,7 @@ async def update_employee(
     if updated.get("is_owner"):
         await _ensure_shareholder_for_owner(ctx, str(updated.get("name") or req.name or ""))
     if recalculate and month:
-        await service.recalculate_draft_withholdings(
+        await service.sync_draft_sheet_roster(
             ctx.company_id,
             month,
             employee_ids=[employee_id],
@@ -216,12 +228,21 @@ async def update_employee(
     return updated
 
 @router.delete("/employees/{employee_id}")
-async def delete_employee(employee_id: str, ctx: AuthContext = Depends(require_posting_role)):
-    """Archive/delete employee."""
+async def delete_employee(
+    employee_id: str,
+    month: Optional[str] = None,
+    ctx: AuthContext = Depends(require_posting_role),
+):
+    """Archive employee; when month is given, remove the row from that draft sheet."""
     archived = await service.archive_employee(ctx.company_id, employee_id)
     if not archived:
         raise HTTPException(status_code=404, detail="Employee not found")
-    return {"success": True}
+    sheet_sync = "no_month"
+    if month:
+        sheet_sync = await service.remove_employee_from_draft_sheet(
+            ctx.company_id, month, employee_id
+        )
+    return {"success": True, "sheetSync": sheet_sync}
 
 @router.get("/sheets/{month}")
 async def get_sheet(month: str, ctx: AuthContext = Depends(require_auth)):
@@ -243,6 +264,28 @@ async def sync_sheet_from_previous(month: str, ctx: AuthContext = Depends(requir
         return await service.sync_draft_sheet_from_previous(
             ctx.company_id, month, user_id=ctx.user_id
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/sheets/{month}/roster-diff")
+async def get_roster_diff(month: str, ctx: AuthContext = Depends(require_auth)):
+    """只读预览：草稿工资表按最新花名册刷新会改动哪些人。"""
+    if not len(month) == 7 or month[4] != "-":
+        raise HTTPException(status_code=400, detail="Invalid month format, use YYYY-MM")
+    try:
+        return await service.preview_roster_sync(ctx.company_id, month)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/sheets/{month}/sync-roster")
+async def sync_sheet_roster(month: str, ctx: AuthContext = Depends(require_posting_role)):
+    """按最新花名册刷新草稿工资表（只动草稿，已计提/已发放月份不受影响）。"""
+    if not len(month) == 7 or month[4] != "-":
+        raise HTTPException(status_code=400, detail="Invalid month format, use YYYY-MM")
+    try:
+        return await service.sync_draft_sheet_roster(ctx.company_id, month)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

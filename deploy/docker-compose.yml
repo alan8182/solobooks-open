@@ -131,7 +131,7 @@ services:
   frontend:
     build:
       context: ../
-      dockerfile: deploy/nginx/Dockerfile
+      dockerfile: ${FRONTEND_DOCKERFILE:-deploy/nginx/Dockerfile}
       args:
         VITE_API_BASE: ""
         # 默认 npmmirror（与 Dockerfile ARG 默认一致），可设 NPM_REGISTRY 覆盖

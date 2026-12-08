@@ -38,18 +38,21 @@ async def lifespan(_app: FastAPI):
 
     # 邮件单据收取轮询：配置齐全才启动（services/mail_fetcher.start_polling）
     from services.mail_fetcher import start_polling
+    from services.notification_service import start_polling as start_notification_polling
 
     mail_task = start_polling()
+    notification_task = start_notification_polling()
 
     async with mcp_app.lifespan(_app):
         yield
 
-    if mail_task is not None:
-        mail_task.cancel()
-        try:
-            await mail_task
-        except Exception:
-            pass
+    for bg_task in (mail_task, notification_task):
+        if bg_task is not None:
+            bg_task.cancel()
+            try:
+                await bg_task
+            except Exception:
+                pass
     await dispose_engine()
 
 
@@ -80,6 +83,7 @@ app.add_middleware(
 
 from routers.record import router as record_router
 from routers.copilot import router as copilot_router
+from routers.copilot_attachments import router as copilot_attachments_router
 from routers.ledger import router as ledger_router
 from routers.report import router as report_router
 from routers.voucher import router as voucher_router
@@ -124,12 +128,14 @@ from routers.audit_share import owner_router as audit_share_owner_router
 from routers.audit_share import public_router as audit_share_public_router
 from routers.health_scan import router as health_scan_router
 from routers.mailbox import router as mailbox_router
+from routers.notifications import router as notifications_router
 from routers.billing import owner_router as billing_owner_router
 from routers.billing import public_router as billing_public_router
 from routers.billing import public_wechat_router as billing_wechat_public_router
 
 app.include_router(record_router)
 app.include_router(copilot_router)
+app.include_router(copilot_attachments_router)
 app.include_router(ledger_router)
 app.include_router(report_router)
 app.include_router(voucher_router)
@@ -175,6 +181,7 @@ app.include_router(audit_share_owner_router)
 app.include_router(audit_share_public_router)
 app.include_router(health_scan_router)
 app.include_router(mailbox_router)
+app.include_router(notifications_router)
 # 平台自营收款：公开回调路由（/api/billing/alipay/* 与 /api/billing/wechat/*）
 # 也必须注册在 MCP 兜底 mount 之前
 app.include_router(billing_owner_router)

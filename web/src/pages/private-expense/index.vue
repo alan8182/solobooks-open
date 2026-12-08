@@ -699,11 +699,12 @@ usePageRefresh(loadData)
             striped
             size="small"
           />
-          <div class="pagination-wrap" v-if="total > pageSize">
+          <div class="pagination-wrap" v-if="total > 0">
             <NPagination
               :page="page"
               :page-size="pageSize"
               :item-count="total"
+              :prefix="({ itemCount }) => `共 ${itemCount ?? 0} 条`"
               @update:page="handlePageChange"
             />
           </div>

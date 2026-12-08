@@ -115,6 +115,10 @@ vi.mock('@/api/report', () => ({
   })),
 }))
 
+vi.mock('@/api/accounting', () => ({
+  getAvailablePeriods: vi.fn(async () => ({ months: [] })),
+}))
+
 vi.mock('naive-ui', async (importOriginal) => ({
   ...await importOriginal<typeof import('naive-ui')>(),
   useMessage: () => ({

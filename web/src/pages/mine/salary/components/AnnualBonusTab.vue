@@ -249,7 +249,9 @@ function recalcRow(row: AnnualBonusRecord, triggerSave = true) {
   }
 
   if (!row.tax_overridden) {
-    if (row.tax_mode === 'separate') {
+    if (row.ownerIitExempt) {
+      row.personal_tax = 0
+    } else if (row.tax_mode === 'separate') {
       const calc = calcSeparateBonusTax(bonus)
       row.personal_tax = calc.tax
     } else {
@@ -259,7 +261,7 @@ function recalcRow(row: AnnualBonusRecord, triggerSave = true) {
   const clampedTax = Math.min(Math.max(Number(row.personal_tax || 0), 0), bonus)
   row.personal_tax = clampedTax
   row.net_amount = Math.round((bonus - clampedTax) * 100) / 100
-  row.blindSpot = row.tax_mode === 'separate' ? (detectBonusBlindSpot(bonus) as any) : null
+  row.blindSpot = !row.ownerIitExempt && row.tax_mode === 'separate' ? (detectBonusBlindSpot(bonus) as any) : null
   if (triggerSave) scheduleAutoSave()
 }
 
@@ -835,6 +837,7 @@ defineExpose({ reload })
                     v-model:formatted-value="payDate"
                     value-format="yyyy-MM-dd"
                     type="date"
+                    fast-month-select
                     :clearable="false"
                     size="small"
                     class="pay-date-picker"
@@ -1005,7 +1008,7 @@ defineExpose({ reload })
                   />
                   <span v-else class="num-cell">{{ formatMoney(Number(row.bonus_amount || 0)) }}</span>
                   <div
-                    v-if="row.tax_mode === 'separate' && detectBonusBlindSpot(Number(row.bonus_amount || 0))"
+                    v-if="!row.ownerIitExempt && row.tax_mode === 'separate' && detectBonusBlindSpot(Number(row.bonus_amount || 0))"
                     class="blind-spot-inline"
                   >
                     <span>处于盲区</span>
@@ -1038,7 +1041,8 @@ defineExpose({ reload })
                   >
                     {{ formatMoney(Number(row.personal_tax || 0)) }}
                   </button>
-                  <div v-if="row.tax_overridden" class="cell-sub">手工调整</div>
+                  <div v-if="row.ownerIitExempt" class="cell-sub" :title="row.ownerIitNotice">业主免代扣</div>
+                  <div v-else-if="row.tax_overridden" class="cell-sub">手工调整</div>
                 </td>
                 <td class="col-amount net-salary num-cell">
                   {{ formatMoney(Number(row.net_amount || 0)) }}

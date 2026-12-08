@@ -74,7 +74,7 @@ _ADAPTERS: Dict[str, PlatformBillAdapter] = {
     "alipay": PlatformBillAdapter(
         key="alipay",
         label="支付宝",
-        content_markers=("支付宝交易号", "支付宝业务明细"),
+        content_markers=("支付宝交易号", "支付宝业务明细", "支付宝账务明细", "账务流水号,业务流水号"),
         parse=parse_alipay_bill,
         import_detail=import_alipay_bill,
         import_summary=import_alipay_bill_summary,

@@ -106,6 +106,7 @@ export interface VatFilingGuideData {
   totalSales?: number
   goodsLaborSales?: number
   serviceSales?: number
+  specialInvoiceSales?: number
   isBelowThreshold?: boolean
   vatPayable?: number
   vatReduction?: number
@@ -153,6 +154,7 @@ export function buildVatFilingGuide(
   const totalSales = Number(data.totalSales || 0)
   const goodsSales = Number(data.goodsLaborSales || 0)
   const serviceSales = Number(data.serviceSales || 0)
+  const specialSales = Number(data.specialInvoiceSales || 0)
   const vatPayable = Number(data.vatPayable || 0)
   const vatReduction = Number(data.vatReduction || 0)
   const surchargeTotal = Number(data.surchargeTotal || 0)
@@ -160,6 +162,7 @@ export function buildVatFilingGuide(
   const uninvoicedNegative = Number(data.uninvoicedNegativeSales || 0)
   const hasUninvoiced = uninvoicedPositive > 0 || uninvoicedNegative < 0
   const isBelowThreshold = data.isBelowThreshold !== false
+  const hasSpecialBelowThreshold = isBelowThreshold && (specialSales > 0 || vatPayable > 0)
   const isMonth = data.periodType === 'month'
   const periodText = isMonth ? '本月' : '本季'
   const thresholdText = isMonth ? '10 万元' : '30 万元'
@@ -206,6 +209,8 @@ export function buildVatFilingGuide(
       totalSales,
       goodsSales,
       serviceSales,
+      specialSales,
+      hasSpecialBelowThreshold,
       vatPayable,
       vatReduction,
       surchargeTotal,
@@ -222,7 +227,34 @@ export function buildVatFilingGuide(
   const steps: VatGuideStep[] = []
   const warnings: string[] = []
 
-  if (isBelowThreshold) {
+  if (hasSpecialBelowThreshold) {
+    const exemptSales = Math.max(0, totalSales - specialSales)
+    const amounts: VatGuideAmountRow[] = []
+    if (specialSales > 0) {
+      amounts.push({ label: '增值税专用发票不含税销售额（应税）', amount: specialSales, copyLabel: '专票应税销售额' })
+    }
+    if (exemptSales > 0) {
+      amounts.push({ label: '普票及未开票不含税销售额（免税）', amount: exemptSales, copyLabel: '普票免税销售额' })
+    }
+    steps.push(
+      {
+        title: '核对专票应税与普票免税拆分',
+        detail: `${periodText}总销售额未超 ${thresholdText}，普票及未开票收入免征增值税；但开具增值税专用发票部分不享受免税，需按 1% 计税。系统一般会自动预填专票金额。`,
+        amounts,
+      },
+      {
+        title: '「预览表单」核对主表与附加税费',
+        detail: `主表第 1 栏应税销售额应为 ¥${guideMoney(specialSales)}，第 10 栏免税销售额应为 ¥${guideMoney(exemptSales)}，第 22 栏「本期应补（退）税额」应为 ¥${guideMoney(vatPayable)}；附加税费中城建税减半征收（¥${guideMoney(surchargeTotal)}），教育费附加与地方教育附加全额免征（¥0.00）。`,
+      },
+      {
+        title: '确认提交并缴款',
+        detail: `核对税额无误后点「下一步」完成申报，并在征期内缴纳增值税 ¥${guideMoney(vatPayable)} 及城建税 ¥${guideMoney(surchargeTotal)}。`,
+      },
+    )
+    warnings.push(
+      '专票与普票混开时，建议切到「填表式」核对第 1 栏（专票应税）与第 10 栏（普票免税）是否分别归集准确。',
+    )
+  } else if (isBelowThreshold) {
     const dialogRows: VatGuideAmountRow[] = []
     if (goodsSales > 0) {
       dialogRows.push({ label: '「货物及劳务」弹窗 · 1%征收率行', amount: goodsSales, copyLabel: '本期销售额·货物及劳务' })
@@ -289,6 +321,8 @@ function buildFormModeGuide(input: {
   totalSales: number
   goodsSales: number
   serviceSales: number
+  specialSales: number
+  hasSpecialBelowThreshold: boolean
   vatPayable: number
   vatReduction: number
   surchargeTotal: number
@@ -301,12 +335,14 @@ function buildFormModeGuide(input: {
   invoiceTotal: number
 }): VatFilingGuide {
   const {
-    totalSales, goodsSales, serviceSales, vatPayable, vatReduction, surchargeTotal,
+    totalSales, goodsSales, serviceSales, specialSales, hasSpecialBelowThreshold,
+    vatPayable, vatReduction, surchargeTotal,
     uninvoicedPositive, uninvoicedNegative, hasUninvoiced, isBelowThreshold,
     periodText, thresholdText, invoiceTotal,
   } = input
   const steps: VatGuideStep[] = []
   const warnings: string[] = []
+  const exemptSales = Math.max(0, totalSales - specialSales)
 
   steps.push({
     title: '先确认入口：左侧有「报表列表」就是填表式',
@@ -339,10 +375,12 @@ function buildFormModeGuide(input: {
     })
   }
 
-  if (!isBelowThreshold) {
+  if (!isBelowThreshold || hasSpecialBelowThreshold) {
     steps.push({
       title: '附列资料（一）：核对开票与未开票合计',
-      detail: '系统按开票数据自动预填，加上附1 的未开票金额后，「销售额合计」应等于本卡金额；有差异先回附1 核对，不要直接改合计。',
+      detail: hasSpecialBelowThreshold
+        ? '系统按开票数据自动预填；其中增值税专用发票部分计入应税销售额，普票及未开票收入归入免税销售额。'
+        : '系统按开票数据自动预填，加上附1 的未开票金额后，「销售额合计」应等于本卡金额；有差异先回附1 核对，不要直接改合计。',
       amounts: [{ label: '附列资料（一）销售额合计', amount: totalSales, copyLabel: '附列资料（一）销售额合计' }],
     })
     if (vatReduction > 0) {
@@ -354,7 +392,20 @@ function buildFormModeGuide(input: {
     }
   }
 
-  if (isBelowThreshold) {
+  if (hasSpecialBelowThreshold) {
+    const amounts: VatGuideAmountRow[] = [
+      { label: '主表第 1 栏 · 专票应税不含税销售额', amount: specialSales, copyLabel: '主表第1栏专票销售额' },
+    ]
+    if (exemptSales > 0) {
+      amounts.push({ label: '主表第 10 栏 · 小微企业免税销售额（普票/未开票）', amount: exemptSales, copyLabel: '主表第10栏免税销售额' })
+    }
+    amounts.push({ label: '主表第 22 栏 · 本期应补（退）税额', amount: vatPayable, copyLabel: '主表第22栏应补退税额' })
+    steps.push({
+      title: '主表：分别核对专票应税与普票免税栏次',
+      detail: `${periodText}总销售额未超 ${thresholdText}，普票及未开票部分落在第 10 栏免税；专票部分落在第 1 栏按 1% 计税，第 22 栏应补税额应等于本卡金额。`,
+      amounts,
+    })
+  } else if (isBelowThreshold) {
     steps.push({
       title: '主表：确认免税销售额落在第 10 栏',
       detail: `主表销售额由系统归集。${periodText}销售额未超 ${thresholdText}，第 10 栏「其中：小微企业免税销售额」应等于本卡金额，第 1 栏「应征增值税不含税销售额」保持 0.00，第 22 栏「本期应补（退）税额」为 0.00。`,
@@ -376,11 +427,13 @@ function buildFormModeGuide(input: {
 
   steps.push({
     title: '附列资料（三）：核对附加税费',
-    detail: isBelowThreshold
-      ? '本期增值税为 0，城建税、教育费附加、地方教育附加三项都应为 0.00，无需手工填写。'
-      : `城建税、教育费附加、地方教育附加由系统按增值税额自动计算，三项合计应为本卡金额（¥${guideMoney(surchargeTotal)}）。`,
-    amounts: !isBelowThreshold && surchargeTotal > 0
-      ? [{ label: '附加税费合计', amount: surchargeTotal, copyLabel: '附加税费合计' }]
+    detail: hasSpecialBelowThreshold
+      ? `${periodText}总销售额未超 ${thresholdText}，教育费附加与地方教育附加全额免征（¥0.00）；仅就专票缴纳的增值税计征城建税（减半后 ¥${guideMoney(surchargeTotal)}）。`
+      : isBelowThreshold
+        ? '本期增值税为 0，城建税、教育费附加、地方教育附加三项都应为 0.00，无需手工填写。'
+        : `城建税、教育费附加、地方教育附加由系统按增值税额自动计算，三项合计应为本卡金额（¥${guideMoney(surchargeTotal)}）。`,
+    amounts: surchargeTotal > 0
+      ? [{ label: hasSpecialBelowThreshold ? '城建税（减半征收）' : '附加税费合计', amount: surchargeTotal, copyLabel: '附加税费合计' }]
       : undefined,
   })
 
@@ -389,7 +442,7 @@ function buildFormModeGuide(input: {
     detail: '回到主表点【提交申报】，在「信息确认」界面依次点击「真、实、责、任」，再点【确定】。申报成功后如本期有应缴税额，请在征期内完成缴款。',
   })
 
-  if (isBelowThreshold) {
+  if (isBelowThreshold && !hasSpecialBelowThreshold) {
     warnings.push('第 10 栏有金额、第 1 栏为 0 才是正确归集；若第 1 栏出现金额，先回《业务信息表》检查「107 适用政策类型」的免税标签，或用「调整业务信息表」重选，不要直接删数。')
   }
   if (hasUninvoiced) {
@@ -413,14 +466,15 @@ function buildFormModeGuide(input: {
  * 智能税情简报生成（面向无财务背景的小微企业主）
  */
 export function generateTaxCopilotInsight(pkg: {
-  vat?: { totalSales?: number; isBelowThreshold?: boolean; totalVatPayable?: number }
+  vat?: { totalSales?: number; specialInvoiceSales?: number; isBelowThreshold?: boolean; totalVatPayable?: number }
   cit?: { totalProfit?: number; preferentialTax?: number } | null
   citNotice?: { citApplicable?: boolean; incomeTaxLabel?: string }
   crossCheck?: { consistent: boolean; differences?: Array<{ label: string }> }
-  summary?: { vatPayable?: number; citPayable?: number; blockingIssues?: string[]; warnings?: string[] }
+  summary?: { vatPayable?: number; citPayable?: number; iitPayable?: number; blockingIssues?: string[]; warnings?: string[] }
   period?: string
 }, mode: VatFilingMode = 'confirm'): TaxCopilotInsight {
   const sales = Number(pkg.vat?.totalSales ?? 0)
+  const specialSales = Number(pkg.vat?.specialInvoiceSales ?? 0)
   const vatPayable = Number(pkg.summary?.vatPayable ?? pkg.vat?.totalVatPayable ?? 0)
   const citPayable = Number(pkg.summary?.citPayable ?? pkg.cit?.preferentialTax ?? 0)
   const isConsistent = pkg.crossCheck?.consistent ?? true
@@ -454,7 +508,7 @@ export function generateTaxCopilotInsight(pkg: {
     }
   }
 
-  // 3. 小规模免税期（销售额 <= 30万）
+  // 3. 小规模免税期（销售额 <= 30万，无专票应税）
   if (isBelow && vatPayable === 0) {
     const diffHint = !isConsistent
       ? '（提醒：账票流水存在差额，请核对是否含未开票收入或跨期账目）'
@@ -471,13 +525,32 @@ export function generateTaxCopilotInsight(pkg: {
     }
   }
 
+  // 3.5 未超免税门槛，但含增值税专用发票（专票部分不免税）
+  if (isBelow && vatPayable > 0) {
+    const specialHint = specialSales > 0
+      ? `其中专票销售额 ¥${specialSales.toLocaleString('zh-CN', { minimumFractionDigits: 2 })} 不免税，`
+      : '其中专票/应税部分不免税，'
+    return {
+      headline: `未超免税红线，但含专票预计应纳增值税 ¥${vatPayable.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`,
+      detail: `本期总销售额 ¥${sales.toLocaleString('zh-CN', { minimumFractionDigits: 2 })} 未达起征点，普票及未开票收入免征增值税；${specialHint}需按规定征收率缴纳增值税（城建税减半，教育费附加与地方教育附加免征）。`,
+      badgeText: '含专票需缴税',
+      badgeType: 'warning',
+      pathAdvice: mode === 'form'
+        ? '填表式：核对主表第 1 栏（专票应税销售额）、第 10 栏（普票免税销售额）与第 22 栏应补税额，并确认减免税明细表与附列资料（三）城建税减半。'
+        : '专票金额一般由税局自动预填至应税行，普票部分归入免税行；核对第 22 栏应补税额无误后提交并缴款。',
+    }
+  }
+
   // 4. 超免税额度需缴税
+  const iitPayable = pkg.summary?.iitPayable
   return {
     headline: `本期应纳增值税预估 ¥${vatPayable.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`,
     detail: `销售额已超小规模季度 30 万元免税门槛，适用 1% 征收率；${
       citApplicable
         ? `企业所得税按小型微利优惠 5% 预缴 ¥${citPayable.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}。`
-        : `${incomeTaxLabel}按经营所得（5%–35%）另行申报，当前作业包不测算。`
+        : iitPayable != null
+          ? `${incomeTaxLabel}按经营所得（5%–35%）预计应缴 ¥${Number(iitPayable).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}（测算明细见卡片 3）。`
+          : `${incomeTaxLabel}按经营所得（5%–35%）另行申报，经营所得个人所得税预缴测算见卡片 3。`
     }`,
     badgeText: '正常缴税申报',
     badgeType: 'warning',
@@ -569,6 +642,7 @@ export interface FilingChecklistLite {
 export interface FilingCardPackageState {
   vat?: { deadline?: { status?: string; dueDate?: string | null; daysLeft?: number | null } }
   cit?: { deadline?: { status?: string; dueDate?: string | null; daysLeft?: number | null } } | null
+  businessIncomeIit?: { deadline?: { status?: string; dueDate?: string | null; daysLeft?: number | null } } | null
   checklist?: FilingChecklistLite[]
 }
 
@@ -624,7 +698,10 @@ export function isFilingCardPending(
   if (!pkg) return false
   if (cardKey === 'overview') return false
   if (cardKey === 'vat') return pkg.vat?.deadline?.status === 'pending'
-  if (cardKey === 'cit') return pkg.cit?.deadline?.status === 'pending'
+  if (cardKey === 'cit') {
+    const incomeDeadline = pkg.cit?.deadline ?? pkg.businessIncomeIit?.deadline
+    return incomeDeadline?.status === 'pending'
+  }
   if (cardKey === 'fin_statements') {
     const fin = (pkg.checklist ?? []).find(item => item.taxKind === 'fin_statements')
     return fin?.status === 'pending'

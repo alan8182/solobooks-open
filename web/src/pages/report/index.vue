@@ -16,7 +16,14 @@ import {
   getBusinessAttribution,
 } from '@/api/report'
 import { exportSmallBusinessMonthQuarterTaxReport } from '@/api/tax-report'
+import { getAvailablePeriods, type AvailablePeriodItem } from '@/api/accounting'
 import { formatMoney, getCurrentMonth } from '@/utils/format'
+import {
+  buildReportPeriodOptions,
+  findLatestDataMonth,
+  formatMonthZh,
+  resolveDefaultReportMonth,
+} from '@/utils/reportPeriod'
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import type {
   MonthlyReportResponse,
@@ -44,6 +51,7 @@ const viewStore = useWorkspaceViewStore()
 const requestedMonth = String(router.currentRoute?.value.query.month || '')
 const requestedPeriod = String(router.currentRoute?.value.query.period || '')
 const requestedPeriodType = String(router.currentRoute?.value.query.periodType || '') as 'month' | 'quarter' | 'year'
+const hasExplicitPeriodQuery = Boolean(requestedPeriod || requestedMonth)
 
 const initialPeriodType: 'month' | 'quarter' | 'year' = ['month', 'quarter', 'year'].includes(requestedPeriodType)
   ? requestedPeriodType
@@ -54,48 +62,26 @@ const initialPeriodType: 'month' | 'quarter' | 'year' = ['month', 'quarter', 'ye
       : 'month'
 
 const periodType = ref<'month' | 'quarter' | 'year'>(initialPeriodType)
+const availablePeriods = ref<AvailablePeriodItem[]>([])
+const periodsLoaded = ref(false)
+const autoFallbackFrom = ref<string | null>(null)
 
-function generateMonthOptions() {
-  const options: { label: string; value: string }[] = []
-  const now = new Date()
-  for (let i = 0; i < 12; i++) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
-    const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-    const label = `${d.getFullYear()}年${d.getMonth() + 1}月`
-    options.push({ label, value: val })
-  }
-  return options
-}
+const periodOptions = computed(() =>
+  buildReportPeriodOptions(
+    periodType.value,
+    availablePeriods.value,
+    viewStore.isBoss,
+    periodsLoaded.value,
+  ),
+)
 
-function generateQuarterOptions() {
-  const options: { label: string; value: string }[] = []
-  const now = new Date()
-  const currentQuarterIndex = now.getFullYear() * 4 + Math.floor(now.getMonth() / 3)
-  for (let i = 0; i < 8; i++) {
-    const absoluteQuarter = currentQuarterIndex - i
-    const year = Math.floor(absoluteQuarter / 4)
-    const quarter = ((absoluteQuarter % 4) + 4) % 4 + 1
-    options.push({ label: `${year}年第${quarter}季度`, value: `${year}-Q${quarter}` })
-  }
-  return options
-}
+const latestDataMonth = computed(() =>
+  findLatestDataMonth(availablePeriods.value, viewStore.isBoss, getCurrentMonth()),
+)
 
-function generateYearOptions() {
-  const options: { label: string; value: string }[] = []
-  const now = new Date()
-  const currentYear = now.getFullYear()
-  for (let i = 0; i < 5; i++) {
-    const year = currentYear - i
-    options.push({ label: `${year}年度`, value: `${year}` })
-  }
-  return options
-}
-
-const periodOptions = computed(() => {
-  if (periodType.value === 'quarter') return generateQuarterOptions()
-  if (periodType.value === 'year') return generateYearOptions()
-  return generateMonthOptions()
-})
+const hasAnyBookData = computed(
+  () => Boolean(latestDataMonth.value) || entryStore.activeEntries.length > 0,
+)
 
 const defaultMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedPeriod || requestedMonth)
   ? (requestedPeriod || requestedMonth)
@@ -103,11 +89,11 @@ const defaultMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedPeriod || requested
 
 const defaultQuarter = /^\d{4}-Q[1-4]$/.test(requestedPeriod || requestedMonth)
   ? (requestedPeriod || requestedMonth)
-  : generateQuarterOptions()[0].value
+  : buildReportPeriodOptions('quarter', [], false, false)[0].value
 
 const defaultYear = /^\d{4}$/.test(requestedPeriod || requestedMonth)
   ? (requestedPeriod || requestedMonth)
-  : generateYearOptions()[0].value
+  : buildReportPeriodOptions('year', [], false, false)[0].value
 
 const selectedPeriod = ref<string>(
   initialPeriodType === 'quarter' ? defaultQuarter :
@@ -199,15 +185,20 @@ function handleTaxPeriodTypeChange() {
   taxPeriod.value = completedTaxPeriods(taxPeriodType.value)[0].value
 }
 
+const selectedPeriodLabel = computed(
+  () => periodOptions.value.find((o) => o.value === selectedPeriod.value)?.label.split(' · ')[0] || selectedPeriod.value,
+)
+
 function handlePeriodTypeChange() {
   aiSummary.value = ''
-  if (periodType.value === 'quarter') {
-    selectedPeriod.value = generateQuarterOptions()[0].value
-  } else if (periodType.value === 'year') {
-    selectedPeriod.value = generateYearOptions()[0].value
-  } else {
-    selectedPeriod.value = generateMonthOptions()[0].value
-  }
+  autoFallbackFrom.value = null
+  const opts = buildReportPeriodOptions(
+    periodType.value,
+    availablePeriods.value,
+    viewStore.isBoss,
+    periodsLoaded.value,
+  )
+  selectedPeriod.value = opts[0].value
   router.replace({
     query: {
       period: selectedPeriod.value,
@@ -220,6 +211,22 @@ function handlePeriodTypeChange() {
 
 function handlePeriodChange() {
   aiSummary.value = ''
+  autoFallbackFrom.value = null
+  router.replace({
+    query: {
+      period: selectedPeriod.value,
+      periodType: periodType.value,
+      month: representativeMonth.value,
+    },
+  })
+  loadReport()
+}
+
+function switchToMonth(month: string) {
+  aiSummary.value = ''
+  autoFallbackFrom.value = null
+  periodType.value = 'month'
+  selectedPeriod.value = month
   router.replace({
     query: {
       period: selectedPeriod.value,
@@ -818,13 +825,38 @@ const forecastChartOption = computed(() => {
   }
 })
 
-onMounted(() => {
+async function initReportPage() {
+  const periodsRes = await getAvailablePeriods().catch(() => null)
+  if (periodsRes?.months) {
+    availablePeriods.value = periodsRes.months
+    periodsLoaded.value = true
+    if (!hasExplicitPeriodQuery && periodType.value === 'month') {
+      const resolved = resolveDefaultReportMonth(
+        getCurrentMonth(),
+        availablePeriods.value,
+        viewStore.isBoss,
+      )
+      if (resolved.fallbackFrom) {
+        selectedPeriod.value = resolved.month
+        autoFallbackFrom.value = resolved.fallbackFrom
+      }
+    }
+  }
   loadReport()
+}
+
+onMounted(() => {
+  initReportPage()
   loadForecast()
   loadAttribution()
 })
 // 切回标签时静默重算：别的标签里刚记的账不该漏在这张报表外
-usePageRefresh(() => {
+usePageRefresh(async () => {
+  const periodsRes = await getAvailablePeriods().catch(() => null)
+  if (periodsRes?.months) {
+    availablePeriods.value = periodsRes.months
+    periodsLoaded.value = true
+  }
   loadReport()
   loadForecast()
   loadAttribution()
@@ -876,16 +908,30 @@ watch([attributionMode, representativeMonth], () => {
             v-model:value="selectedPeriod"
             :options="periodOptions"
             size="small"
-            style="width: 150px;"
+            style="width: 200px;"
             @update:value="handlePeriodChange"
           />
         </div>
       </div>
     </div>
 
+    <!-- 自动回退到最近有账期的提示 -->
+    <div v-if="autoFallbackFrom && !isReportEmpty" class="period-fallback-bar">
+      <div class="period-fallback-text">
+        <i class="ri-information-line" />
+        <span>
+          <strong>{{ formatMonthZh(autoFallbackFrom) }}</strong> 暂无已入账数据，已自动展示最近有账期
+          <strong>{{ formatMonthZh(selectedPeriod) }}</strong>
+        </span>
+      </div>
+      <NButton text size="small" type="primary" @click="switchToMonth(autoFallbackFrom)">
+        切回本月
+      </NButton>
+    </div>
+
     <!-- 顶部老板经营驾驶舱 -->
     <SoloEmpty
-      v-if="isReportEmpty"
+      v-if="isReportEmpty && !hasAnyBookData"
       class="report-empty"
       title="还没有可看的经营数据"
       description="报表由已过账的凭证汇总而来。先记第一笔账，这里就有数了。"
@@ -900,6 +946,27 @@ watch([attributionMode, representativeMonth], () => {
         </div>
       </template>
     </SoloEmpty>
+
+    <div v-else-if="isReportEmpty" class="period-empty-notice">
+      <div class="period-empty-info">
+        <i class="ri-calendar-todo-line" />
+        <span><strong>{{ selectedPeriodLabel }}</strong> 尚未记账，暂无该期收支汇总。</span>
+      </div>
+      <div class="period-empty-actions">
+        <NButton
+          v-if="latestDataMonth"
+          type="primary"
+          secondary
+          size="small"
+          @click="switchToMonth(latestDataMonth)"
+        >
+          查看最近有账期（{{ formatMonthZh(latestDataMonth) }}）
+        </NButton>
+        <NButton size="small" @click="router.push('/copilot')">
+          去记一笔
+        </NButton>
+      </div>
+    </div>
 
     <NSpin v-else :show="loading">
       <NCard :bordered="false" id="report-summary-card" class="summary-card mb-4">
@@ -1773,6 +1840,7 @@ watch([attributionMode, representativeMonth], () => {
               v-model:formatted-value="newEventForm.date"
               value-format="yyyy-MM-dd"
               type="date"
+              fast-month-select
               size="small"
               placeholder="选择发生日期"
             />
@@ -2407,6 +2475,63 @@ watch([attributionMode, representativeMonth], () => {
 }
 
 .empty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.period-fallback-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-md, 8px);
+  font-size: 13px;
+  color: var(--solo-text-secondary);
+}
+
+.period-fallback-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.period-fallback-text i {
+  color: var(--solo-primary);
+  font-size: 15px;
+}
+
+.period-empty-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 18px;
+  margin-bottom: 12px;
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-lg, 12px);
+}
+
+.period-empty-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--solo-text-secondary);
+}
+
+.period-empty-info i {
+  font-size: 16px;
+  color: var(--solo-primary);
+}
+
+.period-empty-actions {
   display: flex;
   align-items: center;
   gap: 8px;

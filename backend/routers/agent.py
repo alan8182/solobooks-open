@@ -15,7 +15,9 @@ from pydantic import BaseModel, Field
 
 from deps.auth import AuthContext, require_auth, require_write_role
 from agent import actions as agent_actions
+from agent.images import prepare_agent_messages
 from agent.loop import LoopContext, run_agent_stream
+from services.copilot_attachment_service import CopilotImageError
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,8 @@ router = APIRouter(prefix="/api/agent", tags=["agent"])
 class AgentChatMessage(BaseModel):
     role: str = Field(pattern="^(user|assistant)$")
     content: str
+    # Copilot 临时图片 id（POST /api/copilot/attachments 返回）；仅 user 消息可用
+    images: Optional[List[str]] = None
 
 
 class AgentChatRequest(BaseModel):
@@ -63,6 +67,16 @@ async def agent_chat(req: AgentChatRequest, ctx: AuthContext = Depends(require_a
         raise HTTPException(status_code=422, detail="消息不能为空")
     if req.messages[-1].role != "user":
         raise HTTPException(status_code=422, detail="最后一条消息必须是用户消息")
+    if any(message.role != "user" and message.images for message in req.messages):
+        raise HTTPException(status_code=422, detail="只有用户消息可以携带图片")
+
+    try:
+        prepared_messages, source_images = await prepare_agent_messages(
+            [m.model_dump() for m in req.messages],
+            ctx.company_id,
+        )
+    except CopilotImageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     loop_ctx = LoopContext(
         user_id=ctx.user_id,
@@ -70,13 +84,14 @@ async def agent_chat(req: AgentChatRequest, ctx: AuthContext = Depends(require_a
         conversation_id=req.conversationId or uuid.uuid4().hex[:12],
         workspace_view=req.workspaceView,
         role=ctx.role,
+        source_images=source_images,
     )
 
     async def event_stream():
         try:
             async for event in run_agent_stream(
                 loop_ctx,
-                [m.model_dump() for m in req.messages],
+                prepared_messages,
                 enable_thinking=bool(req.enableThinking),
             ):
                 yield _sse(event)

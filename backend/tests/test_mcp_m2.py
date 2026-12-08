@@ -144,3 +144,22 @@ class TestPrompts:
         assert "write:draft" in text
         assert "锁定账" in text or "锁账" in text
         assert "manualClose.url" in text
+        assert "confirmUrl" in text
+        assert "内置浏览器" in text
+
+    async def test_mcp_instructions_include_single_window_browser_guidance(self):
+        from agent.mcp_server import mcp
+
+        instructions = mcp.instructions or ""
+        assert "confirmUrl" in instructions
+        assert "manualClose.url" in instructions
+        assert "内置浏览器" in instructions
+
+    async def test_closing_guide_includes_confirm_url_and_browser_guidance(self):
+        from agent.mcp_server import mcp
+
+        result = await mcp.render_prompt("closing_guide", {"month": "2026-09"})
+        text = result.messages[0].content.text if hasattr(result, "messages") else str(result)
+        assert "confirmUrl" in text
+        assert "manualClose.url" in text
+        assert "内置浏览器" in text

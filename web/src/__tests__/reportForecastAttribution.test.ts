@@ -75,6 +75,10 @@ vi.mock('@/api/report', () => ({
   getBusinessAttribution: harness.getBusinessAttribution,
 }))
 
+vi.mock('@/api/accounting', () => ({
+  getAvailablePeriods: vi.fn(async () => ({ months: [] })),
+}))
+
 vi.mock('naive-ui', async (importOriginal) => ({
   ...await importOriginal<typeof import('naive-ui')>(),
   useMessage: () => ({

@@ -475,8 +475,7 @@ async function copyAgencyRequest() {
 }
 const zeroOpening = computed(() => expectedPeriod.value.zeroOpening)
 const hasIncorporationDate = computed(() => Boolean(companyIncorporationDate()))
-// 成立日期优先；没填时退回启用日期，文案必须说成「启用」，不能冒充「成立」。
-const inceptionDate = computed(() => companyIncorporationDate() || companyStartDate())
+const inceptionDate = computed(() => companyIncorporationDate())
 const inception = computed(() => companyInception(inceptionDate.value))
 const inceptionLabel = computed(() =>
   inception.value
@@ -2248,10 +2247,7 @@ watch(
           </NButton>
         </div>
         <p v-else-if="!zeroOpening" class="period-help">请重新导出期间相符的科目余额表，或换一份表。</p>
-        <p v-if="zeroOpening" class="period-help">
-          {{ zeroOpeningHint }}
-        </p>
-        <p v-else class="period-help">
+        <p v-if="!zeroOpening" class="period-help">
           建账期间 {{ startPeriod }} 需要 {{ expectedPeriodLabel }} 的科目余额表：资产负债取期末余额，损益取本年累计发生额。
         </p>
       </div>

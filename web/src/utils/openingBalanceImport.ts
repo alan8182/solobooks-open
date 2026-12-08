@@ -1277,24 +1277,32 @@ function formatYearMonth(year: number, month: number): string {
  * 建账期间对应的应有报表期间。
  *
  * 年中建账要求源表覆盖「本年起（或公司成立起）～ 启用前一月」，保证损益累计
- * 完整；当年成立的公司，起期是成立月而不是 1 月。启用月不晚于成立月时，
- * 公司成立前没有账务，期初恒为 0（zeroOpening）。
+ * 完整；当年成立的公司，起期是成立月而不是 1 月。只有明确填写了公司成立日期且
+ * 启用月不晚于成立月时，才判定公司成立前没有账务、期初恒为 0（zeroOpening）；
+ * 未填成立日期时，年中启用默认按 1 月 ～ 启用前一月校验。
  */
 export function expectedOpeningPeriod(
   fiscalYear: number,
   startMonth: string,
-  companyStartDate?: string | null,
+  _companyStartDate?: string | null,
   incorporationDate?: string | null,
 ): ExpectedPeriod {
   const month = parseInt(startMonth, 10) || 1
-  // 成立日期优先；未填时退回启用日期（旧账套兼容，页面会提示补填）。
-  const inception = companyInception(
-    String(incorporationDate || '').trim() || companyStartDate,
-  )
+  const inception = companyInception(incorporationDate)
 
   if (month > 1) {
+    if (inception && inception.year > fiscalYear) {
+      return {
+        startYear: fiscalYear,
+        startMonth: month,
+        endYear: fiscalYear,
+        endMonth: month,
+        requiresFullYear: true,
+        zeroOpening: true,
+      }
+    }
     const inceptionMonth = inception && inception.year === fiscalYear ? inception.month : 1
-    const zeroOpening = month <= inceptionMonth
+    const zeroOpening = Boolean(inception && inception.year === fiscalYear && month <= inceptionMonth)
     return {
       startYear: fiscalYear,
       startMonth: zeroOpening ? month : inceptionMonth,
@@ -1305,8 +1313,8 @@ export function expectedOpeningPeriod(
     }
   }
 
-  // 年初建账：公司当年才成立时，上年 12 月还没有这家公司，期初恒为 0。
-  if (inception && inception.year === fiscalYear) {
+  // 年初建账：公司当年或之后才成立时，上年 12 月还没有这家公司，期初恒为 0。
+  if (inception && inception.year >= fiscalYear) {
     return {
       startYear: fiscalYear,
       startMonth: month,
@@ -1317,7 +1325,7 @@ export function expectedOpeningPeriod(
     }
   }
 
-  // 上年已成立：截止上年 12 月；起期给成立月，让兜底下拉不出现成立前的月份。
+  // 上年已成立（或未填成立日期）：截止上年 12 月；起期给成立月，让兜底下拉不出现成立前的月份。
   return {
     startYear: fiscalYear - 1,
     startMonth: inception && inception.year === fiscalYear - 1 ? inception.month : 1,
@@ -1356,24 +1364,24 @@ export function checkOpeningPeriod(
   const month = parseInt(startMonth, 10) || 1
 
   if (expected.zeroOpening) {
-    const hasInception = Boolean(String(incorporationDate || '').trim())
-    const inception = companyInception(
-      hasInception ? incorporationDate : companyStartDate,
-    )
-    const monthText = inception
-      ? `${inception.year}-${String(inception.month).padStart(2, '0')}`
-      : ''
-    const subject = hasInception
-      ? `公司 ${monthText} 成立`
-      : `账套 ${monthText} 启用`
-    const fillHint = hasInception ? '' : '若公司成立早于启用月，请先在主体管理补填公司成立日期。'
-    let message = `${subject}，${month} 月启用无需期初余额；直接录入业务即可。${fillHint}`
+    const inception = companyInception(incorporationDate)
+    const monthText = inception ? formatYearMonth(inception.year, inception.month) : ''
+    const subject = monthText ? `公司 ${monthText} 成立` : '账套'
+    let message = `${subject}，${month} 月启用无需期初余额；直接录入业务即可。`
     if (period) {
       const gotEnd = formatYearMonth(period.endYear, period.endMonth)
       const next = period.endMonth === 12
         ? `${period.endYear + 1}-01`
         : `${period.endYear}-${String(period.endMonth + 1).padStart(2, '0')}`
-      message = `${subject}，${month} 月启用无需期初余额；这份表截止 ${gotEnd}，如需作为期初，请把启用月改为 ${next}。${fillHint}`
+      const currentStart = formatYearMonth(fiscalYear, month)
+      const endsBeforeInception = Boolean(
+        inception && (period.endYear < inception.year || (period.endYear === inception.year && period.endMonth < inception.month)),
+      )
+      if (endsBeforeInception || next === currentStart) {
+        message = `${subject}，${month} 月启用无需期初余额；这份表截止 ${gotEnd}，早于公司成立月。若公司实际更早成立，请先到「主体管理」修正公司成立日期。`
+      } else {
+        message = `${subject}，${month} 月启用无需期初余额；这份表截止 ${gotEnd}，如需作为期初，请把启用月改为 ${next}。`
+      }
     }
     return { ok: false, reason: 'zero_opening', expected, message }
   }

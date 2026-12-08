@@ -26,6 +26,8 @@ const {
   mockUpdateRdSalaryAllocations,
   mockUnaccrueSalarySheet,
   mockSyncSalarySheetFromPrevious,
+  mockPreviewSalaryRosterSync,
+  mockSyncSalarySheetRoster,
 } = vi.hoisted(() => ({
   mockGetPayrollRates: vi.fn(),
   mockUpdatePayrollRates: vi.fn(),
@@ -35,6 +37,8 @@ const {
   mockUpdateRdSalaryAllocations: vi.fn(),
   mockUnaccrueSalarySheet: vi.fn(),
   mockSyncSalarySheetFromPrevious: vi.fn(),
+  mockPreviewSalaryRosterSync: vi.fn(),
+  mockSyncSalarySheetRoster: vi.fn(),
 }))
 
 vi.mock('@/api/salary', async (importOriginal) => {
@@ -49,6 +53,8 @@ vi.mock('@/api/salary', async (importOriginal) => {
     updateRdSalaryAllocations: mockUpdateRdSalaryAllocations,
     unaccrueSalarySheet: mockUnaccrueSalarySheet,
     syncSalarySheetFromPrevious: mockSyncSalarySheetFromPrevious,
+    previewSalaryRosterSync: mockPreviewSalaryRosterSync,
+    syncSalarySheetRoster: mockSyncSalarySheetRoster,
   }
 })
 
@@ -121,6 +127,42 @@ describe('salary refactor', () => {
   it('shows the research column only when the book has research departments', () => {
     const rd = mountTab('draft', { departments: [{ name: '行政部', isRd: true }] })
     expect(rd.text()).toContain('研发项目工时')
+  })
+
+  it('previews and applies roster sync from the draft salary sheet', async () => {
+    document.body.innerHTML = ''
+    mockPreviewSalaryRosterSync.mockResolvedValue({
+      canSync: true,
+      status: 'draft',
+      total: 1,
+      changes: [{
+        employeeId: 'e1',
+        employeeName: '陈默',
+        fields: [{ key: 'base_salary', label: '基本工资', from: '10000.00', to: '12000.00' }],
+      }],
+      additions: [],
+      removals: [],
+    })
+    mockSyncSalarySheetRoster.mockResolvedValue({
+      id: 's1', status: 'draft', records: [record({ base_salary: 12000 })],
+    })
+    const wrapper = mountTab('draft', {
+      sheet: {
+        id: 's1', status: 'draft', records: [], paymentStatus: 'unpaid',
+        rosterSync: { stale: true, count: 1 },
+      },
+    })
+    expect(wrapper.text()).toContain('花名册有')
+    await (wrapper.vm as any).openRosterSync()
+    await flushPromises()
+    await nextTick()
+    expect(document.body.textContent).toContain('基本工资 10000.00 → 12000.00')
+
+    await (wrapper.vm as any).applyRosterSync()
+    await flushPromises()
+    expect(mockSyncSalarySheetRoster).toHaveBeenLastCalledWith('2026-10')
+    expect(wrapper.emitted('sheet-updated')).toBeTruthy()
+    wrapper.unmount()
   })
 
   it('hides research column when RD department exists in book but no RD employee is in current month sheet', () => {
@@ -339,6 +381,7 @@ describe('salary refactor', () => {
         social_security_base: 6000,
         housing_fund_base: 2490,
       }),
+      { month: '2026-10', recalculate: true },
     )
     wrapper.unmount()
 

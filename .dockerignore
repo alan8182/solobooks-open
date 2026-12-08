@@ -8,7 +8,9 @@
 **/*.pyc
 backend/data/*.log
 web/node_modules
-web/dist
+# web/dist 不排除：生产部署改用 deploy/nginx/Dockerfile.prebuilt 直接 COPY
+# 本地 preflight 产物（2026-12-04 服务器构建卡死事故后）。完整构建的 Dockerfile
+# 会重新 npm run build 覆盖它，留着不影响。
 solobooks/node_modules
 solobooks/unpackage
 logs

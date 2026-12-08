@@ -499,6 +499,7 @@ onMounted(async () => {
           <NDatePicker
             v-model:value="memberForm.startDate"
             type="date"
+            fast-month-select
             :disabled="Boolean(editingMemberId)"
             style="width: 100%"
           />
@@ -507,6 +508,7 @@ onMounted(async () => {
           <NDatePicker
             v-model:value="memberForm.endDate"
             type="date"
+            fast-month-select
             clearable
             style="width: 100%"
           />

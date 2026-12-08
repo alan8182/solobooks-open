@@ -205,7 +205,7 @@ const PLAN_CARDS: PlanCardItem[] = [
     recommended: true,
     features: [
       { text: '每年 1000 万 AI Token 额度（含文本问答与多模态票据识别）', included: true },
-      { text: '最多支持 3 个公司账套（更多账套将通过未来机构联营版开放）', included: true },
+      { text: '多账套管理：最多 3 个公司账套，可随时切换', included: true },
       { text: '1 对 1 历史旧账导入与期初建账（专业财务顾问/会计师协助）', included: true },
       { text: '专属问题服务群（系统实操指导 + 日常财税问题响应）', included: true },
       { text: '老板私卡垫资合规冲销归还、研发辅助账与申报小抄', included: true },
@@ -223,7 +223,7 @@ const PLAN_CARDS: PlanCardItem[] = [
       { text: '专业会计师每季度审账复核（内部管理把关，非事务所法定审计报告）', included: true },
       { text: '每季度出具专属《季度财务分析报告》', included: true },
       { text: '每季度 30 分钟视频在线问答（1 对 1 筹划与解读）', included: true },
-      { text: '日常经营财务问答（合同合规、公转私规范随时问）', included: true },
+      { text: '经营财务问题随时问（合同、公户转个人账户合规）', included: true },
     ],
   },
 ]

@@ -7,8 +7,11 @@ import { describe, expect, it } from 'vitest'
 import {
   attachmentTypeLabel,
   formatAttachmentSize,
+  isMatchedOrDuplicateOnly,
+  matchedUploadNotice,
   originalDocumentCellText,
   shortSha256,
+  summarizeUploadResults,
   uploadOutcomeLabel,
   verifyStatusLabel,
 } from '@/utils/invoiceAttachments'
@@ -47,5 +50,50 @@ describe('invoiceAttachments utils', () => {
     expect(formatAttachmentSize(512)).toBe('512 B')
     expect(formatAttachmentSize(2048)).toBe('2.0 KB')
     expect(formatAttachmentSize(5 * 1024 * 1024)).toBe('5.00 MB')
+  })
+
+  it('上传摘要带出后端警告：红字/方向判不出不能只给"未匹配"', () => {
+    expect(
+      summarizeUploadResults([
+        {
+          fileName: 'red.xml',
+          outcome: 'parked',
+          warnings: ['红字发票暂不支持一键生成凭证草稿，请用 Excel 导入红冲行'],
+        },
+      ]),
+    ).toBe('原件处理完成：未匹配 1 份；「red.xml」红字发票暂不支持一键生成凭证草稿，请用 Excel 导入红冲行')
+    expect(summarizeUploadResults([{ fileName: 'ok.xml', outcome: 'matched' }])).toBe(
+      '原件处理完成：已挂接 1 份',
+    )
+  })
+
+  it('已匹配/重复：明确告知只归档、无需再导入 Excel', () => {
+    expect(isMatchedOrDuplicateOnly([
+      { fileName: 'a.xml', outcome: 'matched' },
+      { fileName: 'b.xml', outcome: 'duplicate' },
+    ])).toBe(true)
+    expect(isMatchedOrDuplicateOnly([
+      { fileName: 'a.xml', outcome: 'matched' },
+      { fileName: 'b.xml', outcome: 'parked' },
+    ])).toBe(false)
+
+    expect(matchedUploadNotice([{ fileName: 'a.xml', outcome: 'matched' }])).toEqual({
+      level: 'success',
+      text: '这 1 张发票已在台账中，原件已归档并挂接；无需再导入 Excel',
+    })
+    expect(matchedUploadNotice([
+      { fileName: 'a.xml', outcome: 'matched' },
+      { fileName: 'b.xml', outcome: 'duplicate' },
+    ]).text).toBe('这 2 张发票已在台账中（1 张本次挂接、1 张此前已归档），无需再导入 Excel')
+    expect(matchedUploadNotice([{ fileName: 'c.xml', outcome: 'duplicate' }])).toEqual({
+      level: 'success',
+      text: '这些原件此前已上传过；台账已有同号发票，无需重复导入',
+    })
+    expect(matchedUploadNotice([
+      { fileName: 'a.xml', outcome: 'matched', warnings: ['价税合计与台账不一致'] },
+    ])).toEqual({
+      level: 'warning',
+      text: '这 1 张发票已在台账中，原件已归档并挂接；无需再导入 Excel；「a.xml」价税合计与台账不一致',
+    })
   })
 })

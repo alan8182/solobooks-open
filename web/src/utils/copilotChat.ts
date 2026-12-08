@@ -8,15 +8,23 @@
  * 与 workspaceView / guideState 同一惯例：键名必须带账套维度
  * （`solo:<feature>:${companyId || 'default'}`），否则同账号切换账套会串对话。
  */
-import type { AgentActionItem, ClosingLink } from '@/api/agent'
+import type { AgentActionItem, ClosingLink, QuotaExceededContext } from '@/api/agent'
+
+export interface CopilotChatImage {
+  id: string
+  name: string
+}
 
 export interface CopilotChatRecord {
   role: 'user' | 'assistant'
   content: string
   imageUrl?: string
+  images?: CopilotChatImage[]
   actions?: AgentActionItem[]
   reasoning?: string
   closingLink?: ClosingLink
+  /** 额度耗尽时的上下文；即使正文为空，刷新后也要保留这张额度卡片 */
+  quotaExceeded?: QuotaExceededContext
 }
 
 const STORAGE_PREFIX = 'solo:copilot-chat:'
@@ -47,7 +55,14 @@ export function loadCopilotChat(companyId: string | null): CopilotChatRecord[] {
         !!item &&
         typeof item === 'object' &&
         ((item as CopilotChatRecord).role === 'user' || (item as CopilotChatRecord).role === 'assistant') &&
-        typeof (item as CopilotChatRecord).content === 'string',
+        typeof (item as CopilotChatRecord).content === 'string' &&
+        ((item as CopilotChatRecord).content.length > 0 ||
+          (Array.isArray((item as CopilotChatRecord).images) &&
+            (item as CopilotChatRecord).images!.length > 0) ||
+          Boolean(
+            (item as CopilotChatRecord).quotaExceeded &&
+              typeof (item as CopilotChatRecord).quotaExceeded === 'object',
+          )),
     )
   } catch {
     return []

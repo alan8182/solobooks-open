@@ -287,3 +287,72 @@ class TestDonationCap:
         )
         assert result["totalIncrease"] == Decimal("20000.00")
         assert [item["code"] for item in result["items"]] == ["A105000-30"]
+
+    def test_iit_donation_30_percent_cap_deducts_prior_year_loss_first(self):
+        """经营所得捐赠 30% 限额基数须按 B 表顺序先弥补以前年度亏损，再扣减 6 万减除费用。"""
+        entries = [_expense("don-loss", "50000.00", "捐赠支出", billing="has_invoice")]
+        # 调整后所得（含捐赠回加）= 160,000 + 50,000 = 210,000；先弥亏 50,000 -> 160,000；再扣 60,000 -> 100,000
+        # 30% 限额 = 30,000 → 调增 20,000
+        result = build_cit_adjustments(
+            entries,
+            {"revenue": "500000.00", "total_profit": "160000.00"},
+            entity_type="individual_business",
+            pre_deductions=Decimal("60000.00"),
+            prior_year_loss=Decimal("50000.00"),
+        )
+        assert result["totalIncrease"] == Decimal("20000.00")
+        assert result["items"][0]["code"] == "A105000-17"
+
+
+class TestIndividualBusinessMixedUseExpense:
+    """个体工商户家商混用费用 40% 税前扣除（60% 纳税调增 IIT-MIXED-40）。"""
+
+    def test_individual_business_mixed_use_adds_back_60_percent(self):
+        entries = [
+            {**_expense("mix-1", "10000.00", "宽带及家庭房租", billing="has_invoice"), "mixedUsePersonalBusiness": True},
+        ]
+        result = build_cit_adjustments(
+            entries,
+            _profit("500000.00"),
+            entity_type="individual_business",
+        )
+        assert result["totalIncrease"] == Decimal("6000.00")
+        assert [item["code"] for item in result["items"]] == ["IIT-MIXED-40"]
+        assert result["items"][0]["detail"][0]["addback"] == Decimal("6000.00")
+
+    def test_mixed_use_entertainment_caps_apply_to_40_percent_portion_only(self):
+        """混用餐饮招待 10,000：60%=6,000 进 IIT-MIXED-40，剩余 4,000 再按 60%/5‰ 算限额（min(2400, 5000)=2400 → 再调增 1,600）。"""
+        entries = [
+            {**_expense("mix-ent", "10000.00", "业务招待费", billing="has_invoice"), "mixedUsePersonalBusiness": True},
+        ]
+        result = build_cit_adjustments(
+            entries,
+            _profit("1000000.00"),
+            entity_type="individual_business",
+        )
+        by_code = {item["code"]: item for item in result["items"]}
+        assert by_code["IIT-MIXED-40"]["amount"] == Decimal("6000.00")
+        assert by_code["A105000-14"]["amount"] == Decimal("1600.00")
+        assert result["totalIncrease"] == Decimal("7600.00")
+
+    def test_undocumented_mixed_use_not_double_counted(self):
+        """无票支出不再叠加 60% 混用调增。"""
+        entries = [
+            {**_expense("mix-nodoc", "5000.00", "房租", billing="no_document"), "mixedUsePersonalBusiness": True},
+        ]
+        result = build_cit_adjustments(
+            entries,
+            _profit("500000.00"),
+            entity_type="individual_business",
+        )
+        assert result["totalIncrease"] == Decimal("5000.00")
+        assert [item["code"] for item in result["items"]] == ["A105000-30"]
+
+    def test_ltd_and_sole_proprietorship_ignore_mixed_use_flag(self):
+        entries = [
+            {**_expense("mix-other", "10000.00", "宽带及家庭房租", billing="has_invoice"), "mixedUsePersonalBusiness": True},
+        ]
+        for et in ("ltd", "sole_proprietorship"):
+            result = build_cit_adjustments(entries, _profit("500000.00"), entity_type=et)
+            assert result["totalIncrease"] == Decimal("0.00")
+            assert result["items"] == []

@@ -52,6 +52,27 @@ async def _setup_company(company_id: str) -> None:
         await ensure_tenant(session, company_id, "owner-1")
 
 
+async def _set_company_tax_id(company_id: str, tax_id: str) -> None:
+    from db.models import Company
+    from db.session import session_scope
+
+    async with session_scope() as session:
+        company = await session.get(Company, company_id)
+        assert company is not None
+        company.payload = {**(company.payload or {}), "taxId": tax_id}
+        await session.flush()
+
+
+def _red_xml() -> bytes:
+    """把蓝票样本翻成红字票（InIssuType=Y → N），其余字段保持不变。"""
+    red = XML.replace(
+        b"<InIssuType>\n                <LabelCode>Y</LabelCode>",
+        b"<InIssuType>\n                <LabelCode>N</LabelCode>",
+    )
+    assert red != XML
+    return red
+
+
 async def _import_blue_invoice(company_id: str, *, total_amount: str = "54.00") -> str:
     result = await import_invoices(
         company_id,
@@ -93,6 +114,38 @@ async def test_upload_parks_unmatched_xml_with_import_rows():
     # 文件落盘
     attachment_id = item["attachmentId"]
     assert (att_svc.ATTACHMENTS_DIR / company_id[:12] / f"{attachment_id}.xml").exists()
+
+
+async def test_parked_red_invoice_has_no_draft_and_warns():
+    """红字票只归档：暂存区不得生成正数草稿，并给出走 Excel 红冲行的明确提示。"""
+    company_id = "c-att-red"
+    await _setup_company(company_id)
+    item = (await upload_attachments(company_id, "owner-1", [{"file_name": "dzfp_red.xml", "payload": _red_xml()}]))[0]
+    assert item["outcome"] == "parked"
+    assert item["importRows"] == []
+    assert any("红字" in warning for warning in item["warnings"])
+
+    parked = await list_attachments(company_id, parked=True)
+    row = next(entry for entry in parked["items"] if entry["id"] == item["attachmentId"])
+    assert row["importRows"] == []
+    assert any("红字" in warning for warning in row["parsedSummary"]["warnings"])
+
+
+async def test_parked_income_xml_keeps_income_direction():
+    """销项票从暂存区生成草稿必须保持销项方向，不能固定按进项。"""
+    company_id = "c-att-income"
+    await _setup_company(company_id)
+    # 公司是 XML 的销售方 → 销项
+    await _set_company_tax_id(company_id, "91330106MA00TEST01")
+    item = (await upload_attachments(company_id, "owner-1", [{"file_name": "dzfp_sale.xml", "payload": XML}]))[0]
+    assert item["outcome"] == "parked"
+    assert item["importRows"][0]["direction"] == "income"
+    assert item["warnings"] == []
+
+    parked = await list_attachments(company_id, parked=True)
+    row = next(entry for entry in parked["items"] if entry["id"] == item["attachmentId"])
+    assert row["importRows"][0]["direction"] == "income"
+    assert row["parsedSummary"]["warnings"] == []
 
 
 async def test_upload_matches_ledger_invoice_and_aggregates():
