@@ -28,6 +28,8 @@ export interface InvoiceLedgerItem {
   source: string
   voucherRef: string
   voucherStatus?: string
+  /** 手动红冲退回台账：entryId 为空且可直接重新入账 */
+  rebookAvailable?: boolean
   /** 电子税务局查验状态（用户人工标记，财会〔2020〕6号第三条） */
   verifyStatus?: 'verified' | 'unverified'
   verifiedAt?: string
@@ -85,6 +87,20 @@ export function getInvoiceSummary(params: { month_from?: string; month_to?: stri
 
 export function backfillInvoices(): Promise<{ scanned: number; created: number }> {
   return apiClient.post('/api/invoices/backfill')
+}
+
+/** 手动红冲退回台账的发票：按原凭证快照重新生成草稿（不会自动过账） */
+export function rebookInvoice(invoiceId: string): Promise<{
+  entryId: string
+  voucherStatus: string
+  voucherRef: string
+}> {
+  return apiClient.post(`/api/invoices/${invoiceId}/rebook`)
+}
+
+/** 红冲退回后确认不再入账：删除台账行，电子原件退回未匹配暂存 */
+export function discardInvoice(invoiceId: string): Promise<{ discarded: boolean }> {
+  return apiClient.delete(`/api/invoices/${invoiceId}`)
 }
 
 /* ── 发票电子原件（attachments，Phase 1 单据整理） ── */

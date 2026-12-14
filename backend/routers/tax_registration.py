@@ -31,6 +31,11 @@ class ImportRequest(BaseModel):
 
 class TemplateRequest(BaseModel):
     entityType: Optional[str] = None
+    vatCycle: Optional[str] = None
+    urbanTaxRate: Optional[float] = None
+    includeCultureFee: bool = False
+    includeWaterFund: bool = False
+    includeDisabilityFund: Optional[bool] = None
 
 
 RECOGNIZE_PROMPT = """你是中国电子税务局「税费种认定信息」表格的结构化解析器。
@@ -58,9 +63,17 @@ async def list_registrations(
     groups: Dict[str, int] = {}
     for item in items:
         groups[item["returnGroup"]] = groups.get(item["returnGroup"], 0) + 1
+    active_items = [i for i in items if i["status"] == "active"]
+    verified_count = len([i for i in active_items if i.get("source") != "template"])
     return {
         "items": items,
-        "stats": {"total": len(items), "active": len([i for i in items if i["status"] == "active"]), "groups": groups},
+        "stats": {
+            "total": len(items),
+            "active": len(active_items),
+            "verifiedCount": verified_count,
+            "templateOnly": bool(active_items) and verified_count == 0,
+            "groups": groups,
+        },
     }
 
 
@@ -127,7 +140,14 @@ async def build_template(payload: Optional[TemplateRequest] = None, ctx: AuthCon
         from services import company_entity_service
 
         entity_type = await company_entity_service.get_company_entity_type(ctx.company_id)
-    rows = tax_registration_service.build_template(entity_type)
+    rows = tax_registration_service.build_template(
+        entity_type,
+        vat_cycle=(payload.vatCycle if payload and payload.vatCycle in ("month", "quarter") else "quarter"),
+        urban_tax_rate=(payload.urbanTaxRate if payload and payload.urbanTaxRate is not None else 0.07),
+        include_culture_fee=bool(payload.includeCultureFee) if payload else False,
+        include_water_fund=bool(payload.includeWaterFund) if payload else False,
+        include_disability_fund=payload.includeDisabilityFund if payload else None,
+    )
     return {
         "entityType": entity_type,
         "notice": "以下为产品默认值（小规模纳税人口径），正式申报以税局税费种认定表为准。",

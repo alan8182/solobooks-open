@@ -18,6 +18,7 @@ const harness = vi.hoisted(() => ({
   reportError: vi.fn(),
   ledgerPdf: vi.fn(),
   saveBlob: vi.fn(),
+  refreshClosingStatus: vi.fn(),
 }))
 
 vi.mock('@/api/client', () => ({
@@ -25,6 +26,9 @@ vi.mock('@/api/client', () => ({
     get: harness.get,
     post: harness.post,
   },
+}))
+vi.mock('@/composables/useClosingStatus', () => ({
+  refreshClosingStatus: harness.refreshClosingStatus,
 }))
 vi.mock('naive-ui', () => ({
   useMessage: () => ({
@@ -158,6 +162,9 @@ describe('useClosingFlow closing todos', () => {
 
     await flow.runClosing()
 
+    // 回归 2026-12 生产：结账成功后侧栏徽标仍停在「11月待结」——成功路径必须
+    // 主动刷新共享结账状态，不能等下一次整页刷新。
+    expect(harness.refreshClosingStatus).toHaveBeenCalledTimes(1)
     // 待办取数不阻塞成功 toast，只要求最终填充卡片数据
     await vi.waitFor(() => expect(harness.getTodos).toHaveBeenCalledTimes(1))
     await vi.waitFor(() =>
@@ -286,5 +293,27 @@ describe('useClosingFlow fetchClosedMetrics', () => {
     expect(flow.monthlyExpense.value).toBe(0)
     expect(flow.netProfit.value).toBe(14.99)
     expect(flow.monthlyInterestIncome.value).toBe(12.7)
+  })
+
+  it('blocks runClosing and returns to step 2 when pendingEntryCount > 0', async () => {
+    const currentStep = ref(3)
+    const flow = useClosingFlow({
+      month: ref('2026-12'),
+      currentStep,
+      periodCloseChecks: ref<any>(null),
+      hasBlockingPayroll: ref(false),
+      isZeroRecordMonth: ref(false),
+      confirmZeroActivity: ref(false),
+      loadReconciliationHealth: vi.fn(async () => {}),
+      hasBlockingReconciliationRisk: () => false,
+      pendingEntryCount: () => 2,
+      entryStore: { fetchEntries: vi.fn(async () => {}) } as any,
+    })
+
+    await flow.runClosing(true)
+
+    expect(currentStep.value).toBe(2)
+    expect(harness.warning).toHaveBeenCalledWith(expect.stringContaining('还有 2 笔单据待确认款项去向'))
+    expect(harness.post).not.toHaveBeenCalled()
   })
 })

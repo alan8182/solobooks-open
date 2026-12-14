@@ -648,6 +648,53 @@ async def get_closing_snapshot(
         str(snapshot.get("period") or month),
         bool(snapshot.get("canClose")),
     )
+    from db.models import AccountingPeriod
+    from services.accounting_core_service import member_role, period_start_for
+    from services.firm_service import get_company_firm_binding
+
+    firm_binding = await get_company_firm_binding(session, company_id=company_id)
+    is_firm_managed = bool(firm_binding.get("bound"))
+    period_start = period_start_for(str(snapshot.get("period") or month))
+    period_row = (
+        await session.execute(
+            select(AccountingPeriod).where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.period_start == period_start,
+            )
+        )
+    ).scalar_one_or_none()
+    review_status = str(period_row.review_status or "none") if period_row is not None else "none"
+    period_status = str(snapshot.get("periodStatus") or "open")
+    actor_role = await member_role(session, company_id, user_id) if user_id else "owner"
+    is_accountant = actor_role == "accountant"
+    is_closed = period_status in {"closing", "closed"}
+
+    snapshot["firmManaged"] = is_firm_managed
+    snapshot["firmInfo"] = (
+        {
+            "id": firm_binding["firm"]["id"],
+            "name": firm_binding["firm"]["name"],
+            "assignedAccountantName": firm_binding["binding"]["assignedAccountantName"],
+        }
+        if is_firm_managed and firm_binding.get("firm") and firm_binding.get("binding")
+        else None
+    )
+    snapshot["firmReview"] = {
+        "status": review_status,
+        "submittedBy": period_row.submitted_by if period_row is not None else None,
+        "submittedAt": period_row.submitted_at.isoformat() if period_row and period_row.submitted_at else None,
+        "reviewedBy": period_row.reviewed_by if period_row is not None else None,
+        "reviewedAt": period_row.reviewed_at.isoformat() if period_row and period_row.reviewed_at else None,
+        "reviewNote": period_row.review_note if period_row is not None else None,
+    }
+    snapshot["actorRole"] = actor_role
+    snapshot["closingPermissions"] = {
+        "canDirectClose": (not is_firm_managed) or is_accountant,
+        "canSubmitForReview": is_firm_managed and (not is_accountant) and (not is_closed) and review_status != "submitted",
+        "canReturnReview": is_firm_managed and is_accountant and (not is_closed) and review_status == "submitted",
+        "canReopen": (not is_firm_managed) or is_accountant,
+        "bossWriteLocked": is_firm_managed and (not is_accountant) and review_status == "submitted",
+    }
     if compact:
         snapshot["checks"] = _compact_checks(snapshot.get("checks") or [])
     return snapshot

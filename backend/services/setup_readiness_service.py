@@ -48,10 +48,10 @@ NON_BUSINESS_ENTRY_TYPES = ("opening", "closing")
 VIEW_STEPS: dict[str, tuple[str, ...]] = {
     "boss": (
         "company_profile",
-        "tax_registration",
         "opening_balance",
         "first_voucher",
         "report_view",
+        "tax_registration",
     ),
     "accounting": (
         "company_profile",
@@ -69,7 +69,7 @@ _STEP_TEXT: dict[str, dict[str, tuple[str, str]]] = {
         "accounting": ("账套与纳税人身份", "主体类型决定税种物化，纳税人身份决定申报表"),
     },
     "tax_registration": {
-        "boss": ("确认要交哪些税", "照着税局的认定表抄一遍，征期提醒才准"),
+        "boss": ("核对税费种认定（报税前）", "日常记账可先跳过；正式报税前对照电子税局核对，避免漏报附加税与地方基金"),
         "accounting": ("税费种认定", "决定申报表归属与征期，未认定时按默认季报推算"),
     },
     "opening_balance": {
@@ -177,23 +177,21 @@ def _profile_result(company: Company, view: str) -> tuple[ReadinessStatus, str |
 async def _tax_result(
     session: AsyncSession, company_id: str, view: str
 ) -> tuple[ReadinessStatus, str | None]:
-    count = int(
-        (
-            await session.execute(
-                select(func.count())
-                .select_from(TaxRegistration)
-                .where(
-                    TaxRegistration.company_id == company_id,
-                    TaxRegistration.status == "active",
-                )
+    sources = (
+        await session.execute(
+            select(TaxRegistration.source).where(
+                TaxRegistration.company_id == company_id,
+                TaxRegistration.status == "active",
             )
-        ).scalar_one()
-        or 0
-    )
+        )
+    ).scalars().all()
+    count = len(sources)
     if count:
-        return "done", f"已认定 {count} 个税费种"
+        if all(src == "template" for src in sources):
+            return "done", f"已按小微模板暂启 {count} 项（报税前请核对电子税局）"
+        return "done", f"已按税局认定核准 {count} 个税费种"
     if view == "boss":
-        return "todo", "未认定时按默认季报推算征期，可能与你实际核定不一致"
+        return "todo", "日常记账可先跳过；正式报税前请对照电子税局核对"
     return "todo", None
 
 
@@ -279,8 +277,11 @@ async def _opening_result(
 
     # onboardingType 存在 payload 字典里（company 是 SQLAlchemy 模型，不能直接 .get）
     payload = company.payload or {}
-    if str(payload.get("onboardingType") or "").strip() == "migration":
+    onboarding_type = str(payload.get("onboardingType") or "").strip()
+    if onboarding_type == "migration":
         return "todo", "从原代账迁入，请导入或录入期初余额", False
+    if onboarding_type == "new":
+        return "waived", "新设从零起账，无需期初余额", False
 
     start = book_start_date(company)
     if start is not None and start >= first_day:

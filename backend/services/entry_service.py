@@ -20,7 +20,11 @@ from db.base import Base
 from db.session import get_engine, session_scope
 import db.models  # noqa: F401
 from db.models import JournalEntry, SourceTransaction
-from services.account_mapper import get_voucher_hint, normalize_entry_income_tax_payload
+from services.account_mapper import (
+    get_voucher_hint,
+    normalize_entry_income_tax_payload,
+    normalize_payer,
+)
 from services.company_entity_service import normalize_entity_type
 from services.accounting_core_service import (
     _resolve_custom_account_override,
@@ -36,7 +40,12 @@ from services.accounting_core_service import (
 )
 
 
-def _deterministic_entry(entry: Dict[str, Any], *, trusted_voucher: bool = False) -> Dict[str, Any]:
+def _deterministic_entry(
+    entry: Dict[str, Any],
+    *,
+    trusted_voucher: bool = False,
+    sales_vat_rate: Any = None,
+) -> Dict[str, Any]:
     """Discard untrusted voucher lines while preserving known system vouchers.
 
     信任只能由服务端代码以函数参数传入，**不能读 payload 里的 ``voucherAuthority``**：
@@ -59,6 +68,7 @@ def _deterministic_entry(entry: Dict[str, Any], *, trusted_voucher: bool = False
             payment_status=prepared.get("paymentStatus"),
             account_code=prepared.get("accountCode"),
             account_name=prepared.get("accountName"),
+            sales_vat_rate=sales_vat_rate,
         ))
     else:
         prepared = {**prepared, "voucherLines": apply_rd_detail_to_voucher(
@@ -100,7 +110,22 @@ async def save_entry(
             )
             if resolved_acct is not None:
                 entry = {**entry, "accountCode": resolved_acct[0], "accountName": resolved_acct[1]}
-        entry = _deterministic_entry(entry, trusted_voucher=trusted_voucher)
+        sales_vat_rate = None
+        if (
+            not trusted_voucher
+            and str(entry.get("direction") or "expense") == "expense"
+            and normalize_payer(entry.get("payer")) == "platform_fee_deduct"
+            and str(entry.get("paymentStatus") or "").strip().lower() != "unpaid"
+        ):
+            from services.vat_service import UnsupportedTaxpayerType, get_vat_config
+
+            try:
+                sales_vat_rate = get_vat_config(company.payload if company else None).rate
+            except UnsupportedTaxpayerType:
+                sales_vat_rate = None
+        entry = _deterministic_entry(
+            entry, trusted_voucher=trusted_voucher, sales_vat_rate=sales_vat_rate
+        )
         entry_id = str(entry.get("id") or uuid4())
         entry = {**entry, "id": entry_id}
         if allow_backfill:

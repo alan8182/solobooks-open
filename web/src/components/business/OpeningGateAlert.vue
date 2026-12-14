@@ -67,10 +67,9 @@ function goToOpening() {
   align-items: center;
   gap: 12px;
   padding: 12px 16px;
-  border-radius: var(--solo-radius);
-  border: 1px solid var(--solo-expense-bg);
-  border-left: 3px solid var(--solo-expense);
-  background: var(--solo-warning-bg);
+  border-radius: var(--solo-radius-lg);
+  border: 1px solid var(--solo-border);
+  background: var(--solo-bg-card);
   color: var(--solo-text-primary);
   margin-bottom: 12px;
 }

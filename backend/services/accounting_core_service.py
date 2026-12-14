@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.chart_policy import (
     DEFAULT_QUANTITY_ACCOUNT_CODES,
     account_allowed_for_direction,
+    auxiliary_kinds_for_account,
     chart_is_leaf,
     is_account_selectable_for_entry,
 )
@@ -30,10 +31,12 @@ from core.errors import (
     BACKFILL_REASON_REQUIRED,
     DUPLICATE_SOURCE,
     ENTRY_BEFORE_START_DATE,
+    ENTRY_BEFORE_OPENING_CUTOFF,
     ENTRY_POSTED_IMMUTABLE,
     FORBIDDEN,
     NOT_FOUND,
     PERIOD_BEFORE_BOOK_START,
+    PERIOD_BEFORE_OPENING,
     PERIOD_CLOSED,
     REVIEW_REQUIRED,
     STEP_UP_REQUIRED,
@@ -65,15 +68,19 @@ from db.models import (
 from services.account_mapper import (
     CATEGORY_TO_ACCOUNT,
     COUNTERPARTY_ACCOUNTS,
+    PREPAID_OFFSET_ACCOUNT_CODES,
+    PREPAID_OFFSET_ACCOUNT_NAMES,
     get_voucher_hint,
     is_custom_account_override,
     normalize_entry_income_tax_payload,
     normalize_income_tax_category,
+    normalize_payer,
 )
 from services.company_entity_service import normalize_entity_type, pays_corporate_income_tax
 from services.account_classification import is_profit_loss_code
+from services.invoice_tracking import INVOICE_TRACKING_VALUES, INVOICE_TRACKING_FIELD
 from services.reversal_pairs import same_period_reversal_exclusions
-from services.platform_bill_common import SETTLEMENT_SOURCES
+from services.platform_bill_common import is_platform_settlement_source
 from services.period_resolution_service import (
     SYSTEM_ENTRY_TYPES,
     PeriodResolution,
@@ -275,6 +282,75 @@ async def book_start_month(session: AsyncSession, company_id: str) -> date | Non
     return start.replace(day=1) if start else None
 
 
+async def get_opening_cutoff_date(session: AsyncSession, company_id: str) -> date | None:
+    """已过账资产负债期初主凭证的生效日期；没有期初时返回 None。
+
+    排除损益本年累计过渡凭证（`-ytd` 或摘要含「损益累计」）：它只是把启用前
+    的损益累计过渡到 3103，不是「启用前历史已被期初覆盖」的截止基准。
+    """
+    rows = (
+        await session.execute(
+            select(JournalEntry).where(
+                JournalEntry.company_id == company_id,
+                JournalEntry.entry_type == "opening",
+                JournalEntry.status == "posted",
+            )
+        )
+    ).scalars().all()
+    mains = [
+        entry
+        for entry in rows
+        if not entry.id.endswith("-ytd")
+        and "损益累计" not in str(entry.summary or "")
+        and entry.occurred_on is not None
+    ]
+    return max(entry.occurred_on for entry in mains) if mains else None
+
+
+async def effective_book_start_month(session: AsyncSession, company_id: str) -> date | None:
+    """账套真正可记账/可结账的期间下限：启用月与期初生效月取更晚者。
+
+    只取启用日期会漏掉「启用日期填了成立日期、期初却从最近一个月开始」的公司：
+    期初生效前的月份既被列进期次选择器，又被期初凭证排除在账簿之外，账账核对
+    必然出现「账 0.00 / 报表有余额」。
+    """
+    start = await book_start_month(session, company_id)
+    cutoff = await get_opening_cutoff_date(session, company_id)
+    cutoff_month = cutoff.replace(day=1) if cutoff else None
+    if start is None:
+        return cutoff_month
+    if cutoff_month is None:
+        return start
+    return max(start, cutoff_month)
+
+
+async def assert_not_before_opening_cutoff(
+    session: AsyncSession,
+    company_id: str,
+    occurred_on: date,
+    entry_type: str,
+) -> None:
+    """期初已覆盖的日期不能再记业务，否则同一段期间会被期初和分录各算一次。
+
+    发票、银行导入早已按 ``get_opening_cutoff_date`` 顺延日期；工资计提和手工
+    凭证如果只看启用日期，就能在期初生效前再记一笔，结账时账簿与报表必然对不上。
+    系统凭证（期初/结转/冲销）不参与本判定：冲销要能落在原凭证期间才能相消。
+    """
+    if entry_type in ("opening", "closing", "reversal"):
+        return
+    cutoff = await get_opening_cutoff_date(session, company_id)
+    if cutoff is None or occurred_on >= cutoff:
+        return
+    raise AccountingError(
+        ENTRY_BEFORE_OPENING_CUTOFF,
+        f"记账日期 {occurred_on.isoformat()} 早于期初余额生效日期 {cutoff.isoformat()}："
+        "该期间已被期初余额覆盖，再记账会重复计入。请把业务日期改到期初生效日之后，"
+        "或在「我的 → 期初设置」冲销重设期初余额",
+        422,
+        {"openingCutoff": cutoff.isoformat(), "occurDate": occurred_on.isoformat()},
+    )
+
+
 def assert_book_started(company: Company, occurred_on: date, entry_type: str) -> None:
     """启用日期是账套的记账起点；期初凭证（opening）承载启用日之前的历史，不受此限。"""
     if entry_type == "opening":
@@ -291,8 +367,8 @@ def assert_book_started(company: Company, occurred_on: date, entry_type: str) ->
     )
 
 
-# 1012 为历史编码（现 1012001 微信待结算 / 1012002 支付宝待结算 / 1012003 银行互转在途），保留以兼容存量行
-MONEY_ACCOUNT_CODES = ("1002", "1012001", "1012002", "1012003", "1012")
+# 1012 为历史编码（现 1012001 微信待结算 / 1012002 支付宝待结算 / 1012003 银行互转在途 / 1012099 其他平台待结算），保留以兼容存量行
+MONEY_ACCOUNT_CODES = ("1002", "1012001", "1012002", "1012003", "1012099", "1012")
 
 
 async def _entry_money_link_amount(session: AsyncSession, company_id: str, entry_id: str) -> Decimal:
@@ -498,7 +574,17 @@ async def ensure_tenant(session: AsyncSession, company_id: str, user_id: str) ->
         session.add(member)
         await session.flush()
     if member is None or member.status != "active":
-        raise AccountingError(FORBIDDEN, "无权访问该企业账套", 403)
+        from services.firm_service import is_firm_admin_for_company
+
+        if await is_firm_admin_for_company(session, user_id=user_id, company_id=company_id):
+            member = CompanyMember(
+                company_id=company_id,
+                user_id=user_id,
+                role="accountant",
+                status="active",
+            )
+        else:
+            raise AccountingError(FORBIDDEN, "无权访问该企业账套", 403)
 
     await seed_accounts(session, company_id)
     return company, member
@@ -678,6 +764,26 @@ async def get_or_create_period(
 def assert_period_writable(period: AccountingPeriod) -> None:
     if period.status in {"closing", "closed"}:
         raise AccountingError(PERIOD_CLOSED, "该会计期间已锁定，不能修改账务", 409, {"period": period.period_start.isoformat()[:7]})
+
+
+async def assert_period_writable_for_actor(
+    session: AsyncSession,
+    period: AccountingPeriod,
+    *,
+    company_id: str,
+    actor_role: str | None,
+) -> None:
+    assert_period_writable(period)
+    if period.review_status == "submitted" and actor_role != "accountant":
+        from services.firm_service import get_active_firm_binding
+
+        if await get_active_firm_binding(session, company_id) is not None:
+            raise AccountingError(
+                "PERIOD_SUBMITTED_FOR_REVIEW",
+                "本期已提交会计审核，审核期间老板暂不可修改账务；如需修改请联系主办会计退回",
+                409,
+                {"period": period.period_start.isoformat()[:7], "reviewStatus": "submitted"},
+            )
 
 
 async def record_audit(
@@ -904,7 +1010,9 @@ def _assert_no_self_offset(lines: list[dict[str, Any]]) -> None:
         )
 
 
-def _normalize_voucher_lines(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _normalize_voucher_lines(
+    payload: dict[str, Any], *, sales_vat_rate: Any = None
+) -> list[dict[str, Any]]:
     voucher = payload.get("voucherLines")
     auto_generated = not voucher
     if auto_generated:
@@ -918,6 +1026,8 @@ def _normalize_voucher_lines(payload: dict[str, Any]) -> list[dict[str, Any]]:
             vat_amount=payload.get("vatAmount"),
             account_code=payload.get("accountCode"),
             account_name=payload.get("accountName"),
+            sales_vat_rate=sales_vat_rate,
+            offset_account_code=payload.get("offsetAccountCode"),
         ))
     normalized: list[dict[str, Any]] = []
     for direction in ("debit", "credit"):
@@ -1106,6 +1216,8 @@ async def _add_lines(
     person_employee_resolved = False
     counterparty_partner: dict[str, str] | None = None
     counterparty_partner_resolved = False
+    resolved_bank_account: dict[str, str] | None = None
+    bank_account_resolved = False
     for line_no, line in enumerate(raw_lines, start=1):
         account = accounts[line["accountCode"]]
         auxiliary = line.get("auxiliary") or {}
@@ -1160,6 +1272,42 @@ async def _add_lines(
                         "employee_id": person_employee["id"],
                         "employee_name": person_employee["name"],
                     }
+            # 预存扣款冲减往来科目（1123/122199/2202/2203）：强制沿用发票供应商往来单位，
+            # 确保往来余额表按客商同步归零，不会留下悬空正负行。
+            if (
+                normalize_payer(meta.get("payer")) == "prepaid_deduct"
+                and line["direction"] == "credit"
+                and account.code in PREPAID_OFFSET_ACCOUNT_CODES
+                and not auxiliary.get("partner_id")
+                and not auxiliary.get("partner_name")
+            ):
+                from services.invoice_prior_payment_service import _resolve_invoice_supplier_partner
+
+                supplier_pid = str(meta.get("_offsetPartnerId") or "").strip()
+                supplier_pname = str(meta.get("_offsetPartnerName") or "").strip()
+                if not supplier_pid:
+                    entry_invoices = (
+                        await session.execute(
+                            select(Invoice).where(
+                                Invoice.company_id == entry.company_id,
+                                Invoice.entry_id == entry.id,
+                            )
+                        )
+                    ).scalars().all()
+                    resolved_supplier = await _resolve_invoice_supplier_partner(
+                        session,
+                        company_id=entry.company_id,
+                        invoice_entry=entry,
+                        invoices=list(entry_invoices),
+                    )
+                    if resolved_supplier:
+                        supplier_pid, supplier_pname = resolved_supplier
+                if supplier_pid:
+                    auxiliary = {
+                        **auxiliary,
+                        "partner_id": supplier_pid,
+                        "partner_name": supplier_pname,
+                    }
             # 银行流水带来的交易对手：往来科目（1122/2202/122199/2241/3001）
             # 没挂上单位时按对手方补档案。垫付类科目上一步已按付款人挂好，
             # 发票导入已按票面购销方挂好——这里只补空位，绝不覆盖。
@@ -1183,6 +1331,52 @@ async def _add_lines(
                             "partner_id": counterparty_partner["id"],
                             "partner_name": counterparty_partner["name"],
                         }
+            # 1002 银行存款：优先用业务载体（流水/表单）指定的 bankAccountId，
+            # 否则仅当公司已建立启用中的默认 BankAccount 时自动补挂；
+            # 无任何银行档案时不隐式建卡，避免干扰未建卡的纯会计测试。
+            if (
+                "bank_account" in auxiliary_kinds_for_account(account.code)
+                and not auxiliary.get("bank_account_id")
+            ):
+                if not bank_account_resolved:
+                    req_ba_id = str(
+                        meta.get("bankAccountId") or meta.get("bank_account_id") or ""
+                    ).strip()
+                    if req_ba_id:
+                        norm_ba = await normalize_line_auxiliary(
+                            session, entry.company_id, account.code, {"bank_account_id": req_ba_id}
+                        )
+                        if norm_ba.get("bank_account_id"):
+                            resolved_bank_account = {
+                                "bank_account_id": str(norm_ba["bank_account_id"]),
+                                "bank_account_name": str(norm_ba.get("bank_account_name") or ""),
+                            }
+                    else:
+                        from db.models import BankAccount
+
+                        default_ba = (
+                            await session.execute(
+                                select(BankAccount)
+                                .where(
+                                    BankAccount.company_id == entry.company_id,
+                                    BankAccount.is_active.is_(True),
+                                )
+                                .order_by(
+                                    BankAccount.is_default.desc(),
+                                    BankAccount.created_at.asc(),
+                                    BankAccount.id.asc(),
+                                )
+                                .limit(1)
+                            )
+                        ).scalars().first()
+                        if default_ba is not None:
+                            resolved_bank_account = {
+                                "bank_account_id": str(default_ba.id),
+                                "bank_account_name": str(default_ba.name),
+                            }
+                    bank_account_resolved = True
+                if resolved_bank_account:
+                    auxiliary = {**auxiliary, **resolved_bank_account}
         journal_line = JournalLine(
                 journal_entry_id=entry.id,
                 company_id=entry.company_id,
@@ -1381,7 +1575,7 @@ async def _post_existing(
         )
 
     period = await get_or_create_period(session, entry.company_id, entry.period_start, lock=True)
-    assert_period_writable(period)
+    await assert_period_writable_for_actor(session, period, company_id=entry.company_id, actor_role=member.role)
     await _validate_postable(session, entry)
     if entry.entry_type == "standard":
         source = await session.get(SourceTransaction, entry.source_transaction_id) if entry.source_transaction_id else None
@@ -1442,6 +1636,25 @@ def _assert_not_owner_personal_business_iit(entity_type: str, category: Any, pay
         )
 
 
+async def _resolve_sales_vat_rate(
+    session: AsyncSession, company_id: str, payload: dict[str, Any]
+) -> Decimal | None:
+    """平台收款坐扣（还原毛收入）需按本公司销售征收率拆分 5001 与 2221001，绝不借用进项票的销方税率。"""
+    if (
+        str(payload.get("direction") or "expense") != "expense"
+        or normalize_payer(payload.get("payer")) != "platform_fee_deduct"
+        or str(payload.get("paymentStatus") or "").strip().lower() == "unpaid"
+    ):
+        return None
+    from services.vat_service import UnsupportedTaxpayerType, get_vat_config_from_session
+
+    try:
+        config = await get_vat_config_from_session(session, company_id)
+    except UnsupportedTaxpayerType:
+        return None
+    return config.rate
+
+
 async def create_entry(
     session: AsyncSession,
     payload: dict[str, Any],
@@ -1457,6 +1670,7 @@ async def create_entry(
     occurred_on = _parse_date(payload.get("occurDate") or payload.get("date"))
     entry_type = str(payload.get("entryType") or "standard")
     assert_book_started(company, occurred_on, entry_type)
+    await assert_not_before_opening_cutoff(session, company_id, occurred_on, entry_type)
     source_type = str(payload.get("sourceType") or payload.get("source") or "").strip()
     if entry_type not in ("opening", "closing", "reversal") and source_type != "legacy_import":
         from services.setup_readiness_service import assert_migration_opening_ready
@@ -1471,7 +1685,7 @@ async def create_entry(
         period = await get_or_create_period(
             session, company_id, period_start_for(payload.get("period") or occurred_on), lock=True
         )
-        assert_period_writable(period)
+        await assert_period_writable_for_actor(session, period, company_id=company_id, actor_role=member.role)
     else:
         resolution = await resolve_posting_period(
             session,
@@ -1489,7 +1703,7 @@ async def create_entry(
                 resolution.as_dict(),
             )
         period = await get_or_create_period(session, company_id, resolution.posting_period, lock=True)
-        assert_period_writable(period)
+        await assert_period_writable_for_actor(session, period, company_id=company_id, actor_role=member.role)
     # 年度锁按「记账期间」判定：补记时业务日期可能落在已结账年度，但本期仍在开放年度
     if entry_type not in ("opening",):
         from services.fiscal_year_service import assert_fiscal_year_open
@@ -1513,7 +1727,12 @@ async def create_entry(
         )
         if resolved_acct is not None:
             payload = {**payload, "accountCode": resolved_acct[0], "accountName": resolved_acct[1]}
-    raw_lines = _normalize_voucher_lines(payload)
+    sales_vat_rate = (
+        await _resolve_sales_vat_rate(session, company_id, payload)
+        if not payload.get("voucherLines")
+        else None
+    )
+    raw_lines = _normalize_voucher_lines(payload, sales_vat_rate=sales_vat_rate)
     entry_id = str(payload.get("id") or uuid4())
     await _advisory_lock(session, f"journal-entry:{company_id}:{entry_id}")
     existing = await session.get(JournalEntry, entry_id)
@@ -1574,7 +1793,11 @@ async def create_entry(
         session.add(source)
     await session.flush()
 
-    metadata = {key: value for key, value in safe_payload.items() if key != "voucherLines"}
+    metadata = {
+        key: value
+        for key, value in safe_payload.items()
+        if key not in {"voucherLines", "_offsetPartnerId", "_offsetPartnerName"}
+    }
     metadata["amount"] = money_text(amount_value)
     # 旧账导入保留原凭证号（审计连续性）。只对 legacy_import 开放：
     # 通用入口允许指定凭证号等于把编号权交给客户端，断号/重号风险不可控。
@@ -1642,7 +1865,7 @@ async def create_entry(
     await _add_lines(
         session, entry, raw_lines,
         enforce_leaf=entry_type not in ("reversal", "closing"),
-        meta=metadata,
+        meta=safe_payload,
     )
     if resolution is not None and resolution.is_backfill:
         session.add(
@@ -1730,16 +1953,24 @@ async def _user_display_names(session: AsyncSession, user_ids: Iterable[str]) ->
 # 草稿改 payer/paymentStatus 永远不生效（自反馈，2026-10-25）。
 PROJECTION_BACKFILL_KEYS = (
     "billingStatus",
+    # 开票/单据结论与银行对账状态解耦：billingStatus=reconciled 只表示对账，
+    # 开票/补票/无票结论写 invoiceTrackingStatus，投影回填与重记均需保留。
+    "invoiceTrackingStatus",
     "reconciliationType",
     "paymentDate",
     "bankStatementId",
     "paymentStatus",
     "payer",
+    "offsetAccountCode",
     "invoiceNumber",
     "invoiceType",
     "linkedInvoiceEntryId",
     "linkedExpenseEntryId",
     "mixedUsePersonalBusiness",
+    # 平台收款客户归属：导入时写 metadata，工作台补归属/清空时写投影；
+    # 序列化以投影为准，草稿改客户时 stale 投影不得反灌（见 update_draft）。
+    "partnerId",
+    "partnerName",
 )
 
 
@@ -1887,6 +2118,8 @@ def _render_journal(entry: JournalEntry, *, api_money: bool, pf: _JournalPrefetc
                 payload["is_archive_only"] = legacy_payload.get("is_archive_only")
             if legacy_payload.get("isArchiveOnly") is not None:
                 payload["isArchiveOnly"] = legacy_payload.get("isArchiveOnly")
+    if not payload.get("invoiceType") and payload.get("invoice_type"):
+        payload["invoiceType"] = payload["invoice_type"]
     rd_details = pf.rd_by_line
 
     # 科目完整路径名：预取阶段已按公司全量代码装配（含父级名）
@@ -2027,8 +2260,10 @@ async def posted_entries_for_reports(session: AsyncSession, company_id: str) -> 
 # 已过账凭证仍可更新的"申报/对账跟踪"字段：只写投影 payload，不碰借贷
 POSTED_PROJECTION_FIELDS = {
     "billingStatus",
+    "invoiceTrackingStatus",
     "paymentStatus",
     "payer",
+    "offsetAccountCode",
     "invoiceNumber",
     "invoiceType",
     "linkedInvoiceEntryId",
@@ -2036,8 +2271,40 @@ POSTED_PROJECTION_FIELDS = {
     "is_archive_only",
     "isArchiveOnly",
     "mixedUsePersonalBusiness",
+    "partnerId",
+    "partnerName",
 }
-NON_BANK_PAYERS = {"boss_personal", "employee_personal", "prepaid_deduct", "platform_balance", "advance_offset"}
+
+# 已过账凭证清空这些字段时必须写显式空串，不能 pop：pop 会回落到
+# metadata_json 里导入/建单时的旧值，导致“取消关联/清空客户”看起来没生效。
+# billingStatus 不在此列：清空统一写 no_document，保持待办/申报的既有语义。
+PRESERVE_EMPTY_POSTED_FIELDS = {
+    "partnerId",
+    "partnerName",
+    "linkedInvoiceEntryId",
+    "invoiceNumber",
+    "invoiceType",
+    "invoiceTrackingStatus",
+}
+
+# 重记时以旧投影为准覆盖 metadata 的跟踪字段：投影是这些字段的权威覆盖层，
+# 包括工作台清空后的显式空串。其余 PROJECTION_BACKFILL_KEYS 沿用旧逻辑。
+PROJECTION_PREFERRED_KEYS = {
+    "billingStatus",
+    "invoiceTrackingStatus",
+    "linkedInvoiceEntryId",
+    "partnerId",
+    "partnerName",
+}
+NON_BANK_PAYERS = {
+    "boss_personal",
+    "employee_personal",
+    "prepaid_deduct",
+    "platform_balance",
+    "advance_offset",
+    "platform_fee_deduct",
+    "platform_fee_receivable",
+}
 
 # 研发归集明细：决定借方落 4301 的哪个末级科目，属于权威字段而非投影字段。
 # 已过账凭证带这些字段时只能冲销重记，不能写进投影 payload。
@@ -2099,6 +2366,10 @@ async def _update_posted_projection_fields(
         if key == "mixedUsePersonalBusiness":
             # 显式保留 False 布尔值，使之覆盖 metadata_json 里的历史 True
             payload[key] = bool(value)
+        elif key in PRESERVE_EMPTY_POSTED_FIELDS:
+            # 显式空串必须落进投影，否则会回落到 metadata 的旧值；
+            # None 也归一成空串，保证“清空”在已过账凭证上真正生效。
+            payload[key] = "" if value is None else value
         elif value:
             payload[key] = value
         else:
@@ -2296,9 +2567,37 @@ async def update_draft(
     user_id: str,
     request_id: str,
 ) -> JournalEntry:
-    await require_role(session, company_id, user_id, WRITE_ROLES)
+    actor_role = await require_role(session, company_id, user_id, WRITE_ROLES)
+    updates = dict(updates)
     auto_reverse_repost = bool(updates.pop("autoReverseRepost", False))
+    allow_backfill = bool(updates.pop("allowBackfill", False))
+    backfill_reason = str(updates.pop("backfillReason", "") or "").strip()
     entry = await get_journal(session, entry_id, company_id=company_id, lock=True)
+    # 开票/单据结论写独立字段，若调用方只传新字段，按当前有效的 billingStatus 决定是否镜像：
+    # 银行对账 reconciled 不能被开票结论覆盖（A3），其余旧读路径仍需兼容值。
+    if INVOICE_TRACKING_FIELD in updates and "billingStatus" not in updates:
+        tracking_status = str(updates.get(INVOICE_TRACKING_FIELD) or "").strip()
+        if tracking_status and tracking_status not in INVOICE_TRACKING_VALUES:
+            raise AccountingError(
+                "INVALID_INVOICE_TRACKING_STATUS",
+                f"不支持的开票状态：{tracking_status}",
+                422,
+            )
+        current_billing = str((entry.metadata_json or {}).get("billingStatus") or "").strip()
+        projection = await session.get(LegacyEntryProjection, entry.id)
+        if projection is not None:
+            try:
+                legacy_payload = (
+                    json.loads(projection.payload)
+                    if isinstance(projection.payload, str)
+                    else dict(projection.payload or {})
+                )
+            except (json.JSONDecodeError, TypeError):
+                legacy_payload = {}
+            if isinstance(legacy_payload, dict) and legacy_payload.get("billingStatus") is not None:
+                current_billing = str(legacy_payload.get("billingStatus") or "").strip()
+        if current_billing != "reconciled":
+            updates["billingStatus"] = tracking_status or "no_document"
     if entry.status not in {"draft", "pending_review"}:
         # 开票/付款状态是申报与对账跟踪标志，不影响借贷；已过账凭证允许只更新它们（投影层），
         # 其余任何字段修改仍然必须走冲销。结账向导第二步允许带 autoReverseRepost
@@ -2340,7 +2639,7 @@ async def update_draft(
                 repost_reason = "研发归集明细已变更，需按新科目重记"
             # 付款去向决定借贷对手科目：已过账凭证的 1002 行不可改，去向与凭证不一致时必须冲销重记，
             # 否则账面银行存款与实际不符却被对账跳过。
-            if {"payer", "paymentStatus"} & set(updates):
+            if {"payer", "paymentStatus", "offsetAccountCode"} & set(updates):
                 merged = {**current_meta, **updates}
                 payer = str(merged.get("payer") or "")
                 wants_bank = not (
@@ -2359,7 +2658,16 @@ async def update_draft(
                     and _person_identity(merged.get("payer"))
                     != _person_identity(current_meta.get("payer"))
                 )
-                if wants_bank != has_bank or person_changed:
+                old_unpaid = str(current_meta.get("paymentStatus") or "").strip().lower() == "unpaid"
+                new_unpaid = str(merged.get("paymentStatus") or "").strip().lower() == "unpaid"
+                payer_changed = normalize_payer(merged.get("payer")) != normalize_payer(current_meta.get("payer"))
+                old_offset = str(current_meta.get("offsetAccountCode") or "1123").strip() or "1123"
+                new_offset = str(merged.get("offsetAccountCode") or "1123").strip() or "1123"
+                offset_changed = normalize_payer(merged.get("payer")) == "prepaid_deduct" and (
+                    old_offset != new_offset
+                    or not any(line.account_code == new_offset for line in existing_lines)
+                )
+                if wants_bank != has_bank or person_changed or payer_changed or offset_changed or (old_unpaid != new_unpaid):
                     repost_reason = "付款去向与凭证科目不一致"
             if not repost_reason and (category_changed or title_changed or direction_changed or account_changed):
                 repost_reason = "用途分类或科目已变更，需按新科目重记"
@@ -2367,6 +2675,29 @@ async def update_draft(
                 if auto_reverse_repost and entry.status == "posted":
                     # ponytail: 结账页一键确认去向/科目 → 后台自动红冲原凭证 + 按新参数重记过账
                     # 若已绑定银行流水，同一事务内先暂解链接、红冲、重记后再迁移到新活凭证（A3）
+                    repost_resolution: PeriodResolution | None = None
+                    reversal_date: Any = None
+                    if entry.entry_type not in SYSTEM_ENTRY_TYPES:
+                        repost_resolution = await resolve_posting_period(
+                            session,
+                            company_id,
+                            entry.occurred_on,
+                            allow_backfill=allow_backfill,
+                        )
+                        if repost_resolution.is_backfill:
+                            if not backfill_reason:
+                                raise AccountingError(
+                                    BACKFILL_REASON_REQUIRED,
+                                    f"该业务将补记到 {repost_resolution.posting_period.strftime('%Y-%m')}，请说明补记原因",
+                                    422,
+                                    repost_resolution.as_dict(),
+                                )
+                            today = _parse_date(None)
+                            reversal_date = (
+                                today
+                                if today.replace(day=1) == repost_resolution.posting_period
+                                else repost_resolution.posting_period
+                            )
                     confirmed_links = (
                         await session.execute(
                             select(ReconciliationLink).where(
@@ -2388,9 +2719,24 @@ async def update_draft(
                         user_id=user_id,
                         request_id=f"{request_id}-rev",
                         reason="结账确认收支去向自动冲销重记",
+                        reversal_date=reversal_date,
                     )
                     new_payload: dict[str, Any] = {**current_meta}
-                    for drop_key in ("id", "voucherLines", "voucherNo", "voucher_no", "dedupFingerprint", "wechat_transaction_key", "invoiceNumber"):
+                    for drop_key in (
+                        "id",
+                        "voucherLines",
+                        "voucherNo",
+                        "voucher_no",
+                        "dedupFingerprint",
+                        "wechat_transaction_key",
+                        "invoiceNumber",
+                        "period",
+                        "allowBackfill",
+                        "backfillReason",
+                        "isBackfill",
+                        "backfillFromPeriod",
+                        "backfillSource",
+                    ):
                         new_payload.pop(drop_key, None)
                     for k, v in updates.items():
                         if k == "category":
@@ -2401,12 +2747,35 @@ async def update_draft(
                             new_payload[k] = v
                         else:
                             new_payload.pop(k, None)
+                    if normalize_payer(new_payload.get("payer")) != "prepaid_deduct" and "offsetAccountCode" not in updates:
+                        new_payload.pop("offsetAccountCode", None)
+                    if normalize_payer(new_payload.get("payer")) == "prepaid_deduct":
+                        from services.invoice_prior_payment_service import _resolve_invoice_supplier_partner
+
+                        repost_invoices = (
+                            await session.execute(
+                                select(Invoice).where(
+                                    Invoice.company_id == company_id,
+                                    Invoice.entry_id == entry.id,
+                                )
+                            )
+                        ).scalars().all()
+                        resolved_supplier = await _resolve_invoice_supplier_partner(
+                            session,
+                            company_id=company_id,
+                            invoice_entry=entry,
+                            invoices=list(repost_invoices),
+                        )
+                        if resolved_supplier:
+                            new_payload["_offsetPartnerId"] = resolved_supplier[0]
+                            new_payload["_offsetPartnerName"] = resolved_supplier[1]
                     if "category" in updates and "accountCode" not in updates:
                         new_payload.pop("accountCode", None)
                         new_payload.pop("accountName", None)
                     # 申报/对账跟踪字段可能只存在旧投影里（metadata 没有），
                     # 重记时按原值带过去，否则新凭证会丢掉开票状态/付款日期/关联单号。
                     projection = await session.get(LegacyEntryProjection, entry.id)
+                    repost_invoice_tracking: dict[str, Any] = {}
                     if projection is not None:
                         try:
                             legacy_payload = (
@@ -2416,13 +2785,36 @@ async def update_draft(
                             )
                         except (json.JSONDecodeError, TypeError):
                             legacy_payload = {}
+                        # 发票凭证本身的发票号由 _rebind_invoice_after_repost 迁移；
+                        # 这里只给“收款/付款等非发票凭证”保留其跟踪用的发票号/票种。
+                        # 不塞进 create_entry payload：invoiceNumber 会被当作 external_key，
+                        # 多笔平台收款共用一张发票时会撞来源唯一键。
+                        has_invoice_row = (
+                            await session.execute(
+                                select(Invoice.id).where(
+                                    Invoice.company_id == company_id,
+                                    Invoice.entry_id == entry.id,
+                                )
+                            )
+                        ).first() is not None
+                        if not has_invoice_row:
+                            repost_invoice_tracking = {
+                                key: legacy_payload[key]
+                                for key in ("invoiceNumber", "invoiceType")
+                                if key in legacy_payload and legacy_payload[key] is not None
+                            }
                         for key in PROJECTION_BACKFILL_KEYS:
-                            if key in ("payer", "paymentStatus", "invoiceNumber"):
+                            if key in ("payer", "paymentStatus", "invoiceNumber", "invoiceType"):
                                 continue
                             if key == "mixedUsePersonalBusiness":
                                 # 过账后切换 True -> False 只落在投影中；若本次未显式传值，重记时以投影最新布尔为准
                                 if key not in updates and legacy_payload.get(key) is not None:
                                     new_payload[key] = bool(legacy_payload[key])
+                                continue
+                            if key in PROJECTION_PREFERRED_KEYS:
+                                # 投影是跟踪字段的权威覆盖层：显式空串也要覆盖 metadata 旧值
+                                if legacy_payload.get(key) is not None:
+                                    new_payload[key] = legacy_payload[key]
                                 continue
                             if key not in new_payload and legacy_payload.get(key) is not None:
                                 new_payload[key] = legacy_payload[key]
@@ -2437,6 +2829,9 @@ async def update_draft(
                         repost_title = repost_title.split("｜", 1)[1]
                     new_payload["title"] = repost_title
                     new_payload["occurDate"] = entry.occurred_on.isoformat()
+                    if repost_resolution is not None and repost_resolution.is_backfill:
+                        new_payload["allowBackfill"] = True
+                        new_payload["backfillReason"] = backfill_reason
                     reposted = await create_entry(
                         session,
                         new_payload,
@@ -2462,6 +2857,14 @@ async def update_draft(
                         request_id=request_id,
                         rebind_link_ids=rebind_link_ids,
                     )
+                    if repost_invoice_tracking:
+                        await _update_posted_projection_fields(
+                            session,
+                            reposted,
+                            repost_invoice_tracking,
+                            user_id=user_id,
+                            request_id=f"{request_id}-invoice-tracking",
+                        )
                     return reposted
                 raise AccountingError(
                     ENTRY_POSTED_IMMUTABLE,
@@ -2477,16 +2880,18 @@ async def update_draft(
         raise AccountingError(
             ENTRY_POSTED_IMMUTABLE, "已过账凭证不能修改，请使用冲销", 409, _locked_entry_context(entry)
         )
-    if (entry.metadata_json or {}).get("source") in SETTLEMENT_SOURCES:
+    if is_platform_settlement_source((entry.metadata_json or {}).get("source")):
         raise AccountingError("SYSTEM_SETTLEMENT", "结算凭证按银行净额生成，请取消对账后重新确认，不能直接修改", 409)
     old_period = await get_or_create_period(session, company_id, entry.period_start, lock=True)
-    assert_period_writable(old_period)
+    await assert_period_writable_for_actor(session, old_period, company_id=company_id, actor_role=actor_role)
     # confirmRegenerateVoucher 是控制位，不是凭证字段，绝不能写进 metadata
     confirm_regenerate = bool(updates.pop("confirmRegenerateVoucher", False))
-    regenerate_keys = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus"} & set(updates)
+    regenerate_keys = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus", "offsetAccountCode"} & set(updates)
     before = await serialize_journal(session, entry)
     metadata = dict(entry.metadata_json or {})
     metadata.update(_json_safe(updates))
+    if "payer" in updates and normalize_payer(updates.get("payer")) != "prepaid_deduct" and "offsetAccountCode" not in updates:
+        metadata.pop("offsetAccountCode", None)
     if "category" in updates and "accountCode" not in updates:
         metadata.pop("accountCode", None)
         metadata.pop("accountName", None)
@@ -2518,6 +2923,7 @@ async def update_draft(
         company_row = await session.get(Company, company_id)
         if company_row is not None:
             assert_book_started(company_row, new_date, entry.entry_type)
+        await assert_not_before_opening_cutoff(session, company_id, new_date, entry.entry_type)
         new_resolution: PeriodResolution | None = None
         if entry.entry_type not in SYSTEM_ENTRY_TYPES:
             new_resolution = await resolve_posting_period(
@@ -2542,7 +2948,7 @@ async def update_draft(
             new_resolution.posting_period if new_resolution else new_date,
             lock=True,
         )
-        assert_period_writable(new_period)
+        await assert_period_writable_for_actor(session, new_period, company_id=company_id, actor_role=actor_role)
         entry.occurred_on = new_date
         entry.period_start = new_period.period_start
         ledger = (
@@ -2590,7 +2996,7 @@ async def update_draft(
                 metadata.pop(key, None)
             if ledger is not None and ledger.status == "active":
                 ledger.status = "reversed"
-    financial_fields = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus", "voucherLines"}
+    financial_fields = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus", "offsetAccountCode", "voucherLines"}
     # 人工调整过的分录不能因为「顺手改个分类」被规则静默重算冲掉：
     # 必须由前端弹窗确认后带 confirmRegenerateVoucher 才允许覆盖。
     if (
@@ -2656,13 +3062,18 @@ async def update_draft(
             if resolved_acct is not None:
                 metadata["accountCode"], metadata["accountName"] = resolved_acct
                 rebuilt_payload["accountCode"], rebuilt_payload["accountName"] = resolved_acct
-        raw_lines = _normalize_voucher_lines(rebuilt_payload)
+        sales_vat_rate = (
+            await _resolve_sales_vat_rate(session, company_id, rebuilt_payload)
+            if "voucherLines" not in updates
+            else None
+        )
+        raw_lines = _normalize_voucher_lines(rebuilt_payload, sales_vat_rate=sales_vat_rate)
         # 只改分类/标题时沿用原结算侧：草稿发票改科目不能把 2241 挂账
         # 改写成 1002 银行直付（付款去向由 payer/paymentStatus 单独决定）。
         rebuilt_direction = str(rebuilt_payload.get("direction") or "expense")
         if (
             "voucherLines" not in updates
-            and not ({"payer", "paymentStatus", "amount", "direction"} & set(updates))
+            and not ({"payer", "paymentStatus", "amount", "direction", "offsetAccountCode"} & set(updates))
             and _settlement_side_for(rebuilt_direction) is not None
         ):
             rebuilt_voucher = {
@@ -2709,7 +3120,11 @@ async def update_draft(
     await session.flush()
     # 本次更新命中的投影回填键，先从旧投影摘除：serialize_journal 以投影为准回填，
     # 不摘除的话 stale 投影值会反灌进 after 与 _sync_projection 的新投影（自反馈）。
-    stale_keys = set(PROJECTION_BACKFILL_KEYS) & set(updates)
+    # 归档标志同样以投影为准回填（_render_journal 单独处理），必须一并摘除；
+    # 否则草稿第一次改 is_archive_only=true 时会被旧投影的 false 盖回去。
+    stale_keys = (
+        set(PROJECTION_BACKFILL_KEYS) | {"is_archive_only", "isArchiveOnly"}
+    ) & set(updates)
     if stale_keys:
         projection = await session.get(LegacyEntryProjection, entry.id)
         if projection is not None:
@@ -2836,14 +3251,13 @@ async def _preview_person_partner_name(
 
 
 PREPAID_ACCOUNT_CODE = "1123"  # 预付账款：预存扣款的冲减科目
+RECEIVABLE_ACCOUNT_CODE = "1122"  # 应收账款：平台坐扣冲应收的核销科目
 
 
-async def _prepaid_account_balance(session: AsyncSession, company_id: str) -> Decimal:
-    """预付账款（1123）当前净余额：仅已过账凭证，借 - 贷。
-
-    「预存扣款」守门的取数口径：草稿未过账不计入，冲销凭证不计入，
-    与用户在科目余额表里看到的已入账口径一致。
-    """
+async def _account_debit_balance(
+    session: AsyncSession, company_id: str, account_code: str
+) -> Decimal:
+    """指定资产类往来科目当前净余额：仅已过账凭证，借 - 贷。"""
     totals = (
         await session.execute(
             select(
@@ -2855,11 +3269,51 @@ async def _prepaid_account_balance(session: AsyncSession, company_id: str) -> De
                 JournalEntry.company_id == company_id,
                 JournalEntry.status == "posted",
                 JournalLine.company_id == company_id,
-                JournalLine.account_code == PREPAID_ACCOUNT_CODE,
+                JournalLine.account_code == account_code,
             )
         )
     ).one()
     return money(totals[0]) - money(totals[1])
+
+
+async def _prepaid_account_balance(session: AsyncSession, company_id: str) -> Decimal:
+    """预付账款（1123）当前净余额：仅已过账凭证，借 - 贷。
+
+    「预存扣款」守门的取数口径：草稿未过账不计入，冲销凭证不计入，
+    与用户在科目余额表里看到的已入账口径一致。
+    """
+    return await _account_debit_balance(session, company_id, PREPAID_ACCOUNT_CODE)
+
+
+async def _partner_account_debit_balance(
+    session: AsyncSession,
+    company_id: str,
+    account_code: str,
+    partner_id: str,
+) -> Decimal:
+    """指定往来科目 + 客商当前净借方余额（仅已过账凭证，借 - 贷）。"""
+    rows = (
+        await session.execute(
+            select(JournalLine.direction, JournalLine.amount, JournalLine.auxiliary)
+            .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+            .where(
+                JournalEntry.company_id == company_id,
+                JournalEntry.status == "posted",
+                JournalLine.company_id == company_id,
+                JournalLine.account_code == account_code,
+            )
+        )
+    ).all()
+    debit = ZERO
+    credit = ZERO
+    for line_dir, amount, aux in rows:
+        if str((aux or {}).get("partner_id") or "").strip() != partner_id:
+            continue
+        if line_dir == "debit":
+            debit += money(amount)
+        elif line_dir == "credit":
+            credit += money(amount)
+    return debit - credit
 
 
 async def preview_voucher_lines(
@@ -2872,6 +3326,7 @@ async def preview_voucher_lines(
     category: str | None = None,
     account_code: str | None = None,
     account_name: str | None = None,
+    offset_account_code: str | None = None,
     rd_detail: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """按「方向 + 分类 + 付款方式」预览将落账的借贷行，只读。
@@ -2888,8 +3343,12 @@ async def preview_voucher_lines(
     meta = dict(current)
     if payer is not None:
         meta["payer"] = payer
+        if normalize_payer(payer) != "prepaid_deduct" and offset_account_code is None:
+            meta.pop("offsetAccountCode", None)
     if payment_status is not None:
         meta["paymentStatus"] = payment_status
+    if offset_account_code is not None:
+        meta["offsetAccountCode"] = offset_account_code
     if category is not None:
         meta["category"] = category
         if account_code is None:
@@ -2923,7 +3382,8 @@ async def preview_voucher_lines(
     )
     if resolved_acct is not None:
         meta["accountCode"], meta["accountName"] = resolved_acct
-    lines = _normalize_voucher_lines(_json_safe(meta))
+    sales_vat_rate = await _resolve_sales_vat_rate(session, company_id, meta)
+    lines = _normalize_voucher_lines(_json_safe(meta), sales_vat_rate=sales_vat_rate)
     # 预览必须与落账同口径：用户只改分类时，付款去向沿用原凭证的结算侧，
     # 不能预览成贷 1002、落账却保留 2241（反之亦然）。
     if payer is None and payment_status is None and _settlement_side_for(direction) is not None:
@@ -2964,6 +3424,24 @@ async def preview_voucher_lines(
         category=resolved_category,
         payment_status=meta.get("paymentStatus"),
     )
+    prepaid_supplier: tuple[str, str] | None = None
+    if normalize_payer(meta.get("payer")) == "prepaid_deduct" and direction == "expense":
+        from services.invoice_prior_payment_service import _resolve_invoice_supplier_partner
+
+        preview_invoices = (
+            await session.execute(
+                select(Invoice).where(
+                    Invoice.company_id == company_id,
+                    Invoice.entry_id == entry.id,
+                )
+            )
+        ).scalars().all()
+        prepaid_supplier = await _resolve_invoice_supplier_partner(
+            session,
+            company_id=company_id,
+            invoice_entry=entry,
+            invoices=list(preview_invoices),
+        )
     overrides = {"payer": payer, "paymentStatus": payment_status, "category": category, "accountCode": account_code}
     changes = [
         key
@@ -2982,6 +3460,13 @@ async def preview_voucher_lines(
         }
         if partner_name and is_person_advance_account(line["accountCode"]):
             row["partnerName"] = partner_name
+        elif (
+            prepaid_supplier
+            and normalize_payer(meta.get("payer")) == "prepaid_deduct"
+            and line["direction"] == "credit"
+            and line["accountCode"] in PREPAID_OFFSET_ACCOUNT_CODES
+        ):
+            row["partnerName"] = prepaid_supplier[1]
         return row
 
     warnings: list[dict[str, str]] = []
@@ -2994,21 +3479,52 @@ async def preview_voucher_lines(
         )
     # 「预存扣款」守门：冲减的是前期预付余额，余额不足会把预付账款挂成贷方
     # （等于虚挂一笔应付），先在预览里把数字摆出来，确认权仍在用户。
-    if str(meta.get("payer") or "") == "prepaid_deduct" and direction == "expense":
+    if normalize_payer(meta.get("payer")) == "prepaid_deduct" and direction == "expense":
+        target_offset_code = str(meta.get("offsetAccountCode") or "").strip() or PREPAID_ACCOUNT_CODE
         deduct = sum(
-            (money(line["amount"]) for line in lines if line["direction"] == "credit" and line["accountCode"] == PREPAID_ACCOUNT_CODE),
+            (money(line["amount"]) for line in lines if line["direction"] == "credit" and line["accountCode"] == target_offset_code),
             ZERO,
         )
         if deduct > ZERO:
-            balance = await _prepaid_account_balance(session, company_id)
+            if prepaid_supplier:
+                balance = await _partner_account_debit_balance(
+                    session, company_id, target_offset_code, prepaid_supplier[0]
+                )
+            else:
+                balance = await _account_debit_balance(session, company_id, target_offset_code)
             if balance < deduct:
+                target_account = accounts.get(target_offset_code)
+                target_name = (
+                    _display_account_name(target_account, parent_names)
+                    if target_account
+                    else PREPAID_OFFSET_ACCOUNT_NAMES.get(target_offset_code, "预付账款")
+                )
                 warnings.append(
                     {
                         "code": "PREPAID_BALANCE_INSUFFICIENT",
                         "message": (
-                            f"预付账款当前余额 {money_text(balance)}，不足以冲减本笔 {money_text(deduct)}；"
-                            "确认后预付账款将出现贷方余额（相当于对供应商的应付款）。"
+                            f"{target_name}（{target_offset_code}）当前余额 {money_text(balance)}，不足以冲减本笔 {money_text(deduct)}；"
+                            "确认后该往来科目将出现贷方余额（相当于对供应商的应付款）。"
                             "若这笔钱此前已被记成费用，请改用「前期已付款」挂接原凭证"
+                        ),
+                        "currentBalance": money_text(balance),
+                        "deductAmount": money_text(deduct),
+                    }
+                )
+    if normalize_payer(meta.get("payer")) == "platform_fee_receivable" and direction == "expense":
+        deduct = sum(
+            (money(line["amount"]) for line in lines if line["direction"] == "credit" and line["accountCode"] == RECEIVABLE_ACCOUNT_CODE),
+            ZERO,
+        )
+        if deduct > ZERO:
+            balance = await _account_debit_balance(session, company_id, RECEIVABLE_ACCOUNT_CODE)
+            if balance < deduct:
+                warnings.append(
+                    {
+                        "code": "RECEIVABLE_BALANCE_INSUFFICIENT",
+                        "message": (
+                            f"应收账款（1122）当前余额 {money_text(balance)}，不足以冲减本笔 {money_text(deduct)}；"
+                            "若这笔收款未曾开具全额销项发票挂应收，请改选「平台坐扣 · 还原毛收入」"
                         ),
                         "currentBalance": money_text(balance),
                         "deductAmount": money_text(deduct),
@@ -3129,6 +3645,7 @@ def _normalize_manual_voucher_lines(raw_lines: Any) -> list[dict[str, Any]]:
                 "unitPrice": None,
                 "unit": None,
                 "auxiliary": _json_safe(raw.get("auxiliary") or {}),
+                "_auxiliaryExplicit": ("auxiliary" in raw and raw.get("auxiliary") is not None),
                 "rdDetail": _json_safe(raw.get("rdDetail") or {}),
             }
         )
@@ -3173,11 +3690,12 @@ def _carry_over_line_meta(
     for line in previous_lines:
         pool.setdefault((line.direction, line.account_code), []).append(line)
     for line in new_lines:
+        explicit_aux = bool(line.pop("_auxiliaryExplicit", False))
         candidates = pool.get((line["direction"], line["accountCode"])) or []
         if not candidates:
             continue
         source = candidates.pop(0)
-        if source.auxiliary:
+        if not explicit_aux and source.auxiliary:
             line["auxiliary"] = _json_safe(source.auxiliary)
         if source.quantity is not None:
             line["quantity"] = source.quantity
@@ -3234,7 +3752,7 @@ async def adjust_voucher_lines(
 
     ``reset_to_system=True`` 时丢弃手工调整，按系统的科目映射规则重新生成。
     """
-    await require_role(session, company_id, user_id, WRITE_ROLES)
+    actor_role = await require_role(session, company_id, user_id, WRITE_ROLES)
     entry = await get_journal(session, entry_id, company_id=company_id, lock=True)
     if entry.status not in {"draft", "pending_review"}:
         raise AccountingError(
@@ -3244,7 +3762,7 @@ async def adjust_voucher_lines(
             _locked_entry_context(entry),
         )
     metadata = dict(entry.metadata_json or {})
-    if metadata.get("source") in SETTLEMENT_SOURCES:
+    if is_platform_settlement_source(metadata.get("source")):
         raise AccountingError(
             "SYSTEM_SETTLEMENT", "结算凭证按银行净额生成，请取消对账后重新确认，不能直接调整", 409
         )
@@ -3253,7 +3771,7 @@ async def adjust_voucher_lines(
             "SYSTEM_VOUCHER_IMMUTABLE", "期初、结转、冲销凭证的分录由系统生成，不能手工调整", 409
         )
     period = await get_or_create_period(session, company_id, entry.period_start, lock=True)
-    assert_period_writable(period)
+    await assert_period_writable_for_actor(session, period, company_id=company_id, actor_role=actor_role)
 
     before = await serialize_journal(session, entry)
     previous_lines = await _entry_lines(session, entry.id)
@@ -3272,6 +3790,7 @@ async def adjust_voucher_lines(
     if reset_to_system:
         # 与 create/save 的生成路径同源（含含税拆分），否则「恢复系统建议」
         # 会得到一套和系统原本建议不一样的分录。
+        sales_vat_rate = await _resolve_sales_vat_rate(session, company_id, metadata)
         system_hint = apply_rd_detail_to_voucher(
             metadata,
             get_voucher_hint(
@@ -3280,6 +3799,7 @@ async def adjust_voucher_lines(
                 money(metadata.get("amount") or ZERO),
                 payer=str(metadata.get("payer") or "company_account"),
                 vat_rate=metadata.get("vatRate") if metadata.get("vatSeparated") else None,
+                sales_vat_rate=sales_vat_rate,
             ),
         )
         target = _normalize_voucher_lines({**metadata, "voucherLines": system_hint})
@@ -3343,6 +3863,111 @@ async def adjust_voucher_lines(
     return entry
 
 
+async def create_reclassification_entry(
+    session: AsyncSession,
+    payload: dict[str, Any],
+    *,
+    company_id: str,
+    user_id: str,
+    request_id: str,
+) -> JournalEntry:
+    """生成科目重分类凭证（一借一贷等额调账，支持指定转出/转入辅助核算）。"""
+    try:
+        amount = positive_money(payload.get("amount"))
+    except Exception as exc:  # noqa: BLE001 - MoneyError 统一转成 422
+        raise AccountingError("ZERO_AMOUNT", "重分类金额必须大于零", 422) from exc
+
+    from_code = str(payload.get("fromAccountCode") or "").strip()
+    to_code = str(payload.get("toAccountCode") or "").strip()
+    if not from_code or not to_code:
+        raise AccountingError("RECLASS_ACCOUNT_REQUIRED", "请选择转出科目与转入科目", 422)
+
+    for code in (from_code, to_code):
+        if code == "3103" or code.startswith("3104"):
+            raise AccountingError(
+                "RECLASS_ACCOUNT_FORBIDDEN",
+                "本年利润与利润分配科目不能用于日常科目重分类",
+                422,
+            )
+
+    from_direction = str(payload.get("fromDirection") or "debit").strip().lower()
+    if from_direction not in {"debit", "credit"}:
+        raise AccountingError("INVALID_DIRECTION", "原余额方向只能为 debit 或 credit", 422)
+
+    occurred_on = _parse_date(payload.get("occurDate"))
+    await ensure_tenant(session, company_id, user_id)
+    accounts = await _load_accounts(session, company_id, [from_code, to_code], enforce_leaf=True)
+
+    def _build_aux(code: str, partner_key: str, bank_key: str) -> dict[str, Any]:
+        allowed = auxiliary_kinds_for_account(code)
+        aux: dict[str, Any] = {}
+        partner_id = str(payload.get(partner_key) or "").strip()
+        bank_id = str(payload.get(bank_key) or "").strip()
+        if partner_id and "partner" in allowed:
+            aux["partner_id"] = partner_id
+        if bank_id and "bank_account" in allowed:
+            aux["bank_account_id"] = bank_id
+        return aux
+
+    from_aux = _build_aux(from_code, "fromPartnerId", "fromBankAccountId")
+    to_aux = _build_aux(to_code, "toPartnerId", "toBankAccountId")
+    if from_code == to_code and from_aux == to_aux:
+        raise AccountingError("RECLASS_NOOP", "转出与转入科目及辅助核算相同，无需重分类", 422)
+
+    amount_text = money_text(amount)
+    from_line = {
+        "accountCode": from_code,
+        "accountName": accounts[from_code].name,
+        "amount": amount_text,
+        "auxiliary": from_aux,
+    }
+    to_line = {
+        "accountCode": to_code,
+        "accountName": accounts[to_code].name,
+        "amount": amount_text,
+        "auxiliary": to_aux,
+    }
+    if from_direction == "debit":
+        debit_line, credit_line = to_line, from_line
+    else:
+        debit_line, credit_line = from_line, to_line
+
+    clean_reason = str(payload.get("reason") or "").strip()
+    summary = (
+        f"科目重分类：{clean_reason}"
+        if clean_reason
+        else f"科目重分类：{accounts[from_code].name} → {accounts[to_code].name}"
+    )
+
+    return await create_entry(
+        session,
+        {
+            "direction": "expense",
+            "payer": "",
+            "amount": amount_text,
+            "title": summary,
+            "category": "科目重分类",
+            "occurDate": occurred_on.isoformat(),
+            "sourceType": "reclassification",
+            "entryType": "standard",
+            "reclassification": {
+                "fromAccountCode": from_code,
+                "toAccountCode": to_code,
+                "fromDirection": from_direction,
+                "reason": clean_reason,
+            },
+            "voucherLines": {
+                "debit": [debit_line],
+                "credit": [credit_line],
+            },
+        },
+        company_id=company_id,
+        user_id=user_id,
+        request_id=request_id,
+        confirm=bool(payload.get("postNow", True)),
+    )
+
+
 async def delete_draft(
     session: AsyncSession,
     entry_id: str,
@@ -3351,7 +3976,7 @@ async def delete_draft(
     user_id: str,
     request_id: str,
 ) -> None:
-    await require_role(session, company_id, user_id, WRITE_ROLES)
+    actor_role = await require_role(session, company_id, user_id, WRITE_ROLES)
     entry = await get_journal(session, entry_id, company_id=company_id, lock=True)
     if entry.status not in {"draft", "pending_review"}:
         raise AccountingError(
@@ -3365,7 +3990,7 @@ async def delete_draft(
     if linked:
         raise AccountingError("ENTRY_RECONCILED", "凭证已关联银行流水，请先取消对账，不能直接删除", 409)
     period = await get_or_create_period(session, company_id, entry.period_start, lock=True)
-    assert_period_writable(period)
+    await assert_period_writable_for_actor(session, period, company_id=company_id, actor_role=actor_role)
     before = await serialize_journal(session, entry)
     if entry.source_transaction_id:
         source = await session.get(SourceTransaction, entry.source_transaction_id)
@@ -3468,7 +4093,7 @@ async def approve_journal(
 
 
 async def submit_journal_for_review(session: AsyncSession, entry_id: str, *, company_id: str, user_id: str, request_id: str) -> JournalEntry:
-    await require_role(session, company_id, user_id, WRITE_ROLES)
+    actor_role = await require_role(session, company_id, user_id, WRITE_ROLES)
     entry = await get_journal(session, entry_id, company_id=company_id, lock=True)
     if entry.status == "pending_review":
         return entry
@@ -3478,7 +4103,7 @@ async def submit_journal_for_review(session: AsyncSession, entry_id: str, *, com
             {**_locked_entry_context(entry), "createdBy": entry.created_by},
         )
     period = await get_or_create_period(session, company_id, entry.period_start, lock=True)
-    assert_period_writable(period)
+    await assert_period_writable_for_actor(session, period, company_id=company_id, actor_role=actor_role)
     await _validate_postable(session, entry)
     before = await serialize_journal(session, entry)
     entry.status = "pending_review"
@@ -3498,14 +4123,13 @@ async def _release_invoice_binding_after_reversal(
     request_id: str,
     reason: str,
 ) -> None:
-    """手动冲销发票凭证的善后：发票台账行随凭证消亡 + 外部来源置 void。
+    """手动冲销发票凭证的善后：发票退回台账待重记 + 外部来源置 void。
 
-    与 ``delete_draft`` 同一语义（台账行是凭证的派生主数据，指针置空会留下
-    "台账还在、凭证没了"的汇总漂移）：删除 ``invoices.entry_id`` 指向原凭证的
-    台账行，让该票回到「未入账」，用户可重新导入并按新口径入账——去重按发票
-    号/指纹查台账，行已删除自然放行；``SourceTransaction`` 置 void 后
-    ``create_entry`` 的复活逻辑放行重建。附件 ``invoice_id`` 声明为 SET NULL，
-    这里显式置空使 SQLite 测试与 PG 行为一致，原件回到「未匹配暂存」待重挂。
+    与旧行为（删除台账行、必须重导才能入账）不同：保留 ``invoices`` 行，把
+    ``entry_id`` 置空，让发票直接出现在台账「待重新入账」列表；同时把原凭证
+    payload 与分录行写入 ``rebook_payload``，用户点「重新入账」即可生成新草稿，
+    不必重新导入或重新解析原件。附件继续挂在该发票上（原件仍是这张票的证据）。
+    ``SourceTransaction`` 置 void；重记走 ``create_entry`` 的同一来源复活逻辑。
     仅 ``release_invoice_binding=True``（手动冲销路由）调用；auto-repost /
     correct_category 的内部冲销随后会重记并迁移发票主数据，不经过本函数。
     """
@@ -3541,16 +4165,44 @@ async def _release_invoice_binding_after_reversal(
         {"invoiceId": row.id, "invoiceNumber": row.invoice_number, "sellerName": row.seller_name}
         for row in invoice_rows
     ]
-    await session.execute(
-        update(Attachment)
-        .values(invoice_id=None)
-        .where(
-            Attachment.company_id == company_id,
-            Attachment.invoice_id.in_([row.id for row in invoice_rows]),
-        )
+    # 重记快照必须来自权威序列化：分类/付款方/税额可能在投影里，不能只读
+    # metadata_json；分录行也要保留，避免用户重新入账时丢掉原凭证的科目调整。
+    source_snapshot = await serialize_journal(session, original, api_money=True)
+    rebook_payload = _json_safe(
+        {
+            "originalEntryId": original.id,
+            "originalVoucherNo": original.voucher_no or "",
+            "releasedAt": _iso_now(),
+            "reason": reason,
+            "payload": source_snapshot,
+        }
     )
+    released_at = _utcnow()
     for row in invoice_rows:
-        await session.delete(row)
+        row.entry_id = None
+        row.rebook_payload = rebook_payload
+        row.updated_at = released_at
+    # 通用附件（支付截图/报销单等）原来挂 journal_entry_id；原凭证已冲销，
+    # 不能再留指向 reversed 的悬空引用（A3）。发票只有一个时并到发票上，
+    # 多个时先解除引用，用户可在原件抽屉重新挂接。
+    entry_attachment_ids = (
+        await session.execute(
+            select(Attachment.id).where(
+                Attachment.company_id == company_id,
+                Attachment.journal_entry_id == original.id,
+                Attachment.status == "active",
+            )
+        )
+    ).scalars().all()
+    if entry_attachment_ids:
+        move_values: dict[str, Any] = {"journal_entry_id": None}
+        if len(invoice_rows) == 1:
+            move_values["invoice_id"] = invoice_rows[0].id
+        await session.execute(
+            update(Attachment)
+            .values(**move_values)
+            .where(Attachment.id.in_(entry_attachment_ids))
+        )
     await session.flush()
     await record_audit(
         session,
@@ -3561,7 +4213,12 @@ async def _release_invoice_binding_after_reversal(
         entity_id=original.id,
         request_id=request_id,
         before={"invoices": invoice_snapshot},
-        after={"released": True},
+        after={
+            "released": True,
+            "rebookAvailable": True,
+            "invoiceIds": [row.id for row in invoice_rows],
+            "entryAttachmentsMoved": len(entry_attachment_ids),
+        },
         reason=reason,
         entity_version=original.version,
     )
@@ -3578,7 +4235,7 @@ async def reverse_journal(
     reversal_date: Any = None,
     release_invoice_binding: bool = False,
 ) -> JournalEntry:
-    await require_role(session, company_id, user_id, POSTING_ROLES)
+    actor_role = await require_role(session, company_id, user_id, POSTING_ROLES)
     original = await get_journal(session, entry_id, company_id=company_id, lock=True)
     if original.status != "posted":
         raise AccountingError(
@@ -3624,13 +4281,13 @@ async def reverse_journal(
             assert_book_started(company_row, occurred_on, original.entry_type)
     try:
         period = await get_or_create_period(session, company_id, occurred_on, lock=True)
-        assert_period_writable(period)
+        await assert_period_writable_for_actor(session, period, company_id=company_id, actor_role=actor_role)
     except AccountingError as exc:
         if exc.code != PERIOD_CLOSED or reversal_date not in (None, ""):
             raise
         occurred_on = _parse_date(None)
         period = await get_or_create_period(session, company_id, occurred_on, lock=True)
-        assert_period_writable(period)
+        await assert_period_writable_for_actor(session, period, company_id=company_id, actor_role=actor_role)
     original_lines = await _entry_lines(session, original.id)
     reversal_total = money(sum((line.amount for line in original_lines if line.direction == "debit"), ZERO))
     original_rd_details = {
@@ -3947,13 +4604,13 @@ async def available_periods(
     and salary sheets. ``status`` mirrors the accounting period status and is
     None when the month was never touched by closing.
 
-    ``start_from`` 是期间下限（账套启用月）。启用日期之前导进来的历史流水、
-    工资表不在本账套的记账范围：列进选择器会让用户以为「1 月要结账」，
-    更糟的是被 ``preceding_open_months`` 当成未关账月份而挡住本期结账。
-    传 None 时自动取账套启用日期；账套没填启用日期则不加限制。
+    ``start_from`` 是期间下限（账套启用月与期初生效月取更晚者）。启用日期/期初
+    生效之前的流水、工资表不在本账套的记账范围：列进选择器会让用户以为
+    「1 月要结账」，更糟的是被 ``preceding_open_months`` 当成未关账月份而挡住
+    本期结账。传 None 时自动取该下限；两者都没填则不加限制。
     """
     if start_from is None:
-        start_from = await book_start_month(session, company_id)
+        start_from = await effective_book_start_month(session, company_id)
     floor_key = start_from.strftime("%Y-%m") if start_from else None
 
     def below_floor(key: str) -> bool:
@@ -4676,7 +5333,11 @@ async def period_close_checks(session: AsyncSession, company_id: str, month: Any
     fixed_asset_recon = reconciliation_summary(await asset_reconciliation(session, company_id))
     fixed_asset_unbalanced = bool(fixed_asset_recon.get("applicable")) and not fixed_asset_recon.get("balanced", True)
     from services.opening_balance_service import get_opening_balances
-    from services.tax_filing_export_service import build_statement_data_from_entries, parse_period
+    from services.tax_filing_export_service import (
+        build_statement_data_from_entries,
+        is_cash_account_code,
+        parse_period,
+    )
     report_entries = await posted_entries_for_reports(session, company_id)
     opening_items = await get_opening_balances(company_id, month_start.year, session=session)
     company = await session.get(Company, company_id)
@@ -4684,7 +5345,7 @@ async def period_close_checks(session: AsyncSession, company_id: str, month: Any
     report_issues = [item for item in statement.checks[2:] if item["level"] == "error"]
     # Compare the actual exported statement's cash to authoritative account
     # balances, rather than comparing debit and credit totals a second time.
-    ledger_cash = sum((money(row[2]) - money(row[3]) for row in account_rows if row[0] in {"1001", "1002", "1012001", "1012002", "1012003", "1012"}), ZERO)
+    ledger_cash = sum((money(row[2]) - money(row[3]) for row in account_rows if is_cash_account_code(row[0])), ZERO)
     report_cash = money(statement.balance_current.get("cash", ZERO))
     if ledger_cash != report_cash:
         report_issues.append({"level": "error", "message": "账簿货币资金与申报财务报表不一致"})
@@ -4871,7 +5532,7 @@ async def period_close_checks(session: AsyncSession, company_id: str, month: Any
     pre_book = await pre_book_start_activity(session, company_id, start=book_start)
 
     pending_sources = await cross_period_pending(
-        session, company_id, month_start, start_from=book_start
+        session, company_id, month_start, start_from=await effective_book_start_month(session, company_id)
     )
     backfilled = await backfills_in_period(session, company_id, month_start)
     notices: list[dict[str, Any]] = []
@@ -5222,7 +5883,7 @@ async def _calculate_vat_exemption_base(
         entry_vat = money(vat_credit - vat_debit)
         if entry_vat == ZERO:
             continue
-        invoice_type = str(entry.get("invoiceType") or "")
+        invoice_type = str(entry.get("invoiceType") or entry.get("invoice_type") or "")
         if "专用发票" in invoice_type or "专票" in invoice_type:
             # 专票不得免税，其税额留在应交税费等待申报缴纳
             continue
@@ -5414,7 +6075,17 @@ async def _close_period_in_transaction(
     request_id: str,
     expected_snapshot_hash: str | None = None,
 ) -> dict[str, Any]:
-    await require_role(session, company_id, user_id, POSTING_ROLES)
+    role = await require_role(session, company_id, user_id, POSTING_ROLES)
+    from services.firm_service import get_active_firm_binding
+
+    firm_binding = await get_active_firm_binding(session, company_id)
+    if firm_binding is not None and role != "accountant":
+        raise AccountingError(
+            FORBIDDEN,
+            "当前账套已由财税机构托管，请点击「提交会计审核」由主办会计确认并关账",
+            403,
+            {"firmManaged": True},
+        )
     # 启用日期是记账起点：启用前的月份根本不属于本账套的期间。拦住它既避免
     # 结出一笔空账，也避免 get_or_create_period 先落一条脏账期行（前端选择器
     # 已不再给出这些月份，这里挡的是 URL 直达与老客户端）。
@@ -5429,6 +6100,20 @@ async def _close_period_in_transaction(
             {
                 "period": requested_month.strftime("%Y-%m"),
                 "bookStartMonth": book_start.strftime("%Y-%m"),
+            },
+        )
+    # 期初生效前的月份同样不属于本账套：期初凭证从生效日才开始进入账簿，
+    # 结这些月份只能得到「账簿 0.00 / 报表有期初余额」的假差异。
+    opening_cutoff = await get_opening_cutoff_date(session, company_id)
+    if opening_cutoff is not None and requested_month < opening_cutoff.replace(day=1):
+        raise AccountingError(
+            PERIOD_BEFORE_OPENING,
+            f"{requested_month.strftime('%Y-%m')} 早于期初余额生效月份 "
+            f"{opening_cutoff.strftime('%Y-%m')}，该期间已被期初余额覆盖，不能单独结账",
+            422,
+            {
+                "period": requested_month.strftime("%Y-%m"),
+                "openingCutoff": opening_cutoff.isoformat(),
             },
         )
     period = await get_or_create_period(session, company_id, month, lock=True)
@@ -5554,9 +6239,14 @@ async def _close_period_in_transaction(
         period.status = "open"
         await session.flush()
         raise AccountingError("CLOSE_CHECK_FAILED", "存在阻断项，不能关账", 409, {"checks": result["checks"]})
+    now = _utcnow()
     period.status = "closed"
     period.closed_by = user_id
-    period.closed_at = _utcnow()
+    period.closed_at = now
+    if firm_binding is not None:
+        period.review_status = "approved"
+        period.reviewed_by = user_id
+        period.reviewed_at = now
     period.version += 1
     await session.flush()
     from services.closing_workflow_service import get_closing_snapshot
@@ -5681,7 +6371,17 @@ async def reopen_period(
     reason: str,
     step_up_token: str | None,
 ) -> dict[str, Any]:
-    await require_role(session, company_id, user_id, POSTING_ROLES)
+    role = await require_role(session, company_id, user_id, POSTING_ROLES)
+    from services.firm_service import get_active_firm_binding
+
+    firm_binding = await get_active_firm_binding(session, company_id)
+    if firm_binding is not None and role != "accountant":
+        raise AccountingError(
+            FORBIDDEN,
+            "当前账套已由财税机构托管，反结账需由主办会计操作",
+            403,
+            {"firmManaged": True},
+        )
     if not reason or not reason.strip():
         raise AccountingError("REOPEN_REASON_REQUIRED", "反结账必须填写原因")
     await consume_step_up_token(
@@ -5711,10 +6411,11 @@ async def reopen_period(
             409,
             {"period": period.period_start.isoformat()[:7], "laterClosedCount": int(later_closed)},
         )
-    before = {"period": period.period_start.isoformat()[:7], "status": period.status}
+    before = {"period": period.period_start.isoformat()[:7], "status": period.status, "reviewStatus": period.review_status}
     period.status = "reopened"
     period.reopened_by = user_id
     period.reopened_at = _utcnow()
+    period.review_status = "none"
     period.version += 1
     await session.flush()
 
@@ -5782,6 +6483,139 @@ async def reopen_period(
         "reversedClosingEntryIds": [r.id for r in reversed_closing],
         "reversedClosingVoucherRefs": [r.voucher_no for r in reversed_closing],
     }
+
+
+async def submit_period_for_review(
+    session: AsyncSession,
+    company_id: str,
+    month: Any,
+    *,
+    user_id: str,
+    request_id: str,
+    note: str = "",
+) -> dict[str, Any]:
+    await require_role(session, company_id, user_id, POSTING_ROLES)
+    from services.firm_service import get_active_firm_binding
+
+    if await get_active_firm_binding(session, company_id) is None:
+        raise AccountingError("FIRM_BINDING_REQUIRED", "当前账套未绑定财税机构，可直接执行关账", 409)
+    book_start = await book_start_month(session, company_id)
+    requested_month = period_start_for(month)
+    if book_start is not None and requested_month < book_start:
+        raise AccountingError(
+            PERIOD_BEFORE_BOOK_START,
+            f"{requested_month.strftime('%Y-%m')} 早于账套启用月份 {book_start.strftime('%Y-%m')}，不在本账套的记账范围",
+            422,
+            {"period": requested_month.strftime("%Y-%m"), "bookStartMonth": book_start.strftime("%Y-%m")},
+        )
+    opening_cutoff = await get_opening_cutoff_date(session, company_id)
+    if opening_cutoff is not None and requested_month < opening_cutoff.replace(day=1):
+        raise AccountingError(
+            PERIOD_BEFORE_OPENING,
+            f"{requested_month.strftime('%Y-%m')} 早于期初余额生效月份 {opening_cutoff.strftime('%Y-%m')}，不能提交审核",
+            422,
+            {"period": requested_month.strftime("%Y-%m"), "openingCutoff": opening_cutoff.isoformat()},
+        )
+    clean_note = str(note or "").strip()
+    if len(clean_note) > 500:
+        raise AccountingError("REVIEW_NOTE_TOO_LONG", "审核说明不能超过 500 字", 422)
+    period = await get_or_create_period(session, company_id, month, lock=True)
+    if period.status in {"closing", "closed"}:
+        raise AccountingError(PERIOD_CLOSED, "该会计期间已关账，无需提交审核", 409, {"period": period.period_start.isoformat()[:7]})
+    before = {
+        "period": period.period_start.isoformat()[:7],
+        "status": period.status,
+        "reviewStatus": period.review_status,
+        "reviewNote": period.review_note,
+    }
+    period.review_status = "submitted"
+    period.submitted_by = user_id
+    period.submitted_at = _utcnow()
+    period.review_note = clean_note or None
+    period.version += 1
+    await session.flush()
+    await record_audit(
+        session,
+        company_id=company_id,
+        user_id=user_id,
+        action="submit_period_for_review",
+        entity_type="accounting_period",
+        entity_id=period.id,
+        request_id=request_id,
+        before=before,
+        after={
+            "period": period.period_start.isoformat()[:7],
+            "status": period.status,
+            "reviewStatus": period.review_status,
+            "reviewNote": period.review_note,
+        },
+        reason=clean_note or None,
+        entity_version=period.version,
+    )
+    from services.closing_workflow_service import get_closing_snapshot
+
+    return await get_closing_snapshot(session, company_id, month, user_id=user_id)
+
+
+async def return_period_review(
+    session: AsyncSession,
+    company_id: str,
+    month: Any,
+    *,
+    user_id: str,
+    request_id: str,
+    note: str,
+) -> dict[str, Any]:
+    role = await require_role(session, company_id, user_id, POSTING_ROLES)
+    from services.firm_service import get_active_firm_binding
+
+    if await get_active_firm_binding(session, company_id) is None:
+        raise AccountingError("FIRM_BINDING_REQUIRED", "当前账套未绑定财税机构", 409)
+    if role != "accountant":
+        raise AccountingError(FORBIDDEN, "仅主办会计或财税管理员可退回审核", 403)
+    clean_note = str(note or "").strip()
+    if not clean_note:
+        raise AccountingError("REVIEW_NOTE_REQUIRED", "退回修改必须填写说明", 422)
+    if len(clean_note) > 500:
+        raise AccountingError("REVIEW_NOTE_TOO_LONG", "退回说明不能超过 500 字", 422)
+    period = await get_or_create_period(session, company_id, month, lock=True)
+    if period.status in {"closing", "closed"}:
+        raise AccountingError(PERIOD_CLOSED, "该会计期间已关账，无法退回审核", 409, {"period": period.period_start.isoformat()[:7]})
+    if period.review_status != "submitted":
+        raise AccountingError("PERIOD_NOT_SUBMITTED", "当前期间未处于待会计审核状态", 409, {"reviewStatus": period.review_status})
+    before = {
+        "period": period.period_start.isoformat()[:7],
+        "status": period.status,
+        "reviewStatus": period.review_status,
+        "reviewNote": period.review_note,
+    }
+    period.review_status = "returned"
+    period.reviewed_by = user_id
+    period.reviewed_at = _utcnow()
+    period.review_note = clean_note
+    period.version += 1
+    await session.flush()
+    await record_audit(
+        session,
+        company_id=company_id,
+        user_id=user_id,
+        action="return_period_review",
+        entity_type="accounting_period",
+        entity_id=period.id,
+        request_id=request_id,
+        before=before,
+        after={
+            "period": period.period_start.isoformat()[:7],
+            "status": period.status,
+            "reviewStatus": period.review_status,
+            "reviewNote": period.review_note,
+        },
+        reason=clean_note,
+        entity_version=period.version,
+    )
+    from services.closing_workflow_service import get_closing_snapshot
+
+    return await get_closing_snapshot(session, company_id, month, user_id=user_id)
 
 
 def request_digest(payload: Any) -> str:

@@ -4,6 +4,7 @@
  */
 
 import apiClient from '@/api/client'
+import type { CashAccountsSummary } from '@/utils/cashAccounts'
 
 export interface BankAccountItem {
   id: string
@@ -63,4 +64,24 @@ export async function syncOpeningBankAccountsApi(
   accounts: BankAccountPayload[],
 ): Promise<{ items: BankAccountItem[]; isMultiAccount: boolean }> {
   return await apiClient.post('/api/bank/accounts/sync-opening', { accounts })
+}
+
+export async function fetchCashAccountsSummary(month?: string): Promise<CashAccountsSummary> {
+  return await apiClient.get('/api/bank/cash-accounts-summary', {
+    params: month ? { month } : undefined,
+  })
+}
+
+export interface PlatformBalanceSnapshotPayload {
+  platform: 'alipay' | 'wechat'
+  month: string
+  closingBalance: number
+  asOfDate?: string
+  note?: string
+}
+
+export async function savePlatformBalanceSnapshot(
+  payload: PlatformBalanceSnapshotPayload,
+): Promise<{ ok: boolean; item: Record<string, any> }> {
+  return await apiClient.put('/api/bank/platform-balance-snapshot', payload)
 }

@@ -80,6 +80,8 @@ async def test_list_entries_billing_status_filter(monkeypatch):
         {"id": "e1", "title": "已对账", "amount": 5, "occurDate": "2026-09-01", "billingStatus": "reconciled"},
         {"id": "e2", "title": "有发票", "amount": 85, "occurDate": "2026-09-02", "billingStatus": "has_invoice"},
         {"id": "e3", "title": "未标记", "amount": 10, "occurDate": "2026-09-03"},
+        # 新字段有开票结论、旧字段为空时，不能再被算作「未标记」。
+        {"id": "e4", "title": "新字段已开票", "amount": 20, "occurDate": "2026-09-04", "invoiceTrackingStatus": "has_invoice"},
     ]
 
     async def entries(user_id, company_id):

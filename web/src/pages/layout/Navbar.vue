@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import { NDropdown, NTooltip, useMessage } from 'naive-ui'
 import type { DropdownOption } from 'naive-ui'
 import { useAuthStore } from '@/stores/auth'
+import { useFirmStore } from '@/stores/firm'
 import { useUsageStore } from '@/stores/usage'
 import { useTodoBadgeStore } from '@/stores/todoBadge'
 import { SoloStatusBadge } from '@/components/ui'
@@ -16,6 +17,7 @@ const emit = defineEmits<{ toggleSidebar: []; openSearch: [] }>()
 const router = useRouter()
 const message = useMessage()
 const authStore = useAuthStore()
+const firmStore = useFirmStore()
 const usageStore = useUsageStore()
 const todoBadgeStore = useTodoBadgeStore()
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
@@ -113,6 +115,7 @@ async function handleCompanyAction(key: string) {
 function handleUserAction(key: string) {
   if (key === 'logout') {
     authStore.logout()
+    firmStore.reset()
     usageStore.reset()
     todoBadgeStore.reset()
     router.push('/login')
@@ -197,6 +200,16 @@ function openBetaContact() {
     </div>
 
     <div class="navbar-right">
+      <button
+        v-if="firmStore.hasFirm"
+        type="button"
+        class="firm-entry no-print"
+        @click="router.push('/firm')"
+      >
+        <i class="ri-briefcase-4-line" aria-hidden="true" />
+        <span>财税工作台</span>
+      </button>
+
       <button
         type="button"
         class="beta-entry no-print"
@@ -368,6 +381,27 @@ function openBetaContact() {
   align-items: center;
   gap: 12px;
   flex-shrink: 0;
+}
+
+.firm-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(22, 93, 255, 0.24);
+  border-radius: 999px;
+  background: var(--solo-bg-blue-soft, #f0f6ff);
+  color: var(--solo-primary, #165dff);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.firm-entry:hover {
+  border-color: var(--solo-primary, #165dff);
 }
 
 .beta-entry {

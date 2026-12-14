@@ -135,10 +135,10 @@ async def test_empty_book_has_no_self_proving_completion(session):
     assert result["total"] == 5
     assert [item["key"] for item in result["items"]] == [
         "company_profile",
-        "tax_registration",
         "opening_balance",
         "first_voucher",
         "report_view",
+        "tax_registration",
     ]
     assert by_key(result, "company_profile")["status"] == "todo"
     opening = by_key(result, "opening_balance")
@@ -370,3 +370,38 @@ async def test_fiscal_year_prefers_start_date_when_it_is_in_the_future(session):
     assert resolve_fiscal_year(company, date(2026, 6, 15)) == 2027
     result = await compute_readiness(session, CID, user_id=UID, today=TODAY)
     assert result["fiscalYear"] == 2027
+
+
+async def test_new_company_backfilling_prior_year_waives_opening_balance(session):
+    """新设公司跨年补记去年账（onboardingType='new', startDate='2025-03-01'）仍是从零起账，不能误判为 todo。"""
+    await _fill_profile(session, startDate="2025-03-01", onboardingType="new")
+
+    result = await compute_readiness(session, CID, user_id=UID, today=TODAY)
+    opening = by_key(result, "opening_balance")
+
+    assert opening["status"] == "waived"
+    assert opening["waivedReason"] == "zero_start"
+
+
+async def test_template_tax_registration_marks_done_with_verify_hint(session):
+    """仅靠小微模板暂启时仍算已就绪不卡记账，但文案必须明确提示「模板暂启、报税前请核对电子税局」。"""
+    await _fill_profile(session)
+    session.add(
+        TaxRegistration(
+            id="tr-tpl-1",
+            company_id=CID,
+            levy_item="增值税",
+            filing_cycle="quarter",
+            status="active",
+            source="template",
+            return_group="vat",
+        )
+    )
+    await session.commit()
+
+    result = await compute_readiness(session, CID, user_id=UID, today=TODAY)
+    tax = by_key(result, "tax_registration")
+
+    assert tax["status"] == "done"
+    assert "模板暂启" in (tax["detail"] or "")
+    assert "报税前请核对" in (tax["detail"] or "")

@@ -109,6 +109,27 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: true },
   },
   {
+    // 财税机构工作台（面向合作财税工作室与主办会计；独立自记账老板完全无感）
+    path: '/firm',
+    name: 'FirmWorkbench',
+    component: () => import('@/pages/firm/index.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
+    // 老板一次性认领机构代建账套（公开预览，登录后认领接管所有权）
+    path: '/firm/claim/:token',
+    name: 'FirmClientClaim',
+    component: () => import('@/pages/firm/claim.vue'),
+    meta: { requiresAuth: false },
+  },
+  {
+    // 会计通过主管分享的团队邀请链接自助加入财税机构
+    path: '/firm/join/:token',
+    name: 'FirmMemberJoin',
+    component: () => import('@/pages/firm/join.vue'),
+    meta: { requiresAuth: false },
+  },
+  {
     // 根路径按登录态分流：未登录在 / 直接呈现官网落地页（对外官网地址即根域名），
     // 已登录透传给 AppLayout 工作台。/landing 保留为兼容旧链接的公开路由。
     // 注意：AppLayout 下沉一级后所有业务子路径不变（仍是 /reports 等绝对路径）。
@@ -171,10 +192,22 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('@/pages/ledger/books.vue'),
       },
       {
-        // 发票台账（P0 WP1）：进销项主数据，行点击直达凭证
+        // 发票管理：整合发票台账、销项待开票与进项待收票三视角（?tab=ledger|sales|purchase）
         path: 'invoices',
         name: 'InvoiceLedger',
         component: () => import('@/pages/invoice/ledger.vue'),
+      },
+      {
+        // 旧发票工作台路径已并入 /invoices，保留重定向与 tab 参数透传
+        path: 'invoices/receivables',
+        name: 'InvoiceReceivables',
+        redirect: (to) => ({
+          path: '/invoices',
+          query: {
+            ...to.query,
+            tab: to.query.tab === 'purchase' ? 'purchase' : 'sales',
+          },
+        }),
       },
       // ponytail: consolidated scattered manual recording pages into the unified AI Agent workspace
       {

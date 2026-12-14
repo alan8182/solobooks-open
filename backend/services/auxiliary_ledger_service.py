@@ -25,6 +25,7 @@ from core.chart_policy import auxiliary_kinds_for_account
 from core.errors import AccountingError
 from core.money import ZERO, money, money_text
 from db.models import (
+    BankAccount,
     ChartAccount,
     Department,
     Employee,
@@ -35,6 +36,7 @@ from db.models import (
 )
 from db.session import session_scope
 from services.auxiliary_service import ID_KEY, KINDS, MODELS, NAME_KEY
+from services.bank_account_service import account_no_last4
 from services.reversal_pairs import same_period_reversal_exclusions
 
 POSTED_STATUSES = ("posted", "reversed")
@@ -47,6 +49,7 @@ UNASSIGNED_LABELS: dict[str, str] = {
     "department": "未指定部门",
     "project": "未指定项目",
     "employee": "未指定职员",
+    "bank_account": "未指定银行账户",
 }
 
 DIMENSION_LABELS: dict[str, str] = {
@@ -55,6 +58,7 @@ DIMENSION_LABELS: dict[str, str] = {
     "department": "部门",
     "project": "项目",
     "employee": "职员",
+    "bank_account": "银行账户",
 }
 
 
@@ -101,7 +105,7 @@ async def _load_master_maps(session: AsyncSession, company_id: str) -> dict[str,
         maps[kind] = {
             str(row.id): {
                 "id": str(row.id),
-                "code": str(row.code or ""),
+                "code": account_no_last4(row.account_no) if model is BankAccount else str(row.code or ""),
                 "name": str(row.name or ""),
                 "isActive": bool(row.is_active),
             }

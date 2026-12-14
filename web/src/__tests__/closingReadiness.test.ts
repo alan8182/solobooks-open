@@ -16,6 +16,8 @@ import {
   hasClosingNoticeActions,
   noticeAlertType,
   noticeExportScope,
+  estimatePreCloseMetrics,
+  classifyPreCloseReviewEntries,
   type ClosingReadinessItem,
   type PeriodCloseChecks,
 } from '@/utils/closingReadiness'
@@ -682,5 +684,156 @@ describe('PLATFORM_CLEARING_BALANCE（平台待结算负数检查）', () => {
 
     expect(canBatchPostDrafts(payload)).toBe(true)
     expect(deriveClosingTasks(payload).find(t => t.id === 'platform-clearing-negative')).toBeUndefined()
+  })
+})
+
+describe('estimatePreCloseMetrics & classifyPreCloseReviewEntries（封存前大数与分层）', () => {
+  it('按整数分汇总预计收支净利，利息收入归入收入侧且纯往来报销不污染损益', () => {
+    const result = estimatePreCloseMetrics([
+      {
+        id: 'e-rev',
+        category: '主营业务收入',
+        voucherLines: [
+          { code: '1002', side: 'debit', amount: 1000.12 },
+          { code: '5001', side: 'credit', amount: 1000.12 },
+        ],
+      },
+      {
+        id: 'e-interest',
+        category: '利息收入',
+        voucherLines: [
+          { code: '1002', side: 'debit', amount: 5.5 },
+          { code: '5603002', side: 'credit', amount: 5.5 },
+        ],
+      },
+      {
+        id: 'e-expense',
+        category: '咨询费',
+        voucherLines: [
+          { code: '5602015', side: 'debit', amount: 300.05 },
+          { code: '1002', side: 'credit', amount: 300.05 },
+        ],
+      },
+      {
+        id: 'e-reimburse',
+        category: '股东垫付还款',
+        voucherLines: [
+          { code: '2241002', side: 'debit', amount: 2500 },
+          { code: '1002', side: 'credit', amount: 2500 },
+        ],
+      },
+    ])
+
+    expect(result).toEqual({
+      estimatedIncome: 1005.62,
+      estimatedExpense: 300.05,
+      estimatedProfit: 705.57,
+      interestIncome: 5.5,
+      pnlCount: 3,
+      balanceOnlyCount: 1,
+      allBalanced: true,
+    })
+  })
+
+  it('单条凭证借贷不平衡时将 allBalanced 置为 false', () => {
+    const result = estimatePreCloseMetrics([
+      {
+        id: 'e-unbalanced',
+        category: '办公费',
+        voucherLines: [
+          { code: '5602001', side: 'debit', amount: 100 },
+          { code: '1002', side: 'credit', amount: 90 },
+        ],
+      },
+    ])
+
+    expect(result.allBalanced).toBe(false)
+  })
+
+  it('把兜底分类、招待费、公私往来与低置信度归入建议重点确认并正确计算折叠门槛', () => {
+    const baseVerified = Array.from({ length: 4 }, (_, idx) => ({
+      id: `v-${idx}`,
+      category: '银行手续费',
+      title: `手续费-${idx}`,
+      voucherStatus: 'draft',
+      aiConfidence: 0.96,
+      voucherLines: [
+        { code: '5603001', side: 'debit' as const, amount: 10 },
+        { code: '1002', side: 'credit' as const, amount: 10 },
+      ],
+    }))
+    const socialSecurityVerified = {
+      id: 'v-ss',
+      category: '代扣社保',
+      title: '本月员工社保扣款',
+      voucherStatus: 'posted',
+      aiConfidence: 0.99,
+      voucherLines: [
+        { code: '2241001', side: 'credit' as const, amount: 800 },
+        { code: '1002', side: 'debit' as const, amount: 800 },
+      ],
+    }
+
+    const smallBatch = classifyPreCloseReviewEntries([
+      {
+        id: 'a-fallback',
+        category: '其他支出',
+        title: '未知支出',
+        voucherStatus: 'draft',
+        voucherLines: [
+          { code: '5602099', side: 'debit', amount: 50 },
+          { code: '1002', side: 'credit', amount: 50 },
+        ],
+      },
+      ...baseVerified.slice(0, 2),
+    ])
+    expect(smallBatch.attentionItems.map(i => i.attentionReason)).toEqual(['待确认业务用途'])
+    expect(smallBatch.verifiedItems).toHaveLength(2)
+    expect(smallBatch.shouldCollapseVerifiedByDefault).toBe(false)
+
+    const largeBatch = classifyPreCloseReviewEntries([
+      {
+        id: 'a-ent',
+        category: '餐饮费',
+        title: '客户招待晚餐',
+        voucherStatus: 'draft',
+        aiConfidence: 0.92,
+        voucherLines: [
+          { code: '5602006', side: 'debit', amount: 600 },
+          { code: '1002', side: 'credit', amount: 600 },
+        ],
+      },
+      {
+        id: 'a-advance',
+        category: '股东往来',
+        title: '老板转回垫付款',
+        voucherStatus: 'draft',
+        aiConfidence: 0.95,
+        voucherLines: [
+          { code: '2241002', side: 'debit', amount: 2000 },
+          { code: '1002', side: 'credit', amount: 2000 },
+        ],
+      },
+      {
+        id: 'a-lowconf',
+        category: '技术服务费',
+        title: '某云服务',
+        voucherStatus: 'draft',
+        aiConfidence: 0.65,
+        voucherLines: [
+          { code: '5602015', side: 'debit', amount: 99 },
+          { code: '1002', side: 'credit', amount: 99 },
+        ],
+      },
+      ...baseVerified,
+      socialSecurityVerified,
+    ])
+    expect(largeBatch.attentionItems.map(i => i.attentionReason)).toEqual([
+      '涉及招待费扣除限额',
+      '涉及公私/垫资往来',
+      'AI 建议您复核',
+    ])
+    expect(largeBatch.verifiedItems.map(i => i.id)).toContain('v-ss')
+    expect(largeBatch.shouldCollapseVerifiedByDefault).toBe(true)
   })
 })

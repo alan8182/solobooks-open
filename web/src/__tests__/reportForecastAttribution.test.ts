@@ -79,6 +79,32 @@ vi.mock('@/api/accounting', () => ({
   getAvailablePeriods: vi.fn(async () => ({ months: [] })),
 }))
 
+vi.mock('@/api/bankAccounts', () => ({
+  fetchCashAccountsSummary: vi.fn(async () => ({
+    month: '2026-10',
+    totalBookBalance: 250000,
+    totalBookBalanceText: '250,000.00',
+    bankTotalBookBalance: 250000,
+    bankTotalBookBalanceText: '250,000.00',
+    bankTotalActualBalance: 250000,
+    bankTotalActualBalanceText: '250,000.00',
+    unassignedBankBookBalance: 0,
+    unassignedBankBookBalanceText: '0.00',
+    inTransitBalance: 0,
+    inTransitBalanceText: '0.00',
+    otherClearingBalance: 0,
+    otherClearingBalanceText: '0.00',
+    unmatchedBankCount: 0,
+    allBankReconciled: true,
+    hasBankStatements: true,
+    latestBankDate: '2026-10-31',
+    isMultiBankAccount: false,
+    alipayConfigured: false,
+    wechatConfigured: false,
+    accounts: [],
+  })),
+}))
+
 vi.mock('naive-ui', async (importOriginal) => ({
   ...await importOriginal<typeof import('naive-ui')>(),
   useMessage: () => ({

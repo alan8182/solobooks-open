@@ -89,7 +89,7 @@ async def classify_entry_invoice(
         
     # ponytail: pseudo row matching the structure classify_invoice expects
     row = {
-        "buyer_name": entry.get("buyer_name") or entry.get("buyerName") or "",
+        "buyer_name": entry.get("buyer_name") or entry.get("buyerName") or entry.get("payerName") or "",
         "seller_name": entry.get("seller_name") or entry.get("sellerName") or entry.get("merchant") or "",
         "item_name": entry.get("item_name") or entry.get("itemName") or entry.get("title") or "",
         "amount": entry.get("amount", 0),

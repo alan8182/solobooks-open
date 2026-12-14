@@ -275,6 +275,46 @@ def test_same_amount_invoice_and_expense_merge_into_single_paired_todo():
     assert "deepseek" in meta["aiSuggestion"]["reason"].lower() or "深度求索" in meta["aiSuggestion"]["reason"]
 
 
+def test_invoice_unpaid_todo_carries_invoice_identity():
+    """待报销卡片必须带开票日期/票号/品名——同供应商同金额多张时靠这些字段区分。"""
+    entries = [
+        _entry(
+            id="e-inv", direction="expense", amount="500.00",
+            title="发票-杭州深度求索人工智能基础技术研究有限公司",
+            occurDate="2026-07-01", source="invoice_import", billingStatus="has_invoice",
+            invoiceNumber="26332000000123456789", invoice_date="2026-06-02",
+            item_name="信息技术服务*API 调用服务",
+        ),
+    ]
+    todos = _derive_entry_todos(entries)
+    assert [t["meta"]["ruleId"] for t in todos] == ["invoice_unpaid"]
+    meta = todos[0]["meta"]
+    assert meta["invoiceNumber"] == "26332000000123456789"
+    # 票面开票日期优先于记账业务日期（补记不改原始单据日期）
+    assert meta["invoiceDate"] == "2026-06-02"
+    assert meta["invoiceDateLabel"] == "开票日期"
+    assert meta["itemName"] == "信息技术服务*API 调用服务"
+    # AI 建议要引用具体票据，而不是泛泛猜支付渠道
+    assert "2026-06-02" in meta["aiSuggestion"]["reason"]
+
+
+def test_invoice_todo_falls_back_to_occur_date_for_receipt_import():
+    """收据导入没有票面日期时，身份行退回业务发生日期，不能留空。"""
+    entries = [
+        _entry(
+            id="e-receipt", direction="expense", amount="500.00",
+            title="发票-某供应商", occurDate="2026-06-05",
+            source="receipt_import", billingStatus="has_invoice",
+        ),
+    ]
+    todos = _derive_entry_todos(entries)
+    assert [t["meta"]["ruleId"] for t in todos] == ["invoice_unpaid"]
+    meta = todos[0]["meta"]
+    assert meta["invoiceDate"] == "2026-06-05"
+    assert meta["invoiceDateLabel"] == "发生日期"
+    assert "invoiceNumber" not in meta
+
+
 def _payable_shape_pair(*, invoice_overrides: dict) -> list[dict]:
     """跨期"发票先到、付款后确认"的典型凭证对：5 月公户付款 + 6 月同额供应商发票。"""
     payment = _entry(
@@ -802,3 +842,133 @@ def test_load_linked_invoice_entry_ids_filters_normal_invoices_only():
 
     linked = asyncio.run(scenario())
     assert linked == {"e-normal"}
+
+
+def test_extract_red_offset_invoice_number_and_full_offset_pairing():
+    """蓝字发票 + 未收付款的全额红字发票成对抵消，待办不应再催收/催付（跨月与部分红冲除外）。"""
+    from services.invoice_service import (
+        extract_red_offset_invoice_number,
+        find_full_red_invoice_offset_entry_ids,
+    )
+
+    # 1) 真实数电红字发票备注：只提取被红冲蓝字票号，不能抓到信息确认单号
+    remark1 = "被红冲蓝字数电发票号码：26462000000764570551 红字发票信息确认单编号：46010626101000511677"
+    assert extract_red_offset_invoice_number(remark1) == "26462000000764570551"
+    assert extract_red_offset_invoice_number("对应正数发票号码: 12345678") == "12345678"
+    assert extract_red_offset_invoice_number("普通备注") == ""
+
+    # 2) 2 张蓝字 + 2 张全额红字（与生产真实案例一致）-> 全部退出，0 待办
+    entries = [
+        _entry(
+            id="b1",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-14",
+            amount="1800.00",
+            invoiceNumber="26462000000764570551",
+            buyer_name="三亚临春第壹城市更新开发建设有限公司",
+            billingStatus="has_invoice",
+        ),
+        _entry(
+            id="r1",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-20",
+            amount="-1800.00",
+            invoiceNumber="26462000000773671216",
+            remark=remark1,
+            buyer_name="三亚临春第壹城市更新开发建设有限公司",
+            billingStatus="has_invoice",
+        ),
+        _entry(
+            id="b2",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-20",
+            amount="1800.00",
+            invoiceNumber="26462000000777254806",
+            buyer_name="三亚临春第壹城市更新开发建设有限公司",
+            billingStatus="has_invoice",
+        ),
+        _entry(
+            id="r2",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-26",
+            amount="-1800.00",
+            invoiceNumber="26462000000789959791",
+            remark="被红冲蓝字数电发票号码：26462000000777254806 红字发票信息确认单编号：46010626101001216311",
+            buyer_name="三亚临春第壹城市更新开发建设有限公司",
+            billingStatus="has_invoice",
+        ),
+    ]
+    assert find_full_red_invoice_offset_entry_ids(entries) == {"b1", "r1", "b2", "r2"}
+    assert _derive_entry_todos(entries) == []
+
+    # 3) 跨月边界：10 月蓝字、11 月红字 -> 查 10 月不得提前抵消，查 11 月才成对抵消
+    cross_month = [
+        _entry(
+            id="oct-b",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-25",
+            amount="2000.00",
+            invoiceNumber="26460000000000000001",
+            billingStatus="has_invoice",
+        ),
+        _entry(
+            id="nov-r",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-11-03",
+            amount="-2000.00",
+            invoiceNumber="26460000000000000002",
+            remark="被红冲蓝字数电发票号码：26460000000000000001",
+            billingStatus="has_invoice",
+        ),
+    ]
+    assert find_full_red_invoice_offset_entry_ids(cross_month, up_to_month="2026-10") == set()
+    assert find_full_red_invoice_offset_entry_ids(cross_month, up_to_month="2026-11") == {"oct-b", "nov-r"}
+
+    # 4) 部分红冲（10000 vs -2000）与已收款（reconciled）均不得误抵消
+    protected = [
+        _entry(
+            id="part-b",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-05",
+            amount="10000.00",
+            invoiceNumber="INV-PART-1",
+            billingStatus="has_invoice",
+        ),
+        _entry(
+            id="part-r",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-12",
+            amount="-2000.00",
+            invoiceNumber="INV-PART-2",
+            remark="被红冲蓝字数电发票号码：INV-PART-1",
+            billingStatus="has_invoice",
+        ),
+        _entry(
+            id="rec-b",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-05",
+            amount="3000.00",
+            invoiceNumber="INV-REC-1",
+            billingStatus="reconciled",
+        ),
+        _entry(
+            id="rec-r",
+            direction="income",
+            source="invoice_import",
+            occurDate="2026-10-15",
+            amount="-3000.00",
+            invoiceNumber="INV-REC-2",
+            remark="被红冲蓝字数电发票号码：INV-REC-1",
+            billingStatus="has_invoice",
+        ),
+    ]
+    assert find_full_red_invoice_offset_entry_ids(protected) == set()

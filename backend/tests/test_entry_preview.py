@@ -341,3 +341,159 @@ async def test_posted_category_unchanged_only_updates_tracking_fields(preview_se
 
     assert unchanged.id == "preview-expense"
     assert [line.account_code for line in lines] == ["5602002", "1002"]
+
+
+@pytest.mark.asyncio
+async def test_platform_fee_deduct_restores_gross_revenue_with_company_sales_vat_rate(preview_sessions):
+    """第三方平台收款坐扣（还原毛收入）须按本公司销售征收率拆分 5001 与 2221026，不能误用供应商进项税率。"""
+    payload = {
+        "id": "inv-helipay-fee",
+        "direction": "expense",
+        "amount": "22.02",
+        "title": "发票-广州合利宝支付科技有限公司",
+        "category": "信息技术服务费",
+        "occurDate": "2026-10-14",
+        "sourceType": "invoice_import",
+        "vatRate": "0.06",
+        "vatAmount": "1.25",
+    }
+    async with preview_sessions() as session:
+        async with session.begin():
+            await create_entry(
+                session,
+                payload,
+                company_id="c-platform-fee",
+                user_id="owner",
+                request_id="req-platform-fee-create",
+                confirm=False,
+            )
+            preview = await preview_voucher_lines(
+                session,
+                "inv-helipay-fee",
+                company_id="c-platform-fee",
+                payer="platform_fee_deduct",
+            )
+            await update_draft(
+                session,
+                "inv-helipay-fee",
+                {"payer": "platform_fee_deduct"},
+                company_id="c-platform-fee",
+                user_id="owner",
+                request_id="req-platform-fee-update",
+            )
+            written = await _lines(session, "inv-helipay-fee")
+
+    assert _preview_pairs(preview) == [
+        ("credit", "2221026", "0.22"),
+        ("credit", "5001", "21.80"),
+        ("debit", "5602015", "22.02"),
+    ]
+    assert _preview_pairs(preview) == _written_pairs(written)
+
+
+@pytest.mark.asyncio
+async def test_platform_fee_receivable_credits_1122_and_warns_when_balance_insufficient(preview_sessions):
+    """平台坐扣冲应收贷记 1122；当 1122 已过账余额不足时给出提示，有足够应收余额后告警消失。"""
+    fee_payload = {
+        "id": "inv-helipay-recv",
+        "direction": "expense",
+        "amount": "22.02",
+        "title": "发票-广州合利宝支付科技有限公司",
+        "category": "信息技术服务费",
+        "occurDate": "2026-10-14",
+        "sourceType": "invoice_import",
+    }
+    async with preview_sessions() as session:
+        async with session.begin():
+            await create_entry(
+                session,
+                fee_payload,
+                company_id="c-platform-recv",
+                user_id="owner",
+                request_id="req-recv-create",
+                confirm=False,
+            )
+            warn_preview = await preview_voucher_lines(
+                session,
+                "inv-helipay-recv",
+                company_id="c-platform-recv",
+                payer="platform_fee_receivable",
+            )
+
+    assert _preview_pairs(warn_preview) == [
+        ("credit", "1122", "22.02"),
+        ("debit", "5602015", "22.02"),
+    ]
+    assert any(w["code"] == "RECEIVABLE_BALANCE_INSUFFICIENT" for w in warn_preview["warnings"])
+
+    async with preview_sessions() as session:
+        async with session.begin():
+            await create_entry(
+                session,
+                {
+                    "id": "sales-unpaid-700",
+                    "direction": "income",
+                    "amount": "700.00",
+                    "title": "客户全额销项发票",
+                    "category": "主营业务收入",
+                    "paymentStatus": "unpaid",
+                    "occurDate": "2026-10-10",
+                    "sourceType": "manual",
+                },
+                company_id="c-platform-recv",
+                user_id="owner",
+                request_id="req-sales-unpaid",
+                confirm=True,
+            )
+            ok_preview = await preview_voucher_lines(
+                session,
+                "inv-helipay-recv",
+                company_id="c-platform-recv",
+                payer="platform_fee_receivable",
+            )
+
+    assert not any(w["code"] == "RECEIVABLE_BALANCE_INSUFFICIENT" for w in ok_preview["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_switching_posted_non_bank_payer_to_platform_fee_deduct_reverses_and_reposts(preview_sessions):
+    """已过账非公户凭证（如老板垫付）改选「平台坐扣」时，必须红冲原凭证并重记为 5001+2221026。"""
+    payload = {
+        "id": "inv-helipay-posted",
+        "direction": "expense",
+        "amount": "22.02",
+        "title": "发票-广州合利宝支付科技有限公司",
+        "category": "信息技术服务费",
+        "payer": "boss_personal",
+        "occurDate": "2026-10-14",
+        "sourceType": "invoice_import",
+    }
+    async with preview_sessions() as session:
+        async with session.begin():
+            await create_entry(
+                session,
+                payload,
+                company_id="c-platform-repost",
+                user_id="owner",
+                request_id="req-repost-1",
+                confirm=True,
+            )
+            reposted = await update_draft(
+                session,
+                "inv-helipay-posted",
+                {"payer": "platform_fee_deduct", "autoReverseRepost": True},
+                company_id="c-platform-repost",
+                user_id="owner",
+                request_id="req-repost-2",
+            )
+            original = await session.get(JournalEntry, "inv-helipay-posted")
+            written = await _lines(session, reposted.id)
+
+    assert reposted.id != "inv-helipay-posted"
+    assert reposted.status == "posted"
+    assert original.status == "reversed"
+    assert _written_pairs(written) == [
+        ("credit", "2221026", "0.22"),
+        ("credit", "5001", "21.80"),
+        ("debit", "5602015", "22.02"),
+    ]

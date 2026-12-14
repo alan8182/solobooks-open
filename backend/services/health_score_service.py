@@ -11,7 +11,11 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from services.company_entity_service import pays_corporate_income_tax
-from services.todo_service import _has_invoice, _silent_non_invoice_expense_reason
+from services.invoice_tracking import (
+    effective_invoice_status,
+    has_invoice,
+    silent_non_invoice_expense_reason,
+)
 
 _SALARY_SETTLEMENT_SOURCES = frozenset(
     {
@@ -96,15 +100,14 @@ def calculate_health_score(
                 expense += amount
             category = str(e.get("category") or "").strip()
             is_non_invoice_exempt = (
-                bool(_silent_non_invoice_expense_reason(e))
+                bool(silent_non_invoice_expense_reason(e))
                 or source_type.startswith(("salary_", "annual_bonus_"))
                 or source_type in _INTERNAL_ASSET_SOURCES
                 or category in ("折旧", "摊销")
             )
             if not is_non_invoice_exempt:
                 expense_count += 1
-                billing_status = str(e.get("billingStatus") or "").lower()
-                if billing_status in ("has_invoice", "has_receipt") or _has_invoice(e):
+                if effective_invoice_status(e) in ("has_invoice", "has_receipt") or has_invoice(e):
                     invoice_count += 1
                 elif amount >= Decimal("1000"):
                     large_unbilled_expenses.append(e)

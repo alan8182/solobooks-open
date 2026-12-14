@@ -73,8 +73,10 @@ describe('openingView helpers', () => {
     expect(plan.modalTitle).toContain('过账锁定')
     expect(plan.modalSummary).toContain('记-0001')
     expect(plan.primary.key).toBe('tax_registration')
+    expect(plan.primary.description).toContain('报税清单')
     expect(plan.primary.to).toEqual({ path: '/tax-registration' })
     expect(plan.secondary.key).toBe('closing_wizard')
+    expect(plan.secondary.description).toContain('暂估')
     expect(plan.secondary.to).toEqual({
       path: '/closing-wizard',
       query: { step: '1', month: '2026-06' },

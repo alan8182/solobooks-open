@@ -6,7 +6,7 @@ import { reportErrorToast } from '@/utils/errorPresenter'
 import { useRouter } from 'vue-router'
 import {
   NAlert, NCard, NButton, NTag, NSpace, useMessage, NSpin,
-  NInput, NModal, NDataTable, NSelect, NDatePicker, NSwitch, useDialog,
+  NInput, NInputNumber, NModal, NDataTable, NSelect, NDatePicker, NSwitch, useDialog,
   NCollapse, NCollapseItem,
 } from 'naive-ui'
 import apiClient from '@/api/client'
@@ -42,9 +42,22 @@ import {
   bankColumnDescriptionRole,
   extractStatementCounterparty,
   isBankCounterpartySourceBlocked,
+  extractBankDateSkips,
+  formatBankDateSkipHints,
+  type BankImportDateSkipSummary,
   type DetectedOwnBankInfo,
 } from '@/utils/bankImport'
-import { fetchBankAccounts, type BankAccountItem } from '@/api/bankAccounts'
+import {
+  fetchBankAccounts,
+  fetchCashAccountsSummary,
+  savePlatformBalanceSnapshot,
+  type BankAccountItem,
+} from '@/api/bankAccounts'
+import {
+  getCashAccountStatus,
+  type CashAccountItem,
+  type CashAccountsSummary,
+} from '@/utils/cashAccounts'
 import { readFileAsArrayBuffer } from '@/utils/workbookFile'
 import { SoloDrawer, SoloEmpty, SoloStatusBadge } from '@/components/ui'
 import FileDropzone from '@/components/business/FileDropzone.vue'
@@ -402,6 +415,87 @@ async function handleBankAccountsChanged() {
   await loadStatements()
 }
 
+const cashSummary = ref<CashAccountsSummary | null>(null)
+const showSnapshotModal = ref(false)
+const snapshotSaving = ref(false)
+const snapshotForm = ref<{
+  platform: 'alipay' | 'wechat'
+  month: string
+  closingBalance: number
+  asOfDate: string
+  note: string
+}>({
+  platform: 'alipay',
+  month: new Date().toISOString().slice(0, 7),
+  closingBalance: 0,
+  asOfDate: '',
+  note: '',
+})
+
+const shouldShowCashSummary = computed(() => Boolean(
+  cashSummary.value
+  && (
+    isMultiAccount.value
+    || cashSummary.value.alipayConfigured
+    || cashSummary.value.wechatConfigured
+    || (cashSummary.value.accounts || []).length >= 2
+  ),
+))
+
+async function loadCashSummary() {
+  try {
+    cashSummary.value = await fetchCashAccountsSummary(month.value)
+  } catch {
+    // 资金账户总览读取失败不阻断银行流水主功能
+  }
+}
+
+function cashCardIcon(kind: CashAccountItem['kind']) {
+  if (kind === 'alipay') return 'ri-alipay-line'
+  if (kind === 'wechat') return 'ri-wechat-pay-line'
+  if (kind === 'cash') return 'ri-wallet-3-line'
+  return 'ri-bank-line'
+}
+
+function handleCashCardClick(acct: CashAccountItem) {
+  if (acct.kind !== 'bank') return
+  selectedAccountFilter.value = selectedAccountFilter.value === acct.id ? 'all' : acct.id
+}
+
+function openPlatformSnapshotModal(platform: 'alipay' | 'wechat') {
+  const existing = (cashSummary.value?.accounts || []).find(a => a.kind === platform)
+  snapshotForm.value = {
+    platform,
+    month: month.value || new Date().toISOString().slice(0, 7),
+    closingBalance: Number(existing?.actualBalance ?? existing?.bookBalance ?? 0),
+    asOfDate: existing?.actualBalanceDate || '',
+    note: '',
+  }
+  showSnapshotModal.value = true
+}
+
+async function handleSavePlatformSnapshot() {
+  snapshotSaving.value = true
+  try {
+    await savePlatformBalanceSnapshot({
+      platform: snapshotForm.value.platform,
+      month: snapshotForm.value.month,
+      closingBalance: Number(snapshotForm.value.closingBalance || 0),
+      asOfDate: snapshotForm.value.asOfDate.trim() || undefined,
+      note: snapshotForm.value.note.trim() || undefined,
+    })
+    message.success(
+      `${snapshotForm.value.platform === 'alipay' ? '企业支付宝' : '微信商户号'}实有余额已更新`,
+    )
+    showSnapshotModal.value = false
+    await loadCashSummary()
+  } catch (err) {
+    reportErrorToast(message, err, '保存实有余额失败')
+  } finally {
+    snapshotSaving.value = false
+  }
+}
+
 function balanceSourceLabel(source: string) {
   if (source === 'prior_statement') return '本月无流水 · 沿用上月余额'
   if (source === 'opening_balance') return '本月无流水 · 沿用建账期初'
@@ -513,6 +607,39 @@ const excelFileError = ref('')
 const excelImporting = ref(false)
 const columnMapping = ref<Record<string, string>>({})
 const advancedPanels = ref<string[]>([])
+const showDateSkipModal = ref(false)
+const dateSkipReport = ref<{
+  fileName: string
+  imported: number
+  dateSkips: BankImportDateSkipSummary
+} | null>(null)
+
+const dateSkipColumns = [
+  {
+    title: '交易日期', key: 'transactionDate', width: 112,
+    render: (row: any) => String(row.transactionDate || '').slice(0, 10) || '-',
+  },
+  { title: '摘要', key: 'description', ellipsis: { tooltip: true } },
+  {
+    title: '发生额', key: 'amount', width: 100, align: 'right' as const,
+    render: (row: any) => {
+      const n = Number(row.amount || 0)
+      return h('span', {
+        style: {
+          color: n < 0 ? 'var(--solo-expense)' : n > 0 ? 'var(--solo-income)' : 'var(--solo-text-muted)',
+          fontVariantNumeric: 'tabular-nums',
+        },
+      }, n.toFixed(2))
+    },
+  },
+  { title: '跳过原因', key: 'reason', ellipsis: { tooltip: true } },
+]
+
+function gotoAdjustStartDate() {
+  showDateSkipModal.value = false
+  const companyId = authStore?.currentCompanyId
+  router.push({ path: '/mine/companies', query: companyId ? { edit: companyId } : {} })
+}
 
 watch(showExcelImport, () => {
   excelFileError.value = ''
@@ -759,9 +886,13 @@ async function loadDiff() {
   unpostedExpanded.value = false
   mismatchesExpanded.value = false
   try {
-    diffReport.value = await apiClient.get('/api/bank/difference', {
-      params: { month: month.value },
-    })
+    const [diffRes] = await Promise.all([
+      apiClient.get('/api/bank/difference', {
+        params: { month: month.value },
+      }),
+      loadCashSummary(),
+    ])
+    diffReport.value = diffRes
   } catch {
     message.error('加载余额核对失败')
   } finally {
@@ -1042,11 +1173,25 @@ async function handleExcelImport() {
       statement_id: excelFileName.value,
       bank_account_id: importBankAccountId.value || '',
     })
+    const dateSkips = extractBankDateSkips(result)
     const parts = [`导入成功：${result.imported} 条`]
     if (result.skipped > 0) parts.push(`自动过滤 ${result.skipped} 条重复流水`)
+    parts.push(...formatBankDateSkipHints(dateSkips))
     if (skippedInvalidDate > 0) parts.push(`跳过 ${skippedInvalidDate} 条无有效日期`)
     if (result.errors > 0) parts.push(`${result.errors} 条导入失败`)
-    message.success(parts.join('，'))
+    if (result.imported === 0 && dateSkips.totalDateSkipped > 0 && result.errors === 0) {
+      message.info(parts.slice(1).join('，'))
+    } else {
+      message.success(parts.join('，'))
+    }
+    if (dateSkips.details.length > 0) {
+      dateSkipReport.value = {
+        fileName: excelFileName.value,
+        imported: Number(result.imported) || 0,
+        dateSkips,
+      }
+      showDateSkipModal.value = true
+    }
     showExcelImport.value = false
     excelStep.value = 'upload'
     excelRows.value = []
@@ -1130,6 +1275,13 @@ usePageRefresh(loadStatements)
           <NButton size="small" @click="showBankAccounts = true">
             银行账户<template v-if="activeBankAccounts.length >= 2"> ({{ activeBankAccounts.length }})</template>
           </NButton>
+          <NButton
+            v-if="!cashSummary?.alipayConfigured"
+            size="small"
+            @click="openPlatformSnapshotModal('alipay')"
+          >
+            对账企业支付宝
+          </NButton>
           <NButton size="small" @click="showCategoryRules = true">分类规则</NButton>
           <NButton size="small" :loading="matching" @click="handleMatch">智能对账</NButton>
           <NButton size="small" @click="openExcelImport">导入文件</NButton>
@@ -1190,6 +1342,127 @@ usePageRefresh(loadStatements)
     </NAlert>
 
     <NSpin :show="loading">
+      <section
+        v-if="shouldShowCashSummary && cashSummary"
+        class="cash-accounts-overview mb-4"
+        aria-labelledby="cash-accounts-overview-title"
+      >
+        <div class="cash-overview-header">
+          <div>
+            <h3 id="cash-accounts-overview-title">资金账户总览（{{ cashSummary.month }}）</h3>
+            <p>逐户核对银行卡与企业支付宝/微信商户号账实余额，银行卡点击可筛选下方流水</p>
+          </div>
+          <div class="cash-overview-actions">
+            <NButton size="tiny" secondary @click="openPlatformSnapshotModal('alipay')">
+              校准企业支付宝
+            </NButton>
+            <NButton
+              v-if="cashSummary.wechatConfigured"
+              size="tiny"
+              secondary
+              @click="openPlatformSnapshotModal('wechat')"
+            >
+              校准微信商户号
+            </NButton>
+            <NButton size="tiny" quaternary @click="router.push('/closing-wizard')">
+              导入平台账单
+            </NButton>
+          </div>
+        </div>
+
+        <div class="cash-accounts-grid">
+          <div
+            v-for="acct in cashSummary.accounts"
+            :key="acct.id"
+            class="cash-account-card"
+            :class="{
+              'is-clickable': acct.kind === 'bank',
+              'is-selected': acct.kind === 'bank' && selectedAccountFilter === acct.id,
+              'is-diff': getCashAccountStatus(acct).status === 'diff',
+            }"
+            @click="handleCashCardClick(acct)"
+          >
+            <div class="cash-card-top">
+              <div class="cash-card-title">
+                <i :class="cashCardIcon(acct.kind)" aria-hidden="true" />
+                <div class="cash-card-name-wrap">
+                  <strong>{{ acct.name }}</strong>
+                  <span class="cash-card-sub">{{ acct.subLabel }}</span>
+                </div>
+              </div>
+              <NTag size="small" :bordered="false" :type="getCashAccountStatus(acct).tagType">
+                {{ getCashAccountStatus(acct).label }}
+              </NTag>
+            </div>
+
+            <div class="cash-card-metrics">
+              <div class="cash-metric">
+                <span>账面余额</span>
+                <strong>{{ formatMoney(acct.bookBalance) }}</strong>
+              </div>
+              <div v-if="acct.kind !== 'cash'" class="cash-metric">
+                <span>{{ acct.kind === 'bank' ? '流水余额' : '实有余额' }}</span>
+                <strong>
+                  {{ acct.actualBalance !== null ? formatMoney(acct.actualBalance) : '—' }}
+                </strong>
+              </div>
+              <div
+                v-if="acct.kind !== 'cash' && acct.difference !== null"
+                class="cash-metric"
+              >
+                <span>账实差额</span>
+                <strong :class="Math.abs(acct.difference) > 0.01 ? 'text-diff' : ''">
+                  {{ formatMoney(acct.difference) }}
+                </strong>
+              </div>
+            </div>
+
+            <div v-if="acct.kind === 'alipay' || acct.kind === 'wechat'" class="cash-card-actions">
+              <NButton
+                size="tiny"
+                text
+                type="primary"
+                @click.stop="openPlatformSnapshotModal(acct.kind)"
+              >
+                校准实有余额
+              </NButton>
+              <NButton
+                size="tiny"
+                text
+                @click.stop="router.push({ path: '/reports/sub-ledger', query: { account: acct.accountCode } })"
+              >
+                查看明细账
+              </NButton>
+            </div>
+          </div>
+        </div>
+
+        <div class="cash-overview-footer">
+          <span>
+            全口径账面合计（含未指定/在途）= 货币资金
+            <strong>{{ formatMoney(cashSummary.totalBookBalance) }}</strong>
+          </span>
+          <div class="cash-overview-notices">
+            <NTag
+              v-if="Math.abs(cashSummary.unassignedBankBookBalance) > 0.01"
+              size="small"
+              :bordered="false"
+              type="warning"
+            >
+              历史未指定银行账户 {{ formatMoney(cashSummary.unassignedBankBookBalance) }}
+            </NTag>
+            <NTag
+              v-if="Math.abs(cashSummary.inTransitBalance) > 0.01"
+              size="small"
+              :bordered="false"
+              type="warning"
+            >
+              跨行互转在途（1012003）{{ formatMoney(cashSummary.inTransitBalance) }}
+            </NTag>
+          </div>
+        </div>
+      </section>
+
       <section class="reconciliation-summary mb-4" aria-labelledby="reconciliation-title">
         <div class="reconciliation-heading">
           <div>
@@ -1274,7 +1547,17 @@ usePageRefresh(loadStatements)
                 <span>期初 {{ formatMoney(acct.opening_balance) }}</span>
                 <span>收入 {{ formatMoney(acct.income_total) }}</span>
                 <span>支出 {{ formatMoney(acct.expense_total) }}</span>
-                <span>期末 <strong>{{ formatMoney(acct.bank_closing_balance) }}</strong></span>
+                <span>流水期末 <strong>{{ formatMoney(acct.bank_closing_balance) }}</strong></span>
+                <template v-if="acct.book_bank_balance !== undefined && acct.book_bank_balance !== null">
+                  <span>账面 {{ formatMoney(acct.book_bank_balance) }}</span>
+                  <NTag
+                    size="small"
+                    :bordered="false"
+                    :type="Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? 'success' : 'warning'"
+                  >
+                    {{ Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? '账银一致' : `账银差 ${formatMoney(acct.book_difference)}` }}
+                  </NTag>
+                </template>
                 <NTag
                   size="small"
                   :bordered="false"
@@ -1668,6 +1951,52 @@ usePageRefresh(loadStatements)
     <BankCategoryRulesDrawer v-model:show="showCategoryRules" />
     <BankAccountsDrawer v-model:show="showBankAccounts" @changed="handleBankAccountsChanged" />
 
+    <NModal
+      v-model:show="showSnapshotModal"
+      preset="card"
+      :title="snapshotForm.platform === 'alipay' ? '校准企业支付宝实有余额' : '校准微信商户号实有余额'"
+      style="width: min(460px, 92vw);"
+    >
+      <div class="snapshot-modal-body">
+        <NAlert type="info" :bordered="false" class="mb-3">
+          <template v-if="snapshotForm.platform === 'alipay'">
+            导入支付宝「账务明细（资金账单）」会自动提取月末账户余额；也可在此直接填入月末实有余额用于核对。若开通了余利宝或自动提现，请按账面待结算账户余额校准。
+          </template>
+          <template v-else>
+            微信交易账单不含账户余额列，可在此录入微信商户平台月末实有结余，与账面「1012001 微信支付待结算」核对。
+          </template>
+        </NAlert>
+        <div class="snapshot-field">
+          <label>核对月份</label>
+          <NInput v-model:value="snapshotForm.month" placeholder="YYYY-MM" />
+        </div>
+        <div class="snapshot-field">
+          <label>月末实有余额（元）</label>
+          <NInputNumber
+            v-model:value="snapshotForm.closingBalance"
+            :precision="2"
+            style="width: 100%;"
+          />
+        </div>
+        <div class="snapshot-field">
+          <label>截止日期（可选）</label>
+          <NInput v-model:value="snapshotForm.asOfDate" placeholder="如 2026-11-30" />
+        </div>
+        <div class="snapshot-field">
+          <label>备注（可选）</label>
+          <NInput v-model:value="snapshotForm.note" placeholder="如：商家中心账务明细期末余额" />
+        </div>
+      </div>
+      <template #footer>
+        <div style="display: flex; justify-content: flex-end; gap: 8px;">
+          <NButton size="small" @click="showSnapshotModal = false">取消</NButton>
+          <NButton size="small" type="primary" :loading="snapshotSaving" @click="handleSavePlatformSnapshot">
+            保存并核对
+          </NButton>
+        </div>
+      </template>
+    </NModal>
+
     <!-- 统一导入弹窗（流水表格走预览导入；回单 ZIP/PDF/图片自动拆单挂流水） -->
     <NModal v-model:show="showExcelImport" title="导入银行流水 / 银行回单" preset="card" style="width: min(760px, 92vw);">
       <template v-if="excelStep === 'upload'">
@@ -1889,6 +2218,46 @@ usePageRefresh(loadStatements)
           >
             确认导入 ({{ importPreview.rows.length }} 条)
           </NButton>
+        </NSpace>
+      </template>
+    </NModal>
+
+    <NModal
+      v-model:show="showDateSkipModal"
+      preset="card"
+      :title="dateSkipReport?.imported ? '部分流水已跳过' : '以下流水已跳过'"
+      style="width: min(760px, 92vw);"
+    >
+      <template v-if="dateSkipReport">
+        <NAlert type="warning" :bordered="false" style="margin-bottom: 12px;">
+          文件「{{ dateSkipReport.fileName }}」已导入 {{ dateSkipReport.imported }} 条，
+          <template v-if="dateSkipReport.dateSkips.skippedBeforeStartDate > 0">
+            跳过 {{ dateSkipReport.dateSkips.skippedBeforeStartDate }} 条早于建账启用日期（{{ dateSkipReport.dateSkips.bookStartDate }}）的流水
+          </template>
+          <template v-if="dateSkipReport.dateSkips.skippedBeforeStartDate > 0 && dateSkipReport.dateSkips.skippedPreOpening > 0">，</template>
+          <template v-if="dateSkipReport.dateSkips.skippedPreOpening > 0">
+            跳过 {{ dateSkipReport.dateSkips.skippedPreOpening }} 条早于期初余额日期（{{ dateSkipReport.dateSkips.openingDate }}）的流水
+          </template>
+          。
+        </NAlert>
+        <NDataTable
+          :columns="dateSkipColumns"
+          :data="dateSkipReport.dateSkips.details"
+          :bordered="false"
+          :single-line="true"
+          size="small"
+          :max-height="320"
+        />
+      </template>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton
+            v-if="dateSkipReport && dateSkipReport.dateSkips.skippedBeforeStartDate > 0"
+            @click="gotoAdjustStartDate"
+          >
+            去调整启用日期
+          </NButton>
+          <NButton type="primary" @click="showDateSkipModal = false">知道了</NButton>
         </NSpace>
       </template>
     </NModal>
@@ -2857,6 +3226,157 @@ usePageRefresh(loadStatements)
 }
 .import-account-hint {
   font-size: 12px;
+  color: var(--solo-text-secondary);
+}
+.cash-accounts-overview {
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border-light);
+  border-radius: var(--solo-radius-md);
+  padding: 16px 18px;
+}
+.cash-overview-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.cash-overview-header h3 {
+  margin: 0 0 2px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--solo-text-primary);
+}
+.cash-overview-header p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--solo-text-muted);
+}
+.cash-overview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cash-accounts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px;
+}
+.cash-account-card {
+  border: 1px solid var(--solo-border-light);
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-soft);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+.cash-account-card.is-clickable {
+  cursor: pointer;
+}
+.cash-account-card.is-clickable:hover,
+.cash-account-card.is-selected {
+  border-color: var(--solo-primary);
+  background: var(--solo-bg-blue-soft);
+}
+.cash-account-card.is-diff {
+  border-color: var(--solo-warning);
+}
+.cash-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cash-card-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.cash-card-title i {
+  color: var(--solo-primary);
+  font-size: 16px;
+  margin-top: 2px;
+}
+.cash-card-name-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.cash-card-name-wrap strong {
+  font-size: 13.5px;
+  color: var(--solo-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cash-card-sub {
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
+}
+.cash-card-metrics {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+.cash-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cash-metric span {
+  font-size: 11px;
+  color: var(--solo-text-muted);
+}
+.cash-metric strong {
+  font-size: 13.5px;
+  color: var(--solo-text-primary);
+}
+.cash-metric strong.text-diff {
+  color: var(--solo-expense);
+}
+.cash-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--solo-border-light);
+}
+.cash-overview-footer {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--solo-border-light);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+}
+.cash-overview-notices {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.snapshot-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.snapshot-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.snapshot-field label {
+  font-size: 12.5px;
   color: var(--solo-text-secondary);
 }
 </style>

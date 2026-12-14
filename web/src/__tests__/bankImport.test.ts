@@ -20,6 +20,9 @@ import {
   normalizeBankReference,
   detectOwnBankAccountFromRows,
   matchBankAccountOption,
+  extractBankDateSkips,
+  formatBankDateSkipHints,
+  filterNonDateSkippedBankRows,
 } from '@/utils/bankImport'
 
 // 杭州银行交易明细报表的真实表头：日期信息只在「交易时间」列
@@ -714,6 +717,81 @@ describe('bankFileRejection 拦截发票文件误传银行流水', () => {
       { id: 'ba-2', name: '杭州银行1793', bankName: '杭州银行', accountNo: '1793', accountNoLast4: '1793' },
     ]
     expect(matchBankAccountOption(candidates, own)?.id).toBe('ba-2')
+  })
+})
+
+describe('bankImport date skip helpers', () => {
+  it('空响应返回零计数与空明细', () => {
+    const empty = extractBankDateSkips(null)
+    expect(empty).toEqual({
+      skippedPreOpening: 0,
+      openingDate: '',
+      skippedBeforeStartDate: 0,
+      bookStartDate: '',
+      totalDateSkipped: 0,
+      details: [],
+    })
+    expect(formatBankDateSkipHints(empty)).toEqual([])
+  })
+
+  it('分别提取并汇总期初前与启用日期前跳过明细，并过滤未导入行', () => {
+    const skips = extractBankDateSkips({
+      skippedPreOpening: 1,
+      openingDate: '2026-05-01',
+      skippedPreOpeningDetails: [
+        {
+          transactionDate: '2026-04-25',
+          description: '4月手续费',
+          amount: '-10.00',
+          balance: '990.00',
+          sourceRowIndex: 0,
+          reason: '早于期初余额日期（2026-05-01）',
+        },
+      ],
+      skippedBeforeStartDate: 1,
+      bookStartDate: '2026-05-15',
+      skippedBeforeStartDateDetails: [
+        {
+          transactionDate: '2026-05-10',
+          description: '5月上旬支出',
+          amount: '-50.00',
+          balance: '940.00',
+          sourceRowIndex: 1,
+          reason: '早于建账启用日期（2026-05-15）',
+        },
+      ],
+    })
+
+    expect(skips.totalDateSkipped).toBe(2)
+    expect(skips.details).toHaveLength(2)
+    expect(skips.details[0].kind).toBe('pre_opening')
+    expect(skips.details[1].kind).toBe('before_start_date')
+    expect(formatBankDateSkipHints(skips)).toEqual([
+      '跳过 1 条早于期初余额日期（2026-05-01）的历史流水',
+      '跳过 1 条早于建账启用日期（2026-05-15）的历史流水',
+    ])
+
+    const rows = [
+      { transaction_date: '2026-04-25', description: 'a', amount: -10, balance: 990, source_row_index: 0 },
+      { transaction_date: '2026-05-10', description: 'b', amount: -50, balance: 940, source_row_index: 1 },
+      { transaction_date: '2026-05-15', description: 'c', amount: 100, balance: 1040, source_row_index: 2 },
+    ]
+    expect(filterNonDateSkippedBankRows(rows, skips)).toEqual([rows[2]])
+  })
+
+  it('仅启用日期前跳过时仅返回对应提示', () => {
+    const skips = extractBankDateSkips({
+      skippedBeforeStartDate: 2,
+      bookStartDate: '2026-06-01',
+      skippedBeforeStartDateDetails: [
+        { transactionDate: '2026-05-20', description: 'x', amount: '-1.00', balance: '9.00', sourceRowIndex: 0, reason: 'r1' },
+        { transactionDate: '2026-05-21', description: 'y', amount: '-2.00', balance: '7.00', sourceRowIndex: 1, reason: 'r2' },
+      ],
+    })
+    expect(skips.totalDateSkipped).toBe(2)
+    expect(formatBankDateSkipHints(skips)).toEqual([
+      '跳过 2 条早于建账启用日期（2026-06-01）的历史流水',
+    ])
   })
 })
 

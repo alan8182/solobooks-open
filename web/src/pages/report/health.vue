@@ -517,9 +517,9 @@ onMounted(load)
   align-items: center;
   gap: 16px;
   padding: 12px 14px;
-  background: var(--solo-bg-page);
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border-light);
   border-radius: var(--solo-radius-sm);
-  border-left: 3px solid #d97706;
 }
 .penalty-badges {
   display: flex;
@@ -620,16 +620,16 @@ onMounted(load)
   color: var(--solo-text-primary);
   margin: 0 0 16px;
   padding: 14px 16px;
-  background: rgba(99, 102, 241, 0.04);
+  background: var(--solo-bg-page);
+  border: 1px solid var(--solo-border-light);
   border-radius: var(--solo-radius-sm);
-  border-left: 3px solid var(--solo-primary);
 }
 .urgent-actions {
   margin-bottom: 14px;
   padding: 12px 14px;
-  background: rgba(245, 158, 11, 0.06);
+  background: var(--solo-bg-page);
+  border: 1px solid var(--solo-border-light);
   border-radius: var(--solo-radius-sm);
-  border-left: 3px solid var(--solo-warning);
 }
 .urgent-label {
   font-size: 13px;

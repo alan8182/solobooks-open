@@ -3,9 +3,16 @@
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import { computed, h, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NCard, NFormItem, NInput, NSelect, NTag, useMessage } from 'naive-ui'
+import { NButton, NInput, NSelect, NTag, useMessage } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
-import { backfillInvoices, getInvoices, getInvoiceSummary, getParkedAttachmentCount } from '@/api/invoices'
+import {
+  backfillInvoices,
+  discardInvoice,
+  getInvoices,
+  getInvoiceSummary,
+  getParkedAttachmentCount,
+  rebookInvoice,
+} from '@/api/invoices'
 import type { InvoiceImportRow, InvoiceLedgerItem, InvoiceSummaryResponse } from '@/api/invoices'
 import { deleteEntry } from '@/api/record'
 import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
@@ -13,18 +20,35 @@ import { SoloFieldHelp, SoloMonthPicker, SoloTable } from '@/components/ui'
 import { formatDate, formatMoney, getCurrentMonth } from '@/utils/format'
 import { accountingErrorText } from '@/utils/errors'
 import { originalDocumentCellText } from '@/utils/invoiceAttachments'
-import { canDeleteInvoiceLedgerRow } from '@/utils/invoiceImport'
+import {
+  canDeleteInvoiceLedgerRow,
+  canDiscardInvoiceLedgerRow,
+  canRebookInvoiceLedgerRow,
+} from '@/utils/invoiceImport'
 import InvoiceAttachmentDrawer from '@/components/business/InvoiceAttachmentDrawer.vue'
 import InvoiceImportDrawer from './InvoiceImportDrawer.vue'
+import ReceivableWorkbench from './components/ReceivableWorkbench.vue'
+import PurchaseInvoiceWorkbench from './components/PurchaseInvoiceWorkbench.vue'
+
+type InvoiceTab = 'ledger' | 'sales' | 'purchase'
+
+function resolveTab(raw: unknown): InvoiceTab {
+  if (raw === 'sales' || raw === 'purchase') return raw
+  return 'ledger'
+}
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const { confirmDelete } = useDeleteConfirm()
 
-const initialMonth = typeof route.query.month === 'string' && route.query.month ? route.query.month : getCurrentMonth()
-const monthFrom = ref(initialMonth)
-const monthTo = ref(initialMonth)
+const currentMonth = getCurrentMonth()
+const initialMonth = typeof route.query.month === 'string' && route.query.month ? route.query.month : currentMonth
+const activeTab = ref<InvoiceTab>(resolveTab(route.query.tab))
+const monthFrom = ref<string>(initialMonth)
+const monthTo = ref<string>(initialMonth)
+const workbenchRefreshKey = ref(0)
+
 const direction = ref<string>(typeof route.query.direction === 'string' ? route.query.direction : '')
 const posting = ref<string>('')
 const keyword = ref('')
@@ -36,6 +60,7 @@ const pageSize = ref(20)
 const summary = ref<InvoiceSummaryResponse | null>(null)
 const backfilling = ref(false)
 const showImport = ref(false)
+
 // 原件归档：行级抽屉 + 未匹配原件抽屉
 const parkedCount = ref(0)
 const showAttachments = ref(false)
@@ -44,25 +69,125 @@ const showParked = ref(false)
 const importDrawerRef = ref<InstanceType<typeof InvoiceImportDrawer> | null>(null)
 const checkedRowKeys = ref<DataTableRowKey[]>([])
 const deletingId = ref<string | null>(null)
+const rebookingId = ref<string | null>(null)
+const discardingId = ref<string | null>(null)
+const rebookPendingCount = ref(0)
 const batchDeleting = ref(false)
+
 const selectedDeletableRows = computed(() =>
   items.value.filter((row) => checkedRowKeys.value.includes(row.id) && canDeleteInvoiceLedgerRow(row)),
 )
+
+const subtitleText = computed(() => {
+  if (activeTab.value === 'sales') {
+    return '按客户核对每笔收款的开票状态，支持批量归属客户、关联销项发票或标记无需开票。'
+  }
+  if (activeTab.value === 'purchase') {
+    return '按供应商归集缺票支出，支持快速关联进项发票或批量标记无票、已有收据。'
+  }
+  return '统一管理进项/销项已入账发票、电子原件与红冲重记，点击行直达对应记账凭证。'
+})
+
+function changeTab(tab: InvoiceTab) {
+  if (activeTab.value === tab) return
+  activeTab.value = tab
+  const nextQuery = { ...route.query }
+  if (tab === 'ledger') {
+    delete nextQuery.tab
+  } else {
+    nextQuery.tab = tab
+  }
+  void router.replace({ query: nextQuery })
+}
+
+function getPreviousMonth(ym: string): string {
+  const [yStr, mStr] = ym.split('-')
+  const year = Number(yStr)
+  const month = Number(mStr)
+  if (!year || !month) return ym
+  if (month === 1) return `${year - 1}-12`
+  return `${year}-${String(month - 1).padStart(2, '0')}`
+}
+
+function getCurrentQuarterRange(ym: string): [string, string] {
+  const [yStr, mStr] = ym.split('-')
+  const year = Number(yStr)
+  const month = Number(mStr)
+  if (!year || !month) return [ym, ym]
+  const startMonth = Math.floor((month - 1) / 3) * 3 + 1
+  const endMonth = startMonth + 2
+  return [
+    `${year}-${String(startMonth).padStart(2, '0')}`,
+    `${year}-${String(endMonth).padStart(2, '0')}`,
+  ]
+}
+
+const prevMonth = getPreviousMonth(currentMonth)
+const [quarterStart, quarterEnd] = getCurrentQuarterRange(currentMonth)
+
+const activePreset = computed<'thisMonth' | 'lastMonth' | 'thisQuarter' | 'custom'>(() => {
+  if (monthFrom.value === currentMonth && monthTo.value === currentMonth) return 'thisMonth'
+  if (monthFrom.value === prevMonth && monthTo.value === prevMonth) return 'lastMonth'
+  if (monthFrom.value === quarterStart && monthTo.value === quarterEnd) return 'thisQuarter'
+  return 'custom'
+})
+
+function applyPreset(preset: 'thisMonth' | 'lastMonth' | 'thisQuarter') {
+  if (preset === 'thisMonth') {
+    monthFrom.value = currentMonth
+    monthTo.value = currentMonth
+  } else if (preset === 'lastMonth') {
+    monthFrom.value = prevMonth
+    monthTo.value = prevMonth
+  } else {
+    monthFrom.value = quarterStart
+    monthTo.value = quarterEnd
+  }
+  if (activeTab.value === 'ledger') {
+    page.value = 1
+    void load()
+  }
+}
+
+function updateMonthFrom(val: string | null) {
+  monthFrom.value = val || ''
+  if (activeTab.value === 'ledger') {
+    page.value = 1
+    void load()
+  }
+}
+
+function updateMonthTo(val: string | null) {
+  monthTo.value = val || ''
+  if (activeTab.value === 'ledger') {
+    page.value = 1
+    void load()
+  }
+}
+
+function refreshCurrent() {
+  if (activeTab.value === 'ledger') {
+    void load()
+  } else {
+    workbenchRefreshKey.value += 1
+  }
+}
 
 function openImport() {
   showImport.value = true
 }
 
 const directionOptions = [
-  { label: '全部', value: '' },
+  { label: '全部方向', value: '' },
   { label: '销项', value: 'income' },
   { label: '进项', value: 'expense' },
 ]
 
 const postingOptions = [
-  { label: '全部', value: '' },
+  { label: '全部状态', value: '' },
   { label: '待过账', value: 'pending' },
   { label: '已过账', value: 'posted' },
+  { label: '待重新入账', value: 'rebook' },
 ]
 
 const totals = computed(() => summary.value?.totals)
@@ -70,7 +195,7 @@ const totals = computed(() => summary.value?.totals)
 async function load() {
   loading.value = true
   try {
-    const [list, summaryData] = await Promise.all([
+    const [list, summaryData, rebookPending] = await Promise.all([
       getInvoices({
         month_from: monthFrom.value || undefined,
         month_to: monthTo.value || undefined,
@@ -84,10 +209,13 @@ async function load() {
         month_from: monthFrom.value || undefined,
         month_to: monthTo.value || undefined,
       }),
+      // 红冲退回的发票可能不在当前筛选月份内，单独取跨期计数做提醒
+      getInvoices({ posting: 'rebook', page: 1, page_size: 1 }),
     ])
     items.value = list.items
     total.value = list.total
     summary.value = summaryData
+    rebookPendingCount.value = rebookPending.total
     checkedRowKeys.value = []
   } catch {
     message.error('加载发票台账失败')
@@ -95,6 +223,17 @@ async function load() {
     loading.value = false
   }
   loadParkedCount()
+}
+
+/** 跳到「待重新入账」筛选（清掉月份/方向，跨期展示全部退回发票） */
+function showRebookPending() {
+  posting.value = 'rebook'
+  monthFrom.value = ''
+  monthTo.value = ''
+  direction.value = ''
+  keyword.value = ''
+  page.value = 1
+  load()
 }
 
 async function loadParkedCount() {
@@ -112,6 +251,7 @@ function openAttachments(row: InvoiceLedgerItem) {
 
 async function onChanged() {
   await load()
+  workbenchRefreshKey.value += 1
 }
 
 function generateFromParked(rows: InvoiceImportRow[]) {
@@ -133,7 +273,11 @@ function openEntry(row: InvoiceLedgerItem, event?: MouseEvent) {
     return
   }
   if (!row.entryId) {
-    message.warning('该发票没有关联凭证（可能是历史回填数据）')
+    if (row.rebookAvailable) {
+      message.info('该发票已红冲退回，可点击「重新入账」生成草稿凭证')
+    } else {
+      message.warning('该发票没有关联凭证（可能是历史回填数据）')
+    }
     return
   }
   router.push(`/vouchers/${row.entryId}`)
@@ -149,11 +293,48 @@ function confirmDeleteSingle(row: InvoiceLedgerItem) {
       try {
         await deleteEntry(row.entryId!)
         message.success('已删除发票及对应待过账凭证')
-        await load()
+        await onChanged()
       } catch (err) {
         message.error(accountingErrorText(err, '删除发票失败'))
       } finally {
         deletingId.value = null
+      }
+    },
+  })
+}
+
+async function confirmRebook(row: InvoiceLedgerItem) {
+  if (!canRebookInvoiceLedgerRow(row) || rebookingId.value) return
+  rebookingId.value = row.id
+  try {
+    const result = await rebookInvoice(row.id)
+    const ref = result.voucherRef || '草稿凭证'
+    message.success(`已重新入账（${ref}），请核对后过账`)
+    await onChanged()
+  } catch (err) {
+    message.error(accountingErrorText(err, '重新入账失败'))
+  } finally {
+    rebookingId.value = null
+  }
+}
+
+function confirmDiscard(row: InvoiceLedgerItem) {
+  if (!canDiscardInvoiceLedgerRow(row) || discardingId.value) return
+  const label = row.invoiceNumber ? `发票 ${row.invoiceNumber}` : (row.itemName || '该发票')
+  confirmDelete({
+    title: '确认不再入账',
+    content: `确定不再入账并删除${label}吗？发票台账行将被删除，已归档的电子原件会退回「未匹配暂存」保留。`,
+    positiveText: '不再入账',
+    onConfirm: async () => {
+      discardingId.value = row.id
+      try {
+        await discardInvoice(row.id)
+        message.success('已删除，电子原件已退回暂存区')
+        await onChanged()
+      } catch (err) {
+        message.error(accountingErrorText(err, '删除发票失败'))
+      } finally {
+        discardingId.value = null
       }
     },
   })
@@ -187,7 +368,7 @@ function confirmBatchDelete() {
           message.warning(`已删除 ${deleted} 张，${failed} 张未能删除（${firstError}）`)
         }
         checkedRowKeys.value = []
-        await load()
+        await onChanged()
       } finally {
         batchDeleting.value = false
       }
@@ -200,7 +381,7 @@ async function runBackfill() {
   try {
     const result = await backfillInvoices()
     message.success(`已扫描 ${result.scanned} 条历史记录，新增 ${result.created} 张发票`)
-    await load()
+    await onChanged()
   } catch {
     message.error('回填失败，请稍后重试')
   } finally {
@@ -233,6 +414,7 @@ const columns: DataTableColumns<InvoiceLedgerItem> = [
     title: '开票日期',
     key: 'invoiceDate',
     width: 110,
+    className: 'mono',
     render(row) {
       return row.invoiceDate ? formatDate(row.invoiceDate) : '—'
     },
@@ -324,17 +506,56 @@ const columns: DataTableColumns<InvoiceLedgerItem> = [
   {
     title: '凭证号',
     key: 'voucherRef',
-    width: 120,
+    width: 130,
     render(row) {
+      if (row.rebookAvailable) {
+        return h(NTag, { size: 'small', type: 'warning', bordered: false }, () => '待重新入账')
+      }
+      if (row.voucherStatus === 'reversed') {
+        return h(NTag, { size: 'small', type: 'default', bordered: false }, () => '已冲销')
+      }
       return row.voucherRef || '待过账'
     },
   },
   {
     title: '操作',
     key: 'actions',
-    width: 100,
+    width: 170,
     align: 'center',
     render(row) {
+      if (canRebookInvoiceLedgerRow(row)) {
+        return h('div', { class: 'row-actions' }, [
+          h(
+            NButton,
+            {
+              size: 'tiny',
+              text: true,
+              type: 'primary',
+              loading: rebookingId.value === row.id,
+              onClick: (event: MouseEvent) => {
+                event.stopPropagation()
+                void confirmRebook(row)
+              },
+            },
+            { default: () => '重新入账' },
+          ),
+          h(
+            NButton,
+            {
+              size: 'tiny',
+              text: true,
+              type: 'error',
+              loading: discardingId.value === row.id,
+              disabled: rebookingId.value !== null,
+              onClick: (event: MouseEvent) => {
+                event.stopPropagation()
+                confirmDiscard(row)
+              },
+            },
+            { default: () => '不再入账' },
+          ),
+        ])
+      }
       if (canDeleteInvoiceLedgerRow(row)) {
         return h(
           NButton,
@@ -395,28 +616,46 @@ onMounted(() => {
   }
 })
 
+watch(() => route.query.tab, (val) => {
+  activeTab.value = resolveTab(val)
+})
+
 watch(() => route.query.import, (val) => {
   if (val === 'true' || val === '1') {
     showImport.value = true
   }
 })
 
+watch(() => route.query.direction, (val) => {
+  if (typeof val === 'string' && val !== direction.value) {
+    direction.value = val
+    page.value = 1
+    void load()
+  }
+})
+
+watch(activeTab, (tab) => {
+  if (tab === 'ledger') {
+    void load()
+  }
+})
+
 // 从别的标签切回来时静默重拉，避免对着旧数字干活
-usePageRefresh(load)
+usePageRefresh(refreshCurrent)
 </script>
 
 <template>
-  <div class="report-container">
+  <div class="report-container invoice-hub-page">
     <div class="report-header">
       <div class="report-header-left">
         <div class="report-title-section">
-          <h2>发票台账</h2>
-          <p class="report-subtitle">进项/销项发票统一台账：按期间查询、按方向筛选，行点击直达对应凭证</p>
+          <h2>发票管理</h2>
+          <p class="report-subtitle">{{ subtitleText }}</p>
         </div>
       </div>
       <div class="report-header-right">
         <NButton
-          v-if="selectedDeletableRows.length > 0"
+          v-if="activeTab === 'ledger' && selectedDeletableRows.length > 0"
           type="error"
           secondary
           :loading="batchDeleting"
@@ -424,84 +663,211 @@ usePageRefresh(load)
         >
           批量删除（{{ selectedDeletableRows.length }}）
         </NButton>
-        <NButton secondary :loading="backfilling" @click="runBackfill">回填历史发票</NButton>
+        <NButton
+          v-if="activeTab === 'ledger'"
+          secondary
+          :loading="backfilling"
+          @click="runBackfill"
+        >
+          回填历史发票
+        </NButton>
         <NButton type="primary" @click="openImport">导入发票</NButton>
       </div>
     </div>
 
-    <div class="summary-cards">
-      <NCard :bordered="false" class="summary-card">
-        <span class="summary-label">
-          销项价税合计
-          <SoloFieldHelp term="销项" />
-        </span>
-        <span class="summary-value income">{{ formatMoney(Number(totals?.incomeAmount || 0)) }}</span>
-        <span class="summary-sub">{{ totals?.incomeCount || 0 }} 张 · 税额 {{ formatMoney(Number(totals?.incomeTax || 0)) }}</span>
-      </NCard>
-      <NCard :bordered="false" class="summary-card">
-        <span class="summary-label">
-          进项价税合计
-          <SoloFieldHelp term="进项" />
-        </span>
-        <span class="summary-value expense">{{ formatMoney(Number(totals?.expenseAmount || 0)) }}</span>
-        <span class="summary-sub">{{ totals?.expenseCount || 0 }} 张 · 税额 {{ formatMoney(Number(totals?.expenseTax || 0)) }}</span>
-      </NCard>
-      <NCard :bordered="false" class="summary-card">
-        <span class="summary-label">税额净额（销项-进项）</span>
-        <span class="summary-value">{{ formatMoney(Number(totals?.netTax || 0)) }}</span>
-        <span class="summary-sub">仅作参考，申报口径以税务作业包为准</span>
-      </NCard>
+    <div class="workbench-toolbar">
+      <div class="workbench-tabs" role="tablist" aria-label="发票管理视角">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'ledger'"
+          class="workbench-tab"
+          :class="{ 'is-active': activeTab === 'ledger' }"
+          @click="changeTab('ledger')"
+        >
+          发票台账
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'sales'"
+          class="workbench-tab"
+          :class="{ 'is-active': activeTab === 'sales' }"
+          @click="changeTab('sales')"
+        >
+          销项 · 待开票
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'purchase'"
+          class="workbench-tab"
+          :class="{ 'is-active': activeTab === 'purchase' }"
+          @click="changeTab('purchase')"
+        >
+          进项 · 待收票
+        </button>
+      </div>
+
+      <div class="period-controls">
+        <div class="period-presets" role="group" aria-label="快捷期间">
+          <button
+            type="button"
+            class="preset-btn"
+            :class="{ 'is-active': activePreset === 'thisMonth' }"
+            @click="applyPreset('thisMonth')"
+          >
+            本月
+          </button>
+          <button
+            type="button"
+            class="preset-btn"
+            :class="{ 'is-active': activePreset === 'lastMonth' }"
+            @click="applyPreset('lastMonth')"
+          >
+            上月
+          </button>
+          <button
+            type="button"
+            class="preset-btn"
+            :class="{ 'is-active': activePreset === 'thisQuarter' }"
+            @click="applyPreset('thisQuarter')"
+          >
+            本季
+          </button>
+        </div>
+
+        <div class="period-range">
+          <SoloMonthPicker
+            :value="monthFrom || null"
+            size="small"
+            clearable
+            placeholder="起始月份"
+            style="width: 118px;"
+            @update:value="updateMonthFrom"
+          />
+          <span class="range-sep">至</span>
+          <SoloMonthPicker
+            :value="monthTo || null"
+            size="small"
+            clearable
+            placeholder="截止月份"
+            style="width: 118px;"
+            @update:value="updateMonthTo"
+          />
+        </div>
+
+        <NButton size="small" secondary @click="refreshCurrent">刷新</NButton>
+      </div>
     </div>
 
-    <!-- 未匹配原件提醒条：原件已归档但台账还没有对应发票 -->
-    <div v-if="parkedCount > 0" class="parked-banner mb-4">
-      <span class="parked-text">有 {{ parkedCount }} 份未匹配的发票原件（XML 已归档，还没入账）</span>
-      <NButton size="tiny" secondary @click="showParked = true">去处理</NButton>
+    <div v-if="activeTab === 'ledger'" class="ledger-body">
+      <section class="kpi-strip" aria-label="发票台账汇总">
+        <div class="kpi-cell">
+          <span class="kpi-label">
+            销项价税合计
+            <SoloFieldHelp term="销项" />
+          </span>
+          <span class="kpi-value is-income">{{ formatMoney(Number(totals?.incomeAmount || 0)) }}</span>
+          <span class="kpi-sub">{{ totals?.incomeCount || 0 }} 张 · 税额 {{ formatMoney(Number(totals?.incomeTax || 0)) }}</span>
+        </div>
+
+        <div class="kpi-cell">
+          <span class="kpi-label">
+            进项价税合计
+            <SoloFieldHelp term="进项" />
+          </span>
+          <span class="kpi-value is-expense">{{ formatMoney(Number(totals?.expenseAmount || 0)) }}</span>
+          <span class="kpi-sub">{{ totals?.expenseCount || 0 }} 张 · 税额 {{ formatMoney(Number(totals?.expenseTax || 0)) }}</span>
+        </div>
+
+        <div class="kpi-cell">
+          <span class="kpi-label">税额净额（销项-进项）</span>
+          <span class="kpi-value">{{ formatMoney(Number(totals?.netTax || 0)) }}</span>
+          <span class="kpi-sub">仅作参考，申报口径以税务作业包为准</span>
+        </div>
+      </section>
+
+      <!-- 红冲退回提醒条：跨期统计，点击跳到「待重新入账」筛选 -->
+      <div v-if="rebookPendingCount > 0" class="rebook-banner">
+        <span class="rebook-text">有 {{ rebookPendingCount }} 张红冲退回的发票待重新入账（电子原件仍保留在发票上）</span>
+        <NButton size="tiny" secondary @click="showRebookPending">去处理</NButton>
+      </div>
+
+      <!-- 未匹配原件提醒条：原件已归档但台账还没有对应发票 -->
+      <div v-if="parkedCount > 0" class="parked-banner">
+        <span class="parked-text">有 {{ parkedCount }} 份未匹配的发票原件（XML 已归档，还没入账）</span>
+        <NButton size="tiny" secondary @click="showParked = true">去处理</NButton>
+      </div>
+
+      <section class="workbench-panel">
+        <div class="panel-toolbar">
+          <div class="panel-filters">
+            <NSelect
+              v-model:value="direction"
+              :options="directionOptions"
+              size="small"
+              style="width: 112px;"
+              @update:value="search"
+            />
+            <NSelect
+              v-model:value="posting"
+              :options="postingOptions"
+              size="small"
+              style="width: 120px;"
+              @update:value="search"
+            />
+            <NInput
+              v-model:value="keyword"
+              size="small"
+              placeholder="发票号 / 对方 / 项目"
+              style="width: 220px;"
+              clearable
+              @keyup.enter="search"
+            />
+            <NButton size="small" type="primary" secondary @click="search">查询</NButton>
+          </div>
+          <div class="panel-meta">共 {{ total }} 张发票</div>
+        </div>
+
+        <SoloTable
+          :columns="columns"
+          :data="items"
+          :loading="loading"
+          :scroll-x="1410"
+          :pagination="pagination"
+          :checked-row-keys="checkedRowKeys"
+          remote
+          clickable
+          empty-title="本期没有发票"
+          empty-description="该期间没有发票记录；可批量导入或回填历史发票。"
+          @update:checked-row-keys="(keys: DataTableRowKey[]) => { checkedRowKeys = keys }"
+          @row-click="openEntry"
+        >
+          <template #empty-action>
+            <NButton size="small" @click="openImport">
+              导入发票
+            </NButton>
+          </template>
+        </SoloTable>
+      </section>
     </div>
 
-    <div class="filter-bar mb-4">
-      <NFormItem label="起始月份" label-placement="left" :show-feedback="false">
-        <SoloMonthPicker v-model:value="monthFrom" style="width: 130px;" clearable placeholder="起始月份" />
-      </NFormItem>
-      <NFormItem label="截止月份" label-placement="left" :show-feedback="false">
-        <SoloMonthPicker v-model:value="monthTo" style="width: 130px;" clearable placeholder="截止月份" />
-      </NFormItem>
-      <NFormItem label="方向" label-placement="left" :show-feedback="false">
-        <NSelect v-model:value="direction" :options="directionOptions" style="width: 110px;" />
-      </NFormItem>
-      <NFormItem label="过账状态" label-placement="left" :show-feedback="false">
-        <NSelect v-model:value="posting" :options="postingOptions" style="width: 110px;" />
-      </NFormItem>
-      <NFormItem label="关键字" label-placement="left" :show-feedback="false">
-        <NInput v-model:value="keyword" placeholder="发票号 / 对方 / 项目" style="width: 220px;" clearable @keyup.enter="search" />
-      </NFormItem>
-      <NButton type="primary" @click="search">查询</NButton>
-    </div>
+    <ReceivableWorkbench
+      v-else-if="activeTab === 'sales'"
+      :month-from="monthFrom"
+      :month-to="monthTo"
+      :refresh-key="workbenchRefreshKey"
+    />
 
-    <NCard :bordered="false" class="report-card">
-      <SoloTable
-        :columns="columns"
-        :data="items"
-        :loading="loading"
-        :scroll-x="1330"
-        :pagination="pagination"
-        :checked-row-keys="checkedRowKeys"
-        remote
-        clickable
-        empty-title="本期没有发票"
-        empty-description="该期间没有发票记录；可批量导入或回填历史发票。"
-        @update:checked-row-keys="(keys: DataTableRowKey[]) => { checkedRowKeys = keys }"
-        @row-click="openEntry"
-      >
-        <template #empty-action>
-          <NButton size="small" @click="openImport">
-            导入发票
-          </NButton>
-        </template>
-      </SoloTable>
-    </NCard>
+    <PurchaseInvoiceWorkbench
+      v-else
+      :month-from="monthFrom"
+      :month-to="monthTo"
+      :refresh-key="workbenchRefreshKey"
+    />
 
-    <!-- 发票导入抽屉：合并自原 /record/invoice-import 页面 -->
+    <!-- 发票导入抽屉：三个视角共享，原地导入不丢上下文 -->
     <InvoiceImportDrawer ref="importDrawerRef" v-model:show="showImport" @success="onChanged" />
 
     <!-- 原件抽屉：行级管理 + 未匹配暂存 -->
@@ -522,55 +888,295 @@ usePageRefresh(load)
 </template>
 
 <style scoped>
-.mb-4 { margin-bottom: 16px; }
-.report-header { align-items: flex-start; }
-.report-header-right { display: flex; gap: 8px; }
-.summary-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
+.invoice-hub-page .report-header {
+  align-items: flex-start;
   margin-bottom: 16px;
 }
-/* naive-ui 的内容层类名是 .n-card-content（无下划线）。纵向布局必须打在这一层：
-   打在 .summary-card 根节点上时 flex 只有一个子元素，三个 span 仍是行内流，
-   22px 的金额会压住 12px 的副文案。 */
-.summary-card :deep(.n-card-content) { display: flex; flex-direction: column; gap: 6px; }
-.summary-label { font-size: 12px; color: var(--solo-text-muted); }
-.summary-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
-/* 收支配色只允许来自 token。此前兜底 hex 写反（income→红、expense→绿）且与 token 不同源，
-   变量一旦失效整页财务语义反转 —— 不要在这里加 hex 兜底。 */
-.summary-value.income { color: var(--solo-income); }
-.summary-value.expense { color: var(--solo-expense); }
-.summary-sub { font-size: 12px; color: var(--solo-text-muted); }
-.filter-bar {
+
+.invoice-hub-page .report-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.workbench-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-lg);
+}
+
+.workbench-tabs {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  background: var(--solo-bg-soft);
+  border-radius: var(--solo-radius);
+  gap: 2px;
+}
+
+.workbench-tab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 6px 14px;
+  border-radius: var(--solo-radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--solo-text-secondary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.workbench-tab:hover:not(.is-active) {
+  color: var(--solo-text-primary);
+}
+
+.workbench-tab.is-active {
+  background: var(--solo-bg-card);
+  color: var(--solo-primary);
+  font-weight: 600;
+  box-shadow: var(--solo-shadow-sm);
+}
+
+.period-controls {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 16px;
-  padding: 10px 16px;
-  background: #ffffff;
-  border: 1px solid #e5e9ef;
-  border-radius: 8px;
+  gap: 10px;
 }
-.filter-bar :deep(.n-form-item) { margin-bottom: 0; width: auto; flex: 0 0 auto; }
-:deep(.balance) { font-weight: 700; color: var(--solo-primary); }
-/* 原件列：可点击打开附件抽屉（阻断行点击跳凭证） */
+
+.period-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--solo-bg-soft);
+  border-radius: var(--solo-radius);
+}
+
+.preset-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: var(--solo-radius-sm);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--solo-text-secondary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.preset-btn:hover:not(.is-active) {
+  color: var(--solo-text-primary);
+}
+
+.preset-btn.is-active {
+  background: var(--solo-bg-card);
+  color: var(--solo-primary);
+  font-weight: 600;
+  box-shadow: var(--solo-shadow-sm);
+}
+
+.period-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.range-sep {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+}
+
+.ledger-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-lg);
+  overflow: hidden;
+}
+
+.kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 18px;
+  border-right: 1px solid var(--solo-border-light);
+  min-width: 0;
+}
+
+.kpi-cell:last-child {
+  border-right: none;
+}
+
+.kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--solo-text-secondary);
+}
+
+.kpi-value {
+  font-family: 'Inter', sans-serif;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--solo-text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-value.is-income {
+  color: var(--solo-income);
+}
+
+.kpi-value.is-expense {
+  color: var(--solo-expense);
+}
+
+.kpi-sub {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workbench-panel {
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-lg);
+  overflow: hidden;
+}
+
+.panel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--solo-border-light);
+}
+
+.panel-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.panel-meta {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+:deep(.balance) {
+  font-weight: 700;
+  color: var(--solo-primary);
+}
+
 .attachment-link {
   color: var(--solo-primary);
   cursor: pointer;
   font-variant-numeric: tabular-nums;
 }
-.attachment-link:hover { text-decoration: underline; }
-/* 未匹配原件提醒条：只给待处理上色（低饱和底 + 深色字） */
+
+.attachment-link:hover {
+  text-decoration: underline;
+}
+
 .parked-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 16px;
+  gap: 12px;
   padding: 10px 16px;
   background: var(--solo-warning-bg);
   border: 1px solid var(--solo-border-light);
-  border-radius: 8px;
+  border-radius: var(--solo-radius);
 }
-.parked-text { font-size: 13px; color: var(--solo-warning); }
+
+.parked-text {
+  font-size: 13px;
+  color: var(--solo-warning);
+}
+
+.rebook-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--solo-info-bg);
+  border: 1px solid var(--solo-border-light);
+  border-radius: var(--solo-radius);
+}
+
+.rebook-text {
+  font-size: 13px;
+  color: var(--solo-info);
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+@media (max-width: 768px) {
+  .workbench-toolbar {
+    padding: 10px 12px;
+  }
+
+  .workbench-tabs {
+    width: 100%;
+  }
+
+  .workbench-tab {
+    flex: 1;
+    text-align: center;
+    padding: 6px 8px;
+  }
+
+  .period-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .kpi-strip {
+    grid-template-columns: 1fr;
+  }
+
+  .kpi-cell {
+    border-right: none;
+    border-bottom: 1px solid var(--solo-border-light);
+  }
+
+  .kpi-cell:last-child {
+    border-bottom: none;
+  }
+}
 </style>

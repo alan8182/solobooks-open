@@ -203,3 +203,77 @@ describe('AgentActionCard bank statement batch card', () => {
     })
   })
 })
+
+describe('AgentActionCard manual adjustment voucher card', () => {
+  beforeEach(() => {
+    harness.approve.mockReset()
+    harness.push.mockReset()
+    harness.warning.mockReset()
+    harness.success.mockReset()
+    harness.error.mockReset()
+    harness.isBoss = true
+  })
+
+  it('renders debit/credit lines with auxiliary tags, approves, and links to voucher detail', async () => {
+    harness.approve.mockResolvedValue({
+      result: {
+        entryId: 'entry-adj-99',
+        voucherStatus: 'posted',
+        voucherRef: 'VOU-202612-000001',
+      },
+    })
+    const wrapper = mount(AgentActionCard, {
+      props: {
+        action: {
+          id: 'act-manual-1',
+          actionType: 'propose_manual_voucher',
+          status: 'pending',
+          title: '重分类期初支付宝应收至待结算',
+          payload: {
+            title: '重分类期初支付宝应收至待结算',
+            occurDate: '2026-12-10',
+            reason: '原期初导入科目记错，调至 1012002',
+            amount: '3724.74',
+            lines: [
+              {
+                direction: 'debit',
+                accountCode: '1012002',
+                accountName: '其他货币资金-支付宝待结算',
+                amount: '3724.74',
+                auxiliary: {},
+              },
+              {
+                direction: 'credit',
+                accountCode: '1122',
+                accountName: '应收账款',
+                amount: '3724.74',
+                auxiliary: { partner_id: 'pt-1', partner_name: '支付宝账户' },
+              },
+            ],
+          },
+          evidence: { note: '资产内部一进一出，不影响利润和增值税。' },
+        } as any,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('调账凭证')
+    expect(wrapper.text()).toContain('1012002 其他货币资金-支付宝待结算')
+    expect(wrapper.text()).toContain('1122 应收账款')
+    expect(wrapper.text()).toContain('往来：支付宝账户')
+    expect(wrapper.text()).toContain('借贷平衡')
+
+    const approveBtn = wrapper.findAll('button').find((b) => b.text().includes('确认入账'))
+    expect(approveBtn).toBeTruthy()
+    await approveBtn!.trigger('click')
+    await flushPromises()
+
+    expect(harness.approve).toHaveBeenCalledWith('act-manual-1', {})
+    expect(wrapper.text()).toContain('已记入账簿，凭证号 VOU-202612-000001')
+
+    const detailBtn = wrapper.findAll('button').find((b) => b.text().includes('查看凭证'))
+    expect(detailBtn).toBeTruthy()
+    await detailBtn!.trigger('click')
+    expect(harness.push).toHaveBeenCalledWith('/vouchers/entry-adj-99')
+  })
+})

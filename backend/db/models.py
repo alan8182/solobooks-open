@@ -321,6 +321,14 @@ class AccountingPeriod(Base):
     reopened_by: Mapped[str | None] = mapped_column(String(128))
     reopened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    review_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="none", server_default="none"
+    )
+    submitted_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("company_id", "period_start", name="uq_accounting_period_company_month"),
@@ -745,7 +753,7 @@ class AgentAction(Base):
     __table_args__ = (
         CheckConstraint("status IN ('pending','approved','rejected','expired')", name="ck_agent_action_status"),
         CheckConstraint(
-            "action_type IN ('propose_voucher','propose_vouchers','propose_match','propose_accrual','propose_company_setup','propose_opening_balance')",
+            "action_type IN ('propose_voucher','propose_vouchers','propose_manual_voucher','propose_match','propose_accrual','propose_company_setup','propose_opening_balance')",
             name="ck_agent_action_type",
         ),
         Index("ix_agent_actions_company_status", "company_id", "status"),
@@ -1169,6 +1177,10 @@ class Invoice(Base):
     # 去重指纹：发票号存在时等于发票号，缺失时退化为 日期+对方+金额+方向
     dedup_fingerprint: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
     source: Mapped[str] = mapped_column(String(32), nullable=False, default="invoice_import", server_default="invoice_import")
+    # 手动红冲释放后的重记快照：entry_id 置空、发票回到「待重新入账」时，
+    # 保留原凭证 payload（分类/付款方/税额）与分录行，用户可直接重记，
+    # 无需重新导入或重新解析原件。仅释放路径写入；重记成功后清空。
+    rebook_payload: Mapped[dict | None] = mapped_column(JSON_VALUE)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
@@ -1229,7 +1241,8 @@ class Attachment(Base):
         CheckConstraint(
             "document_type IN ('einvoice_xml','einvoice_pdf','einvoice_ofd',"
             "'bank_receipt','bank_receipt_batch','bank_statement_pdf',"
-            "'payment_screenshot','reimbursement_form','payroll_sheet','contract','other')",
+            "'payment_screenshot','reimbursement_form','payroll_sheet','contract',"
+            "'fiscal_receipt','tax_payment_cert','foreign_invoice','other_receipt','other')",
             name="ck_attachment_document_type",
         ),
         CheckConstraint("status IN ('active','void')", name="ck_attachment_status"),
@@ -2561,3 +2574,283 @@ class PlatformBillReviewItem(Base):
             "occurred_on",
         ),
     )
+
+
+class PlatformAccountSnapshot(Base):
+    """三方资金账户（企业支付宝 / 微信商户号）期末实有余额快照，用于账实核对。"""
+
+    __tablename__ = "platform_account_snapshots"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    period_month: Mapped[str] = mapped_column(String(7), nullable=False)
+    as_of_date: Mapped[str] = mapped_column(String(16), nullable=False, default="", server_default="")
+    closing_balance: Mapped[Decimal] = mapped_column(
+        MONEY, nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="manual", server_default="manual")
+    account_label: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    updated_by: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint("platform IN ('alipay','wechat')", name="ck_platform_snapshot_platform"),
+        UniqueConstraint(
+            "company_id",
+            "platform",
+            "period_month",
+            name="uq_platform_snapshot_company_platform_month",
+        ),
+        Index(
+            "ix_platform_snapshot_company_platform",
+            "company_id",
+            "platform",
+        ),
+    )
+
+
+class CfoMonthlyReport(Base):
+    """月度 CFO 财务诊断报告持久化快照（按公司 + 月份唯一，带账务数据指纹）。"""
+
+    __tablename__ = "cfo_monthly_reports"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    period_month: Mapped[str] = mapped_column(String(7), nullable=False)
+    data_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    report_json: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False, default=dict)
+    facts_json: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False, default=dict)
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="llm", server_default="llm")
+    generated_by: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    generated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id",
+            "period_month",
+            name="uq_cfo_monthly_report_company_month",
+        ),
+        Index(
+            "ix_cfo_monthly_report_company_month",
+            "company_id",
+            "period_month",
+        ),
+    )
+
+
+class PlatformBillProfile(Base):
+    """租户级三方平台对账单声明式模板（与内置 Profile 共用同一套引擎与 Schema）。"""
+
+    __tablename__ = "platform_bill_profiles"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    profile_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    profile_json: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    header_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default="", index=True
+    )
+    import_success_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    promotion_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="private", server_default="private"
+    )
+    promoted_global_key: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id",
+            "profile_key",
+            name="uq_platform_bill_profile_company_key",
+        ),
+        Index(
+            "ix_platform_bill_profile_company",
+            "company_id",
+        ),
+    )
+
+
+class GlobalPlatformBillProfile(Base):
+    """全网生效的三方平台对账单声明式模板（由租户候选脱敏晋升或管理员免发版热修）。"""
+
+    __tablename__ = "global_platform_bill_profiles"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    profile_key: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    profile_json: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False, default=dict)
+    header_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default="", index=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    source_origin: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="promoted", server_default="promoted"
+    )
+    promoted_from_profile_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    promoted_by: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class Firm(Base):
+    """Partner accounting/tax firm workspace (财税工作室/代账公司)."""
+
+    __tablename__ = "firms"
+
+    id: Mapped[str] = mapped_column(
+        String(128), primary_key=True, default=lambda: f"firm_{uuid4().hex[:12]}"
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_users.user_id"), nullable=False
+    )
+    bind_code: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, index=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default="active"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint("status IN ('active','disabled')", name="ck_firms_status"),
+    )
+
+
+class FirmMember(Base):
+    """Accountant or admin belonging to a partner firm."""
+
+    __tablename__ = "firm_members"
+
+    firm_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("firms.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_users.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    role: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="accountant", server_default="accountant"
+    )
+    display_name: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default="active"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint("role IN ('admin','accountant')", name="ck_firm_members_role"),
+        CheckConstraint("status IN ('active','disabled')", name="ck_firm_members_status"),
+        Index("ix_firm_members_user_status", "user_id", "status"),
+    )
+
+
+class FirmClient(Base):
+    """Binding between a firm and a client company, supporting dual onboarding."""
+
+    __tablename__ = "firm_clients"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    firm_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("firms.id", ondelete="CASCADE"), nullable=False
+    )
+    company_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_companies.company_id", ondelete="CASCADE"), nullable=False
+    )
+    assigned_accountant_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("auth_users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    onboarding_source: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="owner_bound", server_default="owner_bound"
+    )
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    claimed_by: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("auth_users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    service_tag: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
+    note: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default="active"
+    )
+    created_by: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_firm_clients_company_active",
+            "company_id",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
+        ),
+        Index("ix_firm_clients_firm_status", "firm_id", "status"),
+        Index("ix_firm_clients_firm_accountant", "firm_id", "assigned_accountant_id"),
+        CheckConstraint(
+            "onboarding_source IN ('firm_created','owner_bound')",
+            name="ck_firm_clients_onboarding_source",
+        ),
+        CheckConstraint("status IN ('active','unbound')", name="ck_firm_clients_status"),
+    )
+
+

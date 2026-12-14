@@ -421,6 +421,114 @@ describe('closing wizard bulk confirm', () => {
 
     wrapper.unmount()
   })
+
+  it('surfaces suggestedSubAccount on the Step 2 card and confirms via ensure-sub + confirm-suggestion', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    const statements = reactive<any[]>([
+      {
+        id: 's-sub',
+        amount: -500,
+        description: '海口市秀英区财税服务行业协会 · 转账支出 · 年会员',
+        transaction_date: `${month}-20`,
+        matched_entry_id: '',
+      },
+      {
+        id: 's-normal',
+        amount: -25,
+        description: '扣除-账户管理费',
+        transaction_date: `${month}-21`,
+        matched_entry_id: '',
+      },
+    ])
+    const ensuredSubs: any[] = []
+    const confirmed: any[] = []
+    harness.store = reactive({ activeEntries: [], fetchEntries: vi.fn(async () => {}) })
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/statements') return { items: statements.filter(s => !s.matched_entry_id) }
+      if (url === '/api/bank/reconciliation-health') return { summary: { highRiskCount: 0, warningCount: 0 } }
+      if (url.includes('/close-checks')) return { periodStatus: 'open', canClose: false }
+      return { items: [], records: [], summary: {} }
+    })
+    harness.post.mockImplementation(async (url: string, payload: any) => {
+      if (url === '/api/bank/ai-suggest') {
+        return {
+          suggestions: statements.filter(s => !s.matched_entry_id).map(s => {
+            if (s.id === 's-sub') {
+              return {
+                type: 'new',
+                statementId: s.id,
+                confidence: 0.45,
+                reason: '行业协会年会员费，建议在管理费用下新建二级科目',
+                suggestedEntry: {
+                  title: '行业协会年会员费',
+                  category: '其他支出',
+                  suggestedSubAccount: { parentCode: '5602', name: '管理费用-协会会费' },
+                },
+                statement: { date: s.transaction_date, description: s.description, amount: s.amount },
+              }
+            }
+            return {
+              type: 'new',
+              statementId: s.id,
+              confidence: 1,
+              suggestedEntry: { title: '账户管理费', category: '银行及金融手续费' },
+              statement: { date: s.transaction_date, description: s.description, amount: s.amount },
+            }
+          }),
+        }
+      }
+      if (url === '/api/ledger/accounts/ensure-sub') {
+        ensuredSubs.push(payload)
+        return { code: '5602018', name: '管理费用-协会会费', parent_code: '5602' }
+      }
+      if (url === '/api/bank/confirm-suggestion') {
+        confirmed.push(payload)
+        const statement = statements.find(s => s.id === payload.statement_id)!
+        statement.matched_entry_id = 'created-sub-entry'
+        return { status: 'created', entryId: 'created-sub-entry' }
+      }
+      throw new Error(`Unexpected write: ${url}`)
+    })
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+    await wrapper.findAll('.n-step')[1]!.trigger('click')
+    await flushPromises()
+
+    const subCard = wrapper.findAll('.feed-card').find(c => c.text().includes('海口市秀英区财税服务行业协会'))!
+    expect(subCard).toBeTruthy()
+    const cardText = subCard.text()
+    expect(cardText).toContain('建议新建科目：')
+    expect(cardText).toContain('管理费用-协会会费')
+    expect(cardText).toContain('5602 下新建二级')
+    expect(cardText).toContain('AI 建议建科')
+    expect(cardText).toContain('建科并入账')
+    expect(cardText).not.toContain('系统兜底分类')
+    expect(cardText).not.toContain('待人工指定')
+
+    // 建科类流水不自动纳入「一键批量勾选」，防止批量误建科目
+    const bulkButton = wrapper.findAll('button').find(button => button.text().includes('已识别流水'))!
+    expect(bulkButton.text()).toContain('1 笔')
+    const subCheckbox = subCard.find('[role="checkbox"]')
+    expect(subCheckbox.attributes('aria-checked')).toBe('false')
+    expect(subCheckbox.classes()).toContain('n-checkbox--disabled')
+
+    const createAndBookBtn = subCard.findAll('button').find(btn => btn.text().includes('建科并入账'))!
+    await createAndBookBtn.trigger('click')
+    await flushPromises()
+
+    expect(ensuredSubs).toEqual([{ parent_code: '5602', name: '管理费用-协会会费' }])
+    expect(confirmed).toHaveLength(1)
+    expect(confirmed[0].statement_id).toBe('s-sub')
+    expect(confirmed[0].new_entry).toMatchObject({
+      category: '其他支出',
+      accountCode: '5602018',
+      accountName: '管理费用-协会会费',
+    })
+
+    wrapper.unmount()
+  })
 })
 
 describe('closing wizard unified view', () => {
@@ -1799,6 +1907,242 @@ describe('closing wizard pending entry two-step flow', () => {
 
     wrapper.unmount()
   })
+
+  it('未匹配进项命中同主体收款流水时提示「平台坐扣」，选还原毛收入展示 5001+2221026 预览并保存', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    setupPendingEntry({
+      id: 'e-helipay',
+      title: '发票-广州合利宝支付科技有限公司',
+      sellerName: '广州合利宝支付科技有限公司',
+      direction: 'expense',
+      amount: 22.02,
+      occurDate: `${month}-14`,
+      category: '信息技术服务费',
+      source: 'invoice_import',
+      invoiceNumber: 'INV-HELIPAY-1',
+      voucherStatus: 'draft',
+    })
+    const baseGet = harness.get.getMockImplementation()!
+    const previewPayloads: any[] = []
+    const patchPayloads: any[] = []
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/statements') {
+        return {
+          items: [
+            {
+              id: 'stmt-helipay-in',
+              amount: 677.96,
+              description: '小额普通 · 汇来米结算款 (对方: 广州合利宝支付科技有限公司)',
+              transaction_date: `${month}-28`,
+              matched_entry_id: '',
+            },
+          ],
+        }
+      }
+      return baseGet(url)
+    })
+    harness.post.mockImplementation(async (url: string, payload: any) => {
+      if (url === '/api/record/entries/e-helipay/voucher-preview') {
+        previewPayloads.push(payload)
+        return {
+          entryId: 'e-helipay',
+          status: 'draft',
+          direction: 'expense',
+          category: payload?.category || '信息技术服务费',
+          payer: payload?.payer || 'platform_fee_deduct',
+          paymentStatus: payload?.paymentStatus || '',
+          amount: '22.02',
+          source: 'rule',
+          willReverse: false,
+          warnings: [],
+          debit: [{ accountCode: '5602015', accountName: '管理费用-信息技术服务费', amount: '22.02' }],
+          credit: [
+            { accountCode: '5001', accountName: '主营业务收入', amount: '21.80' },
+            { accountCode: '2221026', accountName: '应交增值税（小规模纳税人专用）', amount: '0.22' },
+          ],
+        }
+      }
+      if (url === '/api/bank/ai-suggest') return { suggestions: [] }
+      return {}
+    })
+    harness.patch.mockImplementation(async (url: string, payload: any) => {
+      patchPayloads.push({ url, payload })
+      return { entry: { id: 'e-helipay' } }
+    })
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+
+    const card = wrapper.find('.pending-entry-card')
+    expect(card.text()).toContain('检测到公户有同主体收款结算')
+    const deductTrigger = card.findAll('button').find(btn => btn.text().includes('平台坐扣'))!
+    expect(deductTrigger).toBeTruthy()
+    await deductTrigger.trigger('click')
+    await flushPromises()
+
+    const grossOption = Array.from(document.body.querySelectorAll('.n-dropdown-option'))
+      .find(el => el.textContent?.includes('还原毛收入'))
+    expect(grossOption).toBeTruthy()
+    const grossBody = (grossOption!.querySelector('.n-dropdown-option-body') || grossOption!) as HTMLElement
+    grossBody.click()
+    await flushPromises()
+
+    expect(previewPayloads.at(-1)).toMatchObject({ payer: 'platform_fee_deduct' })
+    const planText = wrapper.find('.pending-entry-plan').text()
+    expect(planText).toContain('5602015')
+    expect(planText).toContain('5001')
+    expect(planText).toContain('2221026')
+
+    const confirmBtn = wrapper.find('.pending-entry-plan').findAll('button').find(btn => btn.text().includes('认可入账'))!
+    await confirmBtn.trigger('click')
+    await flushPromises()
+
+    expect(patchPayloads).toHaveLength(1)
+    expect(patchPayloads[0]).toMatchObject({
+      url: '/api/record/entries/e-helipay',
+      payload: { payer: 'platform_fee_deduct' },
+    })
+
+    wrapper.unmount()
+  })
+
+  it('公户收款流水存在同主体服务费进项时展示对称提示与跳转按钮，且已选冲应收时警示勿重复记收入', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    setupPendingEntry({
+      id: 'e-helipay-pending',
+      title: '发票-广州合利宝支付科技有限公司',
+      sellerName: '广州合利宝支付科技有限公司',
+      direction: 'expense',
+      amount: 22.02,
+      occurDate: `${month}-14`,
+      category: '信息技术服务费',
+      source: 'invoice_import',
+      invoiceNumber: 'INV-HELIPAY-2',
+      billingStatus: '',
+      voucherStatus: 'draft',
+    })
+    const stmtObj = {
+      id: 'stmt-helipay-in',
+      amount: 677.96,
+      description: '小额普通 · 汇来米结算款 (对方: 广州合利宝支付科技有限公司)',
+      transaction_date: `${month}-28`,
+      matched_entry_id: '',
+    }
+    const baseGet = harness.get.getMockImplementation()!
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/statements') {
+        return {
+          items: [stmtObj],
+        }
+      }
+      return baseGet(url)
+    })
+    harness.post.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/ai-suggest') {
+        return {
+          suggestions: [
+            {
+              statementId: 'stmt-helipay-in',
+              type: 'new',
+              confidence: 0.95,
+              reason: '系统根据收款特征识别',
+              suggestedEntry: {
+                direction: 'income',
+                category: '主营业务收入',
+                title: '收款-广州合利宝支付科技有限公司',
+              },
+            },
+          ],
+        }
+      }
+      return {}
+    })
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+
+    const stmtCard = wrapper.find('[data-statement-id="stmt-helipay-in"]')
+    expect(stmtCard.exists()).toBe(true)
+    const hint = stmtCard.find('.statement-platform-fee-hint')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('下方有同主体服务费进项（¥22.02）')
+    expect(hint.find('.plan-inline-link').text()).toContain('查看下方发票')
+    // 未核查前不可被勾选批量静默入账
+    expect((wrapper.vm as any).isSelectableForBatch(stmtObj)).toBe(false)
+    expect(stmtCard.find('.n-checkbox').classes()).toContain('n-checkbox--disabled')
+
+    wrapper.unmount()
+
+    // 若下方发票已确认按「平台坐扣·冲减应收差额」入账，收款流水卡片提示勿重复记收入
+    harness.store.activeEntries = [{
+      id: 'e-helipay-recv',
+      title: '发票-广州合利宝支付科技有限公司',
+      sellerName: '广州合利宝支付科技有限公司',
+      direction: 'expense',
+      amount: 22.02,
+      occurDate: `${month}-14`,
+      category: '信息技术服务费',
+      source: 'invoice_import',
+      invoiceNumber: 'INV-HELIPAY-3',
+      payer: 'platform_fee_receivable',
+      billingStatus: '',
+      voucherStatus: 'draft',
+    }]
+    const wrapperRecv = mount(ClosingWizard)
+    await flushPromises()
+    const recvHint = wrapperRecv.find('[data-statement-id="stmt-helipay-in"] .statement-platform-fee-hint')
+    expect(recvHint.exists()).toBe(true)
+    expect(recvHint.text()).toContain('勿再按主营业务收入重复入账')
+    expect((wrapperRecv.vm as any).isSelectableForBatch(stmtObj)).toBe(false)
+
+    wrapperRecv.unmount()
+
+    // 已找到汇来米原收入/手续费并给出合并核销建议时，本笔是结算到账；
+    // 不能再提示「直接按主营业务收入入账」，否则会诱导重复记收入。
+    harness.store.activeEntries = [{
+      id: 'e-helipay-pending-2',
+      title: '发票-广州合利宝支付科技有限公司',
+      sellerName: '广州合利宝支付科技有限公司',
+      direction: 'expense',
+      amount: 22.02,
+      occurDate: `${month}-14`,
+      category: '信息技术服务费',
+      source: 'invoice_import',
+      invoiceNumber: 'INV-HELIPAY-4',
+      billingStatus: '',
+      voucherStatus: 'draft',
+    }]
+    harness.post.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/ai-suggest') {
+        return {
+          suggestions: [{
+            statementId: 'stmt-helipay-in',
+            type: 'match',
+            confidence: 0.95,
+            rule: 'huilaimi_detail_match',
+            reason: '汇来米原账目净额与到账金额一致，可一键合并对账',
+            matchedEntryId: 'hui-income',
+            matchedEntryIds: ['hui-income', 'hui-fee'],
+            matchedEntries: [
+              { id: 'hui-income', title: '汇来米收款', source: 'huilaimi_bill', amount: 680, direction: 'income' },
+              { id: 'hui-fee', title: '汇来米手续费', source: 'huilaimi_bill', amount: 2.04, direction: 'expense' },
+            ],
+          }],
+        }
+      }
+      return {}
+    })
+    const wrapperMatch = mount(ClosingWizard)
+    await flushPromises()
+    const matchCard = wrapperMatch.find('[data-statement-id="stmt-helipay-in"]')
+    expect(matchCard.exists()).toBe(true)
+    expect(matchCard.text()).toContain('确认配对')
+    expect(matchCard.find('.statement-platform-fee-hint').exists()).toBe(false)
+
+    wrapperMatch.unmount()
+  })
 })
 
 describe('closing wizard 研发项目费用归集快捷选项', () => {
@@ -2104,8 +2448,17 @@ describe('closing wizard platform bill multi-platform import', () => {
     })
     harness.post.mockImplementation(async (url: string) => {
       if (url === '/api/platform-bill/parse') {
-        const second = harness.post.mock.calls.filter(([u]) => u === '/api/platform-bill/parse').length > 1
-        return second
+        const calls = harness.post.mock.calls.filter(([u]) => u === '/api/platform-bill/parse').length
+        if (calls > 2) {
+          return {
+            platform: 'huilaimi',
+            valid: [{ date: `${month}-15`, product_name: '汇来米订单', status: 'SUCCESS', order_amount: 66, fee: 0.2, refund_amount: 0, settled_amount: 65.8 }],
+            errors: [],
+            summary: { totalCount: 1, 总交易单数: 1, 订单总金额: 66, 退款总金额: 0, 手续费总金额: 0.2, periodStart: `${month}-15`, periodEnd: `${month}-15` },
+            total: 1,
+          }
+        }
+        return calls > 1
           ? {
             platform: 'alipay',
             valid: [{ date: `${month}-12`, product_name: '支付宝订单', status: 'SUCCESS', order_amount: 88, fee: 0.53, refund_amount: 0, settled_amount: 87.47 }],
@@ -2132,7 +2485,7 @@ describe('closing wizard platform bill multi-platform import', () => {
     await flushPromises()
 
     const platformDropzone = () => wrapper.findAllComponents(FileDropzone)
-      .find(item => String(item.props('title') || '').includes('微信/支付宝账单'))!
+      .find(item => String(item.props('title') || '').includes('汇来米账单上传'))!
     const dropzoneVisible = () => platformDropzone().element.style.display !== 'none'
     expect(dropzoneVisible()).toBe(true)
     // 回归：两个平台的导出指引必须在上传前就能看到（以前按已解析平台只显示一个，
@@ -2166,6 +2519,12 @@ describe('closing wizard platform bill multi-platform import', () => {
     expect(wrapper.text()).toContain('支付宝订单')
     expect(wrapper.text()).not.toContain('微信支付账单已导入')
     expect(wrapper.text()).toContain('支付宝')
+
+    // 第三份：汇来米 Excel 账单 → 通用模板引擎接入后，卡片同样支持预览与平台标识
+    platformDropzone().vm.$emit('file', new File(['huilaimi'], 'huilaimi.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
+    await flushPromises()
+    expect(wrapper.text()).toContain('汇来米订单')
+    expect(wrapper.text()).toContain('汇来米')
 
     wrapper.unmount()
   })
@@ -3656,10 +4015,10 @@ describe('closing wizard matched draft editing', () => {
     const undoCall = postCalls.find((c) => c.url === '/api/bank/confirm-suggestion')
     expect(undoCall?.payload.reversePostedBankEntries).toBe(true)
 
-    // 3. 第三步点击结账按钮先弹出「账目最终核对」确认框，点确认才调用 /close
+    // 3. 第三步点击结账按钮先弹出「本月账目封存确认」确认框，点确认才调用 /close
     await wrapper.findAll('.n-step')[2]!.trigger('click')
     await flushPromises()
-    const closeBtn = wrapper.findAll('button').find((b) => b.text().includes('核对账目并锁账'))
+    const closeBtn = wrapper.findAll('button').find((b) => b.text().includes('核对账目并封存'))
     expect(closeBtn).toBeDefined()
     await closeBtn!.trigger('click')
     await flushPromises()
@@ -4051,7 +4410,7 @@ describe('closing wizard initial step routing', () => {
   it('still lands on the lock step for a ready month that has imported invoices', async () => {
     harness.store = reactive({
       activeEntries: [
-        { id: 'inv', title: '办公用品发票', direction: 'expense', amount: 100, occurDate: `${month}-05`, category: '办公费', source: 'invoice_import', invoiceNumber: 'INV-2026-001' },
+        { id: 'inv', title: '办公用品发票', direction: 'expense', amount: 100, occurDate: `${month}-05`, category: '办公费', source: 'invoice_import', invoiceNumber: 'INV-2026-001', billingStatus: 'reconciled' },
       ],
       fetchEntries: vi.fn(async () => {}),
     })
@@ -4170,6 +4529,543 @@ describe('closing wizard pending entries batch disposition', () => {
     )
     // 初始加载 1 次 + 批量完成后统一重载 1 次（不是每笔刷新）
     expect(fetchEntries).toHaveBeenCalledTimes(2)
+
+    wrapper.unmount()
+  })
+
+  it('shows no-auto-tax reassurance, pre-close profit preview, and post-close audit-share CTA without pre-close sales pitches', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    const entries = reactive<any[]>([
+      {
+        id: 'e-rev-1',
+        title: '主营服务费收款',
+        amount: 2000,
+        direction: 'income',
+        category: '主营业务收入',
+        occurDate: `${month}-12`,
+        voucherStatus: 'draft',
+        source: 'invoice_import',
+        billingStatus: 'reconciled',
+        voucherLines: {
+          debit: [{ accountCode: '1002', accountName: '银行存款', amount: 2000 }],
+          credit: [{ accountCode: '5001', accountName: '主营业务收入', amount: 2000 }],
+        },
+      },
+      {
+        id: 'e-ent-1',
+        title: '客户商务招待晚餐',
+        amount: 500,
+        direction: 'expense',
+        category: '业务招待费',
+        occurDate: `${month}-15`,
+        voucherStatus: 'draft',
+        source: 'invoice_import',
+        billingStatus: 'reconciled',
+        voucherLines: {
+          debit: [{ accountCode: '5602006', accountName: '管理费用-业务招待费', amount: 500 }],
+          credit: [{ accountCode: '1002', accountName: '银行存款', amount: 500 }],
+        },
+      },
+    ])
+
+    harness.store = reactive({
+      entries,
+      activeEntries: entries,
+      fetchEntries: vi.fn(async () => entries),
+      updateEntry: vi.fn(),
+    })
+    harness.dialog.warning.mockImplementation((opts: any) => {
+      opts.onPositiveClick?.()
+      opts.onAfterLeave?.()
+    })
+
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/company/setup') return { id: 'co-1', setupCompleted: true, currentPeriod: month, vatType: 'small_scale' }
+      if (url === '/api/ledger/advance-balances') return { items: [], totals: { opening: 0, advance: 0, reimbursed: 0, closing: 0 } }
+      if (url === '/api/bank/statements') {
+        return {
+          items: [
+            { id: 'st-1', transaction_date: `${month}-12`, amount: 2000, status: 'matched', matchStatus: 'matched', matched_entry_ids: ['e-rev-1'] },
+          ],
+        }
+      }
+      if (url === '/api/bank/reconciliation-health') return { summary: { highRiskCount: 0, warningCount: 0 } }
+      if (url.includes('/close-checks')) {
+        return {
+          periodStatus: 'open',
+          canClose: true,
+          snapshotHash: 'snap-reassure',
+          checks: [
+            { code: 'VOUCHER_TO_SOURCE', name: '账证核对', status: 'passed', draftCount: 2, pendingReviewCount: 0, orphanVoucherCount: 0 },
+            { code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'passed', debit: '2500.00', credit: '2500.00' },
+            { code: 'BOOK_TO_ACTUAL', name: '账实核对', status: 'passed', unreconciledBankCount: 0, issues: [] },
+            { code: 'LEDGER_TO_REPORT', name: '账表核对', status: 'passed', issues: [] },
+            { code: 'REPORT_TO_TAX', name: '申报校验', status: 'passed', missingRuleVersionCount: 0 },
+          ],
+        }
+      }
+      return { items: [], records: [], summary: {} }
+    })
+
+    harness.post.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/ai-suggest') return { suggestions: [] }
+      if (url === '/api/invoices/prior-payment/candidates') return { candidates: {} }
+      if (url === '/api/report/income-statement') {
+        return {
+          rows: [
+            { key: 'operating_revenue', isSubtotal: false, values: { current: 2000 } },
+            { key: 'operating_cost', isSubtotal: false, values: { current: 500 } },
+          ],
+          totals: { netProfit: { current: 1500 } },
+        }
+      }
+      if (url.includes('/close')) return { status: 'closed', closingVoucherRefs: ['VOU-CLOSE-9'] }
+      return {}
+    })
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+    await wrapper.findAll('.n-step')[2]!.trigger('click')
+    await flushPromises()
+
+    const openConfirmBtn = wrapper.findAll('button').find((b) => b.text().includes('核对账目并封存'))
+    expect(openConfirmBtn).toBeDefined()
+    await openConfirmBtn!.trigger('click')
+    await flushPromises()
+
+    const confirmModal = document.body.querySelector('.batch-post-confirm')
+    expect(confirmModal).not.toBeNull()
+    const modalText = confirmModal?.textContent || ''
+    expect(modalText).toContain('本月账目封存确认')
+    expect(modalText).toContain('不会自动向税务局报税')
+    expect(modalText).toContain('一键反结账')
+    expect(modalText).toContain('预计本月收入')
+    expect(modalText).toContain('2,000.00')
+    expect(modalText).toContain('500.00')
+    expect(modalText).toContain('1,500.00')
+    expect(modalText).toContain('不涉及自动报税')
+    expect(modalText).toContain('涉及招待费扣除限额')
+    expect(modalText).toContain('确认并封存本月账册')
+    // 锁账确认弹窗内不放任何推销或付费话术
+    expect(modalText).not.toContain('预约会计师')
+    expect(modalText).not.toContain('付费')
+
+    await (wrapper.vm as any).confirmReviewAndClose()
+    await flushPromises()
+
+    // 封存成功后在「按期申报税费」卡片自然承接会计协审入口
+    const taxActionCard = wrapper.findAll('.ceremony-action-card').find((card) =>
+      card.text().includes('按期申报税费'),
+    )
+    expect(taxActionCard).toBeDefined()
+    const shareBtn = taxActionCard!.findAll('button').find((b) => b.text().includes('会计协审'))
+    expect(shareBtn).toBeDefined()
+    await shareBtn!.trigger('click')
+    expect(harness.push).toHaveBeenCalledWith('/mine/audit-share')
+
+    wrapper.unmount()
+  })
+
+  it('surfaces concrete CLOSE_CHECK_FAILED blocking reasons in the error toast on rollback', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    const entries = reactive<any[]>([
+      {
+        id: 'e-draft-1',
+        title: '支付宝账单汇总',
+        amount: 5,
+        direction: 'income',
+        category: '主营业务收入',
+        occurDate: `${month}-15`,
+        voucherStatus: 'draft',
+        source: 'alipay_bill',
+        voucherLines: {
+          debit: [{ accountCode: '1012099', accountName: '其他平台待结算', amount: 5 }],
+          credit: [{ accountCode: '5001', accountName: '主营业务收入', amount: 5 }],
+        },
+      },
+    ])
+
+    harness.store = reactive({
+      entries,
+      activeEntries: entries,
+      fetchEntries: vi.fn(async () => entries),
+      updateEntry: vi.fn(),
+    })
+    harness.dialog.warning.mockImplementation((opts: any) => {
+      opts.onPositiveClick?.()
+      opts.onAfterLeave?.()
+    })
+
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/company/setup') return { id: 'co-1', setupCompleted: true, currentPeriod: month, vatType: 'small_scale' }
+      if (url === '/api/ledger/advance-balances') return { items: [], totals: { opening: 0, advance: 0, reimbursed: 0, closing: 0 } }
+      if (url === '/api/bank/statements') return { items: [] }
+      if (url === '/api/bank/reconciliation-health') return { summary: { highRiskCount: 0, warningCount: 0 } }
+      if (url.includes('/close-checks')) {
+        return {
+          periodStatus: 'open',
+          canClose: true,
+          snapshotHash: 'snap-fail-detail',
+          checks: [
+            { code: 'VOUCHER_TO_SOURCE', name: '账证核对', status: 'passed', draftCount: 1, pendingReviewCount: 0, orphanVoucherCount: 0 },
+            { code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'passed', debit: '5.00', credit: '5.00' },
+            { code: 'BOOK_TO_ACTUAL', name: '账实核对', status: 'passed', unreconciledBankCount: 0, issues: [] },
+            { code: 'LEDGER_TO_REPORT', name: '账表核对', status: 'passed', issues: [] },
+            { code: 'REPORT_TO_TAX', name: '申报校验', status: 'passed', missingRuleVersionCount: 0 },
+          ],
+        }
+      }
+      return { items: [], records: [], summary: {} }
+    })
+
+    harness.post.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/ai-suggest') return { suggestions: [] }
+      if (url === '/api/invoices/prior-payment/candidates') return { candidates: {} }
+      if (url.includes('/close')) {
+        const err: any = new Error('Conflict')
+        err.response = {
+          status: 409,
+          data: {
+            detail: {
+              code: 'CLOSE_CHECK_FAILED',
+              context: {
+                checks: [
+                  {
+                    code: 'LEDGER_TO_REPORT',
+                    name: '账表核对',
+                    status: 'blocking',
+                    uiStatus: 'blocked',
+                    issues: [{ level: 'error', message: '资产负债表借贷差额 -5.00' }],
+                  },
+                ],
+              },
+            },
+          },
+        }
+        throw err
+      }
+      return {}
+    })
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+    await (wrapper.vm as any).runClosing(true)
+    await flushPromises()
+
+    expect(harness.error).toHaveBeenCalledWith(
+      expect.stringContaining('账表核对：资产负债表借贷差额 -5.00'),
+    )
+    expect(harness.error).toHaveBeenCalledWith(
+      expect.stringContaining('本次自动过账已一并回滚'),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('blocks advancing from step 2 to step 3 and blocks closing while pending entries exist', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    const entries = reactive<any[]>([
+      {
+        id: 'e-pend-inc-1',
+        title: '发票-杭州惠保信网络科技有限公司',
+        buyer_name: '上海豹云网络信息服务有限公司',
+        direction: 'income',
+        amount: 21691.58,
+        occurDate: `${month}-07`,
+        category: '主营业务收入',
+        source: 'invoice_import',
+        invoiceNumber: 'INV-PEND-1',
+        billingStatus: 'has_invoice',
+        voucherStatus: 'draft',
+        voucherLines: {
+          debit: [{ accountCode: '1122', accountName: '应收账款', amount: 21691.58 }],
+          credit: [{ accountCode: '5001', accountName: '主营业务收入', amount: 21691.58 }],
+        },
+      },
+    ])
+    const postCalls: string[] = []
+    harness.store = reactive({
+      entries,
+      activeEntries: entries,
+      fetchEntries: vi.fn(async () => entries),
+      updateEntry: vi.fn(),
+    })
+    harness.dialog.warning.mockImplementation((opts: any) => {
+      if (String(opts?.title || '') === '本月还有单据未上传') {
+        opts.onPositiveClick?.()
+        opts.onAfterLeave?.()
+      }
+    })
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/company/setup') return { id: 'co-1', setupCompleted: true, currentPeriod: month, vatType: 'small_scale' }
+      if (url === '/api/bank/statements') return { items: [] }
+      if (url === '/api/bank/reconciliation-health') return { summary: { highRiskCount: 0, warningCount: 0 } }
+      if (url.includes('/close-checks')) {
+        return {
+          periodStatus: 'open',
+          canClose: true,
+          snapshotHash: 'snap-pend',
+          checks: [
+            { code: 'VOUCHER_TO_SOURCE', name: '账证核对', status: 'passed', draftCount: 1, pendingReviewCount: 0, orphanVoucherCount: 0 },
+            { code: 'LEDGER_TO_LEDGER', name: '账账核对', status: 'passed', debit: '21691.58', credit: '21691.58' },
+            { code: 'BOOK_TO_ACTUAL', name: '账实核对', status: 'passed', unreconciledBankCount: 0, issues: [] },
+            { code: 'LEDGER_TO_REPORT', name: '账表核对', status: 'passed', issues: [] },
+            { code: 'REPORT_TO_TAX', name: '申报校验', status: 'passed', missingRuleVersionCount: 0 },
+          ],
+        }
+      }
+      return { items: [], records: [], summary: {} }
+    })
+    harness.post.mockImplementation(async (url: string) => {
+      postCalls.push(url)
+      if (url === '/api/bank/ai-suggest') return { suggestions: [] }
+      if (url === '/api/invoices/prior-payment/candidates') return { candidates: {} }
+      return {}
+    })
+    harness.patch.mockImplementation(async (_url: string, payload: any) => {
+      entries[0] = { ...entries[0], ...payload }
+      return { entry: entries[0] }
+    })
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+    expect(wrapper.text()).toContain('发票-上海豹云网络信息服务有限公司')
+    expect(wrapper.text()).not.toContain('发票-杭州惠保信网络科技有限公司')
+
+    // 从第 1 步进入第 2 步
+    await wrapper.findAll('.n-step')[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('待确认款项的单据 (1)')
+    expect(wrapper.text()).toContain('发票-上海豹云网络信息服务有限公司')
+    expect(wrapper.text()).not.toContain('发票-杭州惠保信网络科技有限公司')
+
+    // 点击底部「下一步：前往关账检查」应被拦截，仍停留在第 2 步
+    const footerNextBtn = wrapper.findAll('button').find(b => b.text().includes('下一步：前往关账检查'))
+    expect(footerNextBtn).toBeDefined()
+    await footerNextBtn!.trigger('click')
+    await flushPromises()
+    expect(harness.warning).toHaveBeenCalledWith(expect.stringContaining('待确认款项去向'))
+    expect(wrapper.text()).toContain('第二步：银行流水智能对账与配平')
+
+    // 点击顶部第 3 步步骤条也应被拦截
+    await wrapper.findAll('.n-step')[2]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('第二步：银行流水智能对账与配平')
+
+    // 即使程序跳到第 3 步，closingReady 也必须为 false，展示待确认阻断任务，且 runClosing 拒发 /close
+    ;(wrapper.vm as any).currentStep = 3
+    await flushPromises()
+    expect((wrapper.vm as any).closingReady).toBe(false)
+    expect(wrapper.text()).toContain('还有 1 笔单据待确认款项去向')
+    await (wrapper.vm as any).runClosing(true)
+    await flushPromises()
+    expect(postCalls.some(url => url.includes('/close'))).toBe(false)
+    expect(wrapper.text()).toContain('第二步：银行流水智能对账与配平')
+
+    // 确认款项去向（点选「客户未付款」并在展开面板点击「认可入账」）清空 pendingEntryList 后，可正常进入第 3 步
+    const unpaidBtn = wrapper.findAll('button').find(b => b.text().includes('客户未付款'))
+    expect(unpaidBtn).toBeDefined()
+    await unpaidBtn!.trigger('click')
+    await flushPromises()
+    const confirmPendingBtn = wrapper.findAll('.pending-entry-plan button').find(b => b.text().includes('认可入账'))
+    expect(confirmPendingBtn).toBeDefined()
+    await confirmPendingBtn!.trigger('click')
+    await flushPromises()
+    expect((wrapper.vm as any).pendingEntryList).toHaveLength(0)
+
+    const readyNextBtn = wrapper.findAll('button').find(b => b.text().includes('下一步：前往关账检查'))
+    expect(readyNextBtn).toBeDefined()
+    await readyNextBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('第三步：核对并封存本月账册')
+
+    wrapper.unmount()
+  })
+
+  it('prepaidOffsets 探测到 2203 挂账时展示建议条、冲减科目下拉并传递 offsetAccountCode，且前期已付款空态明确分流提示', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    const entries: any[] = reactive([
+      {
+        id: 'entry-saio-10',
+        occurDate: `${month}-15`,
+        period: month,
+        title: '发票-湖北赛欧企业咨询有限公司',
+        direction: 'expense',
+        category: '咨询费',
+        amount: 1200,
+        status: 'draft',
+        voucherStatus: 'draft',
+        source: 'invoice_import',
+        invoiceNumber: 'INV-SAIO-01',
+        billingStatus: '',
+      },
+    ])
+    harness.route.value.query = { step: '2' }
+    harness.store = reactive({ activeEntries: entries, fetchEntries: vi.fn(async () => {}) })
+    const previewPayloads: any[] = []
+    const patchPayloads: any[] = []
+
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/statements') return { items: [] }
+      if (url === '/api/bank/reconciliation-health') return { summary: { highRiskCount: 0, warningCount: 0 } }
+      if (url.includes('/close-checks')) return { periodStatus: 'open', canClose: false }
+      return { items: [], records: [], summary: {} }
+    })
+    harness.post.mockImplementation(async (url: string, data?: any) => {
+      if (url === '/api/bank/ai-suggest') return { suggestions: [] }
+      if (url === '/api/invoices/prior-payment/candidates') {
+        return {
+          candidates: {},
+          prepaidOffsets: {
+            'entry-saio-10': [
+              {
+                accountCode: '2203',
+                accountName: '预收账款',
+                partnerId: 'partner-saio',
+                partnerName: '湖北赛欧企业咨询有限公司',
+                availableBalance: '1200.00',
+                coversFullAmount: true,
+                exactAmountMatch: true,
+                isMisclassified: true,
+              },
+            ],
+          },
+        }
+      }
+      if (url.includes('/voucher-preview')) {
+        previewPayloads.push(data)
+        const offsetCode = data?.offsetAccountCode || '1123'
+        return {
+          entryId: 'entry-saio-10',
+          category: data?.category || '咨询费',
+          source: 'rule',
+          debit: [{ accountCode: '5602011', accountName: '管理费用-咨询费', amount: '1200.00' }],
+          credit: [
+            {
+              accountCode: offsetCode,
+              accountName: offsetCode === '2203' ? '预收账款' : '预付账款',
+              amount: '1200.00',
+              partnerName: '湖北赛欧企业咨询有限公司',
+            },
+          ],
+          warnings: [],
+        }
+      }
+      return {}
+    })
+    harness.patch.mockImplementation(async (_url: string, payload: any) => {
+      patchPayloads.push(payload)
+      entries[0] = { ...entries[0], ...payload }
+      return { entry: entries[0] }
+    })
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+
+    // 1) 空态分流文案：点「前期已付款」展开空态，提示改选「预存扣款」
+    const priorPaidBtn = wrapper.find('.pending-entry-card').findAll('button').find(b => b.text().includes('前期已付款'))
+    expect(priorPaidBtn).toBeDefined()
+    await priorPaidBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.prior-paid-panel').text()).toContain('若款项来自期初余额或前期预付挂账（尚未计入费用），请改选「预存扣款」冲抵预付/往来余额')
+
+    // 2) prepaidOffsets 建议条展示并一键展开预存扣款（默认选中 2203）
+    expect(wrapper.text()).toContain('检测到 2203 预收账款（湖北赛欧企业咨询有限公司）有前期借方挂账')
+    const offsetBtn = wrapper.findAll('button').find(b => b.text().includes('冲抵该预付挂账'))
+    expect(offsetBtn).toBeDefined()
+    await offsetBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.pending-entry-plan-offset').exists()).toBe(true)
+    expect(previewPayloads.some(p => p?.payer === 'prepaid_deduct' && p?.offsetAccountCode === '2203')).toBe(true)
+
+    // 3) 点击「认可入账」应携带 payer=prepaid_deduct 与 offsetAccountCode=2203
+    const confirmBtn = wrapper.findAll('.pending-entry-plan button').find(b => b.text().includes('认可入账'))
+    expect(confirmBtn).toBeDefined()
+    await confirmBtn!.trigger('click')
+    await flushPromises()
+
+    expect(patchPayloads).toHaveLength(1)
+    expect(patchPayloads[0]).toMatchObject({
+      payer: 'prepaid_deduct',
+      offsetAccountCode: '2203',
+    })
+
+    wrapper.unmount()
+  })
+})
+
+describe('closing wizard reopened period notice', () => {
+  it('explains that posted business vouchers stay posted after a reopen', async () => {
+    harness.route.value.query = { step: '2' }
+    harness.store = reactive({ activeEntries: [], fetchEntries: vi.fn(async () => {}) })
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/statements') return { items: [] }
+      if (url === '/api/bank/reconciliation-health') return { summary: { highRiskCount: 0, warningCount: 0 } }
+      if (url.includes('/close-checks')) return { periodStatus: 'reopened', canClose: false }
+      return { items: [], records: [], summary: {} }
+    })
+    harness.post.mockImplementation(async () => ({}))
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('本期曾关账后反结账')
+    expect(wrapper.text()).toContain('已过账的业务凭证仍保持过账，不会退回草稿')
+    const voucherBtn = wrapper.findAll('button').find(button => button.text().includes('去记账凭证'))!
+    expect(voucherBtn).toBeTruthy()
+    await voucherBtn.trigger('click')
+    expect(harness.push).toHaveBeenCalledWith('/vouchers')
+
+    wrapper.unmount()
+  })
+})
+
+describe('closing wizard confirmed disposition posting status', () => {
+  it('marks posted confirmed entries and explains why 重新选择 is unavailable', async () => {
+    const previousMonth = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1)
+    const month = `${previousMonth.getFullYear()}-${String(previousMonth.getMonth() + 1).padStart(2, '0')}`
+    const entries = reactive<any[]>([{
+      id: 'e-posted-invoice',
+      title: '发票-广州合利宝支付科技有限公司',
+      direction: 'expense',
+      amount: 22.02,
+      occurDate: `${month}-14`,
+      category: '信息技术服务费',
+      source: 'invoice_import',
+      invoiceNumber: 'INV-POSTED-1',
+      billingStatus: '',
+      voucherStatus: 'posted',
+      voucherRef: 'VOU-202610-000008',
+      payer: 'platform_fee_deduct',
+    }])
+    harness.route.value.query = { step: '2' }
+    harness.store = reactive({ activeEntries: entries, fetchEntries: vi.fn(async () => {}) })
+    harness.get.mockImplementation(async (url: string) => {
+      if (url === '/api/bank/statements') return { items: [] }
+      if (url === '/api/bank/reconciliation-health') return { summary: { highRiskCount: 0, warningCount: 0 } }
+      if (url.includes('/close-checks')) return { periodStatus: 'reopened', canClose: false }
+      return { items: [], records: [], summary: {} }
+    })
+    harness.post.mockImplementation(async () => ({}))
+
+    const wrapper = mount(ClosingWizard)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已确认入账去向的单据 (1)')
+    expect(wrapper.text()).toContain('未过账可直接重新选择，已过账需到记账凭证红冲')
+    const confirmedHeader = wrapper.findAll('.n-collapse-item__header-main')
+      .find(header => header.text().includes('已确认入账去向的单据'))!
+    await confirmedHeader.trigger('click')
+    await flushPromises()
+    const card = wrapper.find('.pending-entry-card')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('已过账')
+    expect(card.findAll('button').some(button => button.text().includes('重新选择'))).toBe(false)
 
     wrapper.unmount()
   })

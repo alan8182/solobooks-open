@@ -5,11 +5,18 @@ import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
+  NCheckbox,
+  NCheckboxGroup,
+  NModal,
+  NRadioButton,
+  NRadioGroup,
+  NSpace,
   useMessage,
 } from 'naive-ui'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
 import {
   applyTaxSchedule,
+  buildTaxRegistrationTemplate,
   createTaxRegistration,
   deactivateTaxRegistration,
   diffTaxSchedule,
@@ -37,12 +44,31 @@ const loading = ref(false)
 const saving = ref(false)
 const importing = ref(false)
 const importVisible = ref(false)
+const templateModalVisible = ref(false)
+const templateSaving = ref(false)
+const templateForm = ref<{
+  urbanTaxRate: number
+  vatCycle: 'quarter' | 'month'
+  specialFees: string[]
+}>({
+  urbanTaxRate: 0.07,
+  vatCycle: 'quarter',
+  specialFees: [],
+})
 
 const year = ref(new Date().getFullYear())
 const rows = ref<TaxRegistrationRow[]>([])
-const stats = ref<{ total: number; active: number; groups: Record<string, number> }>({
+const stats = ref<{
+  total: number
+  active: number
+  verifiedCount?: number
+  templateOnly?: boolean
+  groups: Record<string, number>
+}>({
   total: 0,
   active: 0,
+  verifiedCount: 0,
+  templateOnly: false,
   groups: {},
 })
 const preview = ref<SchedulePreview | null>(null)
@@ -85,6 +111,11 @@ onMounted(() => {
 
 // ── 展示计算 ──────────────────────────────────────────────────────────────
 const vatCycleText = computed(() => (preview.value?.cycles?.vat === 'month' ? '月报' : '季报'))
+const isTemplateOnly = computed(() => {
+  if (typeof stats.value.templateOnly === 'boolean' && stats.value.templateOnly) return true
+  const activeRows = rows.value.filter((item) => item.status === 'active')
+  return activeRows.length > 0 && activeRows.every((item) => item.source === 'template')
+})
 
 function goToDashboard() {
   router.push('/')
@@ -163,6 +194,42 @@ async function applyNow() {
     message.error(accountingErrorText(error, '重算失败'))
   }
 }
+
+function openTemplateModal() {
+  templateForm.value = {
+    urbanTaxRate: 0.07,
+    vatCycle: preview.value?.cycles?.vat === 'month' ? 'month' : 'quarter',
+    specialFees: [],
+  }
+  templateModalVisible.value = true
+}
+
+async function handleConfirmTemplate() {
+  if (templateSaving.value) return
+  templateSaving.value = true
+  try {
+    const tpl = await buildTaxRegistrationTemplate({
+      vatCycle: templateForm.value.vatCycle,
+      urbanTaxRate: templateForm.value.urbanTaxRate,
+      includeCultureFee: templateForm.value.specialFees.includes('culture_fee'),
+      includeWaterFund: templateForm.value.specialFees.includes('water_fund'),
+      includeDisabilityFund: templateForm.value.specialFees.includes('disability_fund'),
+    })
+    const result = await importTaxRegistrations(tpl.rows, 'replace', 'template')
+    templateModalVisible.value = false
+    try {
+      await applyTaxSchedule(year.value)
+    } catch {
+      // ignore non-blocking refresh error
+    }
+    message.success(`${summarizeImport(result)}；已暂启小微申报日历（正式报税前请对照电子税局核准）`)
+    await load()
+  } catch (error) {
+    message.error(accountingErrorText(error, '暂启小微模板失败'))
+  } finally {
+    templateSaving.value = false
+  }
+}
 </script>
 
 <template>
@@ -184,6 +251,39 @@ async function applyNow() {
           <span>建账必备 · 只需确认一次</span>
         </div>
         <h3 class="guide-title">还没有同步税局认定表</h3>
+        <p class="guide-subtitle">
+          税费种认定表是税务局给每家公司核定的专属「报税清单」——平时记账不受影响，但正式报税前同步一次，全年申报才不会漏项或算错税率。
+        </p>
+      </div>
+
+      <div class="why-sync-strip">
+        <div class="why-sync-item">
+          <i class="ri-file-list-3-line why-sync-icon" aria-hidden="true" />
+          <div class="why-sync-body">
+            <div class="why-sync-title">决定报什么，防漏报逾期</div>
+            <p class="why-sync-desc">
+              同为小规模，有的行业多了文化事业建设费、部分省份随征水利建设基金或印花税；哪怕应纳税额为 0 元，未申报也会记逾期。
+            </p>
+          </div>
+        </div>
+        <div class="why-sync-item">
+          <i class="ri-percent-line why-sync-icon" aria-hidden="true" />
+          <div class="why-sync-body">
+            <div class="why-sync-title">决定按几折算，防税率偏差</div>
+            <p class="why-sync-desc">
+              城建税按注册地分市区 7% / 县镇 5% / 其他 1%，还有地方减免口径差异，同步后附加税才能算准。
+            </p>
+          </div>
+        </div>
+        <div class="why-sync-item">
+          <i class="ri-calendar-event-line why-sync-icon" aria-hidden="true" />
+          <div class="why-sync-body">
+            <div class="why-sync-title">决定何时报，同步一次管全年</div>
+            <p class="why-sync-desc">
+              多数小规模按季报，但也有企业核定增值税按月报；花 1 分钟同步一次，全年申报清单和截止提醒自动对齐。
+            </p>
+          </div>
+        </div>
       </div>
 
       <div class="channels-grid">
@@ -243,7 +343,17 @@ async function applyNow() {
               <div class="meta-item"><i class="ri-check-line" /> 避免猜错城建税率与品目，保持账套真实</div>
             </div>
           </div>
-          <div class="channel-action">
+          <div class="channel-action channel-action--split">
+            <NButton
+              size="medium"
+              type="primary"
+              secondary
+              class="channel-btn"
+              @click="openTemplateModal"
+            >
+              <template #icon><i class="ri-list-check-3" /></template>
+              先按小微模板暂启（10 秒勾选）
+            </NButton>
             <NButton
               size="medium"
               class="channel-btn"
@@ -302,6 +412,25 @@ async function applyNow() {
           </div>
         </div>
       </div>
+
+      <!-- 模板暂估提醒：明确区分「暂估口径」与「电子税局核定」 -->
+      <NAlert
+        v-if="isTemplateOnly"
+        type="warning"
+        :bordered="false"
+        class="block-alert"
+        :show-icon="true"
+      >
+        <template #header>当前使用小微模板暂估口径（尚未核对电子税务局）</template>
+        <div class="template-verify-row">
+          <span>
+            正式报税前请同步电子税务局认定表，核准城建税率（7%/5%/1%）、文化事业建设费、水利建设基金及印花税品目，避免漏报或税率偏差。
+          </span>
+          <NButton size="tiny" type="warning" secondary @click="openImport">
+            去同步税局认定
+          </NButton>
+        </div>
+      </NAlert>
 
       <!-- 异常与主体类型不一致冲突提示 -->
       <NAlert
@@ -367,6 +496,55 @@ async function applyNow() {
       @update:show="importVisible = $event"
       @import="handleConfirmImport"
     />
+
+    <!-- 10 秒勾选暂启弹窗（仅填 3 项地域/行业差异，不掩盖核准状态） -->
+    <NModal v-model:show="templateModalVisible" preset="card" title="按小微常规口径暂启（3 项确认）" style="width: 520px; max-width: 94vw;">
+      <div class="template-modal-body">
+        <p class="template-modal-lead">
+          同为小规模，不同地区和行业最容易有差异的就是下面 3 项；先按实际情况勾选，平时记账与征期提醒就能更贴近你家公司。
+        </p>
+
+        <div class="template-question">
+          <div class="template-question-label">1. 城市维护建设税税率（按公司注册地）</div>
+          <NRadioGroup v-model:value="templateForm.urbanTaxRate" size="small">
+            <NRadioButton :value="0.07">市区 7%（默认）</NRadioButton>
+            <NRadioButton :value="0.05">县城 / 镇 5%</NRadioButton>
+            <NRadioButton :value="0.01">其他地区 1%</NRadioButton>
+          </NRadioGroup>
+        </div>
+
+        <div class="template-question">
+          <div class="template-question-label">2. 是否涉及以下地方/行业费种（不涉则不选）</div>
+          <NCheckboxGroup v-model:value="templateForm.specialFees">
+            <NSpace vertical :size="6">
+              <NCheckbox value="culture_fee">文化事业建设费（广告服务、娱乐服务适用）</NCheckbox>
+              <NCheckbox value="water_fund">水利建设基金（部分省份按收入随征）</NCheckbox>
+              <NCheckbox value="disability_fund">残疾人就业保障金（30 人以下小微免征，仍需申报地区可选）</NCheckbox>
+            </NSpace>
+          </NCheckboxGroup>
+        </div>
+
+        <div class="template-question">
+          <div class="template-question-label">3. 增值税申报周期</div>
+          <NRadioGroup v-model:value="templateForm.vatCycle" size="small">
+            <NRadioButton value="quarter">按季申报（小规模默认）</NRadioButton>
+            <NRadioButton value="month">按月申报</NRadioButton>
+          </NRadioGroup>
+        </div>
+
+        <p class="template-modal-note">
+          以上仅作日常记账与征期暂估，页面会保留「模板暂估」标识；正式报税前请对照电子税务局核准。
+        </p>
+      </div>
+      <template #footer>
+        <div class="template-modal-footer">
+          <NButton size="small" @click="templateModalVisible = false">取消</NButton>
+          <NButton size="small" type="primary" :loading="templateSaving" @click="handleConfirmTemplate">
+            确认暂启
+          </NButton>
+        </div>
+      </template>
+    </NModal>
   </div>
 </template>
 
@@ -402,7 +580,7 @@ async function applyNow() {
 .guide-header {
   text-align: center;
   max-width: 600px;
-  margin: 0 auto 28px;
+  margin: 0 auto 20px;
 }
 .guide-badge {
   display: inline-flex;
@@ -422,6 +600,45 @@ async function applyNow() {
   font-weight: 700;
   color: var(--solo-text-primary);
   letter-spacing: -0.01em;
+}
+.guide-subtitle {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--solo-text-secondary);
+}
+.why-sync-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.why-sync-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border);
+}
+.why-sync-icon {
+  flex-shrink: 0;
+  font-size: 16px;
+  color: var(--solo-primary);
+  margin-top: 1px;
+}
+.why-sync-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+  margin-bottom: 4px;
+}
+.why-sync-desc {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--solo-text-secondary);
+  margin: 0;
 }
 .channels-grid {
   display: grid;
@@ -607,6 +824,56 @@ async function applyNow() {
   color: var(--solo-text-muted);
 }
 
+.channel-action--split {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.template-verify-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.template-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.template-modal-lead {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--solo-text-secondary);
+}
+
+.template-question-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+  margin-bottom: 8px;
+}
+
+.template-modal-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--solo-warning-bg);
+  color: var(--solo-warning);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.template-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 @media (max-width: 992px) {
   .ready-metrics-grid {
     grid-template-columns: repeat(2, 1fr);
@@ -614,6 +881,9 @@ async function applyNow() {
 }
 
 @media (max-width: 768px) {
+  .why-sync-strip {
+    grid-template-columns: 1fr;
+  }
   .channels-grid {
     grid-template-columns: 1fr;
   }

@@ -272,7 +272,7 @@ async def _cross_check(
             return True
         voucher = entry.get("voucherLines") or {}
         for line in (voucher.get("credit") or []):
-            if str(line.get("accountCode") or "") in {"5001", "5051", "1012001", "1012002", "1012"}:
+            if str(line.get("accountCode") or "") in {"5001", "5051", "1012001", "1012002", "1012099", "1012"}:
                 return True
         return False
 
@@ -780,6 +780,8 @@ async def build_filing_package(
         "period": package_period,
         "taxRegistrations": {
             "synced": bool(registrations),
+            "templateOnly": bool(registrations) and all(r.get("source") == "template" for r in registrations),
+            "verified": any(r.get("source") != "template" for r in registrations),
             "count": len(registrations),
             "groups": sorted(active_groups) if active_groups else [],
         },

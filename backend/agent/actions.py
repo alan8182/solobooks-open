@@ -102,6 +102,7 @@ async def create_action(
     if action_type not in (
         "propose_voucher",
         "propose_vouchers",
+        "propose_manual_voucher",
         "propose_match",
         "propose_accrual",
         "propose_company_setup",
@@ -109,6 +110,12 @@ async def create_action(
         raise ValueError(f"unsupported action_type: {action_type}")
     if action_type == "propose_vouchers" and not _batch_items(payload):
         raise ValueError("propose_vouchers payload items is empty")
+    if action_type == "propose_manual_voucher":
+        lines = payload.get("lines")
+        if not isinstance(lines, list) or len(lines) < 2:
+            raise ValueError("propose_manual_voucher 需要至少一借一贷两行分录 lines")
+        if not str(payload.get("title") or "").strip():
+            raise ValueError("propose_manual_voucher 需要摘要 title")
     if action_type == "propose_match" and not (payload.get("statementId") and payload.get("entryIds")):
         raise ValueError("propose_match 需要 statementId 与 entryIds")
     if action_type == "propose_accrual" and payload.get("kind") not in (
@@ -338,6 +345,38 @@ async def approve_action(
                 status_code=422,
                 detail="结账修复动作只能按系统快照执行，不能修改金额、日期或科目字段",
             )
+        elif row.action_type == "propose_manual_voucher" and edit_map:
+            raise HTTPException(
+                status_code=422,
+                detail="调账凭证确认卡不支持直接改行；如需调整请放弃后重新起草或在「记账凭证 → 科目重分类」录入",
+            )
+        elif row.action_type == "propose_manual_voucher":
+            from services.manual_voucher_service import create_manual_voucher
+
+            payload = row.payload or {}
+            entry = await create_manual_voucher(
+                session,
+                title=str(payload.get("title") or row.title or "").strip(),
+                occur_date=str(payload.get("occurDate") or "").strip() or None,
+                reason=str(payload.get("reason") or (row.evidence or {}).get("note") or "").strip(),
+                lines=payload.get("lines") or [],
+                company_id=company_id,
+                user_id=user_id,
+                request_id=f"agent-action-{row.id}",
+                confirm=True,
+                allow_backfill=allow_backfill,
+                backfill_reason=backfill_reason,
+                source="agent_manual_adjustment",
+            )
+            result = {
+                "entryId": entry.id,
+                "voucherStatus": entry.status,
+                "voucherRef": entry.voucher_no,
+                "title": entry.summary,
+                "amount": str(payload.get("amount") or ""),
+                "occurDate": entry.occurred_on.isoformat(),
+                "lines": list(payload.get("lines") or []),
+            }
         elif row.action_type in ("propose_voucher", "propose_vouchers"):
             result = await _approve_voucher_items(
                 session,

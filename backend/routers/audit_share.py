@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from deps.auth import AuthContext, require_auth, require_posting_role
+from db.session import session_scope
 from services import audit_share_public, audit_share_service
 
 logger = logging.getLogger(__name__)
@@ -31,13 +32,13 @@ public_router = APIRouter(prefix="/api/share", tags=["audit-share"])
 # ---------------------------------------------------------------------------
 
 class CreateShareRequest(BaseModel):
-    month: str = Field(..., description="体检月份 YYYY-MM")
+    month: str = Field(..., description="体检周期 YYYY-MM 或 YYYY-Qn")
     anonymized: bool = True
     expiresInDays: int = 30  # 7/30/90/0（0=永久）
 
 
 class PreviewShareRequest(BaseModel):
-    month: str
+    month: str = Field(..., description="体检周期 YYYY-MM 或 YYYY-Qn")
     anonymized: bool = True
 
 
@@ -71,12 +72,23 @@ async def create_share(req: CreateShareRequest, ctx: AuthContext = Depends(requi
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception:  # noqa: BLE001
         logger.exception("create audit share failed company=%s", ctx.company_id)
         raise HTTPException(status_code=500, detail="生成体检快照失败，请稍后重试") from None
     overview["url"] = f"/share/{token}"
     overview["token"] = token
     return overview
+
+
+@owner_router.get("/entitlement")
+async def get_share_entitlement(ctx: AuthContext = Depends(require_auth)):
+    """返回当前企业协审链接的商业化权益与白名单状态（必须注册在 /{share_id} 之前）。"""
+    async with session_scope() as session:
+        return await audit_share_service.check_audit_share_entitlement(
+            session, ctx.company_id, ctx.user_id
+        )
 
 
 @owner_router.post("/preview")
@@ -86,6 +98,8 @@ async def preview_share(req: PreviewShareRequest, ctx: AuthContext = Depends(req
         return await audit_share_service.preview_snapshot(
             ctx.company_id, ctx.user_id, req.month, anonymized=req.anonymized
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception:  # noqa: BLE001
         logger.exception("preview audit share failed company=%s", ctx.company_id)
         raise HTTPException(status_code=500, detail="生成预览失败，请稍后重试") from None

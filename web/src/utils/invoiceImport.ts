@@ -4,6 +4,8 @@
  */
 
 import { joinPayer, splitPayer, type PayerKind } from './fundsChannel'
+import { formatMoney } from './format'
+import type { PreOpeningSummary } from '@/api/invoice'
 
 /** 发票导入确认卡片的付款方选项：默认公司账户，只有用户选垫付才改凭证对手方。 */
 export const INVOICE_PAYER_OPTIONS: Array<{ label: string; value: PayerKind }> = [
@@ -42,6 +44,10 @@ export interface InvoicePreviewSource {
   suggestedCategoryReason?: unknown
   direction?: unknown
   payer?: unknown
+  is_duplicate?: unknown
+  is_pre_opening?: unknown
+  pre_opening_reason?: 'pre_opening' | 'before_start_date' | null
+  pre_opening_days_before?: number | null
   [key: string]: unknown
 }
 
@@ -59,6 +65,7 @@ export interface InvoicePreviewRow extends InvoicePreviewSource {
   _categoryHint: string
   _categorySource: InvoiceCategorySource
   _payer: InvoicePayerState
+  _backfillPriorPeriod: boolean
 }
 
 /**
@@ -105,7 +112,179 @@ export function invoicePreviewRow(row: InvoicePreviewSource): InvoicePreviewRow 
         : '',
     _categorySource: categorySource,
     _payer: initialInvoicePayer(row.payer),
+    _backfillPriorPeriod: false,
   }
+}
+
+/**
+ * 预览行是否允许进入本次入账：
+ * - 重复发票永远跳过；
+ * - 早于已过账期初日期的发票默认跳过，仅当用户显式勾选「补记到当期」才允许入账。
+ */
+export function isInvoiceRowImportable(row: {
+  is_duplicate?: unknown
+  is_pre_opening?: unknown
+  _backfillPriorPeriod?: unknown
+}): boolean {
+  if (row.is_duplicate) return false
+  if (row.is_pre_opening && !row._backfillPriorPeriod) return false
+  return true
+}
+
+/**
+ * 发给后端的补记标记：仅当早于期初日且用户显式勾选时携带 backfillPriorPeriod=true。
+ */
+export function invoiceBackfillPayload(row: {
+  is_pre_opening?: unknown
+  _backfillPriorPeriod?: unknown
+}): { backfillPriorPeriod?: boolean } {
+  return row.is_pre_opening && row._backfillPriorPeriod
+    ? { backfillPriorPeriod: true }
+    : {}
+}
+
+export function preOpeningCutoffLabel(kind?: string | null): string {
+  if (kind === 'start_date') return '账套启用日期'
+  if (kind === 'both') return '期初/启用日期'
+  return '期初余额日期'
+}
+
+export function preOpeningRowTagText(row: {
+  pre_opening_reason?: unknown
+  _backfillPriorPeriod?: unknown
+}): string {
+  if (row._backfillPriorPeriod) return '补记到当期'
+  if (row.pre_opening_reason === 'before_start_date') return '早于启用日·默认跳过'
+  return '早于期初·默认跳过'
+}
+
+function toCents(val: unknown): number {
+  if (val === null || val === undefined || val === '') return 0
+  const cleaned = typeof val === 'number' ? val : Number(String(val).replace(/,/g, '').trim())
+  if (!Number.isFinite(cleaned)) return 0
+  return Math.round(cleaned * 100)
+}
+
+function centsToText(cents: number): string {
+  return (cents / 100).toFixed(2)
+}
+
+/**
+ * 实时汇总预览中将被默认跳过的历史发票（排除重复行与已勾选补记的行）。
+ * 使用整数分累加避免 JS 浮点漂移，与后端 pre_opening_summary 保持同构。
+ */
+export function summarizePreOpeningRows(
+  rows: Array<{
+    is_duplicate?: unknown
+    is_pre_opening?: unknown
+    _backfillPriorPeriod?: unknown
+    _direction?: unknown
+    direction?: unknown
+    invoice_date?: unknown
+    total_amount?: unknown
+    amount?: unknown
+    tax_amount?: unknown
+  }>,
+): PreOpeningSummary {
+  const months = new Set<string>()
+  let count = 0
+  let incomeCount = 0
+  let incomeCents = 0
+  let incomeExclCents = 0
+  let expenseCount = 0
+  let expenseCents = 0
+
+  for (const row of rows) {
+    if (row.is_duplicate || !row.is_pre_opening || row._backfillPriorPeriod) continue
+    count += 1
+    const match = String(row.invoice_date ?? '').trim().match(/^(\d{4})[-/](\d{1,2})/)
+    if (match) {
+      months.add(`${match[1]}-${match[2].padStart(2, '0')}`)
+    }
+    const direction = String(row._direction || row.direction || 'expense').trim()
+    const rawAmount =
+      row.total_amount !== undefined && row.total_amount !== null && String(row.total_amount).trim() !== ''
+        ? row.total_amount
+        : row.amount
+    const amountCents = toCents(rawAmount)
+    const taxCents = toCents(row.tax_amount)
+    const exclCents = Math.abs(taxCents) <= Math.abs(amountCents) ? amountCents - taxCents : amountCents
+
+    if (direction === 'income') {
+      incomeCount += 1
+      incomeCents += amountCents
+      incomeExclCents += exclCents
+    } else if (direction === 'expense') {
+      expenseCount += 1
+      expenseCents += amountCents
+    }
+  }
+
+  return {
+    count,
+    months: [...months].sort(),
+    incomeCount,
+    incomeAmount: centsToText(incomeCents),
+    incomeExclTax: centsToText(incomeExclCents),
+    expenseCount,
+    expenseAmount: centsToText(expenseCents),
+  }
+}
+
+export function formatMonthSpan(months: string[]): string {
+  if (!Array.isArray(months) || months.length === 0) return ''
+  if (months.length === 1) return months[0]
+  return `${months[0]} ~ ${months[months.length - 1]}`
+}
+
+export function mergePreOpeningSummaries(
+  summaries: Array<PreOpeningSummary | null | undefined>,
+): PreOpeningSummary | null {
+  const valid = summaries.filter((s): s is PreOpeningSummary => Boolean(s && s.count > 0))
+  if (valid.length === 0) return null
+  const months = new Set<string>()
+  let count = 0
+  let incomeCount = 0
+  let incomeCents = 0
+  let incomeExclCents = 0
+  let expenseCount = 0
+  let expenseCents = 0
+  for (const item of valid) {
+    count += item.count
+    incomeCount += item.incomeCount
+    incomeCents += toCents(item.incomeAmount)
+    incomeExclCents += toCents(item.incomeExclTax)
+    expenseCount += item.expenseCount
+    expenseCents += toCents(item.expenseAmount)
+    for (const m of item.months || []) months.add(m)
+  }
+  return {
+    count,
+    months: [...months].sort(),
+    incomeCount,
+    incomeAmount: centsToText(incomeCents),
+    incomeExclTax: centsToText(incomeExclCents),
+    expenseCount,
+    expenseAmount: centsToText(expenseCents),
+  }
+}
+
+export function formatPreOpeningSummaryText(summary: PreOpeningSummary | null | undefined): string {
+  if (!summary || summary.count <= 0) return ''
+  const parts: string[] = []
+  if (summary.incomeCount > 0) {
+    const inclText = formatMoney(Number(summary.incomeAmount) || 0)
+    const exclDiffers =
+      summary.incomeExclTax !== undefined &&
+      summary.incomeExclTax !== '' &&
+      summary.incomeExclTax !== summary.incomeAmount
+    const exclPart = exclDiffers ? `（不含税 ${formatMoney(Number(summary.incomeExclTax) || 0)}）` : ''
+    parts.push(`销项 ${summary.incomeCount} 张 ${inclText}${exclPart}`)
+  }
+  if (summary.expenseCount > 0) {
+    parts.push(`进项 ${summary.expenseCount} 张 ${formatMoney(Number(summary.expenseAmount) || 0)}`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : `共 ${summary.count} 张`
 }
 
 /**
@@ -221,4 +400,31 @@ export function canDeleteInvoiceLedgerRow(row: {
     return status === 'draft' || status === 'pending_review'
   }
   return !String(row.voucherRef || '').trim()
+}
+
+/**
+ * 手动红冲退回台账、等待重新入账的发票：
+ * 已解除凭证绑定（entryId 为空）且后端保留了原凭证重记快照。
+ */
+export function isInvoiceAwaitingRebook(row: {
+  entryId?: string | null
+  rebookAvailable?: boolean | null
+}): boolean {
+  return !row.entryId && Boolean(row.rebookAvailable)
+}
+
+/** 可一键重新入账（生成草稿，不会静默过账） */
+export function canRebookInvoiceLedgerRow(row: {
+  entryId?: string | null
+  rebookAvailable?: boolean | null
+}): boolean {
+  return isInvoiceAwaitingRebook(row)
+}
+
+/** 可确认不再入账（删除退回的台账行，原件退回暂存） */
+export function canDiscardInvoiceLedgerRow(row: {
+  entryId?: string | null
+  rebookAvailable?: boolean | null
+}): boolean {
+  return isInvoiceAwaitingRebook(row)
 }

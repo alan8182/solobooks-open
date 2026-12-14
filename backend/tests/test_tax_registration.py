@@ -499,3 +499,50 @@ async def test_fin_statements_materialization_for_individual_business():
     synced_ltd = await svc.expected_schedule("c-taxreg-ltd-fin", year=2026)
     assert ("fin_statements", "2026-Q1") in synced_ltd["items"]
     assert ("annual_report", "2026") in synced_ltd["items"]
+
+
+@pytest.mark.asyncio
+async def test_customizable_template_and_water_fund_classification(client):
+    """模板支持城建税 5%/文化事业建设费/水利建设基金定制，并在列表 stats 中标出 templateOnly。"""
+    await _ensure_schema()
+    from services import tax_registration_service as reg_svc
+
+    assert reg_svc.map_return_group("地方水利建设基金") == "water_fund"
+    assert reg_svc.map_return_group("水利建设基金", "按销售收入") == "water_fund"
+
+    custom = reg_svc.build_template(
+        "ltd",
+        vat_cycle="month",
+        urban_tax_rate=0.05,
+        include_culture_fee=True,
+        include_water_fund=True,
+        include_disability_fund=False,
+    )
+    by_item = {row["levy_item"]: row for row in custom}
+    assert by_item["增值税"]["filing_cycle"] == "month"
+    assert str(by_item["城市维护建设税"]["tax_rate"]) in ("0.05", "0.0500")
+    assert by_item["城市维护建设税"]["levy_category"] == "县城、镇（增值税附征）"
+    assert by_item["文化事业建设费"]["return_group"] == "culture_fee"
+    assert by_item["水利建设基金"]["return_group"] == "water_fund"
+    assert "残疾人就业保障金" not in by_item
+
+    await _create_company("c-taxreg-tpl", {"type": "有限责任公司"})
+    headers = {"X-Company-Id": "c-taxreg-tpl", "Authorization": "Bearer test-token"}
+    tpl_resp = client.post(
+        "/api/tax-registrations/template",
+        json={"vatCycle": "quarter", "urbanTaxRate": 0.05, "includeWaterFund": True},
+        headers=headers,
+    )
+    assert tpl_resp.status_code == 200
+    imp_resp = client.post(
+        "/api/tax-registrations/import",
+        json={"rows": tpl_resp.json()["rows"], "mode": "replace", "source": "template"},
+        headers=headers,
+    )
+    assert imp_resp.status_code == 200
+
+    list_resp = client.get("/api/tax-registrations", headers=headers)
+    assert list_resp.status_code == 200
+    stats = list_resp.json()["stats"]
+    assert stats["templateOnly"] is True
+    assert stats["verifiedCount"] == 0

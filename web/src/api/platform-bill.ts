@@ -5,7 +5,20 @@
 
 import apiClient from './client'
 
-export type PlatformBillPlatform = 'wechat' | 'alipay'
+export type PlatformBillPlatform = string
+
+export interface PlatformBillMeta {
+  key: string
+  label: string
+  source: string
+  settlementSource: string
+  clearingCode: string
+  clearingName: string
+  bankKeywords: string[]
+  supportsPartnerDetail: boolean
+  supportsSummary: boolean
+  orderField?: string
+}
 
 export interface PlatformBillReviewItem {
   id?: string
@@ -79,6 +92,8 @@ export interface PlatformBillConfirmReviewItem {
 
 export interface PlatformBillParseResult {
   platform: PlatformBillPlatform
+  platformLabel?: string
+  supportsPartnerDetail?: boolean
   valid: Record<string, any>[]
   review_items?: PlatformBillReviewItem[]
   errors: { row: number; reason: string }[]
@@ -96,7 +111,12 @@ export interface PlatformBillImportResult {
   results: { status: string; title: string; amount?: number; error?: string }[]
 }
 
-/** 上传平台账单，后端按文件内容自动识别微信 / 支付宝。 */
+/** 获取当前后端已注册的全部三方平台元数据。 */
+export function fetchPlatformBillPlatforms(): Promise<{ items: PlatformBillMeta[] }> {
+  return apiClient.get('/api/platform-bill/platforms')
+}
+
+/** 上传平台账单，后端按文件内容自动识别已注册平台。 */
 export function parsePlatformBill(file: File): Promise<PlatformBillParseResult> {
   const form = new FormData()
   form.append('file', file)
@@ -184,4 +204,101 @@ export function fetchPlatformBillRecords(
   }
 }> {
   return apiClient.get('/api/platform-bill/records', { params: { month, platform } })
+}
+
+export interface PlatformBillProfileItem {
+  id?: string
+  profileKey: string
+  label: string
+  origin: 'builtin' | 'custom'
+  profile: Record<string, any>
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface PlatformBillProfileDryRunResult {
+  ok: boolean
+  error?: string
+  sheetTitle: string
+  headerRow: number
+  dateFrom: string
+  dateTo: string
+  totalRows: number
+  totals: {
+    row_count?: number
+    sale_count?: number
+    refund_count?: number
+    void_count?: number
+    unknown_count?: number
+    gross_amount?: string
+    sales_amount?: string
+    refund_amount?: string
+    fee_amount?: string
+    net_amount?: string
+  }
+  errors: { row: number; reason: string }[]
+  warnings: string[]
+  unknownStatuses: string[]
+  sampleRows: {
+    kind: string
+    occurred_at: string
+    order_no: string
+    gross_amount: string
+    fee_amount: string
+    net_amount: string
+    status_raw: string
+    store: string
+    channel: string
+    description: string
+  }[]
+}
+
+export function fetchPlatformBillProfiles(): Promise<{
+  builtin: PlatformBillProfileItem[]
+  custom: PlatformBillProfileItem[]
+}> {
+  return apiClient.get('/api/platform-bill/profiles')
+}
+
+export function generatePlatformBillProfile(
+  file: File,
+  opts: { hintLabel?: string; bankKeywords?: string } = {},
+): Promise<{
+  profile: Record<string, any>
+  preview: PlatformBillProfileDryRunResult
+}> {
+  const form = new FormData()
+  form.append('file', file)
+  if (opts.hintLabel) form.append('hint_label', opts.hintLabel)
+  if (opts.bankKeywords) form.append('bank_keywords', opts.bankKeywords)
+  return apiClient.post('/api/platform-bill/profiles/generate', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+}
+
+export function testPlatformBillProfile(
+  file: File,
+  profile: Record<string, any>,
+): Promise<{
+  profile: Record<string, any>
+  preview: PlatformBillProfileDryRunResult
+}> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('profile_json', JSON.stringify(profile))
+  return apiClient.post('/api/platform-bill/profiles/test', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+}
+
+export function savePlatformBillProfile(
+  profile: Record<string, any>,
+): Promise<PlatformBillProfileItem> {
+  return apiClient.post('/api/platform-bill/profiles', { profile })
+}
+
+export function deletePlatformBillProfile(
+  profileKey: string,
+): Promise<{ deleted: boolean; profileKey: string }> {
+  return apiClient.delete(`/api/platform-bill/profiles/${encodeURIComponent(profileKey)}`)
 }

@@ -16,9 +16,10 @@ describe('settlementType', () => {
     expect(settlementTypeLabel('wechat_settlement', 'tag')).toBe('微信结算凭证')
     expect(settlementTypeLabel('alipay_settlement', 'tag')).toBe('支付宝结算凭证')
     expect(settlementTypeLabel('platform_settlement', 'tag')).toBe('平台结算凭证')
+    expect(settlementTypeLabel('huilaimi_settlement', 'tag')).toBe('汇来米结算凭证')
     expect(settlementTypeLabel('alipay_settlement', 'full')).toBe('支付宝净额结算')
     expect(Object.keys(SETTLEMENT_TYPE_LABELS)).toEqual([
-      'wechat_settlement', 'alipay_settlement', 'platform_settlement',
+      'wechat_settlement', 'alipay_settlement', 'huilaimi_settlement', 'platform_settlement',
     ])
   })
 

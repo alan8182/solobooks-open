@@ -15,6 +15,7 @@ const harness = vi.hoisted(() => ({
   warning: vi.fn(),
   error: vi.fn(),
   success: vi.fn(),
+  entry: null as any,
 }))
 
 vi.mock('vue-router', () => ({
@@ -23,7 +24,7 @@ vi.mock('vue-router', () => ({
 }))
 vi.mock('@/stores/entry', () => ({
   useEntryStore: () => ({
-    activeEntries: [{ id: 'e1', title: '测试凭证', voucherStatus: 'posted', voucherRef: 'VOU-202609-000001', occurDate: '2026-09-05' }],
+    activeEntries: [harness.entry],
     fetchEntries: vi.fn(async () => {}),
   }),
 }))
@@ -53,6 +54,13 @@ function setHistoryBack(back: string | undefined) {
 
 beforeEach(() => {
   setActivePinia(createPinia())
+  harness.entry = {
+    id: 'e1',
+    title: '测试凭证',
+    voucherStatus: 'posted',
+    voucherRef: 'VOU-202609-000001',
+    occurDate: '2026-09-05',
+  }
 })
 
 afterEach(() => {
@@ -93,5 +101,27 @@ describe('voucher detail back to list', () => {
 
     expect(harness.back).not.toHaveBeenCalled()
     expect(harness.push).toHaveBeenCalledWith('/vouchers')
+  })
+
+  it('warns that red-flushing an invoice voucher returns it to the rebook list', async () => {
+    harness.entry = {
+      ...harness.entry,
+      sourceType: 'invoice_import',
+      invoiceNumber: 'INV-2026-001',
+    }
+    const wrapper = mountDetail()
+    await flushPromises()
+
+    const reverseButton = wrapper.findAll('button').find(button => button.text().includes('红冲'))!
+    expect(reverseButton, '红冲按钮应存在').toBeTruthy()
+    await reverseButton.trigger('click')
+    await flushPromises()
+
+    const modalText = document.body.textContent || ''
+    expect(modalText).toContain('这张凭证关联发票')
+    expect(modalText).toContain('退回「待重新入账」列表')
+    expect(modalText).toContain('无需重新导入')
+
+    wrapper.unmount()
   })
 })

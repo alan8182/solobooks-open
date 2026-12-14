@@ -14,7 +14,7 @@ export const taxRegistrationGuide: Guide = {
   summary: '电子税务局里五步走到「税费种认定信息」，整表复制粘贴就能同步。',
   updatedAt: '2026-11',
   sourceUrl: 'https://docs.qq.com/doc/DTEh3VXREWm5yZXRX',
-  notice: '只要同步一次。暂时找不到也不影响记账，系统会先按小微常规周期推算，方便时再回来补。',
+  notice: '这张表就是税务局核定你家公司要报哪些税、按月还是按季的专属清单，花 1 分钟同步一次管全年。暂时找不到也不影响日常记账，系统会先按小微常规周期暂估，正式报税前再回来核对即可。',
   steps: [
     {
       title: '首页进「税务数字账户」',

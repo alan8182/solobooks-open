@@ -69,6 +69,7 @@ def _seed_user(
     openid: str = "",
     wechat_web_openid: str = "",
     wechat_unionid: str = "",
+    nickname: str = "",
     is_disabled: int = 0,
     company_id: str = "",
     token_balance: int = 0,
@@ -85,7 +86,7 @@ def _seed_user(
             "current_company_id, nickname, avatar, password_hash, password_updated_at,"
             "is_platform_admin, is_disabled, token_balance, promo_token_balance,"
             "created_at, last_login_at, updated_at"
-            ") VALUES (?,?,?,?,'',?,?,'',?,'','','','',0,?,?,?, '2026-01-01','2026-01-01','')",
+            ") VALUES (?,?,?,?,'',?,?,'',?,?,'','','',0,?,?,?, '2026-01-01','2026-01-01','')",
             (
                 user_id,
                 openid,
@@ -94,6 +95,7 @@ def _seed_user(
                 wechat_web_openid,
                 wechat_unionid,
                 company_id,
+                nickname,
                 is_disabled,
                 token_balance,
                 promo_token_balance,
@@ -516,3 +518,229 @@ def test_sqlite_auth_users_has_wechat_web_columns(client):
     finally:
         conn.close()
     assert {"wechat_web_openid", "wechat_unionid", "wechat_web_bound_at"} <= columns
+
+
+# ── 已登录账号手动绑定网站微信 ──────────────────────────────────────────
+
+
+def _auth_headers(user_id: str, company_id: str = "") -> dict[str, str]:
+    from services.token_service import create_access_token
+
+    token = create_access_token({"sub": user_id, "company_id": company_id})
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _start_bind_authorize(client, headers: dict[str, str]) -> str:
+    resp = client.get("/api/auth/wechat/web/bind/authorize-url", headers=headers)
+    assert resp.status_code == 200, resp.text
+    url = resp.json()["authorize_url"]
+    return parse_qs(urlsplit(url).query)["state"][0]
+
+
+def test_bind_authorize_url_requires_auth(client):
+    resp = client.get("/api/auth/wechat/web/bind/authorize-url")
+    assert resp.status_code == 401
+
+
+def test_bind_authorize_url_rejects_already_bound_user(client):
+    _seed_user(
+        "u-bind-already",
+        phone="13710001111",
+        phone_verified_at="2026-01-01",
+        wechat_web_openid="wxweb_already_mine",
+        company_id="c-bind-already",
+    )
+    resp = client.get(
+        "/api/auth/wechat/web/bind/authorize-url",
+        headers=_auth_headers("u-bind-already", "c-bind-already"),
+    )
+    assert resp.status_code == 409
+
+
+def test_logged_in_user_binds_wechat_web_end_to_end(client, monkeypatch):
+    _seed_user(
+        "u-manual-bind",
+        phone="13710002222",
+        phone_verified_at="2026-01-01",
+        openid="mini-preserve-1",
+        nickname="杨会计",
+        company_id="c-manual-bind",
+    )
+    headers = _auth_headers("u-manual-bind", "c-manual-bind")
+    _mock_wechat(
+        monkeypatch,
+        openid="wxweb_manual_1",
+        unionid="union_manual_1",
+        nickname="微信昵称不覆盖",
+    )
+
+    state = _start_bind_authorize(client, headers)
+    cb = _callback(client, state)
+    assert cb.status_code == 302, cb.text
+    assert cb.headers["location"] == "/wechat-login-callback?status=ready&mode=bind"
+    assert client.cookies.get(PENDING_COOKIE)
+
+    confirm = client.post("/api/auth/wechat/web/bind/confirm", headers=headers)
+    assert confirm.status_code == 200, confirm.text
+    assert confirm.json() == {"success": True, "wechat_web_bound": True}
+    assert PENDING_COOKIE not in confirm.cookies
+
+    row = _row(
+        "SELECT openid, wechat_web_openid, wechat_unionid, wechat_web_bound_at, nickname "
+        "FROM auth_users WHERE user_id = 'u-manual-bind'"
+    )
+    assert row["openid"] == "mini-preserve-1"
+    assert row["wechat_web_openid"] == "wxweb_manual_1"
+    assert row["wechat_unionid"] == "union_manual_1"
+    assert row["wechat_web_bound_at"]
+    assert row["nickname"] == "杨会计"
+
+    me = client.get("/api/auth/me", headers=headers)
+    assert me.status_code == 200, me.text
+    assert me.json()["wechat_web_bound"] is True
+
+    # 绑定完成后，后续在登录页扫同一微信号直接签发 JWT，无需再绑手机
+    client.cookies.clear()
+    _mock_wechat(monkeypatch, openid="wxweb_manual_1", unionid="union_manual_1")
+    login_state = _start_authorize(client)
+    login_cb = _callback(client, login_state)
+    assert login_cb.status_code == 302
+    exch = client.post("/api/auth/wechat/web/exchange")
+    assert exch.status_code == 200, exch.text
+    assert exch.json()["phone_required"] is False
+    assert exch.json()["user_id"] == "u-manual-bind"
+
+
+def test_account_bind_ticket_cannot_be_used_for_login_or_bind_phone(client, monkeypatch):
+    from routers import auth as auth_router
+
+    async def _ok(phone, code, biz_id=None):
+        return None
+
+    monkeypatch.setattr(auth_router, "check_verify_code", _ok)
+    _seed_user(
+        "u-purpose-iso",
+        phone="13710003333",
+        phone_verified_at="2026-01-01",
+        company_id="c-purpose-iso",
+    )
+    headers = _auth_headers("u-purpose-iso", "c-purpose-iso")
+    _mock_wechat(monkeypatch, openid="wxweb_purpose_iso")
+
+    state = _start_bind_authorize(client, headers)
+    cb = _callback(client, state)
+    assert cb.status_code == 302
+    token = client.cookies.get(PENDING_COOKIE)
+    assert token
+
+    exch = client.post("/api/auth/wechat/web/exchange")
+    assert exch.status_code == 400
+
+    bind_phone = client.post(
+        "/api/auth/wechat/web/bind-phone",
+        json={"phone": "13710003333", "code": "123456"},
+    )
+    assert bind_phone.status_code == 400
+
+    from services.account_service import get_wechat_login_ticket
+
+    assert asyncio.run(get_wechat_login_ticket(token, purpose="account_bind")) is not None
+
+
+def test_account_bind_confirm_rejects_mismatched_user(client, monkeypatch):
+    _seed_user(
+        "u-bind-a",
+        phone="13710004444",
+        phone_verified_at="2026-01-01",
+        company_id="c-bind-a",
+    )
+    _seed_user(
+        "u-bind-b",
+        phone="13710004445",
+        phone_verified_at="2026-01-01",
+        company_id="c-bind-b",
+    )
+    _mock_wechat(monkeypatch, openid="wxweb_mismatch_uid")
+
+    state = _start_bind_authorize(client, _auth_headers("u-bind-a", "c-bind-a"))
+    cb = _callback(client, state)
+    assert cb.status_code == 302
+
+    confirm = client.post(
+        "/api/auth/wechat/web/bind/confirm",
+        headers=_auth_headers("u-bind-b", "c-bind-b"),
+    )
+    assert confirm.status_code == 400
+    assert _row("SELECT wechat_web_openid FROM auth_users WHERE user_id = 'u-bind-a'")["wechat_web_openid"] == ""
+    assert _row("SELECT wechat_web_openid FROM auth_users WHERE user_id = 'u-bind-b'")["wechat_web_openid"] == ""
+
+
+def test_account_bind_rejects_wechat_bound_to_other_user(client, monkeypatch):
+    _seed_user(
+        "u-owner-existing",
+        phone="13710005555",
+        phone_verified_at="2026-01-01",
+        wechat_web_openid="wxweb_taken",
+        wechat_unionid="union_taken",
+        company_id="c-owner-existing",
+    )
+    _seed_user(
+        "u-challenger",
+        phone="13710005556",
+        phone_verified_at="2026-01-01",
+        company_id="c-challenger",
+    )
+    headers = _auth_headers("u-challenger", "c-challenger")
+    _mock_wechat(monkeypatch, openid="wxweb_taken", unionid="union_taken")
+
+    # 1) 正常回调直接拦截并跳回回调中转页报错
+    state = _start_bind_authorize(client, headers)
+    cb = _callback(client, state)
+    assert cb.status_code == 302
+    assert cb.headers["location"] == "/wechat-login-callback?wechat_error=wechat_already_bound&mode=bind"
+    assert PENDING_COOKIE not in cb.cookies
+
+    # 2) 竞态兜底：拿到 ticket 后若该微信被另一账号抢先绑定，confirm 阶段同样返回 409 且绝不覆盖
+    _mock_wechat(monkeypatch, openid="wxweb_race", unionid="union_race")
+    race_state = _start_bind_authorize(client, headers)
+    race_cb = _callback(client, race_state)
+    assert race_cb.status_code == 302
+    assert "status=ready" in race_cb.headers["location"]
+
+    _seed_user(
+        "u-race-winner",
+        phone="13710005557",
+        phone_verified_at="2026-01-01",
+        wechat_web_openid="wxweb_race",
+        wechat_unionid="union_race",
+        company_id="c-race-winner",
+    )
+    confirm = client.post("/api/auth/wechat/web/bind/confirm", headers=headers)
+    assert confirm.status_code == 409
+    assert _row("SELECT wechat_web_openid FROM auth_users WHERE user_id = 'u-challenger'")["wechat_web_openid"] == ""
+    assert _row("SELECT wechat_web_openid FROM auth_users WHERE user_id = 'u-race-winner'")["wechat_web_openid"] == "wxweb_race"
+
+
+def test_account_bind_callback_error_redirects_to_callback_page_not_login(client, monkeypatch):
+    _seed_user(
+        "u-err-redirect",
+        phone="13710006666",
+        phone_verified_at="2026-01-01",
+        company_id="c-err-redirect",
+    )
+    headers = _auth_headers("u-err-redirect", "c-err-redirect")
+
+    state = _start_bind_authorize(client, headers)
+    denied = client.get(
+        "/api/auth/wechat/web/callback",
+        params={"state": state, "error": "access_denied"},
+        follow_redirects=False,
+    )
+    assert denied.status_code == 302
+    assert denied.headers["location"] == "/wechat-login-callback?wechat_error=access_denied&mode=bind"
+
+    state2 = _start_bind_authorize(client, headers)
+    mismatch = _callback(client, state="wrong-nonce")
+    assert mismatch.status_code == 302
+    assert mismatch.headers["location"] == "/wechat-login-callback?wechat_error=state_invalid&mode=bind"
+    assert state2 != "wrong-nonce"

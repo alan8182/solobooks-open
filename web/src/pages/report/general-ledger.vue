@@ -3,7 +3,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  NCard, NButton, useMessage,
+  NCard, NButton, NCheckbox, useMessage,
   NSelect, NSpin, NDatePicker, NFormItem
 } from 'naive-ui'
 import { getLedgerAccounts, getLedgerBook } from '@/api/ledger'
@@ -124,8 +124,19 @@ interface SummaryRow {
   closingBalance: number
   // 容器科目（1221/2211/2221）子级合计行：仅展示，不可下钻、不计入合计
   isParent: boolean
+  hasActivity: boolean
+  hasBalance: boolean
 }
 const summaryItems = ref<SummaryRow[]>([])
+const showZeroSummaryRows = ref(false)
+const hiddenZeroSummaryCount = computed(
+  () => summaryItems.value.filter((row) => !row.hasActivity && !row.hasBalance).length,
+)
+const visibleSummaryItems = computed(() =>
+  showZeroSummaryRows.value
+    ? summaryItems.value
+    : summaryItems.value.filter((row) => row.hasActivity || row.hasBalance),
+)
 const totalPeriodDebit = ref(0)
 const totalPeriodCredit = ref(0)
 const isBalanced = ref(true)
@@ -142,17 +153,25 @@ async function querySummary() {
   loading.value = true
   try {
     // 与电子账簿同一条取数路径（P7-S1）：balance 段字段兼容，另含方向与零行标记。
-    // showZeroRows=true 保持本页"完整科目表"的既有口径，零行由用户在账簿页过滤。
+    // showZeroRows=true 一次拉全，默认前端折叠无余额且无发生额行，展开/收起即时响应。
     const data = await getLedgerBook({ month: month.value, showZeroRows: true })
-    summaryItems.value = (data.balance.items || []).map((item) => ({
-      accountCode: String(item.accountCode),
-      accountName: String(item.accountName || ''),
-      openingBalance: Number(item.openingBalance),
-      debitTotal: Number(item.debitTotal),
-      creditTotal: Number(item.creditTotal),
-      closingBalance: Number(item.closingBalance),
-      isParent: !!item.isParent,
-    }))
+    summaryItems.value = (data.balance.items || []).map((item) => {
+      const openingBalance = Number(item.openingBalance)
+      const debitTotal = Number(item.debitTotal)
+      const creditTotal = Number(item.creditTotal)
+      const closingBalance = Number(item.closingBalance)
+      return {
+        accountCode: String(item.accountCode),
+        accountName: String(item.accountName || ''),
+        openingBalance,
+        debitTotal,
+        creditTotal,
+        closingBalance,
+        isParent: !!item.isParent,
+        hasActivity: item.hasActivity ?? (debitTotal !== 0 || creditTotal !== 0),
+        hasBalance: item.hasBalance ?? (openingBalance !== 0 || closingBalance !== 0),
+      }
+    })
     totalPeriodDebit.value = Number(data.balance.totalDebit) || 0
     totalPeriodCredit.value = Number(data.balance.totalCredit) || 0
     isBalanced.value = !!data.balance.isBalanced
@@ -172,11 +191,11 @@ function openDetail(row: SummaryRow) {
 
 // 导出科目余额表：期初/期末按「金额 + 方向」双列呈现（标准余额表形态），金额为正数
 function exportSummary() {
-  if (summaryItems.value.length === 0) {
+  if (visibleSummaryItems.value.length === 0) {
     message.warning('当前无可导出的科目余额数据')
     return
   }
-  const rows = summaryItems.value.map(row => ({
+  const rows = visibleSummaryItems.value.map(row => ({
     '科目编码': row.accountCode,
     '科目名称': row.isParent ? `${row.accountName}（子级合计）` : row.accountName,
     '期初方向': directionOf(row.openingBalance),
@@ -299,6 +318,14 @@ onMounted(async () => {
         <SoloMonthPicker v-model:value="month" style="width: 150px;" />
       </NFormItem>
       <NButton type="primary" @click="runQuery">查询</NButton>
+      <NCheckbox
+        v-if="view === 'summary' && hiddenZeroSummaryCount > 0"
+        v-model:checked="showZeroSummaryRows"
+        class="zero-rows-toggle no-print"
+        data-testid="toggle-zero-summary-rows"
+      >
+        显示无余额科目（{{ hiddenZeroSummaryCount }}）
+      </NCheckbox>
       <div class="filter-actions">
         <NButton v-if="view === 'summary'" secondary @click="exportSummary">
           <template #icon><i class="ri-download-2-line" /></template>
@@ -401,7 +428,7 @@ onMounted(async () => {
             </thead>
             <tbody>
               <tr
-                v-for="row in summaryItems"
+                v-for="row in visibleSummaryItems"
                 :key="row.accountCode"
                 class="summary-row"
                 :class="{ 'is-parent-row': row.isParent }"
@@ -421,8 +448,14 @@ onMounted(async () => {
                 <td>{{ directionOf(row.closingBalance) }}</td>
                 <td class="amount-cell balance">{{ moneyOrDash(row.closingBalance) }}</td>
               </tr>
-              <tr v-if="summaryItems.length === 0">
-                <td colspan="7" class="report-empty-cell">本月无科目发生额与余额</td>
+              <tr v-if="visibleSummaryItems.length === 0">
+                <td colspan="7" class="report-empty-cell">
+                  <template v-if="hiddenZeroSummaryCount > 0">
+                    本月无有余额或发生额的科目（已隐藏 {{ hiddenZeroSummaryCount }} 个无余额科目）
+                    <NButton text type="primary" class="no-print" @click="showZeroSummaryRows = true">展开全部</NButton>
+                  </template>
+                  <template v-else>本月无科目发生额与余额</template>
+                </td>
               </tr>
             </tbody>
             <tfoot v-if="summaryItems.length > 0">
@@ -438,7 +471,31 @@ onMounted(async () => {
         </div>
         <p v-if="summaryItems.length > 0" class="balance-hint">
           <i :class="isBalanced ? 'ri-checkbox-circle-line' : 'ri-error-warning-line'" />
-          {{ isBalanced ? '本期借贷发生额合计相等，试算平衡' : '本期借贷发生额合计不相等，请检查凭证' }}
+          <span>{{ isBalanced ? '本期借贷发生额合计相等，试算平衡' : '本期借贷发生额合计不相等，请检查凭证' }}</span>
+          <span v-if="hiddenZeroSummaryCount > 0" class="balance-hint-action no-print">
+            <template v-if="!showZeroSummaryRows">
+              已隐藏 {{ hiddenZeroSummaryCount }} 个无余额科目
+              <NButton
+                text
+                size="tiny"
+                type="primary"
+                data-testid="expand-zero-summary-rows"
+                @click="showZeroSummaryRows = true"
+              >
+                展开全部
+              </NButton>
+            </template>
+            <NButton
+              v-else
+              text
+              size="tiny"
+              type="primary"
+              data-testid="collapse-zero-summary-rows"
+              @click="showZeroSummaryRows = false"
+            >
+              收起无余额科目
+            </NButton>
+          </span>
         </p>
       </NCard>
 
@@ -526,10 +583,26 @@ onMounted(async () => {
 .balance-hint {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin: 12px 0 0;
   font-size: 12px;
   color: var(--solo-text-muted);
+}
+.balance-hint-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.zero-rows-toggle {
+  font-size: 13px;
+  color: var(--solo-text-secondary);
+}
+@media print {
+  .no-print {
+    display: none !important;
+  }
 }
 /* Filter Bar：紧凑单行筛选 */
 .filter-bar {

@@ -15,6 +15,7 @@ export async function saveWorkpaperImage(
   node: HTMLElement,
   serial: string,
   pixelRatio = DEFAULT_PIXEL_RATIO,
+  prefix = 'SoloBooks财税穿透底稿',
 ): Promise<void> {
   const { toPng } = await import('html-to-image')
   const dataUrl = await toPng(node, {
@@ -23,7 +24,7 @@ export async function saveWorkpaperImage(
   })
 
   const link = document.createElement('a')
-  link.download = `SoloBooks财税穿透底稿_${serial}.png`
+  link.download = `${prefix}_${serial}.png`
   link.href = dataUrl
   link.click()
 }

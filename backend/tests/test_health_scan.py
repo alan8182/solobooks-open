@@ -268,3 +268,87 @@ def test_health_scan_non_ltd_no_dividend_20pct_or_rd_warning():
     ltd_checks = {c["code"]: c for c in ltd_quiz["checks"]}
     assert ltd_checks["Q-06"]["status"] == "RISK"
     assert "20%" in ltd_checks["Q-01"]["observed"]
+
+
+def test_balance_cpa_probes_detect_vat_mix_debit_inversion_and_entertainment_limit():
+    rows = [
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "35712.12", "credit_balance": "0"},
+        {"account_code": "222100105", "account_name": "应交增值税-销项税额", "debit_balance": "922.31", "credit_balance": "0"},
+        {"account_code": "2221026", "account_name": "应交税费-应交增值税-小规模纳税人专用", "debit_balance": "0", "credit_balance": "2225.19"},
+        {"account_code": "2241", "account_name": "其他应付款", "debit_balance": "0", "credit_balance": "35135.72"},
+        {"account_code": "5001", "account_name": "主营业务收入", "debit_balance": "0", "credit_balance": "0", "ytd_debit": "83705.14", "ytd_credit": "83705.14"},
+        {"account_code": "5602002", "account_name": "管理费用-业务招待费", "debit_balance": "0", "credit_balance": "0", "ytd_debit": "5000.00", "ytd_credit": "5000.00"},
+    ]
+    report = scan_balance(rows, profile={"companyType": "LTD", "vatType": "SMALL_SCALE"})
+    by_code = checks(report)
+    assert by_code["R-12"]["status"] == "RISK"
+    assert "2221026" in by_code["R-12"]["observed"]
+    assert "借方" in by_code["R-12"]["observed"]
+    assert by_code["R-11"]["status"] == "RISK"
+    assert "5,000.00" in by_code["R-11"]["observed"]
+    assert by_code["R-02"]["status"] == "RISK"
+    assert report["taxBureauView"]["riskLevel"] == "high"
+    assert report["totalScore"] == 41
+    assert report["healthLevel"] == "HIGH_RISK"
+    assert report["levelLabel"] == "高危雷区待整改"
+
+
+def test_balance_cpa_probes_detect_cash_above_bank_and_small_scale_5m_threshold():
+    rows = [
+        {"account_code": "1001", "account_name": "库存现金", "debit_balance": "20000.00", "credit_balance": "0"},
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "5000.00", "credit_balance": "0"},
+        {"account_code": "2221026", "account_name": "应交增值税-小规模纳税人专用", "debit_balance": "0", "credit_balance": "25000.00"},
+        {"account_code": "5001", "account_name": "主营业务收入", "debit_balance": "0", "credit_balance": "0", "ytd_debit": "0", "ytd_credit": "4500000.00"},
+    ]
+    report = scan_balance(rows, profile={"companyType": "LTD"})
+    by_code = checks(report)
+    assert by_code["R-07"]["status"] == "RISK"
+    assert "高于「银行存款」" in by_code["R-07"]["observed"]
+    assert by_code["R-13"]["status"] == "RISK"
+    assert "500 万" in by_code["R-13"]["observed"]
+    assert by_code["R-12"]["status"] == "PASS"
+
+
+def test_balance_r15_to_r20_partner_level_and_non_diluted_scoring():
+    """验证新增的 R-15~R-20（往来倒挂、借贷等额串户、缺失客商、大额预付、累计亏损、零散尾差）及非稀释评分。"""
+    partner_rows = [
+        {"account_code": "1001", "account_name": "库存现金", "debit_balance": "50.00", "credit_balance": "0"},
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "12265.09", "credit_balance": "0"},
+        {"account_code": "1122", "account_name": "应收账款", "partner_name": "梧桐树", "debit_balance": "543.30", "credit_balance": "0"},
+        {"account_code": "1123", "account_name": "预付账款", "partner_name": "安徽搜才领智", "debit_balance": "16937.56", "credit_balance": "0"},
+        {"account_code": "1123", "account_name": "预付账款", "partner_name": "杭州深度求索", "debit_balance": "400.00", "credit_balance": "0"},
+        {"account_code": "2202", "account_name": "应付账款", "partner_name": "支付宝客户备付金", "debit_balance": "230.00", "credit_balance": "0"},
+        {"account_code": "2202", "account_name": "应付账款", "partner_name": "河南山南水北人力资源服务有限公司", "debit_balance": "6422.66", "credit_balance": "0"},
+        {"account_code": "2202", "account_name": "应付账款", "partner_name": "河南山南水北科技有限公司", "debit_balance": "0", "credit_balance": "6422.66"},
+        {"account_code": "2202", "account_name": "应付账款", "partner_name": "招商银行杭州分行", "debit_balance": "0", "credit_balance": "250.00"},
+        {"account_code": "2203", "account_name": "预收账款", "partner_name": "财付通", "debit_balance": "0", "credit_balance": "30.00"},
+        {"account_code": "222100105", "account_name": "应交税费-应交增值税-销项税额", "debit_balance": "922.31", "credit_balance": "0"},
+        {"account_code": "2241", "account_name": "其他应付款", "partner_name": "", "debit_balance": "1200.00", "credit_balance": "0"},
+        {"account_code": "3103", "account_name": "本年利润", "debit_balance": "19220.36", "credit_balance": "0"},
+        {"account_code": "3104006", "account_name": "未分配利润", "debit_balance": "1748.22", "credit_balance": "0"},
+    ]
+    # 聚合为科目级 rows 传入（与真实期初/余额表聚合口径一致）
+    agg = {}
+    for r in partner_rows:
+        c = r["account_code"]
+        agg.setdefault(c, {"account_code": c, "account_name": r["account_name"], "debit_balance": 0.0, "credit_balance": 0.0})
+        agg[c]["debit_balance"] += float(r["debit_balance"])
+        agg[c]["credit_balance"] += float(r["credit_balance"])
+    agg_rows = [
+        {**v, "debit_balance": f"{v['debit_balance']:.2f}", "credit_balance": f"{v['credit_balance']:.2f}"}
+        for v in agg.values()
+    ]
+
+    report = run_health_scan(
+        mode="balance",
+        rows=agg_rows,
+        profile={"companyType": "LTD", "vatType": "SMALL_SCALE"},
+        use_ai=False,
+        partner_rows=partner_rows,
+    )
+    by_code = checks(report)
+    for code in ("R-12", "R-15", "R-16", "R-17", "R-18", "R-19", "R-20"):
+        assert by_code[code]["status"] == "RISK", f"Expected {code} to trigger RISK, got {by_code[code]}"
+    assert "6,422.66" in by_code["R-16"]["observed"]
+    assert report["totalScore"] < 50
+    assert report["healthLevel"] == "HIGH_RISK"

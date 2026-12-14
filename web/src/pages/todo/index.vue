@@ -3,10 +3,13 @@
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { NButton, NSpin, useMessage, NCheckbox, NPopconfirm, NDropdown, NInput, NTooltip } from 'naive-ui'
+import { NButton, NSpin, useMessage, NCheckbox, NPopconfirm, NDropdown, NInput, NTooltip, NModal } from 'naive-ui'
 import { getTodos, updateTodoState, requestTodoAiAdvice, linkInvoiceToExpense, type SilentResolvedItem } from '@/api/todo'
 import { updateEntry } from '@/api/record'
 import { markDeadlineFiled } from '@/api/tax-filing'
+import { useBackfillConfirm, isBackfillCancelled, readBackfillContext } from '@/composables/backfillConfirm'
+import { reportErrorToast } from '@/utils/errorPresenter'
+import { accountingErrorText } from '@/utils/errors'
 import { formatMoney } from '@/utils/format'
 import {
   buildTodoDisplayRows,
@@ -15,6 +18,7 @@ import {
   extractTaxName,
   formatTodoCardDesc,
   formatTodoCardTitle,
+  formatInvoiceIdentity,
   getActionLabel,
   getActionRoute,
   isFixedAssetTodo,
@@ -32,6 +36,15 @@ import GuideTrigger from '@/components/business/GuideTrigger.vue'
 const router = useRouter()
 const route = useRoute()
 const message = useMessage()
+const backfillConfirm = useBackfillConfirm()
+
+function showActionError(err: unknown, fallback: string) {
+  if (readBackfillContext(err)) {
+    message.error(accountingErrorText(err, fallback))
+    return
+  }
+  reportErrorToast(message, err, fallback)
+}
 
 const todos = ref<TodoItem[]>([])
 const autoResolved = ref<SilentResolvedItem[]>([])
@@ -253,8 +266,8 @@ async function handleLinkInvoice(todo: TodoItem) {
     await linkInvoiceToExpense(invEntryId, expEntryId)
     message.success('已成功关联发票并完成核销，重复发票挂账已自动消除')
     await load(false)
-  } catch {
-    message.error('关联核销失败，请重试')
+  } catch (err) {
+    showActionError(err, '关联核销失败，请重试')
   } finally {
     actingKeys.value.delete(todo.key)
   }
@@ -265,16 +278,20 @@ async function handleSetPayer(todo: TodoItem, payer: 'boss_personal' | 'employee
   if (!entryId || actingKeys.value.has(todo.key)) return
   actingKeys.value.add(todo.key)
   try {
-    await updateEntry(entryId, {
-      payer,
-      paymentStatus: 'paid',
-      billingStatus: 'reconciled',
-      autoReverseRepost: true,
-    })
+    await backfillConfirm.withBackfill((allowBackfill, backfillReason) =>
+      updateEntry(entryId, {
+        payer,
+        paymentStatus: 'paid',
+        billingStatus: 'reconciled',
+        autoReverseRepost: true,
+        ...(allowBackfill ? { allowBackfill: true, backfillReason } : {}),
+      }),
+    )
     message.success(`已记为${label}并核销，待办已自动完成`)
     await load(false)
-  } catch {
-    message.error('操作失败，请重试')
+  } catch (err) {
+    if (isBackfillCancelled(err)) return
+    reportErrorToast(message, err, '操作失败，请重试')
   } finally {
     actingKeys.value.delete(todo.key)
   }
@@ -285,15 +302,19 @@ async function handleSetUnpaid(todo: TodoItem) {
   if (!entryId || actingKeys.value.has(todo.key)) return
   actingKeys.value.add(todo.key)
   try {
-    await updateEntry(entryId, {
-      paymentStatus: 'unpaid',
-      billingStatus: 'reconciled',
-      autoReverseRepost: true,
-    })
+    await backfillConfirm.withBackfill((allowBackfill, backfillReason) =>
+      updateEntry(entryId, {
+        paymentStatus: 'unpaid',
+        billingStatus: 'reconciled',
+        autoReverseRepost: true,
+        ...(allowBackfill ? { allowBackfill: true, backfillReason } : {}),
+      }),
+    )
     message.success('已记为暂未付款挂账，待办已自动完成')
     await load(false)
-  } catch {
-    message.error('操作失败，请重试')
+  } catch (err) {
+    if (isBackfillCancelled(err)) return
+    reportErrorToast(message, err, '操作失败，请重试')
   } finally {
     actingKeys.value.delete(todo.key)
   }
@@ -305,8 +326,8 @@ async function toggleDone(todo: TodoItem) {
     await updateTodoState(todo.key, { done: !todo.done })
     message.success(todo.done ? '已标为未完成' : '已标为已完成')
     await load()
-  } catch {
-    message.error('更新失败')
+  } catch (err) {
+    showActionError(err, '更新失败')
   } finally {
     updating.value.delete(todo.key)
   }
@@ -318,8 +339,8 @@ async function dismissTodo(todo: TodoItem) {
     await updateTodoState(todo.key, { dismissed: true })
     message.success('已忽略该待办')
     await load()
-  } catch {
-    message.error('操作失败')
+  } catch (err) {
+    showActionError(err, '操作失败')
   } finally {
     updating.value.delete(todo.key)
   }
@@ -345,15 +366,15 @@ async function setBillingStatus(todo: TodoItem, label: string, billingStatus: st
   if (!entryId || actingKeys.value.has(todo.key)) return
   actingKeys.value.add(todo.key)
   try {
-    await updateEntry(entryId, { billingStatus })
+    await updateEntry(entryId, { invoiceTrackingStatus: billingStatus })
     if (billingStatus === 'no_invoice') {
       message.success('已标记未开票收入（小规模季度 ≤ 30 万全额免税），待办已完成')
     } else {
       message.success(`已标记${label}，待办已自动完成`)
     }
     await load()
-  } catch {
-    message.error('操作失败，请重试')
+  } catch (err) {
+    showActionError(err, '操作失败，请重试')
   } finally {
     actingKeys.value.delete(todo.key)
   }
@@ -367,8 +388,8 @@ async function markFiled(todo: TodoItem, zeroFiling = false) {
     await markDeadlineFiled(deadlineId, zeroFiling ? { zeroFiling: true } : undefined)
     message.success(zeroFiling ? '已按零申报归档，待办已自动完成' : '已标记申报完成')
     await load()
-  } catch {
-    message.error('操作失败，请重试')
+  } catch (err) {
+    showActionError(err, '操作失败，请重试')
   } finally {
     actingKeys.value.delete(todo.key)
   }
@@ -390,8 +411,8 @@ async function setNatureOwnerLoan(todo: TodoItem) {
     await updateEntry(entryId, { category: '其他应收款' })
     message.success('已记为股东往来（其他应收款），待办已自动完成')
     await load()
-  } catch {
-    message.error('操作失败，请重试')
+  } catch (err) {
+    showActionError(err, '操作失败，请重试')
   } finally {
     actingKeys.value.delete(todo.key)
   }
@@ -529,7 +550,7 @@ async function batchSetBillingStatus(billingStatus: string, label: string) {
       continue
     }
     try {
-      await updateEntry(entryId, { billingStatus })
+      await updateEntry(entryId, { invoiceTrackingStatus: billingStatus })
     } catch {
       failed += 1
     }
@@ -911,6 +932,14 @@ usePageRefresh(load)
                     </div>
                   </div>
 
+                  <!-- 待报销发票身份行：同供应商同金额多张时靠日期/票号/品名区分 -->
+                  <div v-if="formatInvoiceIdentity(todo).length" class="invoice-identity-line">
+                    <template v-for="(part, idx) in formatInvoiceIdentity(todo)" :key="part.label">
+                      <span v-if="idx > 0" class="identity-sep">·</span>
+                      <span :title="part.title">{{ part.label }} {{ part.value }}</span>
+                    </template>
+                  </div>
+
                   <div v-if="formatTodoCardDesc(todo)" class="todo-desc-text">
                     {{ formatTodoCardDesc(todo) }}
                     <GuideTrigger
@@ -1188,6 +1217,52 @@ usePageRefresh(load)
         </div>
       </div>
     </Transition>
+
+    <NModal
+      v-model:show="backfillConfirm.state.show"
+      preset="card"
+      title="原月份已关账，需要补记到下个月"
+      style="max-width: 460px;"
+      :mask-closable="false"
+      @close="backfillConfirm.cancel"
+    >
+      <div class="backfill-copy">
+        <p v-if="backfillConfirm.state.businessPeriod">
+          <strong>{{ backfillConfirm.state.businessPeriod }}</strong> 已经关账，本次更正将在
+          <strong>{{ backfillConfirm.state.targetPeriod }}</strong> 自动红冲并按新去向补记，原始单据日期不变；如尚未报税也可取消后先去结账向导反结账。
+        </p>
+        <p v-else>
+          单据所属期间已关账，本次更正将在
+          <strong>{{ backfillConfirm.state.targetPeriod }}</strong> 自动红冲并按新去向补记，原始单据日期不变；如尚未报税也可取消后先去结账向导反结账。
+        </p>
+        <p class="backfill-legal">
+          依据《小企业会计准则》第 88 条，差错在发现当期更正，不追溯调整已关账月份。
+        </p>
+        <p v-if="backfillConfirm.state.crossQuarter" class="backfill-warn">
+          注意：这次补记跨越季度，会同时影响两个季度的所得税预缴；小规模纳税人的季度
+          30 万免税判断也可能因此变化。
+        </p>
+      </div>
+      <NInput
+        v-model:value="backfillConfirm.state.reason"
+        type="textarea"
+        placeholder="补记原因（必填，例如：11 月已结账，12 月确认由老板个人垫付）"
+        :autosize="{ minRows: 2, maxRows: 4 }"
+      />
+      <template #footer>
+        <div class="backfill-actions">
+          <NButton size="small" quaternary @click="backfillConfirm.cancel">取消</NButton>
+          <NButton
+            size="small"
+            type="primary"
+            :disabled="!backfillConfirm.state.reason.trim()"
+            @click="backfillConfirm.submit"
+          >
+            确认补记到 {{ backfillConfirm.state.targetPeriod }}
+          </NButton>
+        </div>
+      </template>
+    </NModal>
   </div>
 </template>
 
@@ -1815,6 +1890,19 @@ usePageRefresh(load)
   line-height: 1.5;
   color: var(--solo-text-secondary, #586474);
 }
+.invoice-identity-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--solo-text-muted, #6b7785);
+  font-variant-numeric: tabular-nums;
+}
+.invoice-identity-line .identity-sep {
+  color: var(--solo-text-muted, #9aa4b2);
+}
 .todo-desc-guide {
   margin-left: 6px;
 }
@@ -1945,5 +2033,30 @@ usePageRefresh(load)
     align-items: flex-start;
     gap: 10px;
   }
+}
+
+.backfill-copy {
+  margin-bottom: 10px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.backfill-copy p {
+  margin: 0 0 6px;
+}
+.backfill-legal {
+  color: var(--solo-text-muted);
+  font-size: 12px;
+}
+.backfill-warn {
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: var(--solo-warning-bg, #fff5e8);
+  color: var(--solo-warning, #a05c10);
+  font-size: 12px;
+}
+.backfill-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 </style>

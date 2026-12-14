@@ -50,7 +50,8 @@ class TestLookup:
             ("差旅", "5602006", "管理费用-差旅费"),
             ("房租物业", "5602013", "管理费用-租赁费"),
             ("员工福利", "5602014", "管理费用-职工福利费"),
-            ("通讯费", "5602005", "管理费用-水电费"),
+            ("通讯费", "5602004", "管理费用-办公费"),
+            ("服务外包成本", "5401002", "主营业务成本-生产"),
         ],
     )
     def test_ui_category_aliases_return_specific_accounts(self, category, account_code, account_name):
@@ -78,7 +79,7 @@ class TestLookup:
                  "其他支出", "股东投入", "资本公积", "股东取现", "股东垫付", "设备采购",
                  "信息技术服务费", "运费及物流", "水电通讯费", "银行及金融手续费",
                  "生产成本", "研发支出-费用化支出", "税费缴纳", "预付账款", "营业外收入", "其他业务收入", "利息收入",
-                 "股东垫付报销", "员工垫付报销"}
+                 "股东垫付报销", "员工垫付报销", "服务外包成本"}
         defined = set(CATEGORY_TO_ACCOUNT.keys())
         missing = known - defined
         assert not missing, f"Missing category mappings: {missing}"
@@ -176,6 +177,15 @@ class TestGetVoucherHint:
         assert hint["debit"][0]["accountCode"] == "1002"
         assert hint["credit"][0]["accountCode"] == "1012002"
         assert hint["credit"][0]["accountName"] == "支付宝待结算"
+
+    def test_other_platform_settlement_hint(self):
+        """汇来米等通用平台结算到账：借银行存款、贷 1012099 其他平台待结算。"""
+        hint = get_voucher_hint("income", "其他平台结算", Decimal("677.96"))
+        assert hint["debit"][0]["accountCode"] == "1002"
+        assert hint["debit"][0]["accountName"] == "银行存款"
+        assert hint["credit"][0]["accountCode"] == "1012099"
+        assert hint["credit"][0]["accountName"] == "其他平台待结算"
+        assert hint["credit"][0]["amount"] == Decimal("677.96")
 
     def test_expense_direction(self):
         hint = get_voucher_hint("expense", "办公费", 500)

@@ -94,10 +94,12 @@ def create_state(
     privacy_accepted_at: str,
     tos_version: str,
     privacy_version: str,
+    mode: str = "login",
+    user_id: str = "",
 ) -> tuple[str, str]:
     """生成 (微信 state, 待写入 HttpOnly cookie 的签名值)。"""
     nonce = secrets.token_urlsafe(24)
-    payload = {
+    payload: Dict[str, Any] = {
         "n": nonce,
         "r": redirect or "/",
         "p": privacy_accepted_at or "",
@@ -105,6 +107,10 @@ def create_state(
         "v": privacy_version or "v1.0",
         "e": int(time.time()) + WECHAT_WEB_STATE_TTL_SECONDS,
     }
+    if mode and mode != "login":
+        payload["m"] = mode
+    if user_id:
+        payload["u"] = user_id
     payload_b64 = _b64url_encode(
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     )

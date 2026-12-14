@@ -17,16 +17,18 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Iterable
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 
+from core.errors import NOT_FOUND, AccountingError
 from core.money import ZERO, money, money_text
-from db.models import Invoice, JournalEntry, LegacyEntryProjection
+from db.models import Attachment, Invoice, JournalEntry, LegacyEntryProjection
 from db.session import session_scope
 from services.database import get_conn
 
@@ -250,6 +252,9 @@ async def backfill_invoices(company_id: str, *, force: bool = False) -> dict[str
             continue
         if not isinstance(payload, dict):
             continue
+        # 非发票类其他入账凭证（财政非税票据、境外账单、收据等）绝不写入发票台账
+        if payload.get("source") == "receipt_import":
+            continue
         # 只回填"确实是发票"的行：有发票号，或来源是发票导入
         if not (payload.get("invoiceNumber") or payload.get("source") == "invoice_import"):
             continue
@@ -335,6 +340,8 @@ def _serialize(invoice: Invoice) -> dict[str, Any]:
         "remark": invoice.remark,
         "partnerId": invoice.partner_id,
         "source": invoice.source,
+        # 手动红冲释放后可「重新入账」：仍有无有效凭证 + 有原凭证快照。
+        "rebookAvailable": bool(invoice.entry_id is None and invoice.rebook_payload),
         # 电子税务局查验状态（用户人工标记，财会〔2020〕6号「查验合法真实」）
         "verifyStatus": getattr(invoice, "verify_status", "unverified") or "unverified",
         "verifiedAt": invoice.verified_at.isoformat() if getattr(invoice, "verified_at", None) else "",
@@ -397,6 +404,10 @@ async def list_invoices(
             JournalEntry.status == "posted",
         )
         conditions.append(Invoice.entry_id.in_(sub))
+    elif posting == "rebook":
+        # 手动红冲退回台账、等待重新入账：未绑定凭证但有原凭证重记快照
+        conditions.append(Invoice.entry_id.is_(None))
+        conditions.append(Invoice.rebook_payload.is_not(None))
     keyword = (keyword or "").strip()
     if keyword:
         like = f"%{keyword}%"
@@ -567,3 +578,276 @@ async def voucher_ids_for_invoices(company_id: str) -> dict[str, str]:
             )
         ).all()
     return {str(number): str(voucher or "") for number, voucher in rows if number}
+
+
+# 手动红冲释放时写入 invoices.rebook_payload；重记前必须剔除的凭证运行时字段。
+_REBOOK_DROP_KEYS = {
+    "id",
+    "company_id",
+    "companyId",
+    "voucherStatus",
+    "voucherRef",
+    "voucherNo",
+    "voucher_no",
+    "entryType",
+    "entry_type",
+    "reversalOf",
+    "reversalOfId",
+    "isReversal",
+    "createdByName",
+    "reviewedByName",
+    "postedByName",
+    "created_at",
+    "updated_at",
+    "version",
+    "sourceTransactionId",
+    "source_transaction_id",
+    "dedupFingerprint",
+    "bankStatementId",
+    "linkedStatementId",
+    "matchedEntryId",
+    "matched_entry_id",
+    "reconciliationType",
+    "paymentDate",
+    "isBackfill",
+    "backfillFromPeriod",
+    "backfillReason",
+    "backfillSource",
+    "allowBackfill",
+    "is_archive_only",
+    "isArchiveOnly",
+    "linkedInvoiceEntryId",
+    "linkedExpenseEntryId",
+    "period",
+    "voucherLines",
+}
+
+_LIVE_ENTRY_STATUSES = ("draft", "pending_review", "posted")
+
+
+def _rebook_payload_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+async def rebook_invoice(
+    invoice_id: str,
+    *,
+    company_id: str,
+    user_id: str,
+    request_id: str,
+) -> dict[str, Any]:
+    """把手动红冲后退回台账的发票重新生成一张草稿凭证。
+
+    只允许未关联有效凭证的发票；原凭证 payload/分录行来自红冲时写入的
+    ``rebook_payload``，因此不需要重新导入或重新解析电子原件。新凭证以
+    draft 落库，必须由用户复核后过账/关账，避免红冲后静默复活原费用。
+    """
+    from services.accounting_core_service import create_entry, record_audit
+
+    async with session_scope() as session:
+        invoice = (
+            await session.execute(
+                select(Invoice)
+                .where(Invoice.id == invoice_id, Invoice.company_id == company_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if invoice is None:
+            raise AccountingError(NOT_FOUND, "发票不存在", 404)
+        before_entry_id = invoice.entry_id
+        if invoice.entry_id:
+            linked = await session.get(JournalEntry, invoice.entry_id)
+            if linked is not None and linked.status in _LIVE_ENTRY_STATUSES:
+                raise AccountingError(
+                    "INVOICE_ALREADY_BOOKED",
+                    "该发票已关联有效凭证，不能重复入账",
+                    409,
+                    {"entryId": linked.id, "voucherStatus": linked.status},
+                )
+            # 历史遗留的 reversed 指针：先解除，再按快照判断能否重记。
+            invoice.entry_id = None
+        snapshot = _rebook_payload_dict(invoice.rebook_payload)
+        payload = _rebook_payload_dict(snapshot.get("payload"))
+        if not payload:
+            raise AccountingError(
+                "INVOICE_REBOOK_UNAVAILABLE",
+                "该发票没有可用的重记数据，请重新导入后入账",
+                409,
+            )
+        voucher_lines = payload.get("voucherLines")
+        for key in _REBOOK_DROP_KEYS:
+            payload.pop(key, None)
+        payload["source"] = "invoice_import"
+        payload["sourceType"] = "invoice_import"
+        payload["invoiceNumber"] = str(payload.get("invoiceNumber") or invoice.invoice_number or "").strip()
+        payload["dedupFingerprint"] = str(invoice.dedup_fingerprint or payload["invoiceNumber"] or "").strip()
+        payload["direction"] = str(payload.get("direction") or invoice.direction or "expense")
+        payload["amount"] = payload.get("amount") or money_text(invoice.amount_incl_tax)
+        payload["occurDate"] = str(
+            payload.get("occurDate")
+            or (invoice.invoice_date.isoformat() if invoice.invoice_date else "")
+            or date.today().isoformat()
+        )[:10]
+        payload["billingStatus"] = payload.get("billingStatus") or "has_invoice"
+        # 有原始分录行时分类只作台账展示（不可空会阻断重记）；
+        # 没有分录行才依赖分类重新生成借贷行，缺分类必须请用户重导。
+        has_voucher_lines = isinstance(voucher_lines, dict) and (
+            voucher_lines.get("debit") or voucher_lines.get("credit")
+        )
+        if not has_voucher_lines and not str(payload.get("category") or "").strip():
+            raise AccountingError(
+                "INVOICE_REBOOK_UNAVAILABLE",
+                "重记数据缺少分类，请重新导入后入账",
+                409,
+            )
+        title = str(payload.get("title") or "").strip()
+        # 原凭证若是补记，摘要带「补记YYYY-MM｜」前缀；重记由 create_entry
+        # 按新期间重新判定并加前缀，这里先剥掉，避免出现「补记：补记」。
+        title = re.sub(r"^补记\d{4}-\d{2}｜", "", title).strip()
+        if not title:
+            counterparty = invoice.seller_name if payload["direction"] == "expense" else invoice.buyer_name
+            title = f"发票-{counterparty}".rstrip("-") if counterparty else "发票"
+        payload["title"] = title
+        if has_voucher_lines:
+            payload["voucherLines"] = voucher_lines
+        payload["rebookedFromEntryId"] = str(snapshot.get("originalEntryId") or "")
+        payload["rebookedFromVoucherNo"] = str(snapshot.get("originalVoucherNo") or "")
+        payload["rebookReason"] = str(snapshot.get("reason") or "")
+
+        # 同一张原凭证可能挂多张发票（合并入账）。重记必须整组回绑，
+        # 否则每张发票各自重记会把同一笔费用重复入账。
+        original_entry_id = str(snapshot.get("originalEntryId") or "")
+        rebook_group: list[Invoice] = [invoice]
+        if original_entry_id:
+            candidates = (
+                await session.execute(
+                    select(Invoice)
+                    .where(
+                        Invoice.company_id == company_id,
+                        Invoice.entry_id.is_(None),
+                        Invoice.rebook_payload.is_not(None),
+                    )
+                    .order_by(Invoice.id)
+                    .with_for_update()
+                )
+            ).scalars().all()
+            rebook_group = [
+                row
+                for row in candidates
+                if _rebook_payload_dict(row.rebook_payload).get("originalEntryId")
+                == original_entry_id
+            ]
+            if invoice not in rebook_group:
+                rebook_group.append(invoice)
+        created = await create_entry(
+            session,
+            payload,
+            company_id=company_id,
+            user_id=user_id,
+            request_id=f"{request_id}:rebook",
+            confirm=False,
+        )
+        rebound_invoice_ids: list[str] = []
+        for row in rebook_group:
+            row.entry_id = created.id
+            row.rebook_payload = None
+            row.updated_at = datetime.now(timezone.utc)
+            rebound_invoice_ids.append(row.id)
+        await session.flush()
+        await record_audit(
+            session,
+            company_id=company_id,
+            user_id=user_id,
+            action="invoice_rebooked",
+            entity_type="invoice",
+            entity_id=invoice.id,
+            request_id=request_id,
+            before={
+                "invoiceId": invoice.id,
+                "invoiceNumber": invoice.invoice_number,
+                "entryId": before_entry_id,
+            },
+            after={
+                "entryId": created.id,
+                "voucherStatus": created.status,
+                "voucherNo": created.voucher_no or "",
+                "invoiceIds": rebound_invoice_ids,
+            },
+            reason="手动红冲后重新入账",
+        )
+        return {
+            "entryId": created.id,
+            "voucherStatus": created.status,
+            "voucherRef": created.voucher_no or "",
+        }
+
+
+async def discard_invoice(
+    invoice_id: str,
+    *,
+    company_id: str,
+    user_id: str,
+    request_id: str,
+) -> dict[str, Any]:
+    """手动红冲后确认不再入账：删除发票台账行，原件退回未匹配暂存。"""
+    from services.accounting_core_service import record_audit
+
+    async with session_scope() as session:
+        invoice = (
+            await session.execute(
+                select(Invoice)
+                .where(Invoice.id == invoice_id, Invoice.company_id == company_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if invoice is None:
+            raise AccountingError(NOT_FOUND, "发票不存在", 404)
+        if invoice.entry_id:
+            linked = await session.get(JournalEntry, invoice.entry_id)
+            if linked is not None and linked.status in _LIVE_ENTRY_STATUSES:
+                raise AccountingError(
+                    "INVOICE_ALREADY_BOOKED",
+                    "该发票仍关联有效凭证，请先处理凭证",
+                    409,
+                    {"entryId": linked.id, "voucherStatus": linked.status},
+                )
+        before = _serialize(invoice)
+        attachment_count = (
+            await session.execute(
+                select(func.count())
+                .select_from(Attachment)
+                .where(
+                    Attachment.company_id == company_id,
+                    Attachment.invoice_id == invoice.id,
+                    Attachment.status == "active",
+                )
+            )
+        ).scalar_one()
+        await session.execute(
+            update(Attachment)
+            .values(invoice_id=None)
+            .where(
+                Attachment.company_id == company_id,
+                Attachment.invoice_id == invoice.id,
+            )
+        )
+        await session.delete(invoice)
+        await session.flush()
+        await record_audit(
+            session,
+            company_id=company_id,
+            user_id=user_id,
+            action="invoice_discarded",
+            entity_type="invoice",
+            entity_id=invoice_id,
+            request_id=request_id,
+            before=before,
+            after={"discarded": True, "attachmentsReleased": int(attachment_count or 0)},
+            reason="手动红冲后确认不再入账",
+        )
+        return {"discarded": True}

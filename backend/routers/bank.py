@@ -5,6 +5,7 @@
 import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 import json
 import csv
@@ -50,6 +51,8 @@ from services.bank_account_service import (
     sync_bank_accounts_from_opening,
     update_bank_account,
 )
+from services.alipay_bill_service import upsert_platform_balance_snapshot
+from services.cash_account_summary_service import get_cash_accounts_summary
 from services.accounting_core_service import (
     get_idempotent_response,
     save_idempotent_response,
@@ -198,6 +201,60 @@ async def sync_bank_accounts_opening_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"items": items, "isMultiAccount": len(items) >= 2}
+
+
+class PlatformBalanceSnapshotRequest(BaseModel):
+    platform: str
+    month: str
+    closingBalance: Decimal
+    asOfDate: str = ""
+    note: str = ""
+
+
+@router.get("/cash-accounts-summary")
+async def cash_accounts_summary(
+    month: Optional[str] = Query(default=None),
+    ctx: AuthContext = Depends(require_auth),
+):
+    """全口径资金账户汇总（多银行账户 + 企业支付宝 + 微信商户号 + 库存现金）。"""
+    try:
+        return await get_cash_accounts_summary(ctx.company_id, month=month)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.put("/platform-balance-snapshot")
+async def save_platform_balance_snapshot_endpoint(
+    req: PlatformBalanceSnapshotRequest,
+    ctx: AuthContext = Depends(require_write_role),
+):
+    """手工录入或校准企业支付宝 / 微信商户号月末实有余额快照。"""
+    try:
+        item = await upsert_platform_balance_snapshot(
+            ctx.company_id,
+            platform=req.platform,
+            period_month=req.month,
+            closing_balance=req.closingBalance,
+            as_of_date=req.asOfDate,
+            source="manual",
+            note=req.note,
+            updated_by=ctx.user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await log_action(
+        ctx.company_id,
+        ctx.user_id,
+        "upsert",
+        "platform_balance_snapshot",
+        item["id"],
+        {
+            "platform": item["platform"],
+            "month": item["month"],
+            "closingBalance": item["closingBalanceText"],
+        },
+    )
+    return {"ok": True, "item": item}
 
 
 class ImportRequest(BaseModel):
@@ -626,6 +683,7 @@ async def batch_confirm_rules(
             "reconciliationType": fast_rule.get("rule", "rule_auto"),
             "linkedStatementId": stmt_id,
             "payer": "company_account",
+            **({"bankAccountId": str(stmt.get("bank_account_id")).strip()} if stmt.get("bank_account_id") else {}),
         }
 
         try:

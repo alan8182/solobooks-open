@@ -9,8 +9,27 @@ from decimal import Decimal
 from pathlib import Path
 
 TEST_CORE_DB = Path(__file__).resolve().parent.parent / "data" / ".pytest_accounting.db"
-if TEST_CORE_DB.exists():
-    TEST_CORE_DB.unlink()
+
+
+def accounting_test_db_artifacts(db_path: Path) -> tuple[Path, ...]:
+    """测试库主文件及 SQLite WAL 旁文件（-wal / -shm / -journal）。"""
+    return tuple(
+        db_path if suffix == "" else db_path.with_name(db_path.name + suffix)
+        for suffix in ("", "-wal", "-shm", "-journal")
+    )
+
+
+def reset_test_database(db_path: Path) -> None:
+    """删除测试库主文件及旁文件，保证每次 pytest 从空库开始。
+
+    只删主库、保留陈旧 -wal 时，SQLite 打开新库可能回放旧页并报
+    ``database disk image is malformed``（2026-12-09 并发 pytest 触发过）。
+    """
+    for artifact in accounting_test_db_artifacts(db_path):
+        artifact.unlink(missing_ok=True)
+
+
+reset_test_database(TEST_CORE_DB)
 os.environ.setdefault("ACCOUNTING_TEST_MODE", "1")
 # 测试用 test-token 兜底身份，与本地开发行为保持一致（生产 compose 显式关闭）
 os.environ.setdefault("AUTH_DEV_FALLBACK", "1")

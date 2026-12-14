@@ -20,9 +20,20 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import config
 from core.money import ZERO, money, money_text
-from db.models import AuditShare, JournalEntry, JournalLine, ShareAnnotation
+from db.models import (
+    AuditShare,
+    AuthUser,
+    Company,
+    JournalEntry,
+    JournalLine,
+    ShareAnnotation,
+    SourceTransaction,
+)
 from db.session import session_scope
+from services.audit_signals_service import detect_audit_signals, summarize_drafts
+from services.quota_service import _effective_plan
 
 # ---------------------------------------------------------------------------
 # 令牌
@@ -47,9 +58,84 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value
 
 
+def _norm_phone(phone: str | None) -> str:
+    digits = re.sub(r"\D+", "", str(phone or ""))
+    if len(digits) == 13 and digits.startswith("86"):
+        return digits[2:]
+    return digits
+
+
 def require_entitlement(company_id: str, feature: str = "audit_share") -> bool:
-    """云订阅阶段的付费门槛挂点。v1 全量开放，Solo Pro 上线后接 license 判定。"""
-    return True
+    """兼容旧同步调用点；实际商业权益判定请走 check_audit_share_entitlement。"""
+    if not config.QUOTA_ENFORCEMENT_ENABLED:
+        return True
+    return company_id in config.AUDIT_SHARE_WHITELIST_COMPANIES
+
+
+async def check_audit_share_entitlement(
+    session: AsyncSession,
+    company_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """判定当前账套/用户是否可签发 Solo Audit Share 外部协审链接。
+
+    放行优先级：
+    1. 开源/自部署（QUOTA_ENFORCEMENT_ENABLED=False）-> open_source
+    2. 平台管理员（is_platform_admin）-> admin
+    3. 企业所有者有效套餐为 pro / plus（含过期回退逻辑）-> plan
+    4. 种子白名单（company.payload.auditShareWhitelisted 或环境变量白名单）-> whitelist
+    5. 其余（trial / standard）-> allowed=False（upgrade_required），仍可使用预览探针标题作为转化钩子。
+    """
+    company = await session.get(Company, company_id)
+    actor = (
+        await session.execute(select(AuthUser).where(AuthUser.user_id == user_id))
+    ).scalar_one_or_none()
+    owner = actor
+    if company is not None and company.owner_user_id and company.owner_user_id != user_id:
+        owner = (
+            await session.execute(select(AuthUser).where(AuthUser.user_id == company.owner_user_id))
+        ).scalar_one_or_none() or actor
+
+    effective_plan = _effective_plan(owner).code if owner is not None else "trial"
+    whitelisted_companies = set(config.AUDIT_SHARE_WHITELIST_COMPANIES)
+    whitelisted_phones = {_norm_phone(p) for p in config.AUDIT_SHARE_WHITELIST_PHONES if _norm_phone(p)}
+
+    whitelisted_by_company = bool((company.payload or {}).get("auditShareWhitelisted")) if company else False
+    if company_id in whitelisted_companies:
+        whitelisted_by_company = True
+    actor_phone = _norm_phone(actor.phone if actor else None)
+    owner_phone = _norm_phone(owner.phone if owner else None)
+    whitelisted_by_phone = bool(
+        (actor_phone and actor_phone in whitelisted_phones)
+        or (owner_phone and owner_phone in whitelisted_phones)
+    )
+    whitelisted = whitelisted_by_company or whitelisted_by_phone
+
+    base = {
+        "effectivePlan": effective_plan,
+        "requiredPlan": "pro",
+        "whitelisted": whitelisted,
+    }
+
+    if not config.QUOTA_ENFORCEMENT_ENABLED:
+        return {**base, "allowed": True, "reason": "open_source", "message": ""}
+    if actor is not None and bool(actor.is_platform_admin):
+        return {**base, "allowed": True, "reason": "admin", "message": ""}
+    if effective_plan in ("pro", "plus"):
+        return {**base, "allowed": True, "reason": "plan", "message": ""}
+    if whitelisted:
+        return {
+            **base,
+            "allowed": True,
+            "reason": "whitelist",
+            "message": "当前企业已入选种子协审白名单，可免费签发外部协审链接。",
+        }
+    return {
+        **base,
+        "allowed": False,
+        "reason": "upgrade_required",
+        "message": "外部协审链接仅对「人机双签版（Pro）」及受邀种子用户开放，可先使用脱敏预览查看风险信号。",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -125,47 +211,148 @@ DISCLAIMER = (
 )
 
 
-async def _income_summary(session: AsyncSession, company_id: str, month_start) -> dict[str, str]:
-    """当月损益概览：收入(5xxx) / 费用(6xxx，不含税金外成本重分类的简化口径)。"""
-    next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+_QUARTER_RE = re.compile(r"^(\d{4})-[Qq]([1-4])$")
+_REVENUE_PREFIXES = ("5001", "5051", "5111", "5301")
+_EXPENSE_PREFIXES = ("54", "56", "57", "58")
+
+
+def resolve_share_period(period_input: str) -> tuple[str, str, list[str], str]:
+    """解析协审周期：支持 YYYY-MM（月度）或 YYYY-Qn（季度）。
+
+    返回 (period_label, scope, months, anchor_month)。
+    """
+    from services.accounting_core_service import period_start_for
+
+    raw = str(period_input or "").strip()
+    match = _QUARTER_RE.match(raw)
+    if match:
+        year = int(match.group(1))
+        quarter = int(match.group(2))
+        start_month = (quarter - 1) * 3 + 1
+        months = [f"{year}-{start_month + offset:02d}" for offset in range(3)]
+        return f"{year}-Q{quarter}", "quarter", months, months[-1]
+    try:
+        month_str = period_start_for(raw).strftime("%Y-%m")
+    except Exception as exc:
+        raise ValueError("无效的体检周期，应为 YYYY-MM 或 YYYY-Qn") from exc
+    return month_str, "month", [month_str], month_str
+
+
+async def _income_summary(
+    session: AsyncSession, company_id: str, month_starts: list[date]
+) -> dict[str, Any]:
+    """小企业会计准则损益概览：收入(5001/5051/5111/5301) 与 成本费用(54/56/57/58)。
+
+    排除期初与期末结转凭证（避免结转损益把当期收入费用归零）。
+    """
     rows = (
         await session.execute(
             select(
-                func.coalesce(func.sum(JournalLine.amount).filter(
-                    JournalLine.account_code.like("5%"), JournalLine.direction == "credit"), 0),
-                func.coalesce(func.sum(JournalLine.amount).filter(
-                    JournalLine.account_code.like("6%"), JournalLine.direction == "debit"), 0),
+                JournalEntry.period_start,
+                JournalLine.account_code,
+                JournalLine.direction,
+                JournalLine.amount,
             )
             .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
             .where(
                 JournalEntry.company_id == company_id,
                 JournalLine.company_id == company_id,
-                JournalEntry.period_start == month_start,
+                JournalEntry.period_start.in_(month_starts),
                 JournalEntry.status.in_(("posted", "reversed")),
+                JournalEntry.entry_type.not_in(("opening", "closing")),
             )
         )
-    ).one()
-    revenue, expense = money(rows[0]), money(rows[1])
+    ).all()
+
+    by_month: dict[str, list[Decimal]] = {
+        ms.strftime("%Y-%m"): [ZERO, ZERO] for ms in month_starts
+    }
+    total_rev = ZERO
+    total_exp = ZERO
+
+    for period_start, code, direction, amount in rows:
+        amt = money(amount)
+        m_key = period_start.strftime("%Y-%m")
+        bucket = by_month.setdefault(m_key, [ZERO, ZERO])
+        if code.startswith(_REVENUE_PREFIXES):
+            delta = amt if direction == "credit" else -amt
+            total_rev += delta
+            bucket[0] += delta
+        elif code.startswith(_EXPENSE_PREFIXES):
+            delta = amt if direction == "debit" else -amt
+            total_exp += delta
+            bucket[1] += delta
+
+    result: dict[str, Any] = {
+        "revenue": money_text(total_rev),
+        "expense": money_text(total_exp),
+        "profit": money_text(total_rev - total_exp),
+    }
+    if len(month_starts) > 1:
+        result["monthlyBreakdown"] = [
+            {
+                "month": ms.strftime("%Y-%m"),
+                "revenue": money_text(by_month[ms.strftime("%Y-%m")][0]),
+                "expense": money_text(by_month[ms.strftime("%Y-%m")][1]),
+                "profit": money_text(
+                    by_month[ms.strftime("%Y-%m")][0] - by_month[ms.strftime("%Y-%m")][1]
+                ),
+            }
+            for ms in month_starts
+        ]
+    return result
+
+
+async def _aggregate_unmatched(company_id: str, months: list[str]) -> dict[str, Any]:
+    """单月直取差异报告；季度时汇总 3 个月明细并保留锚点月余额调节状态。"""
+    from services.bank_service import get_difference_report
+
+    if len(months) == 1:
+        try:
+            return await get_difference_report(company_id, months[0])
+        except Exception:  # noqa: BLE001
+            return {"status": "unavailable", "message": "票流账差异查询失败"}
+
+    reports: list[dict[str, Any]] = []
+    for m in months:
+        try:
+            reports.append(await get_difference_report(company_id, m))
+        except Exception:  # noqa: BLE001
+            continue
+    if not reports:
+        return {"status": "unavailable", "message": "票流账差异查询失败"}
+
+    bank_only: list[dict[str, Any]] = []
+    book_only: list[dict[str, Any]] = []
+    for rep in reports:
+        bank_only.extend(rep.get("bank_only") or [])
+        book_only.extend(rep.get("book_only") or [])
     return {
-        "revenue": money_text(revenue),
-        "expense": money_text(expense),
-        "profit": money_text(revenue - expense),
+        "month": f"{months[0]}~{months[-1]}",
+        "bank_only_count": sum(int(rep.get("bank_only_count") or 0) for rep in reports),
+        "book_only_count": sum(int(rep.get("book_only_count") or 0) for rep in reports),
+        "matched_effect_issue_count": sum(
+            int(rep.get("matched_effect_issue_count") or 0) for rep in reports
+        ),
+        "bank_only": bank_only,
+        "book_only": book_only,
+        "balance_reconciliation": reports[-1].get("balance_reconciliation"),
     }
 
 
 async def build_snapshot(session: AsyncSession, company_id: str, user_id: str, month: str) -> dict:
-    """组装体检快照：五项检查(含试算平衡+账证明细) + 异常清单 + 票流账差异 + 计提 + 损益概览。
+    """组装体检快照：五项检查 + 损益(月/季) + 风险探针 + 草稿分布 + 异常清单 + 票流账差异。
 
-    数据源与 generate_close_report 同源（period_close_checks / todo_service /
-    get_difference_report），保证 CPA 看到的与老板结账向导一致。
+    数据源与 generate_close_report 同源，保证 CPA 看到的与老板结账向导一致。
     """
     from services.accounting_core_service import period_close_checks, period_start_for
-    from services.todo_service import list_todos
-    from services.bank_service import get_difference_report
     from services.accrual_service import list_pending_accruals
+    from services.todo_service import list_todos
 
-    month = period_start_for(str(month)).strftime("%Y-%m")
-    checks = await period_close_checks(session, company_id, month)
+    period_label, scope, months, anchor_month = resolve_share_period(month)
+    anchor_period_start = period_start_for(anchor_month)
+    month_starts = [period_start_for(m) for m in months]
+    checks = await period_close_checks(session, company_id, anchor_month)
 
     anomalies = []
     try:
@@ -184,29 +371,80 @@ async def build_snapshot(session: AsyncSession, company_id: str, user_id: str, m
             "amount": todo.get("amount"),
         })
 
-    unmatched: dict[str, Any] = {"status": "unavailable"}
-    try:
-        unmatched = await get_difference_report(company_id, month)
-    except Exception:  # noqa: BLE001
-        unmatched = {"status": "unavailable", "message": "票流账差异查询失败"}
+    unmatched = await _aggregate_unmatched(company_id, months)
 
     accruals: dict[str, Any] = {}
     try:
-        pending = await list_pending_accruals(session, company_id, period=period_start_for(month))
+        pending = await list_pending_accruals(session, company_id, period=anchor_period_start)
         accruals["estimateCount"] = len(pending.get("items") or pending.get("entries") or [])
     except Exception:  # noqa: BLE001
         accruals["estimateCount"] = None
 
+    company = await session.get(Company, company_id)
+    co_payload = (company.payload or {}) if company else {}
+    taxpayer_type = str(
+        co_payload.get("taxpayerType") or co_payload.get("taxpayer_type") or ""
+    ).strip()
+    company_profile = {
+        "taxpayerType": taxpayer_type,
+        "industry": str(co_payload.get("industry") or "").strip(),
+        "onboardingType": str(co_payload.get("onboardingType") or "").strip(),
+        "startDate": str(co_payload.get("startDate") or "").strip(),
+    }
+
+    all_entries = list(
+        (
+            await session.execute(
+                select(JournalEntry).where(JournalEntry.company_id == company_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    entry_ids = [e.id for e in all_entries]
+    lines_by_entry: dict[str, list[JournalLine]] = {}
+    if entry_ids:
+        all_lines = (
+            await session.execute(
+                select(JournalLine).where(JournalLine.journal_entry_id.in_(entry_ids))
+            )
+        ).scalars().all()
+        for ln in all_lines:
+            lines_by_entry.setdefault(ln.journal_entry_id, []).append(ln)
+    source_txs = list(
+        (
+            await session.execute(
+                select(SourceTransaction).where(SourceTransaction.company_id == company_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    audit_signals = detect_audit_signals(
+        taxpayer_type=taxpayer_type,
+        entries=all_entries,
+        lines_by_entry=lines_by_entry,
+        source_transactions=source_txs,
+    )
+    draft_summary = summarize_drafts(all_entries, lines_by_entry)
+    checks_snapshot = checks.get("snapshot") or {}
+
     return {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
-        "month": month,
+        "month": period_label,
+        "scope": scope,
+        "periodLabel": period_label,
+        "months": months,
+        "companyProfile": company_profile,
         "disclaimer": DISCLAIMER,
         "checks": checks,
-        "trialBalance": checks.get("accounts") or [],
+        "trialBalance": checks_snapshot.get("accounts") or checks.get("accounts") or [],
         "anomalies": anomalies,
+        "auditSignals": audit_signals,
+        "draftSummary": draft_summary,
         "unmatched": unmatched,
         "accruals": accruals,
-        "incomeSummary": await _income_summary(session, company_id, period_start_for(month)),
+        "incomeSummary": await _income_summary(session, company_id, month_starts),
     }
 
 
@@ -215,11 +453,19 @@ def snapshot_stats(snapshot: dict) -> dict:
     checks = snapshot.get("checks") or {}
     check_rows = checks.get("checks") or []
     blocking = sum(1 for row in check_rows if row.get("status") == "blocking")
+    signals = snapshot.get("auditSignals") or []
+    draft_summary = snapshot.get("draftSummary") or {}
     return {
         "month": snapshot.get("month"),
+        "scope": snapshot.get("scope") or "month",
+        "periodLabel": snapshot.get("periodLabel") or snapshot.get("month"),
         "checkCount": len(check_rows),
         "blockingCount": blocking,
         "anomalyCount": len(snapshot.get("anomalies") or []),
+        "signalCount": len(signals),
+        "highSignalCount": sum(1 for s in signals if s.get("level") == "high"),
+        "historicalSignalCount": sum(1 for s in signals if s.get("category") == "historical"),
+        "draftCount": int(draft_summary.get("total") or 0),
         "trialBalanceRows": len(snapshot.get("trialBalance") or []),
         "incomeSummary": snapshot.get("incomeSummary") or {},
     }
@@ -253,8 +499,10 @@ async def create_share(
     expires_in_days: int = 30,
 ) -> tuple[dict, str]:
     """生成快照 + 签发链接。返回 (share 概览, 明文 token)。"""
-    if not require_entitlement(company_id):
-        raise PermissionError("该功能需要 Solo Pro 订阅")
+    async with session_scope() as session:
+        entitlement = await check_audit_share_entitlement(session, company_id, user_id)
+    if not entitlement["allowed"]:
+        raise PermissionError(entitlement["message"])
     if expires_in_days not in EXPIRY_CHOICES:
         expires_in_days = 30
 
@@ -291,14 +539,29 @@ async def create_share(
 
 
 async def preview_snapshot(company_id: str, user_id: str, month: str, *, anonymized: bool = True) -> dict:
-    """生成前脱敏预览：统计 + 异常清单前 5 条样例（所见即所得）。"""
+    """生成前脱敏预览：统计 + 异常清单与风险探针前 5 条样例（所见即所得）。"""
     await _prepare_raw_schemas()
     async with session_scope() as session:
+        entitlement = await check_audit_share_entitlement(session, company_id, user_id)
         raw = await build_snapshot(session, company_id, user_id, month)
     snapshot = json_safe(sanitize_snapshot(raw) if anonymized else raw)
     preview = snapshot_stats(snapshot)
     preview["anonymized"] = anonymized
     preview["sampleAnomalies"] = (snapshot.get("anomalies") or [])[:5]
+    sample_signals = (snapshot.get("auditSignals") or [])[:5]
+    if not entitlement["allowed"]:
+        # 转化钩子：未解锁仅展示信号摘要，隐藏具体处理建议与明细，引导升级 Pro 邀请 CPA 协审
+        sample_signals = [
+            {
+                "code": sig.get("code"),
+                "level": sig.get("level"),
+                "category": sig.get("category"),
+                "title": sig.get("title"),
+            }
+            for sig in sample_signals
+        ]
+    preview["sampleSignals"] = sample_signals
+    preview["entitlement"] = entitlement
     return preview
 
 
@@ -314,6 +577,7 @@ def _share_overview(share: AuditShare, *, annotation_count: int) -> dict:
     return {
         "id": share.id,
         "month": share.month,
+        "scope": "quarter" if "-Q" in (share.month or "") else "month",
         "anonymized": share.anonymized,
         "state": state,
         "expiresAt": expires.isoformat() if expires else None,

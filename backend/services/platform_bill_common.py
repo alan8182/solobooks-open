@@ -21,10 +21,13 @@ from core.money import ZERO, money
 # 1012 是历史编码（其他货币资金），保留以兼容存量凭证。
 WECHAT_CLEARING_CODE = "1012001"
 ALIPAY_CLEARING_CODE = "1012002"
+# 其他平台（汇来米等通用对账单模板接入的平台）统一挂 1012099，不再每接一个平台加一个科目。
+OTHER_PLATFORM_CLEARING_CODE = "1012099"
 LEGACY_PLATFORM_CLEARING_CODE = "1012"
 PLATFORM_CLEARING_CODES = (
     WECHAT_CLEARING_CODE,
     ALIPAY_CLEARING_CODE,
+    OTHER_PLATFORM_CLEARING_CODE,
     LEGACY_PLATFORM_CLEARING_CODE,
 )
 
@@ -32,8 +35,21 @@ PLATFORM_CLEARING_CODES = (
 SETTLEMENT_SOURCES = frozenset({
     "wechat_settlement",
     "alipay_settlement",
+    "huilaimi_settlement",
     "platform_settlement",
 })
+
+
+def is_platform_settlement_source(source: Any) -> bool:
+    """判断凭证来源是否属于任意已注册平台的净额结算凭证。"""
+    target = str(source or "").strip()
+    if not target:
+        return False
+    if target in SETTLEMENT_SOURCES:
+        return True
+    from services.platform_bill_registry import is_platform_settlement_source as _registry_check
+
+    return _registry_check(target)
 
 
 def parse_money(value: Any) -> Decimal:

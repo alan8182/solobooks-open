@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.chart_policy import auxiliary_kinds_for_account
 from core.errors import AccountingError
-from db.models import Department, Employee, JournalEntry, JournalLine, Partner, Project, RdSalaryAllocation
+from db.models import BankAccount, Department, Employee, JournalEntry, JournalLine, Partner, Project, RdSalaryAllocation
 from db.session import session_scope
 from services.account_mapper import (
     EMPLOYEE_PAYER_PREFIX,
@@ -30,20 +30,34 @@ from services.account_mapper import (
     normalize_payer,
 )
 
-KINDS = ("partner", "department", "project", "employee")
-MODELS = {"partner": Partner, "department": Department, "project": Project, "employee": Employee}
-NAME_FIELD = {"partner": "name", "department": "name", "project": "name", "employee": "name"}
+KINDS = ("partner", "department", "project", "employee", "bank_account")
+MODELS = {
+    "partner": Partner,
+    "department": Department,
+    "project": Project,
+    "employee": Employee,
+    "bank_account": BankAccount,
+}
+NAME_FIELD = {
+    "partner": "name",
+    "department": "name",
+    "project": "name",
+    "employee": "name",
+    "bank_account": "name",
+}
 ID_KEY = {
     "partner": "partner_id",
     "department": "department_id",
     "project": "project_id",
     "employee": "employee_id",
+    "bank_account": "bank_account_id",
 }
 NAME_KEY = {
     "partner": "partner_name",
     "department": "department_name",
     "project": "project_name",
     "employee": "employee_name",
+    "bank_account": "bank_account_name",
 }
 CODE_PREFIX = {"customer": "C", "supplier": "S", "both": "B", "person": "P"}
 # 个人（股东/员工）不是客户也不是供应商，单独一类；三处校验共用，避免各写一份漂移
@@ -75,6 +89,23 @@ def _normalize_name(value: Any) -> str:
 
 
 def _serialize(model: Any) -> dict[str, Any]:
+    if isinstance(model, BankAccount):
+        from services.bank_account_service import account_no_last4, normalize_account_no
+
+        norm_no = normalize_account_no(model.account_no)
+        return {
+            "id": model.id,
+            "companyId": model.company_id,
+            "code": account_no_last4(norm_no),
+            "name": model.name,
+            "bankName": model.bank_name or "",
+            "accountNo": norm_no,
+            "accountType": model.account_type or "general",
+            "isDefault": bool(model.is_default),
+            "isActive": bool(model.is_active),
+            "createdAt": _iso_text(model.created_at),
+            "updatedAt": _iso_text(model.updated_at),
+        }
     data = {
         "id": model.id,
         "companyId": model.company_id,
@@ -124,16 +155,24 @@ async def list_master(
     keyword = (keyword or "").strip()
     if keyword:
         like = f"%{keyword}%"
-        fields = [model.name.like(like), model.code.like(like)]
-        if isinstance(model, Partner):
-            fields.extend([Partner.mnemonic.like(like), Partner.tax_id.like(like)])
-        elif isinstance(model, Employee):
-            fields.append(Employee.department.like(like))
+        if model is BankAccount:
+            fields = [BankAccount.name.like(like), BankAccount.bank_name.like(like), BankAccount.account_no.like(like)]
+        else:
+            fields = [model.name.like(like), model.code.like(like)]
+            if isinstance(model, Partner):
+                fields.extend([Partner.mnemonic.like(like), Partner.tax_id.like(like)])
+            elif isinstance(model, Employee):
+                fields.append(Employee.department.like(like))
         from sqlalchemy import or_
 
         conditions.append(or_(*fields))
     page = max(1, int(page or 1))
     page_size = min(500, max(1, int(page_size or 100)))
+    order_cols = (
+        (BankAccount.is_default.desc(), BankAccount.created_at.asc(), BankAccount.name)
+        if model is BankAccount
+        else (model.code, model.name)
+    )
     async with session_scope() as session:
         total = (
             await session.execute(select(func.count()).select_from(model).where(*conditions))
@@ -142,7 +181,7 @@ async def list_master(
             await session.execute(
                 select(model)
                 .where(*conditions)
-                .order_by(model.code, model.name)
+                .order_by(*order_cols)
                 .offset((page - 1) * page_size)
                 .limit(page_size)
             )
@@ -179,6 +218,8 @@ async def create_master(
     *,
     user_id: str = "",
 ) -> dict[str, Any]:
+    if kind == "bank_account":
+        raise AccountingError("BANK_ACCOUNT_MANAGED_SEPARATELY", "银行账户请通过银行账户管理接口维护", 422)
     model = _model(kind)
     name = str(payload.get("name") or "").strip()
     if not name:
@@ -247,6 +288,8 @@ async def update_master(
     *,
     user_id: str = "",
 ) -> dict[str, Any]:
+    if kind == "bank_account":
+        raise AccountingError("BANK_ACCOUNT_MANAGED_SEPARATELY", "银行账户请通过银行账户管理接口维护", 422)
     model = _model(kind)
     async with session_scope() as session:
         row = (
@@ -367,6 +410,8 @@ async def _employee_salary_references(session: AsyncSession, company_id: str, em
 
 async def delete_master(company_id: str, kind: str, item_id: str, *, user_id: str = "") -> dict[str, Any]:
     """删除：仅允许未被任何凭证行（及员工工资/研发记录）引用。被引用只能停用。"""
+    if kind == "bank_account":
+        raise AccountingError("BANK_ACCOUNT_MANAGED_SEPARATELY", "银行账户请通过银行账户管理接口维护", 422)
     model = _model(kind)
     async with session_scope() as session:
         row = (
@@ -530,6 +575,34 @@ async def resolve_entry_employee(
     if matched is None:
         return None
     return {"id": str(matched.id), "name": str(matched.name)}
+
+
+async def resolve_active_partners(
+    company_id: str,
+    partner_ids: Sequence[str],
+) -> dict[str, dict[str, str]]:
+    """批量校验选中的往来单位：只返回本账套内启用中的客户/供应商合一/个人。
+
+    平台收款归属客户只接受客户类档案；name 一律取主数据当前名称，不信任调用方传入的显示名。
+    """
+    targets = {str(value or "").strip() for value in partner_ids}
+    targets.discard("")
+    if not company_id or not targets:
+        return {}
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(Partner).where(
+                    Partner.company_id == company_id,
+                    Partner.id.in_(targets),
+                )
+            )
+        ).scalars().all()
+    return {
+        row.id: {"name": str(row.name), "type": str(row.type)}
+        for row in rows
+        if row.is_active and row.type in ("customer", "both", "person")
+    }
 
 
 async def resolve_auxiliary_options(company_id: str, keyword: str = "", limit: int = 20) -> dict[str, Any]:

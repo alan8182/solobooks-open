@@ -90,7 +90,13 @@ interface CarryforwardLedgerRow {
 interface Package {
   period: string
   periodType: string
-  taxRegistrations?: { synced: boolean; count: number; groups: string[] }
+  taxRegistrations?: {
+    synced: boolean
+    templateOnly?: boolean
+    verified?: boolean
+    count: number
+    groups: string[]
+  }
   filingCycles?: { vat?: 'month' | 'quarter' }
   vatCycleMismatch?: boolean
   vat: {
@@ -823,14 +829,18 @@ usePageRefresh(load)
       </div>
     </div>
 
-    <!-- 税费种认定入口：未同步时提醒用户去同步，已维护后不再占位显示 -->
-    <div v-if="pkg && !pkg.taxRegistrations?.synced" class="taxreg-bar">
+    <!-- 税费种认定入口：未同步或仅为模板暂估时提醒核对，避免遗漏地方附加税与基金 -->
+    <div v-if="pkg && (!pkg.taxRegistrations?.synced || pkg.taxRegistrations?.templateOnly)" class="taxreg-bar">
       <span class="taxreg-bar__dot" />
       <span class="taxreg-bar__text">
-        尚未同步税费种认定表，当前按内置税种清单生成征期
+        {{
+          pkg.taxRegistrations?.templateOnly
+            ? '当前使用小微模板暂估税种，正式报税前请对照电子税务局核准附加税档位及文化/水利等地方基金'
+            : '尚未同步电子税务局税费种认定表，当前按通用小微口径估算，可能遗漏文化事业建设费、水利建设基金或当地城建税率（7%/5%/1%）'
+        }}
       </span>
       <NButton size="tiny" text type="primary" @click="router.push('/tax-registration')">
-        去同步认定
+        {{ pkg.taxRegistrations?.templateOnly ? '去核对税局认定' : '去同步认定' }}
       </NButton>
     </div>
 

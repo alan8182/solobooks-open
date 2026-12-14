@@ -1,6 +1,6 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NCard,
@@ -26,7 +26,15 @@ import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { useUsageStore } from '@/stores/usage'
 import { aiSceneLabel } from '@/utils/constants'
 import { ROLE_LABELS, ROLE_TAG_TYPES } from '@/utils/permissions'
-import { setPassword, updateProfile } from '@/api/auth'
+import {
+  setPassword,
+  updateProfile,
+  getWechatWebConfig,
+  getWechatWebBindAuthorizeUrl,
+  confirmWechatWebBind,
+} from '@/api/auth'
+import { getCurrentCompanyBinding, type CompanyFirmBindingResponse } from '@/api/firm'
+import { apiDetail } from '@/utils/phoneAuth'
 
 // 个人设置页按「身份卡 → 账号与安全 → 套餐与 AI 用量 → 偏好 → 退出登录」分组，去除冗余与无效项。
 
@@ -218,6 +226,145 @@ function maskPhone(phone?: string) {
   return phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2')
 }
 
+// ── 手动绑定微信（开放平台网站应用扫码）──
+const WECHAT_MESSAGE_TYPE = 'solo-wechat-login'
+const WECHAT_BIND_ERROR_TEXT: Record<string, string> = {
+  access_denied: '你取消了微信授权，可重新扫码绑定',
+  state_invalid: '绑定二维码已过期，请重新出码',
+  state_expired: '绑定二维码已过期，请重新出码',
+  code_invalid: '授权已过期，请重新扫码',
+  config_missing: '当前环境暂未启用微信扫码',
+  code_missing: '未收到微信授权结果，请重新扫码',
+  ticket_expired: '绑定会话已失效，请重新扫码',
+  ticket_invalid: '绑定会话已失效，请重新扫码',
+  wechat_already_bound: '该微信已绑定其他账号，请更换微信号后重试',
+  identity_conflict: '该微信已绑定其他账号，请更换微信号后重试',
+  network: '微信服务暂时不可用，请稍后重试',
+  wechat_error: '微信授权失败，请重新扫码',
+}
+
+const isDesktop = ref(false)
+const wechatWebEnabled = ref(false)
+const wechatBindVisible = ref(false)
+const wechatBindQrUrl = ref('')
+const wechatBindQrLoading = ref(false)
+const wechatBindConfirming = ref(false)
+const wechatBindError = ref('')
+const wechatBindFrame = ref<HTMLIFrameElement | null>(null)
+let wechatBindDone = false
+let desktopMq: MediaQueryList | null = null
+let coarseMq: MediaQueryList | null = null
+
+const canBindWechatWeb = computed(() => isDesktop.value && wechatWebEnabled.value)
+
+const wechatDesc = computed(() => {
+  if (user.value?.wechat_web_bound) {
+    return '已关联微信账号，可在电脑登录页直接微信扫码登录'
+  }
+  if (!wechatWebEnabled.value) {
+    return '当前环境暂未启用微信扫码登录'
+  }
+  if (!isDesktop.value) {
+    return '绑定后可在电脑登录页直接微信扫码登录（请在电脑浏览器中完成绑定）'
+  }
+  return '绑定后可在电脑登录页直接微信扫码登录'
+})
+
+function syncWechatViewport() {
+  const wide = desktopMq ? desktopMq.matches : false
+  const coarse = coarseMq ? coarseMq.matches : false
+  isDesktop.value = wide && !coarse
+}
+
+function setupWechatViewport() {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+  desktopMq = window.matchMedia('(min-width: 768px)')
+  coarseMq = window.matchMedia('(pointer: coarse)')
+  syncWechatViewport()
+  desktopMq.addEventListener?.('change', syncWechatViewport)
+  coarseMq.addEventListener?.('change', syncWechatViewport)
+}
+
+function teardownWechatViewport() {
+  desktopMq?.removeEventListener?.('change', syncWechatViewport)
+  coarseMq?.removeEventListener?.('change', syncWechatViewport)
+  desktopMq = null
+  coarseMq = null
+}
+
+function wechatBindErrorText(code: string): string {
+  return WECHAT_BIND_ERROR_TEXT[code] || '微信绑定失败，请重新扫码'
+}
+
+async function mintWechatBindQr() {
+  if (wechatBindQrLoading.value || wechatBindConfirming.value) return
+  wechatBindQrLoading.value = true
+  wechatBindError.value = ''
+  try {
+    const { url } = await getWechatWebBindAuthorizeUrl()
+    if (!url) {
+      wechatBindError.value = '微信绑定二维码获取失败，请稍后重试'
+      return
+    }
+    wechatBindDone = false
+    wechatBindQrUrl.value = url
+  } catch (err: unknown) {
+    wechatBindError.value = apiDetail(err, '微信绑定暂时不可用，请稍后重试')
+  } finally {
+    wechatBindQrLoading.value = false
+  }
+}
+
+function openWechatBindModal() {
+  wechatBindVisible.value = true
+  void mintWechatBindQr()
+}
+
+async function completeWechatBind() {
+  wechatBindConfirming.value = true
+  wechatBindError.value = ''
+  try {
+    await confirmWechatWebBind()
+    await authStore.fetchProfile()
+    user.value = authStore.user
+    wechatBindVisible.value = false
+    message.success('微信账号已绑定')
+  } catch (err: unknown) {
+    wechatBindError.value = apiDetail(err, '绑定失败，请重新扫码')
+    wechatBindQrUrl.value = ''
+    wechatBindDone = false
+  } finally {
+    wechatBindConfirming.value = false
+  }
+}
+
+function handleWechatBindMessage(event: MessageEvent) {
+  if (event.origin !== window.location.origin) return
+  if (!wechatBindVisible.value) return
+  if (!wechatBindFrame.value || event.source !== wechatBindFrame.value.contentWindow) return
+  const data = event.data as { type?: string; status?: string; code?: string } | null
+  if (!data || data.type !== WECHAT_MESSAGE_TYPE) return
+  if (data.status === 'ready') {
+    if (wechatBindDone) return
+    wechatBindDone = true
+    void completeWechatBind()
+    return
+  }
+  if (data.status === 'error') {
+    wechatBindError.value = wechatBindErrorText(data.code || 'wechat_error')
+    wechatBindQrUrl.value = ''
+  }
+}
+
+watch(wechatBindVisible, (visible) => {
+  if (visible) return
+  wechatBindQrUrl.value = ''
+  wechatBindError.value = ''
+  wechatBindDone = false
+  wechatBindConfirming.value = false
+  wechatBindQrLoading.value = false
+})
+
 // ── 套餐订阅摘要（完整对比与下单见独立页 /mine/plan）──
 const planInfo = computed(() => usageStore.summary?.quota ?? null)
 
@@ -226,6 +373,9 @@ function goPlanPage(planCode?: string) {
 }
 
 onMounted(async () => {
+  setupWechatViewport()
+  window.addEventListener('message', handleWechatBindMessage)
+
   // 支付宝同步回跳（return_url 302 带 orderNo）或旧版 ?upgrade= 入口，统一转发至独立订阅页
   const orderNo = route.query.orderNo
   if (typeof orderNo === 'string' && orderNo) {
@@ -250,6 +400,39 @@ onMounted(async () => {
   }
   // 个人页强制重取，导航栏摘要的缓存可能已经旧了
   usageStore.ensureLoaded(true)
+  void loadCompanyFirmBinding()
+
+  try {
+    const config = await getWechatWebConfig()
+    wechatWebEnabled.value = Boolean(config?.enabled)
+  } catch {
+    wechatWebEnabled.value = false
+  }
+})
+
+const companyFirmBinding = ref<CompanyFirmBindingResponse | null>(null)
+async function loadCompanyFirmBinding() {
+  if (!authStore.currentCompanyId) {
+    companyFirmBinding.value = null
+    return
+  }
+  try {
+    companyFirmBinding.value = await getCurrentCompanyBinding()
+  } catch {
+    companyFirmBinding.value = null
+  }
+}
+
+watch(
+  () => authStore.currentCompanyId,
+  () => {
+    void loadCompanyFirmBinding()
+  },
+)
+
+onUnmounted(() => {
+  teardownWechatViewport()
+  window.removeEventListener('message', handleWechatBindMessage)
 })
 </script>
 
@@ -300,6 +483,32 @@ onMounted(async () => {
         >
           <template #icon><i class="ri-edit-line" /></template>
           {{ user?.nickname ? '修改姓名' : '设置姓名' }}
+        </NButton>
+      </div>
+    </NCard>
+
+    <!-- 财税托管服务（仅已绑定财税工作室的账套展示） -->
+    <NCard
+      v-if="companyFirmBinding?.bound && companyFirmBinding.firm"
+      :bordered="false"
+      class="settings-card mb-4"
+    >
+      <div class="card-section-title">财税托管服务</div>
+      <div class="setting-item-row">
+        <div class="item-icon-box">
+          <i class="ri-building-2-line" />
+        </div>
+        <div class="item-info">
+          <div class="item-title">
+            <span>{{ companyFirmBinding.firm.name }}</span>
+            <NTag size="tiny" type="primary" :bordered="false">托管中</NTag>
+          </div>
+          <div class="item-desc">
+            当前账套由该财税工作室负责月结审核关账 · 负责会计：{{ companyFirmBinding.binding?.assignedAccountantName || '暂未分配（由机构统筹）' }}
+          </div>
+        </div>
+        <NButton secondary size="small" class="action-btn" @click="router.push('/mine/companies')">
+          管理托管
         </NButton>
       </div>
     </NCard>
@@ -357,21 +566,27 @@ onMounted(async () => {
         <div class="item-info">
           <div class="item-title">
             <span>微信</span>
-            <NTag size="tiny" :type="user?.wechat_bound ? 'success' : 'default'" :bordered="false">
-              小程序 {{ user?.wechat_bound ? '已绑定' : '未绑定' }}
-            </NTag>
             <NTag
               size="tiny"
               :type="user?.wechat_web_bound ? 'success' : 'default'"
               :bordered="false"
             >
-              网页扫码 {{ user?.wechat_web_bound ? '已绑定' : '未绑定' }}
+              {{ user?.wechat_web_bound ? '已绑定' : '未绑定' }}
             </NTag>
           </div>
           <div class="item-desc">
-            小程序绑定后可在微信同步登录并接收待办通知；网页扫码在电脑登录页微信扫码后自动关联
+            {{ wechatDesc }}
           </div>
         </div>
+        <NButton
+          v-if="!user?.wechat_web_bound && canBindWechatWeb"
+          secondary
+          size="small"
+          class="action-btn"
+          @click="openWechatBindModal"
+        >
+          绑定微信
+        </NButton>
       </div>
     </NCard>
 
@@ -535,6 +750,15 @@ onMounted(async () => {
       </div>
     </NCard>
 
+    <!-- 财税工作室合作低调入口 -->
+    <div class="firm-entry-footer">
+      <span>合作财税工作室 / 代账团队？</span>
+      <button type="button" class="firm-entry-link" @click="router.push('/firm')">
+        进入财税工作台
+        <i class="ri-arrow-right-s-line" aria-hidden="true" />
+      </button>
+    </div>
+
     <!-- 底部退出登录操作 -->
     <div class="logout-section">
       <NButton quaternary type="error" size="medium" class="logout-btn" @click="handleLogout">
@@ -623,6 +847,44 @@ onMounted(async () => {
           <NButton type="primary" :loading="profileSaving" @click="handleSaveProfile">保存</NButton>
         </div>
       </template>
+    </NModal>
+
+    <!-- 弹窗：绑定微信账号 -->
+    <NModal
+      v-model:show="wechatBindVisible"
+      preset="card"
+      title="绑定微信账号"
+      style="max-width: 380px; border-radius: var(--solo-radius-lg);"
+    >
+      <div class="wechat-bind-body">
+        <div class="wechat-bind-qr-box">
+          <div v-if="wechatBindError" class="wechat-bind-fallback">
+            <p class="wechat-bind-error">{{ wechatBindError }}</p>
+            <NButton size="small" secondary @click="mintWechatBindQr">重新出码</NButton>
+          </div>
+          <iframe
+            v-else-if="wechatBindQrUrl"
+            ref="wechatBindFrame"
+            :src="wechatBindQrUrl"
+            class="wechat-bind-frame"
+            title="微信扫码绑定二维码"
+            scrolling="no"
+          />
+          <div v-else class="wechat-bind-fallback">
+            <NSpin v-if="wechatBindQrLoading || wechatBindConfirming" size="small" />
+            <p class="wechat-bind-tip">
+              {{ wechatBindConfirming ? '正在确认绑定…' : '正在获取二维码…' }}
+            </p>
+          </div>
+        </div>
+        <p class="wechat-bind-caption">
+          <template v-if="wechatBindConfirming">正在确认绑定…</template>
+          <template v-else-if="wechatBindQrUrl">
+            请使用微信扫一扫 · 二维码失效？
+            <a href="#" class="wechat-bind-refresh" @click.prevent="mintWechatBindQr">刷新二维码</a>
+          </template>
+        </p>
+      </div>
     </NModal>
   </div>
 </template>
@@ -914,6 +1176,33 @@ onMounted(async () => {
   }
 }
 
+/* 财税工作室合作低调入口 */
+.firm-entry-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 18px;
+  font-size: 12.5px;
+  color: var(--solo-text-muted);
+}
+.firm-entry-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--solo-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.firm-entry-link:hover {
+  color: var(--solo-primary);
+}
+
 /* Logout Section */
 .logout-section {
   display: flex;
@@ -939,5 +1228,74 @@ onMounted(async () => {
 .input-icon {
   font-size: 16px;
   color: var(--solo-text-muted);
+}
+
+/* 微信绑定扫码弹窗 */
+.wechat-bind-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 0 4px;
+}
+.wechat-bind-qr-box {
+  width: 168px;
+  height: 168px;
+  border-radius: var(--solo-radius-lg);
+  border: 1px solid var(--solo-border-light);
+  background: var(--solo-bg-card);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+.wechat-bind-frame {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+  background: var(--solo-bg-card);
+}
+.wechat-bind-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  padding: 16px;
+  box-sizing: border-box;
+  background: var(--solo-bg-soft);
+}
+.wechat-bind-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--solo-expense);
+  text-align: center;
+}
+.wechat-bind-tip {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--solo-text-muted);
+  text-align: center;
+}
+.wechat-bind-caption {
+  min-height: 20px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--solo-text-muted);
+  text-align: center;
+}
+.wechat-bind-refresh {
+  color: var(--solo-primary);
+  text-decoration: none;
+  font-weight: 500;
+}
+.wechat-bind-refresh:hover {
+  text-decoration: underline;
 }
 </style>

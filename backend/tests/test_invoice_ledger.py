@@ -15,11 +15,14 @@ import json
 import pytest
 
 from services.accounting_core_service import ensure_tenant
+from core.errors import AccountingError
 from services.invoice_ledger_service import (
     backfill_invoices,
+    discard_invoice,
     invoice_summary,
     list_invoices,
     list_invoices_with_attachments,
+    rebook_invoice,
 )
 from services.invoice_service import import_invoices
 
@@ -129,11 +132,11 @@ async def test_reimport_without_invoice_number_uses_fingerprint():
 
 
 @pytest.mark.asyncio
-async def test_manual_reversal_releases_invoice_ledger_and_reimport_rebinds():
-    """手动红冲发票凭证：台账行消亡 + 来源 void + 审计；重导按新口径入账并回绑（2026-11 生产智谱票回归）。
+async def test_manual_reversal_returns_invoice_to_ledger_for_rebook():
+    """手动红冲发票凭证：台账行保留并退回待重记；重记生成草稿并回绑，无需重导。
 
-    防的根因：reverse_journal 曾是纯凭证动作——invoices.entry_id 悬空指向已冲销
-    凭证、重导被台账去重拦截、来源键撞 DUPLICATE_SOURCE，红冲后重新入账无路可走。
+    防的根因：旧行为删除 invoices 行，用户红冲后必须重新导入；新行为保留
+    发票行 + rebook_payload，台账「重新入账」直接生成草稿，且不会静默过账。
     """
     from sqlalchemy import select
 
@@ -162,11 +165,16 @@ async def test_manual_reversal_releases_invoice_ledger_and_reimport_rebinds():
             release_invoice_binding=True,
         )
         assert reversal.status == "posted"
-        # 台账行随凭证消亡；发票号来源置 void（重导可复活），并留下审计留痕
+        # 台账行保留、entry_id 置空，并写入原凭证快照；来源置 void 供重记复活
         remaining = (
             await session.execute(select(Invoice).where(Invoice.company_id == company_id))
         ).scalars().all()
-        assert remaining == []
+        assert len(remaining) == 1
+        invoice = remaining[0]
+        assert invoice.entry_id is None
+        assert invoice.rebook_payload["originalEntryId"] == old_entry_id
+        assert invoice.rebook_payload["payload"]["invoiceNumber"] == "INV-0001"
+        assert invoice.rebook_payload["payload"]["voucherLines"]
         source = (
             await session.execute(
                 select(SourceTransaction).where(
@@ -186,25 +194,224 @@ async def test_manual_reversal_releases_invoice_ledger_and_reimport_rebinds():
             )
         ).scalars().all()
         assert audit and audit[0].before["invoices"][0]["invoiceNumber"] == "INV-0001"
+        assert audit[0].after["rebookAvailable"] is True
 
-    # 回填（台账页「回填历史发票」按钮/首次访问自动触发）不得为已冲销凭证复活台账行
-    from services.invoice_ledger_service import backfill_invoices
-
-    backfill = await backfill_invoices(company_id, force=True)
-    assert backfill["created"] == 0
-    assert (await list_invoices(company_id))["total"] == 0
-
-    # 去重不再拦截（台账行已消亡），重导入账成功且指针绑到新凭证
-    second = await import_invoices(company_id, "owner-1", [_expense_row()], classify=False)
-    assert second["imported"] == 1
-    assert second["ignored_duplicates"] == 0
     listing = await list_invoices(company_id)
     assert listing["total"] == 1
-    new_item = listing["items"][0]
-    assert new_item["entryId"] and new_item["entryId"] != old_entry_id
-    # 新凭证的行重跑回填不会被误删（回填只跳过 reversed）
-    await backfill_invoices(company_id, force=True)
+    item = listing["items"][0]
+    assert item["entryId"] is None
+    assert item["rebookAvailable"] is True
+
+    # 台账行仍在，重复导入按去重跳过（用户走「重新入账」，不是重导）
+    duplicate = await import_invoices(company_id, "owner-1", [_expense_row()], classify=False)
+    assert duplicate["imported"] == 0
+    assert duplicate["ignored_duplicates"] == 1
+
+    # 回填（台账页「回填历史发票」按钮/首次访问自动触发）不得为已冲销凭证复活第二条台账行
+    backfill = await backfill_invoices(company_id, force=True)
+    assert backfill["created"] == 0
     assert (await list_invoices(company_id))["total"] == 1
+
+    # 重新入账：新草稿、回绑发票、清空快照、复活来源；不会直接过账
+    result = await rebook_invoice(
+        item["id"], company_id=company_id, user_id="owner-1", request_id="req-rebook"
+    )
+    assert result["entryId"] != old_entry_id
+    assert result["voucherStatus"] == "draft"
+    listing = await list_invoices(company_id)
+    rebooked = listing["items"][0]
+    assert rebooked["entryId"] == result["entryId"]
+    assert rebooked["rebookAvailable"] is False
+    async with session_scope() as session:
+        invoice = (
+            await session.execute(select(Invoice).where(Invoice.id == item["id"]))
+        ).scalar_one()
+        assert invoice.entry_id == result["entryId"]
+        assert invoice.rebook_payload is None
+        source = (
+            await session.execute(
+                select(SourceTransaction).where(
+                    SourceTransaction.company_id == company_id,
+                    SourceTransaction.source_type == "invoice_import",
+                    SourceTransaction.external_key == "INV-0001",
+                )
+            )
+        ).scalar_one()
+        assert source.status == "candidate"
+        audit = (
+            await session.execute(
+                select(AuditEvent).where(
+                    AuditEvent.company_id == company_id,
+                    AuditEvent.action == "invoice_rebooked",
+                )
+            )
+        ).scalars().all()
+        assert audit and audit[0].after["entryId"] == result["entryId"]
+
+    # 二次重记被拒，避免同一张发票被重复占用
+    with pytest.raises(AccountingError) as exc_info:
+        await rebook_invoice(
+            item["id"], company_id=company_id, user_id="owner-1", request_id="req-rebook-2"
+        )
+    assert exc_info.value.code == "INVOICE_ALREADY_BOOKED"
+
+
+@pytest.mark.asyncio
+async def test_manual_reversal_can_discard_released_invoice_and_park_attachments():
+    """红冲后确认不再入账：删除未关联凭证的台账行，原件退回未匹配暂存。"""
+    from sqlalchemy import select
+
+    from db.models import Attachment, Invoice
+    from db.session import session_scope
+    from services.accounting_core_service import post_journal, reverse_journal
+
+    company_id = "c-inv-reversal-discard"
+    await _setup_company(company_id)
+
+    first = await import_invoices(company_id, "owner-1", [_expense_row(invoice_number="INV-DISCARD")], classify=False)
+    old_entry_id = first["entries"][0]["id"]
+
+    async with session_scope() as session:
+        await post_journal(
+            session, old_entry_id, company_id=company_id, user_id="owner-1", request_id="req-post"
+        )
+        await reverse_journal(
+            session,
+            old_entry_id,
+            company_id=company_id,
+            user_id="owner-1",
+            request_id="req-reverse",
+            reason="这张票不入了",
+            release_invoice_binding=True,
+        )
+        invoice = (
+            await session.execute(
+                select(Invoice).where(Invoice.company_id == company_id)
+            )
+        ).scalar_one()
+        invoice_id = invoice.id
+        session.add(
+            Attachment(
+                company_id=company_id,
+                invoice_id=invoice.id,
+                document_type="other",
+                file_name="notice.pdf",
+                file_ext="pdf",
+                size_bytes=10,
+                content_sha256="d" * 64,
+                stored_name="notice.pdf",
+                status="active",
+                source="upload",
+                created_by="owner-1",
+            )
+        )
+        await session.flush()
+
+    await discard_invoice(
+        invoice_id, company_id=company_id, user_id="owner-1", request_id="req-discard"
+    )
+    assert (await list_invoices(company_id))["total"] == 0
+    async with session_scope() as session:
+        assert (
+            await session.execute(select(Invoice).where(Invoice.id == invoice_id))
+        ).scalar_one_or_none() is None
+        attachment = (
+            await session.execute(
+                select(Attachment).where(Attachment.file_name == "notice.pdf")
+            )
+        ).scalar_one()
+        assert attachment.invoice_id is None
+
+
+@pytest.mark.asyncio
+async def test_rebook_rebinds_all_invoices_sharing_the_same_original_entry():
+    """合并入账的多张发票：任一张重新入账，整组回绑同一条新凭证，防止重复入账。"""
+    from datetime import date
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from db.models import Invoice, JournalEntry
+    from db.session import session_scope
+    from services.accounting_core_service import post_journal, reverse_journal
+
+    company_id = "c-inv-rebook-group"
+    await _setup_company(company_id)
+
+    first = await import_invoices(
+        company_id, "owner-1", [_expense_row(invoice_number="INV-GRP-1")], classify=False
+    )
+    old_entry_id = first["entries"][0]["id"]
+
+    async with session_scope() as session:
+        await post_journal(
+            session, old_entry_id, company_id=company_id, user_id="owner-1", request_id="req-post"
+        )
+        # 人工把第二张发票挂到同一张凭证上，模拟合并入账
+        session.add(
+            Invoice(
+                company_id=company_id,
+                entry_id=old_entry_id,
+                direction="expense",
+                invoice_number="INV-GRP-2",
+                invoice_date=date(2026, 10, 8),
+                seller_name="杭州甲科技有限公司",
+                amount_excl_tax=Decimal("100.00"),
+                tax_amount=Decimal("6.00"),
+                amount_incl_tax=Decimal("106.00"),
+                source="invoice_import",
+                dedup_fingerprint="INV-GRP-2",
+            )
+        )
+        await session.flush()
+        await reverse_journal(
+            session,
+            old_entry_id,
+            company_id=company_id,
+            user_id="owner-1",
+            request_id="req-reverse",
+            reason="合并凭证整组重记",
+            release_invoice_binding=True,
+        )
+
+    async with session_scope() as session:
+        rows = (
+            await session.execute(select(Invoice).where(Invoice.company_id == company_id))
+        ).scalars().all()
+        assert len(rows) == 2
+        assert all(row.entry_id is None and row.rebook_payload for row in rows)
+        invoice_ids = [row.id for row in rows]
+
+    result = await rebook_invoice(
+        invoice_ids[0], company_id=company_id, user_id="owner-1", request_id="req-rebook-group"
+    )
+    assert result["voucherStatus"] == "draft"
+
+    async with session_scope() as session:
+        rows = (
+            await session.execute(select(Invoice).where(Invoice.company_id == company_id))
+        ).scalars().all()
+        assert {row.entry_id for row in rows} == {result["entryId"]}
+        assert all(row.rebook_payload is None for row in rows)
+        entries = (
+            await session.execute(
+                select(JournalEntry).where(JournalEntry.company_id == company_id)
+            )
+        ).scalars().all()
+        # 原凭证 + 红冲凭证 + 重记草稿，只有一条新凭证
+        assert len(entries) == 3
+
+    listing = await list_invoices(company_id)
+    assert listing["total"] == 2
+    assert all(item["entryId"] == result["entryId"] for item in listing["items"])
+    assert all(item["rebookAvailable"] is False for item in listing["items"])
+
+    # 整组已回绑，第二张不能再重记
+    with pytest.raises(AccountingError) as exc_info:
+        await rebook_invoice(
+            invoice_ids[1], company_id=company_id, user_id="owner-1", request_id="req-rebook-group-2"
+        )
+    assert exc_info.value.code == "INVOICE_ALREADY_BOOKED"
 
 
 @pytest.mark.asyncio
@@ -312,6 +519,308 @@ async def test_red_letter_expense_imports_as_reversal():
         assert sum(float(line.amount) for line in debit_lines) == pytest.approx(106.0)
         assert sum(float(line.amount) for line in credit_lines) == pytest.approx(106.0)
     assert (await list_invoices(company_id))["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_red_letter_income_imports_as_reversal_and_offsets_ledger_and_vat():
+    """红冲销项（负金额）导入为冲销凭证：借 5001+2221026 / 贷 1122，并对冲台账与申报税额。"""
+    from decimal import Decimal
+    from sqlalchemy import select
+
+    from db.models import Invoice, JournalLine
+    from db.session import session_scope
+    from services.entry_service import list_entries
+    from services.vat_filing_service import build_small_scale_vat_assist
+    from services.vat_service import vat_amount_from_voucher_lines
+
+    company_id = "c-inv-income-reversal"
+    await _setup_company(company_id)
+
+    blue_row = {
+        "invoice_number": "INV-INC-BLUE",
+        "invoice_date": "2026-10-14",
+        "total_amount": "1800.00",
+        "amount": "1800.00",
+        "tax_amount": "17.82",
+        "tax_rate": "1%",
+        "seller_name": "默认账本",
+        "buyer_name": "三亚甲公司",
+        "direction": "income",
+        "item_name": "商标代理服务",
+    }
+    red_row = {
+        "invoice_number": "INV-INC-RED",
+        "invoice_date": "2026-10-20",
+        "total_amount": "-1800.00",
+        "amount": "-1800.00",
+        "tax_amount": "-17.82",
+        "tax_rate": "1%",
+        "seller_name": "默认账本",
+        "buyer_name": "三亚甲公司",
+        "direction": "income",
+        "item_name": "商标代理服务",
+    }
+
+    blue_result = await import_invoices(
+        company_id,
+        "owner-1",
+        [blue_row],
+        classify=False,
+    )
+    assert blue_result["imported"] == 1
+    assert blue_result["invoicesWritten"] == 1
+
+    red_result = await import_invoices(
+        company_id,
+        "owner-1",
+        [red_row],
+        classify=False,
+    )
+    assert red_result["imported"] == 1
+    assert red_result["invoicesWritten"] == 1
+
+    async with session_scope() as session:
+        red_inv = (
+            await session.execute(
+                select(Invoice).where(
+                    Invoice.company_id == company_id,
+                    Invoice.invoice_number == "INV-INC-RED",
+                )
+            )
+        ).scalar_one()
+        red_entry_id = red_inv.entry_id
+        assert red_inv.partner_id
+        assert red_inv.amount_excl_tax == Decimal("-1782.18")
+        assert red_inv.tax_amount == Decimal("-17.82")
+        assert red_inv.amount_incl_tax == Decimal("-1800.00")
+
+        lines = (
+            await session.execute(
+                select(JournalLine).where(
+                    JournalLine.company_id == company_id,
+                    JournalLine.journal_entry_id == red_entry_id,
+                )
+            )
+        ).scalars().all()
+        debit_by_code = {line.account_code: line.amount for line in lines if line.direction == "debit"}
+        credit_lines = [line for line in lines if line.direction == "credit"]
+        assert debit_by_code == {"5001": Decimal("1782.18"), "2221026": Decimal("17.82")}
+        assert len(credit_lines) == 1
+        assert credit_lines[0].account_code == "1122"
+        assert credit_lines[0].amount == Decimal("1800.00")
+        assert (credit_lines[0].auxiliary or {}).get("partner_id") == red_inv.partner_id
+
+    assert (await list_invoices(company_id))["total"] == 2
+    summary = await invoice_summary(company_id)
+    assert summary["totals"]["incomeAmount"] == "0.00"
+    assert summary["totals"]["incomeTax"] == "0.00"
+
+    entries = await list_entries("owner-1", company_id)
+    vat_assist = build_small_scale_vat_assist(entries, "2026-10", "month")
+    assert vat_assist["totalSales"] == Decimal("0.00")
+    assert vat_assist["totalVatPayable"] == Decimal("0.00")
+    assert sum((vat_amount_from_voucher_lines(e.get("voucherLines")) for e in entries), Decimal("0")) == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_red_letter_income_without_explicit_tax_uses_company_vat_rate():
+    """未带显式税额的红冲销项按公司征收率拆分：借 5001+2221026 / 贷 1122。"""
+    from decimal import Decimal
+    from sqlalchemy import select
+
+    from db.models import Invoice, JournalLine
+    from db.session import session_scope
+
+    company_id = "c-inv-income-rev-notax"
+    await _setup_company(company_id)
+
+    result = await import_invoices(
+        company_id,
+        "owner-1",
+        [
+            {
+                "invoice_number": "INV-INC-RED-NOTAX",
+                "invoice_date": "2026-10-21",
+                "total_amount": "-1010.00",
+                "amount": "-1010.00",
+                "tax_amount": "0",
+                "seller_name": "默认账本",
+                "buyer_name": "海口乙公司",
+                "direction": "income",
+                "item_name": "咨询服务",
+            }
+        ],
+        classify=False,
+    )
+    assert result["imported"] == 1
+    assert result["invoicesWritten"] == 1
+
+    ledger = await list_invoices(company_id)
+    assert ledger["total"] == 1
+    inv_item = ledger["items"][0]
+    assert inv_item["amountExclTax"] == "-1000.00"
+    assert inv_item["taxAmount"] == "-10.00"
+    assert inv_item["amountInclTax"] == "-1010.00"
+
+    async with session_scope() as session:
+        inv = (
+            await session.execute(
+                select(Invoice).where(Invoice.company_id == company_id)
+            )
+        ).scalar_one()
+        lines = (
+            await session.execute(
+                select(JournalLine).where(
+                    JournalLine.company_id == company_id,
+                    JournalLine.journal_entry_id == inv.entry_id,
+                )
+            )
+        ).scalars().all()
+        debit_by_code = {line.account_code: line.amount for line in lines if line.direction == "debit"}
+        credit_lines = [line for line in lines if line.direction == "credit"]
+        assert debit_by_code == {"5001": Decimal("1000.00"), "2221026": Decimal("10.00")}
+        assert [(line.account_code, line.amount) for line in credit_lines] == [("1122", Decimal("1010.00"))]
+
+
+@pytest.mark.asyncio
+async def test_imported_special_invoice_flows_into_vat_filing_special_sales():
+    """导入带 invoice_type 的数电专票与普票后，序列化凭证与申报专票口径应准确识别。"""
+    from decimal import Decimal
+    from services.entry_service import list_entries
+    from services.vat_filing_service import build_small_scale_vat_assist
+
+    company_id = "c-inv-special-vat"
+    await _setup_company(company_id)
+
+    sp_res = await import_invoices(
+        company_id,
+        "owner-1",
+        [
+            {
+                "invoice_number": "SP-IMPORT-01",
+                "invoice_date": "2026-10-28",
+                "total_amount": "5900.00",
+                "amount": "5900.00",
+                "tax_amount": "58.42",
+                "tax_rate": "1%",
+                "invoice_type": "数电发票（增值税专用发票）",
+                "seller_name": "默认账本",
+                "buyer_name": "海南甲公司",
+                "direction": "income",
+                "item_name": "咨询服务",
+            }
+        ],
+        classify=False,
+    )
+    assert sp_res["imported"] == 1
+
+    norm_res = await import_invoices(
+        company_id,
+        "owner-1",
+        [
+            {
+                "invoice_number": "NORM-IMPORT-01",
+                "invoice_date": "2026-10-29",
+                "total_amount": "680.00",
+                "amount": "680.00",
+                "tax_amount": "6.73",
+                "tax_rate": "1%",
+                "invoice_type": "数电发票（普通发票）",
+                "seller_name": "默认账本",
+                "buyer_name": "海南乙公司",
+                "direction": "income",
+                "item_name": "商标代理服务",
+            }
+        ],
+        classify=False,
+    )
+    assert norm_res["imported"] == 1
+
+    entries = await list_entries("owner-1", company_id)
+    by_no = {e.get("invoiceNumber"): e for e in entries}
+    assert by_no["SP-IMPORT-01"]["invoiceType"] == "数电发票（增值税专用发票）"
+    assert by_no["NORM-IMPORT-01"]["invoiceType"] == "数电发票（普通发票）"
+
+    vat_assist = build_small_scale_vat_assist(entries, "2026-Q4", "quarter")
+    assert vat_assist["specialInvoiceSales"] == Decimal("5841.58")
+    assert vat_assist["totalVatPayable"] == Decimal("58.42")
+    assert vat_assist["vatExemption"] == Decimal("6.73")
+
+
+@pytest.mark.asyncio
+async def test_invoice_title_uses_buyer_for_income_and_keeps_seller_for_expense():
+    """销项发票默认标题用购方客户名，进项发票保持销方供应商名，预览改方向也可纠正。"""
+    from services.entry_service import list_entries
+    from services.invoice_service import parse_invoice_rows
+
+    company_id = "c-inv-title-dir"
+    await _setup_company(company_id)
+
+    parsed = await parse_invoice_rows(
+        [
+            {
+                "invoice_number": "INC-TITLE-1",
+                "invoice_date": "2026-12-07",
+                "total_amount": "1000.00",
+                "seller_name": "自己公司",
+                "buyer_name": "客户甲公司",
+                "direction": "income",
+            },
+            {
+                "invoice_number": "EXP-TITLE-1",
+                "invoice_date": "2026-12-07",
+                "total_amount": "500.00",
+                "seller_name": "供应商乙公司",
+                "buyer_name": "自己公司",
+                "direction": "expense",
+            },
+        ],
+        company_id=company_id,
+    )
+    assert parsed["valid"][0]["title"] == "发票-客户甲公司"
+    assert parsed["valid"][1]["title"] == "发票-供应商乙公司"
+
+    await import_invoices(
+        company_id,
+        "owner-1",
+        [
+            {
+                "invoice_number": "INC-TITLE-1",
+                "invoice_date": "2026-12-07",
+                "total_amount": "1000.00",
+                "amount": "1000.00",
+                "seller_name": "自己公司",
+                "buyer_name": "客户甲公司",
+                "direction": "income",
+                # 模拟预览从进项改成销项时仍带着旧默认标题
+                "title": "发票-自己公司",
+                "item_name": "技术服务",
+            },
+        ],
+        classify=False,
+    )
+    await import_invoices(
+        company_id,
+        "owner-1",
+        [
+            {
+                "invoice_number": "EXP-TITLE-1",
+                "invoice_date": "2026-12-08",
+                "total_amount": "500.00",
+                "amount": "500.00",
+                "seller_name": "供应商乙公司",
+                "buyer_name": "自己公司",
+                "direction": "expense",
+                "item_name": "办公用品",
+            },
+        ],
+        classify=False,
+    )
+
+    entries = await list_entries("owner-1", company_id)
+    by_no = {e.get("invoiceNumber"): e for e in entries}
+    assert by_no["INC-TITLE-1"]["title"] == "发票-客户甲公司"
+    assert by_no["EXP-TITLE-1"]["title"] == "发票-供应商乙公司"
 
 
 # ── 先付款、后收票：发票导入自动冲抵往来暂付款（第二期） ────────────────────
@@ -813,7 +1322,8 @@ async def test_link_invoice_to_expense_rebooks_payable_hang():
         # 付款凭证（银行关联不动）拿到发票元数据，指向重订后的活凭证
         pay_projection = await session.get(LegacyEntryProjection, "pay-entry")
         pay_payload = json.loads(pay_projection.payload) if isinstance(pay_projection.payload, str) else pay_projection.payload
-        assert pay_payload.get("billingStatus") == "has_invoice"
+        assert pay_payload.get("billingStatus") == "reconciled"
+        assert pay_payload.get("invoiceTrackingStatus") == "has_invoice"
         assert pay_payload.get("linkedInvoiceEntryId") == new_voucher_id
         assert pay_payload.get("invoiceNumber") == "INV-LINK-1"
 
@@ -954,3 +1464,41 @@ async def test_list_invoices_exposes_voucher_status_and_delete_draft_unparks_att
 
     after_listing = await list_invoices(company_id)
     assert [item["invoiceNumber"] for item in after_listing["items"]] == ["INV-DEL-POSTED"]
+
+
+async def test_import_red_invoice_persists_structured_offset_metadata():
+    """导入红字发票时在 metadata 写入 isRedInvoice 与 redOffsetInvoiceNumber 供对账/待办直接消费。"""
+    from db.models import JournalEntry
+    from db.session import session_scope
+
+    company_id = "c-red-meta"
+    await _setup_company(company_id)
+
+    res = await import_invoices(
+        company_id,
+        "owner-1",
+        [
+            {
+                "invoice_number": "26462000000773671216",
+                "invoice_date": "2026-10-20",
+                "total_amount": "-1800.00",
+                "amount": "-1800.00",
+                "tax_amount": "-17.82",
+                "tax_rate": "1%",
+                "seller_name": "默认账本",
+                "buyer_name": "三亚甲公司",
+                "direction": "income",
+                "item_name": "商标代理服务",
+                "remark": "被红冲蓝字数电发票号码：26462000000764570551 红字发票信息确认单编号：46010626101000511677",
+            }
+        ],
+        classify=False,
+    )
+    assert res["imported"] == 1
+    entry_id = res["entries"][0]["id"]
+    async with session_scope() as session:
+        entry = await session.get(JournalEntry, entry_id)
+        assert entry is not None
+        meta = entry.metadata_json or {}
+        assert meta.get("isRedInvoice") is True
+        assert meta.get("redOffsetInvoiceNumber") == "26462000000764570551"

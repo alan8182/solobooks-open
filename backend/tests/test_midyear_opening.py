@@ -5,12 +5,14 @@
 import pytest
 from datetime import date
 from decimal import Decimal
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from core.errors import AccountingError
 from db.base import Base
 import db.models  # noqa: F401
-from db.models import Company, CompanyMember, ChartAccount, JournalEntry, JournalLine
+from db.models import AuditEvent, Company, CompanyMember, ChartAccount, JournalEntry, JournalLine
 from services.accounting_core_service import ensure_tenant, issue_step_up_token, posted_entries_for_reports
 from services.opening_balance_service import (
     get_opening_details,
@@ -144,6 +146,58 @@ async def test_midyear_opening_balance_and_ytd_accumulation(midyear_session):
     )
     assert reset_res["ok"] is True
     assert reset_res["reversal"]["voucherStatus"] == "posted"
+
+
+@pytest.mark.asyncio
+async def test_opening_save_syncs_start_date_to_book_start(midyear_session):
+    """期初建账月与「启用日期」必须同源。
+
+    回归 2026-11 生产实例：主体档案 startDate=成立日期 2023-08-26，期初却在
+    2026-11 生效；工资/发票/银行只认 startDate，于是 2026-10 的业务能照常记账，
+    结账时又被期初凭证排除在账簿外。保存期初时应把 startDate 收敛到建账月。
+    """
+    session = midyear_session
+    company = await session.get(Company, "c_test")
+    company.payload = {
+        **(company.payload or {}),
+        "startDate": "2023-08-26",
+        "incorporationDate": "2023-08-26",
+    }
+    await session.flush()
+
+    token = await issue_step_up_token(
+        session, company_id="c_test", user_id="owner_u1", action="adjust_opening_balance",
+    )
+    res = await save_opening_balances(
+        "c_test",
+        2026,
+        [
+            {"account_code": "1002", "account_name": "银行存款", "debit_balance": "10000", "credit_balance": "0"},
+            {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0", "credit_balance": "10000"},
+        ],
+        user_id="owner_u1",
+        step_up_token=token,
+        request_id="req-sync-start-date",
+        start_period="2026-11",
+        session=session,
+    )
+    assert res["voucherStatus"] == "posted"
+    assert res["bookStartSync"] == {"before": "2023-08-26", "after": "2026-11-01"}
+
+    company = await session.get(Company, "c_test")
+    assert company.payload["startDate"] == "2026-11-01"
+
+    audits = (
+        await session.execute(
+            select(AuditEvent).where(
+                AuditEvent.company_id == "c_test",
+                AuditEvent.action == "sync_book_start_date",
+            )
+        )
+    ).scalars().all()
+    assert len(audits) == 1
+    assert audits[0].before == {"startDate": "2023-08-26"}
+    assert audits[0].after == {"startDate": "2026-11-01"}
 
 
 @pytest.mark.asyncio
@@ -774,10 +828,10 @@ async def test_reset_reimport_keeps_report_cash_and_ledger_to_report_passes(midy
         {"account_code": "3103", "account_name": "本年利润", "debit_balance": "300.00", "credit_balance": "0.00"},
         {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "1300.00"},
     ]
-    # 月结型老账：损益科目本年累计借贷双方等额（净额 0，利润已结转到 3103）
+    # 月结型老账：损益科目本年累计借贷双方等额（净额 0，利润已结转到 3103：500 - 800 = -300）
     ytd_items = [
         {"account_code": "5001", "account_name": "主营业务收入", "debit_balance": "500.00", "credit_balance": "500.00"},
-        {"account_code": "5602004", "account_name": "管理费用-办公费", "debit_balance": "300.00", "credit_balance": "300.00"},
+        {"account_code": "5602004", "account_name": "管理费用-办公费", "debit_balance": "800.00", "credit_balance": "800.00"},
     ]
 
     first_token = await issue_step_up_token(
@@ -816,10 +870,10 @@ async def test_reset_reimport_keeps_report_cash_and_ledger_to_report_passes(midy
 
     # 期初现金不被冲销凭证抵消
     assert data.balance_current["cash"] == Decimal("1000.00")
-    # 利润表本年累计：方向毛额还原原账本 1-9 月（收入 500 / 费用 300）
+    # 利润表本年累计：方向毛额还原原账本 1-9 月（收入 500 / 费用 800）
     assert data.profit_ytd["revenue"] == Decimal("500.00")
-    assert data.profit_ytd["management_expense"] == Decimal("300.00")
-    assert data.profit_ytd["net_profit"] == Decimal("200.00")
+    assert data.profit_ytd["management_expense"] == Decimal("800.00")
+    assert data.profit_ytd["net_profit"] == Decimal("-300.00")
     # 资产负债表权益用净额口径：对称 YTD 净额 0，3103 借 300 原样挂账
     assert data.profit_ytd_net["net_profit"] == Decimal("0.00")
     assert data.balance_current["retained_earnings"] == Decimal("-300.00")
@@ -889,3 +943,125 @@ async def test_midyear_monthly_closed_interest_income_ytd_matches_profit_and_kee
     by_code = {c["code"]: c for c in checks["checks"]}
     assert by_code["LEDGER_TO_REPORT"]["status"] == "passed"
     assert by_code["LEDGER_TO_LEDGER"]["status"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_midyear_opening_blocks_unmapped_ytd_trial_balance_rows(midyear_session):
+    """原表存在带 YTD 发生额的未匹配损益行时，禁止静默丢弃并阻断过账。"""
+    session = midyear_session
+    token = await issue_step_up_token(
+        session, company_id="c_test", user_id="owner_u1", action="adjust_opening_balance",
+    )
+    asset_items = [
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "11821.88", "credit_balance": "0.00"},
+        {"account_code": "3103", "account_name": "本年利润", "debit_balance": "15472.88", "credit_balance": "0.00"},
+        {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "27294.76"},
+    ]
+    ytd_items = [
+        {"account_code": "5001", "account_name": "主营业务收入", "debit_balance": "198342.09", "credit_balance": "198342.09"},
+    ]
+    trial_rows = [
+        {
+            "row_no": 1,
+            "original_code": "560201",
+            "original_name": "工资",
+            "ytd_debit": "51428.35",
+            "ytd_credit": "51428.35",
+            "ending_debit": "0.00",
+            "ending_credit": "0.00",
+            "status": "unmatched",
+        },
+        {
+            "row_no": 2,
+            "original_code": "560215",
+            "original_name": "社保",
+            "ytd_debit": "10235.79",
+            "ytd_credit": "10235.79",
+            "ending_debit": "0.00",
+            "ending_credit": "0.00",
+            "status": "unmatched",
+        },
+    ]
+
+    with pytest.raises(AccountingError) as exc:
+        await save_opening_balances(
+            "c_test",
+            2026,
+            asset_items,
+            user_id="owner_u1",
+            step_up_token=token,
+            request_id="req-unmapped-ytd",
+            start_period="2026-10",
+            ytd_items=ytd_items,
+            trial_balance_items=trial_rows,
+            session=session,
+        )
+    assert exc.value.code == "OPENING_UNMAPPED_YTD_ROWS"
+    assert exc.value.context["count"] == 2
+    assert "560201 工资" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_midyear_opening_blocks_ytd_profit_mismatch_against_3103(midyear_session):
+    """复现海口中旗红案：1-9 月损益净利(+73,708.77) 与 3103 本年利润(-15,472.88) 相差 89,181.65 时必须阻断，补齐后放行。"""
+    session = midyear_session
+    asset_items = [
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "11821.88", "credit_balance": "0.00"},
+        {"account_code": "3103", "account_name": "本年利润", "debit_balance": "15472.88", "credit_balance": "0.00"},
+        {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "27294.76"},
+    ]
+    incomplete_ytd = [
+        {"account_code": "5001", "account_name": "主营业务收入", "debit_balance": "198342.09", "credit_balance": "198342.09"},
+        {"account_code": "5301002", "account_name": "政府补助", "debit_balance": "1917.67", "credit_balance": "1917.67"},
+        {"account_code": "5401002", "account_name": "主营业务成本-生产", "debit_balance": "125625.80", "credit_balance": "125625.80"},
+        {"account_code": "5403", "account_name": "税金及附加", "debit_balance": "2.29", "credit_balance": "2.29"},
+        {"account_code": "5602004", "account_name": "办公费", "debit_balance": "640.00", "credit_balance": "640.00"},
+        {"account_code": "5602006", "account_name": "差旅费", "debit_balance": "93.90", "credit_balance": "93.90"},
+        {"account_code": "5603002", "account_name": "手续费", "debit_balance": "189.00", "credit_balance": "189.00"},
+    ]
+
+    token1 = await issue_step_up_token(
+        session, company_id="c_test", user_id="owner_u1", action="adjust_opening_balance",
+    )
+    with pytest.raises(AccountingError) as exc:
+        await save_opening_balances(
+            "c_test",
+            2026,
+            asset_items,
+            user_id="owner_u1",
+            step_up_token=token1,
+            request_id="req-ytd-mismatch",
+            start_period="2026-10",
+            ytd_items=incomplete_ytd,
+            session=session,
+        )
+    assert exc.value.code == "OPENING_YTD_PROFIT_MISMATCH"
+    assert exc.value.context["difference"] == "89181.65"
+
+    # 补齐丢失的 8 项二级损益费用（51428.35 + 42.02 + 10235.79 + 4611.38 + 22500.00 + 251.00 + 132.41 - 19.30 = 89181.65）
+    complete_ytd = [
+        *incomplete_ytd,
+        {"account_code": "5602001", "account_name": "管理人员职工薪酬", "debit_balance": "51428.35", "credit_balance": "51428.35"},
+        {"account_code": "5602006", "account_name": "差旅费", "debit_balance": "42.02", "credit_balance": "42.02"},
+        {"account_code": "5602016", "account_name": "管理费用-单位社保", "debit_balance": "10235.79", "credit_balance": "10235.79"},
+        {"account_code": "5602011", "account_name": "咨询费", "debit_balance": "4611.38", "credit_balance": "4611.38"},
+        {"account_code": "5602015", "account_name": "管理费用-信息技术服务费", "debit_balance": "22500.00", "credit_balance": "22500.00"},
+        {"account_code": "5602004", "account_name": "办公费", "debit_balance": "251.00", "credit_balance": "251.00"},
+        {"account_code": "5603002", "account_name": "手续费", "debit_balance": "132.41", "credit_balance": "132.41"},
+        {"account_code": "5603005", "account_name": "财务费用-利息收入", "debit_balance": "19.30", "credit_balance": "19.30"},
+    ]
+    token2 = await issue_step_up_token(
+        session, company_id="c_test", user_id="owner_u1", action="adjust_opening_balance",
+    )
+    res = await save_opening_balances(
+        "c_test",
+        2026,
+        asset_items,
+        user_id="owner_u1",
+        step_up_token=token2,
+        request_id="req-ytd-complete",
+        start_period="2026-10",
+        ytd_items=complete_ytd,
+        session=session,
+    )
+    assert res["voucherStatus"] == "posted"

@@ -6,6 +6,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import AgentActionCard from '@/components/business/AgentActionCard.vue'
+import { currentMonthString } from '@/utils/companyOnboarding'
 
 const harness = vi.hoisted(() => ({
   approve: vi.fn(),
@@ -45,7 +46,7 @@ vi.mock('naive-ui', async (importOriginal) => ({
   }),
 }))
 
-function makeAction(taxId = '') {
+function makeAction(taxId = '', overrides: Record<string, unknown> = {}) {
   return {
     id: 'a-company-setup',
     actionType: 'propose_company_setup',
@@ -60,12 +61,13 @@ function makeAction(taxId = '') {
       startDate: '2026-11-01',
       industry: '软件和信息技术服务业',
       isFromDemo: true,
+      ...overrides,
     },
   } as any
 }
 
-function mountCard(taxId = '') {
-  return mount(AgentActionCard, { props: { action: makeAction(taxId) } })
+function mountCard(taxId = '', overrides: Record<string, unknown> = {}) {
+  return mount(AgentActionCard, { props: { action: makeAction(taxId, overrides) } })
 }
 
 async function clickApprove(wrapper: ReturnType<typeof mountCard>) {
@@ -112,7 +114,69 @@ describe('对话建账卡税号必填', () => {
 
     expect(harness.approve).toHaveBeenCalledWith(
       'a-company-setup',
-      { edits: { '0': expect.objectContaining({ taxId: '91330100MA2TEST001' }) } },
+      {
+        edits: {
+          '0': expect.objectContaining({
+            taxId: '91330100MA2TEST001',
+            startDate: '2026-11-01',
+          }),
+        },
+      },
+    )
+  })
+
+  it('payload 缺开始记账月份时默认当月 1 日', async () => {
+    harness.approve.mockResolvedValue({ result: { switchedFromDemo: false } })
+    const wrapper = mountCard('91330110MA2KEHHR0T', { startDate: undefined })
+
+    await clickApprove(wrapper)
+
+    expect(harness.approve).toHaveBeenCalledWith(
+      'a-company-setup',
+      { edits: { '0': expect.objectContaining({ startDate: `${currentMonthString()}-01` }) } },
+    )
+  })
+
+  it('历史非月首日期归一到当月 1 日，并说明原建议日期', async () => {
+    harness.approve.mockResolvedValue({ result: { switchedFromDemo: false } })
+    const wrapper = mountCard('91330110MA2KEHHR0T', { startDate: '2026-11-15' })
+
+    expect(wrapper.text()).toContain('原建议日期为 2026-11-15')
+    expect(wrapper.text()).toContain('2026年11月')
+
+    await clickApprove(wrapper)
+
+    expect(harness.approve).toHaveBeenCalledWith(
+      'a-company-setup',
+      { edits: { '0': expect.objectContaining({ startDate: '2026-11-01' }) } },
+    )
+  })
+
+  it('成立月晚于开始月时不能确认', async () => {
+    const wrapper = mountCard('91330110MA2KEHHR0T', {
+      startDate: '2026-02-01',
+      incorporationDate: '2026-03-15',
+    })
+
+    await clickApprove(wrapper)
+
+    expect(harness.warning).toHaveBeenCalledWith(expect.stringContaining('不能晚于开始记账月份'))
+    expect(harness.approve).not.toHaveBeenCalled()
+  })
+
+  it('同月成立、同月开始记账允许确认', async () => {
+    harness.approve.mockResolvedValue({ result: { switchedFromDemo: false } })
+    const wrapper = mountCard('91330110MA2KEHHR0T', {
+      startDate: '2026-03-01',
+      incorporationDate: '2026-03-15',
+    })
+
+    await clickApprove(wrapper)
+
+    expect(harness.warning).not.toHaveBeenCalled()
+    expect(harness.approve).toHaveBeenCalledWith(
+      'a-company-setup',
+      { edits: { '0': expect.objectContaining({ startDate: '2026-03-01' }) } },
     )
   })
 })

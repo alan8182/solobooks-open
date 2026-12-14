@@ -5,8 +5,7 @@
 
 口径与 services/llm.py 埋点一致：一行 = 一次逻辑调用（含文本推理与多模态视觉识别）；
 失败调用 token 为 0，计入调用次数不计入 token。
-月度边界按 UTC 自然月（与管理端 routers/admin.py 的统计口径一致）；
-本服务提供用户本人的 token 用量汇总视图。
+月度边界按 UTC 自然月；本服务提供用户本人的 token 用量汇总视图。
 """
 from __future__ import annotations
 

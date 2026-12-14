@@ -141,6 +141,7 @@ async def _list_entries(
     limit: int = 30,
 ) -> Any:
     from services.entry_service import list_entries
+    from services.invoice_tracking import effective_invoice_status
 
     rows = await list_entries(ctx.user_id, ctx.company_id)
     out: List[Dict[str, Any]] = []
@@ -152,9 +153,18 @@ async def _list_entries(
             hay = " ".join(str(row.get(k) or "") for k in ("title", "category", "merchant", "note", "remark")).lower()
             if keyword.lower() not in hay:
                 continue
-        if billing_status is not None and str(row.get("billingStatus") or "") != billing_status:
-            continue
-        out.append(_pick(row, ("id", "direction", "amount", "title", "category", "occurDate", "createdAt", "payer", "status", "invoiceNumber", "billingStatus")))
+        if billing_status is not None:
+            # reconciled 是银行对账维度，单独按原字段过滤；开票/单据结论优先读新字段。
+            # 空字符串表示「完全未标记」：既没有开票结论，也不能带着 reconciled 等对账状态。
+            if billing_status == "reconciled":
+                actual = str(row.get("billingStatus") or "")
+            elif billing_status == "":
+                actual = effective_invoice_status(row) or str(row.get("billingStatus") or "")
+            else:
+                actual = effective_invoice_status(row)
+            if actual != billing_status:
+                continue
+        out.append(_pick(row, ("id", "direction", "amount", "title", "category", "occurDate", "createdAt", "payer", "status", "invoiceNumber", "billingStatus", "invoiceTrackingStatus")))
     cap = max(1, min(int(limit or 30), 100))
     return {"count": len(out[:cap]), "total": len(out), "entries": out[:cap]}
 
@@ -164,16 +174,20 @@ async def _list_invoice_entries(
 ) -> Any:
     """发票信息随账目 payload 存储（无独立发票表），此处过滤带发票字段的账目。"""
     from services.entry_service import list_entries
+    from services.invoice_tracking import effective_invoice_status
 
     rows = await list_entries(ctx.user_id, ctx.company_id)
     out: List[Dict[str, Any]] = []
     for row in rows:
-        has_invoice = bool(row.get("invoiceNumber") or row.get("invoiceType") or row.get("billingStatus"))
+        status_value = effective_invoice_status(row)
+        has_invoice = bool(row.get("invoiceNumber") or row.get("invoiceType") or status_value)
         if not has_invoice:
             continue
-        if status and str(row.get("billingStatus") or "") != status:
-            continue
-        out.append(_pick(row, ("id", "title", "amount", "direction", "category", "invoiceNumber", "invoiceType", "billingStatus", "occurDate", "sellerName", "buyerName")))
+        if status:
+            actual = str(row.get("billingStatus") or "") if status == "reconciled" else status_value
+            if actual != status:
+                continue
+        out.append(_pick(row, ("id", "title", "amount", "direction", "category", "invoiceNumber", "invoiceType", "billingStatus", "invoiceTrackingStatus", "occurDate", "sellerName", "buyerName")))
         if len(out) >= max(1, min(int(limit or 30), 100)):
             break
     return {"count": len(out), "invoices": out}
@@ -1942,6 +1956,106 @@ async def _propose_voucher(
     }
 
 
+_MANUAL_VOUCHER_AUX_KEYS = (
+    "partner_id",
+    "partner_name",
+    "department_id",
+    "department_name",
+    "project_id",
+    "project_name",
+    "employee_id",
+    "employee_name",
+    "bank_account_id",
+    "bank_account_name",
+)
+
+
+def _normalize_manual_tool_line(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("每行分录必须是对象")
+    aux = dict(raw.get("auxiliary") or {}) if isinstance(raw.get("auxiliary"), dict) else {}
+    for key in _MANUAL_VOUCHER_AUX_KEYS:
+        val = raw.get(key)
+        if val not in (None, "") and key not in aux:
+            aux[key] = str(val).strip()
+    return {
+        "direction": raw.get("direction") or raw.get("side"),
+        "accountCode": raw.get("account_code") or raw.get("accountCode") or raw.get("code"),
+        "amount": raw.get("amount"),
+        "auxiliary": aux,
+    }
+
+
+async def _propose_manual_voucher(
+    ctx: ToolContext,
+    title: str,
+    lines: List[dict],
+    reason: str,
+    occur_date: Optional[str] = None,
+    note: Optional[str] = None,
+) -> Any:
+    """创建受控调账/重分类手工分录草稿（不入账），等待用户确认后才会过账。"""
+    from core.money import money_text
+    from db.session import session_scope
+    from services.accounting_core_service import _parse_date, ensure_tenant
+    from services.manual_voucher_service import validate_manual_voucher_lines
+
+    clean_title = str(title or "").strip()
+    if not clean_title:
+        raise ValueError("title 摘要不能为空")
+    clean_reason = str(reason or "").strip()
+    if not clean_reason:
+        raise ValueError("reason 调账原因不能为空")
+    _assert_real_date(occur_date)
+    effective_date = str(occur_date or "").strip() or _parse_date(None).isoformat()
+    raw_lines = [_normalize_manual_tool_line(item) for item in (lines or [])]
+
+    async with session_scope() as session:
+        await ensure_tenant(session, ctx.company_id, ctx.user_id)
+        resolved_lines, debit_total = await validate_manual_voucher_lines(
+            session, ctx.company_id, raw_lines
+        )
+
+    serialized_lines = [
+        {
+            "direction": line["direction"],
+            "accountCode": line["accountCode"],
+            "accountName": line["accountName"],
+            "amount": money_text(line["amount"]),
+            "auxiliary": line["auxiliary"],
+        }
+        for line in resolved_lines
+    ]
+    amount_text = money_text(debit_total)
+    payload: Dict[str, Any] = {
+        "title": clean_title,
+        "occurDate": effective_date,
+        "reason": clean_reason,
+        "amount": amount_text,
+        "lines": serialized_lines,
+    }
+    action = await agent_actions.create_action(
+        company_id=ctx.company_id,
+        user_id=ctx.user_id,
+        action_type="propose_manual_voucher",
+        title=clean_title,
+        payload=payload,
+        evidence={
+            "note": note or "",
+            "created_via": "agent_chat",
+        },
+    )
+    return {
+        "actionId": action["id"],
+        "status": action["status"],
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
+        "amount": amount_text,
+        "occurDate": effective_date,
+        "lines": serialized_lines,
+        "message": "调账凭证草稿已创建，等待用户确认后才会入账",
+    }
+
+
 # ---------------------------------------------------------------------------
 # 建账工具（新公司从零建账 / 代账旧账迁入；期初余额走网页工作台，不由对话生成）
 # ---------------------------------------------------------------------------
@@ -2150,7 +2264,7 @@ TOOLS: List[Tool] = [
             {
                 "month": {"type": "string", "description": "可选，月份格式 YYYY-MM", "pattern": MONTH_PATTERN},
                 "keyword": {"type": "string", "description": "可选，关键词"},
-                "billing_status": {"type": "string", "description": "可选，按开票/对账状态过滤，如 has_invoice/no_invoice/reconciled；传空字符串可只看未标记状态的账目"},
+                "billing_status": {"type": "string", "description": "可选，按开票/单据状态过滤，如 has_invoice/no_invoice/no_document/issued/has_receipt；reconciled 仅按银行对账状态过滤；传空字符串可只看未标记状态的账目"},
                 "limit": {"type": "integer", "description": "返回条数上限，默认 30"},
             }
         ),
@@ -2741,6 +2855,53 @@ TOOLS: List[Tool] = [
         handler=_propose_voucher,
     ),
     Tool(
+        name="propose_manual_voucher",
+        description=(
+            "创建受控的手工调账 / 科目重分类凭证草稿（等待用户确认后才入账）。"
+            "仅用于科目对科目重分类、更正期初或历史导入错挂科目、资产或往来内部对转（如 借 1012002 / 贷 1122-支付宝账户）。"
+            "普通日常收支请用 propose_voucher，银行流水记账请用 propose_statement_vouchers。"
+            "调用前须先用 search_books / list_auxiliary_items 查准末级科目编码与往来单位档案；"
+            "服务端会校验借贷平衡、启用末级科目、禁止 3103/3104 及禁止完全自抵消。"
+        ),
+        parameters=_obj(
+            {
+                "title": {"type": "string", "description": "凭证摘要，如'重分类期初支付宝应收至支付宝待结算'"},
+                "occur_date": {
+                    "type": "string",
+                    "description": "记账日期 YYYY-MM-DD（应与业务发生/发现日期一致；默认当天）",
+                    "pattern": DATE_PATTERN,
+                },
+                "reason": {"type": "string", "description": "调账原因，如'原期初导入科目误挂1122，重分类至1012002'"},
+                "lines": {
+                    "type": "array",
+                    "minItems": 2,
+                    "description": "借贷分录行（至少一借一贷，借贷合计必须相等）",
+                    "items": _obj(
+                        {
+                            "direction": {
+                                "type": "string",
+                                "enum": ["debit", "credit"],
+                                "description": "debit=借方，credit=贷方",
+                            },
+                            "account_code": {"type": "string", "description": "启用中的末级会计科目编码，如 1012002 / 1122"},
+                            "amount": {"type": "number", "exclusiveMinimum": 0, "description": "正数金额"},
+                            "partner_id": {"type": "string", "description": "往来单位档案 ID（往来科目推荐传入）"},
+                            "partner_name": {"type": "string", "description": "往来单位名称（未传 partner_id 时按名称精确匹配）"},
+                            "department_id": {"type": "string", "description": "部门档案 ID，可选"},
+                            "project_id": {"type": "string", "description": "项目档案 ID，可选"},
+                            "employee_id": {"type": "string", "description": "职员档案 ID，可选"},
+                            "bank_account_id": {"type": "string", "description": "银行账户 ID，可选"},
+                        },
+                        ["direction", "account_code", "amount"],
+                    ),
+                },
+                "note": {"type": "string", "description": "给用户的白话解释（如对利润/税务无影响），可选"},
+            },
+            ["title", "reason", "lines"],
+        ),
+        handler=_propose_manual_voucher,
+    ),
+    Tool(
         name="propose_vouchers",
         description=(
             "批量创建用户口述或单据识别出的多条记账清单（一张清单，用户一次性确认；可逐行排除或修改分类）。"
@@ -2792,16 +2953,16 @@ TOOLS: List[Tool] = [
         description=(
             "发起新公司从零建账或从其他代账/软件转入的主体建账确认卡（老板在卡片上核对/补填并确认后生效；"
             "若当前为演示账套会自动新建正式账套并切换）。"
-            "onboarding_type=new（新成立公司从零记账）或 migration（从其他代账或财务软件转入）；"
-            "start_date 为账套启用日期 YYYY-MM-DD（代账转入取交接起账月1日，如 2026-10-01）；"
-            "incorporation_date 为营业执照成立日期，成立早于启用时务必填写，否则期初损益累计会少算月份。"
+            "onboarding_type=new（从零开始记账：公司成立早但以前没记过账也选这个）或 migration（接续旧账，从其他代账或财务软件转入）；"
+            "start_date 为开始记账月份，统一用该月 1 日 YYYY-MM-01（默认当月 1 日；不要用营业执照成立日期代替；代账转入取交接起账月 1 日）；"
+            "incorporation_date 为营业执照成立日期，成立早于开始记账月份时务必填写，否则期初损益累计会少算月份。"
         ),
         parameters=_obj(
             {
                 "onboarding_type": {
                     "type": "string",
                     "enum": ["new", "migration"],
-                    "description": "new=新公司从零建账，migration=从其他代账/旧账转入",
+                    "description": "new=从零开始记账（公司成立早但以前没记过账也选这个），migration=接续旧账/从其他代账或旧账转入",
                 },
                 "name": {"type": "string", "description": "公司/主体全称"},
                 "tax_id": {"type": "string", "description": "18 位统一社会信用代码，可选（不确定可留空让老板在卡片补填）"},
@@ -2817,7 +2978,7 @@ TOOLS: List[Tool] = [
                 },
                 "start_date": {
                     "type": "string",
-                    "description": "启用日期 YYYY-MM-DD，可选（默认当月1日）",
+                    "description": "开始记账月份（该月 1 日，YYYY-MM-01），可选（默认当月 1 日；不要用营业执照成立日期代替）",
                     "pattern": DATE_PATTERN,
                 },
                 "incorporation_date": {

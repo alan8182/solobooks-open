@@ -65,7 +65,7 @@ async function submit() {
     })
     await reopenPeriod(props.month, reason.value.trim(), stepUp.stepUpToken)
     show.value = false
-    message.success(`${props.month} 已反结账：本期期末损益结转凭证已自动红冲，账册解锁，可补记后重新结账。`)
+    message.success(`${props.month} 已反结账：期末损益结转凭证已自动红冲，账册解锁；已过账业务凭证保持不变，如需修改请红冲重记。`)
     emit('reopened')
   } catch (err: any) {
     const detail = err?.response?.data?.detail
@@ -89,7 +89,7 @@ async function submit() {
 
       <div class="reopen-warning">
         <i class="ri-error-warning-line"></i>
-        <span>反结账将自动红冲本期的期末损益结转凭证并解锁账册；如后续月份已关账，需先反结账最新月份。反结账原因将留痕。</span>
+        <span>反结账将自动红冲本期的期末损益结转凭证并解锁账册；已过账的业务凭证不会退回草稿，如需调整请在「记账凭证」中红冲后重记。如后续月份已关账，需先反结账最新月份。反结账原因将留痕。</span>
       </div>
 
       <div class="reopen-field">

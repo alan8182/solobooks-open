@@ -626,13 +626,17 @@ async def rd_reconciliation_summary(
         select(RdProject).where(RdProject.company_id == company_id)
     )).scalars().all()
     projects = {project.id: project for project in project_rows}
-    entry_rows = (await session.execute(
+    entry_rows = list((await session.execute(
         select(JournalEntry).where(
             JournalEntry.company_id == company_id,
             JournalEntry.id.in_([item["entryId"] for item in ledger["items"]] or ["__none__"]),
         )
-    )).scalars().all()
-    entry_metadata = {entry.id: dict(entry.metadata_json or {}) for entry in entry_rows}
+    )).scalars().all())
+    from services.accounting_core_service import serialize_journals
+    from services.invoice_tracking import effective_document_status
+
+    serialized_entries = await serialize_journals(session, entry_rows, lite=True) if entry_rows else []
+    entry_metadata = {str(item["id"]): item for item in serialized_entries}
     evidence_rows = (await session.execute(
         select(RdEvidenceDocument).where(
             RdEvidenceDocument.company_id == company_id,
@@ -679,7 +683,7 @@ async def rd_reconciliation_summary(
         metadata = entry_metadata.get(item["entryId"], {})
         if item["expenseType"] in {"direct_input", "design", "testing", "outsourced", "other"}:
             if (
-                metadata.get("billingStatus") not in {"has_invoice", "has_receipt"}
+                effective_document_status(metadata) not in {"has_invoice", "issued", "has_receipt"}
                 and not metadata.get("invoiceNumber")
                 and not entry_evidence.intersection({"invoice", "receipt", "contract", "material_issue", "acceptance"})
             ):

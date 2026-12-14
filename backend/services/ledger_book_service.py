@@ -33,7 +33,7 @@ from sqlalchemy import func, select
 
 from core.chart_policy import CONTAINER_CODES
 from core.money import ZERO, money, money_text
-from db.models import AccountingPeriod, ChartAccount, Company, JournalEntry, JournalLine
+from db.models import AccountingPeriod, BankAccount, ChartAccount, Company, JournalEntry, JournalLine
 from db.session import session_scope
 from services.reversal_pairs import same_period_reversal_exclusions
 
@@ -279,6 +279,27 @@ async def build_ledger_book(
                 AccountingPeriod.period_start == start,
             )
         )
+        bank_account_rows = (
+            await session.execute(
+                select(BankAccount)
+                .where(BankAccount.company_id == company_id)
+                .order_by(
+                    BankAccount.is_active.desc(),
+                    BankAccount.is_default.desc(),
+                    BankAccount.created_at.asc(),
+                    BankAccount.id.asc(),
+                )
+            )
+        ).scalars().all()
+        bank_accounts = [
+            {
+                "id": str(b.id),
+                "name": str(b.name or "未命名账户"),
+                "isActive": bool(b.is_active),
+                "isDefault": bool(b.is_default),
+            }
+            for b in bank_account_rows
+        ]
 
     chart: dict[str, dict[str, Any]] = {
         code: {
@@ -364,7 +385,15 @@ async def build_ledger_book(
             )
             matched = [page] if page else []
         details = matched
-    journals = _build_journals(chart, rows, start, end, opening)
+    journals = _build_journals(
+        chart,
+        rows,
+        start,
+        end,
+        opening,
+        bank_accounts=bank_accounts,
+        excluded_entry_ids=excluded_entry_ids,
+    )
 
     result: dict[str, Any] = {
         "meta": {
@@ -721,78 +750,168 @@ def _journal_targets(
     return targets
 
 
+def _build_single_journal_page(
+    *,
+    kind: str,
+    code_prefix: str,
+    title: str,
+    account_name: str,
+    open_value: Decimal,
+    line_items: list[tuple[Any, Any]],
+    start: date,
+) -> dict[str, Any]:
+    day_buckets: dict[date, dict[str, Any]] = {}
+    for entry, line in line_items:
+        amount = money(line.amount)
+        bucket = day_buckets.setdefault(
+            entry.occurred_on,
+            {"debit": ZERO, "credit": ZERO, "vouchers": set(), "backfill": False},
+        )
+        if line.direction == "debit":
+            bucket["debit"] += amount
+        else:
+            bucket["credit"] += amount
+        bucket["vouchers"].add(entry.id)
+        if entry.period_start != entry.occurred_on.replace(day=1):
+            bucket["backfill"] = True
+
+    running = open_value
+    day_rows: list[dict[str, Any]] = []
+    for day in sorted(day_buckets):
+        bucket = day_buckets[day]
+        running += bucket["debit"] - bucket["credit"]
+        day_rows.append(
+            {
+                "date": day.isoformat(),
+                "summary": "本日合计",
+                "debit": money_text(bucket["debit"]),
+                "credit": money_text(bucket["credit"]),
+                "balance": _signed_text(running),
+                "balanceAbs": _abs_text(running),
+                "balanceDirection": _direction_of(running),
+                "voucherCount": len(bucket["vouchers"]),
+                "backfill": bucket["backfill"],
+            }
+        )
+    return {
+        "kind": kind,
+        "code": code_prefix,
+        "name": title,
+        "accountName": account_name,
+        "opening": _signed_text(open_value),
+        "openingAbs": _abs_text(open_value),
+        "openingDirection": _direction_of(open_value),
+        "rows": day_rows,
+        "closing": _signed_text(running),
+        "closingAbs": _abs_text(running),
+        "closingDirection": _direction_of(running),
+        "totalDebit": money_text(sum((money(r["debit"]) for r in day_rows), ZERO)),
+        "totalCredit": money_text(sum((money(r["credit"]) for r in day_rows), ZERO)),
+    }
+
+
 def _build_journals(
     chart: dict[str, dict[str, Any]],
     rows: list[Any],
     start: date,
     end: date,
     opening: dict[str, dict[str, Any]],
+    *,
+    bank_accounts: list[dict[str, Any]] | None = None,
+    excluded_entry_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """现金 / 银行存款日记账：按业务发生日期逐日登记，日结存。
 
     筛选按记账期间（与明细账同一批凭证，期末必然勾稽），排序与分组按业务日期
     （日记账的读者关心"哪天收付的"）。补记凭证会出现早于册期的日期，行上带
-    ``backfill`` 标记。
+    ``backfill`` 标记。多银行账户时自动按银行账户拆页输出。
     """
+    acct_list = list(bank_accounts or [])
+    active_banks = [a for a in acct_list if a.get("isActive", True)]
+    bank_by_id = {str(a["id"]): a for a in acct_list}
+    excluded = excluded_entry_ids or set()
+
+    distinct_bank_ids = {
+        str((line.auxiliary or {}).get("bank_account_id") or "").strip()
+        for entry, line in rows
+        if line.account_code.startswith("1002")
+        and isinstance(line.auxiliary, dict)
+        and str(line.auxiliary.get("bank_account_id") or "").strip() in bank_by_id
+    }
+    split_bank_journals = len(active_banks) >= 2 or len(distinct_bank_ids) >= 2
+
     journals: list[dict[str, Any]] = []
     for kind, code_prefix, title in _journal_targets(chart, rows, start, end):
+        if kind == "bank" and split_bank_journals:
+            open_by_ba: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            period_by_ba: dict[str, list[tuple[Any, Any]]] = defaultdict(list)
+            for entry, line in rows:
+                if not line.account_code.startswith("1002"):
+                    continue
+                aux = line.auxiliary if isinstance(line.auxiliary, dict) else {}
+                ba_id = str(aux.get("bank_account_id") or "").strip()
+                if ba_id not in bank_by_id:
+                    ba_id = ""
+                if entry.period_start < start:
+                    if entry.id not in excluded:
+                        amt = money(line.amount)
+                        open_by_ba[ba_id] += amt if line.direction == "debit" else -amt
+                elif start <= entry.period_start <= end:
+                    period_by_ba[ba_id].append((entry, line))
+
+            ordered_ids: list[str] = [str(a["id"]) for a in active_banks]
+            for a in acct_list:
+                aid = str(a["id"])
+                if aid not in ordered_ids and (open_by_ba.get(aid, ZERO) != ZERO or period_by_ba.get(aid)):
+                    ordered_ids.append(aid)
+
+            base_acct_name = (chart.get("1002") or {}).get("name") or "银行存款"
+            for aid in ordered_ids:
+                acct_name = str(bank_by_id[aid].get("name") or "未命名账户")
+                journals.append(
+                    _build_single_journal_page(
+                        kind=f"bank:{aid}",
+                        code_prefix="1002",
+                        title=f"银行存款日记账（{acct_name}）",
+                        account_name=f"{base_acct_name}（{acct_name}）",
+                        open_value=money(open_by_ba.get(aid, ZERO)),
+                        line_items=period_by_ba.get(aid, []),
+                        start=start,
+                    )
+                )
+            if open_by_ba.get("", ZERO) != ZERO or period_by_ba.get(""):
+                journals.append(
+                    _build_single_journal_page(
+                        kind="bank:unassigned",
+                        code_prefix="1002",
+                        title="银行存款日记账（历史未指定账户）",
+                        account_name=f"{base_acct_name}（历史未指定账户）",
+                        open_value=money(open_by_ba.get("", ZERO)),
+                        line_items=period_by_ba.get("", []),
+                        start=start,
+                    )
+                )
+            continue
+
         open_value = sum(
             (_net(opening.get(code)) for code in opening if code.startswith(code_prefix)),
             ZERO,
         )
-        day_buckets: dict[date, dict[str, Any]] = {}
-        for entry, line in rows:
-            if entry.period_start < start or entry.period_start > end:
-                continue
-            if not line.account_code.startswith(code_prefix):
-                continue
-            amount = money(line.amount)
-            bucket = day_buckets.setdefault(
-                entry.occurred_on,
-                {"debit": ZERO, "credit": ZERO, "vouchers": set(), "backfill": False},
-            )
-            if line.direction == "debit":
-                bucket["debit"] += amount
-            else:
-                bucket["credit"] += amount
-            bucket["vouchers"].add(entry.id)
-            if entry.period_start != entry.occurred_on.replace(day=1):
-                bucket["backfill"] = True
-
-        running = open_value
-        day_rows: list[dict[str, Any]] = []
-        for day in sorted(day_buckets):
-            bucket = day_buckets[day]
-            running += bucket["debit"] - bucket["credit"]
-            day_rows.append(
-                {
-                    "date": day.isoformat(),
-                    "summary": "本日合计",
-                    "debit": money_text(bucket["debit"]),
-                    "credit": money_text(bucket["credit"]),
-                    "balance": _signed_text(running),
-                    "balanceAbs": _abs_text(running),
-                    "balanceDirection": _direction_of(running),
-                    "voucherCount": len(bucket["vouchers"]),
-                    "backfill": bucket["backfill"],
-                }
-            )
+        period_items = [
+            (entry, line)
+            for entry, line in rows
+            if start <= entry.period_start <= end and line.account_code.startswith(code_prefix)
+        ]
         journals.append(
-            {
-                "kind": kind,
-                "code": code_prefix,
-                "name": title,
-                "accountName": (chart.get(code_prefix) or {}).get("name") or title,
-                "opening": _signed_text(open_value),
-                "openingAbs": _abs_text(open_value),
-                "openingDirection": _direction_of(open_value),
-                "rows": day_rows,
-                "closing": _signed_text(running),
-                "closingAbs": _abs_text(running),
-                "closingDirection": _direction_of(running),
-                "totalDebit": money_text(sum((money(r["debit"]) for r in day_rows), ZERO)),
-                "totalCredit": money_text(sum((money(r["credit"]) for r in day_rows), ZERO)),
-            }
+            _build_single_journal_page(
+                kind=kind,
+                code_prefix=code_prefix,
+                title=title,
+                account_name=(chart.get(code_prefix) or {}).get("name") or title,
+                open_value=open_value,
+                line_items=period_items,
+                start=start,
+            )
         )
     return journals
 

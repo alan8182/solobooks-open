@@ -289,6 +289,45 @@ export function formatTodoCardDesc(todo: TodoItem): string {
   return text
 }
 
+export interface InvoiceIdentityPart {
+  label: string
+  value: string
+  /** 省略展示时的完整值，供 title 悬停查看 */
+  title?: string
+}
+
+function truncateMiddle(value: string, head: number, tail: number): string {
+  if (value.length <= head + tail + 1) return value
+  return `${value.slice(0, head)}…${value.slice(-tail)}`
+}
+
+function truncateEnd(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max)}…`
+}
+
+/** 待付款/报销发票的身份行：开票日期、票号、品名，用于区分同供应商同金额的多张发票。 */
+export function formatInvoiceIdentity(todo: TodoItem): InvoiceIdentityPart[] {
+  if (todo.meta?.ruleId !== 'invoice_unpaid') return []
+  const parts: InvoiceIdentityPart[] = []
+  const date = String(todo.meta?.invoiceDate || '').trim()
+  if (date) {
+    parts.push({ label: String(todo.meta?.invoiceDateLabel || '开票日期'), value: date })
+  }
+  const invoiceNumber = String(todo.meta?.invoiceNumber || '').trim()
+  if (invoiceNumber) {
+    parts.push({
+      label: '票号',
+      value: truncateMiddle(invoiceNumber, 4, 6),
+      title: `票号 ${invoiceNumber}`,
+    })
+  }
+  const itemName = String(todo.meta?.itemName || '').trim()
+  if (itemName) {
+    parts.push({ label: '品名', value: truncateEnd(itemName, 18), title: itemName })
+  }
+  return parts
+}
+
 export interface TodoCardBadge {
   label: string
   tone: 'urgent' | 'medium' | 'match' | 'info'

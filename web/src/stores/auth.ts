@@ -69,6 +69,10 @@ export const useAuthStore = defineStore(
     async function fetchProfile() {
       try {
         const profile = await getAuthMe()
+        if (profile.refreshed_access_token) {
+          token.value = profile.refreshed_access_token
+          localStorage.setItem('auth_token', profile.refreshed_access_token)
+        }
         user.value = profile
         return profile
       } catch {

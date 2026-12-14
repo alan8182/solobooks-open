@@ -79,15 +79,19 @@ async def resolve_share(session: AsyncSession, token: str) -> AuditShare:
 
 
 def _public_meta(share: AuditShare, company_name: str | None) -> dict:
+    snap = share.snapshot or {}
     return {
         "shareId": share.id,
         "month": share.month,
+        "scope": snap.get("scope") or ("quarter" if "-Q" in (share.month or "") else "month"),
+        "periodLabel": snap.get("periodLabel") or share.month,
+        "taxpayerType": (snap.get("companyProfile") or {}).get("taxpayerType") or "",
         "anonymized": share.anonymized,
         "companyName": company_name or "",
         "expiresAt": share.expires_at.isoformat() if share.expires_at else None,
         "viewCount": share.view_count,
-        "generatedAt": (share.snapshot or {}).get("generatedAt"),
-        "disclaimer": (share.snapshot or {}).get("disclaimer") or "",
+        "generatedAt": snap.get("generatedAt"),
+        "disclaimer": snap.get("disclaimer") or "",
     }
 
 
@@ -103,7 +107,14 @@ async def get_share_view(token: str) -> dict[str, Any]:
         share.last_viewed_at = datetime.now(timezone.utc)
         # 主体名不脱敏（CPA 需知道体检对象）：只读 auth_companies 一行，不触碰账表
         company = await session.get(Company, share.company_id)
-        meta = _public_meta(share, getattr(company, "name", None) if company else None)
+        payload = (company.payload or {}) if company else {}
+        company_name = str(
+            payload.get("companyName")
+            or payload.get("name")
+            or getattr(company, "name", "")
+            or ""
+        ).strip()
+        meta = _public_meta(share, company_name)
         snapshot = share.snapshot or {}
 
     from services.audit_service import log_action

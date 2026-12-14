@@ -9,6 +9,9 @@ import { NCheckbox, NFormItem, NModal, NSelect } from 'naive-ui'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
 import Companies from '@/pages/mine/companies.vue'
+import BookStartMonthField from '@/components/business/BookStartMonthField.vue'
+import { SoloMonthPicker } from '@/components/ui'
+import { currentMonthString } from '@/utils/companyOnboarding'
 import { canDeleteCompany, pickFallbackCompany } from '@/utils/companyDelete'
 import type { CompanyInfo } from '@/api/types'
 
@@ -104,15 +107,18 @@ function createModal(wrapper: ReturnType<typeof mount>) {
 
 async function fillAndSubmit(
   wrapper: Awaited<ReturnType<typeof mountPage>>,
-  opts: { name: string; taxId?: string; date: string; taxPlaceholder: string },
+  opts: { name: string; taxId?: string; month?: string; taxPlaceholder: string },
 ) {
   await wrapper.find('input[placeholder="请输入公司全称"]').setValue(opts.name)
   if (opts.taxId) {
     await wrapper.find(`input[placeholder="${opts.taxPlaceholder}"]`).setValue(opts.taxId)
   }
-  const dateInput = wrapper.find('input[placeholder="选择账套启用日期"]')
-  await dateInput.setValue(opts.date)
-  await dateInput.trigger('blur')
+  if (opts.month) {
+    const startField = wrapper.findComponent(BookStartMonthField)
+    expect(startField.exists(), '新建主体表单缺开始记账月份').toBe(true)
+    startField.vm.$emit('update:startDate', `${opts.month}-01`)
+    await flushPromises()
+  }
   // 注册地是新建主体的必填项（决定跳哪个省的电子税务局）
   const regionItem = wrapper.findAllComponents(NFormItem).find((item) => item.text().includes('注册地'))
   expect(regionItem, '新建主体表单缺注册地').toBeTruthy()
@@ -161,7 +167,7 @@ describe('新增主体深链', () => {
     expect(modal!.props('show')).toBe(true)
     // 两个建账场景平铺成卡片，不再藏在下拉里
     expect(modal!.findAll('.onboarding-option')).toHaveLength(2)
-    expect(modal!.find('.onboarding-option.active')!.text()).toContain('已记账公司')
+    expect(modal!.find('.onboarding-option.active')!.text()).toContain('接续旧账')
     // 读一次即清参数，刷新不再反复弹窗
     expect(harness.replace).toHaveBeenCalledWith({ path: '/mine/companies', query: {} })
   })
@@ -171,7 +177,7 @@ describe('新增主体深链', () => {
 
     const modal = createModal(wrapper)
     expect(modal!.props('show')).toBe(true)
-    expect(modal!.find('.onboarding-option.active')!.text()).toContain('新成立公司')
+    expect(modal!.find('.onboarding-option.active')!.text()).toContain('从零开始记账')
     expect(modal!.findAll('button.onboarding-option')).toHaveLength(2)
     // 税号是报税必填项，标签上的星号不能少
     const taxItem = modal!.findAllComponents(NFormItem).find((item) => item.text().includes('纳税人识别号'))
@@ -184,7 +190,7 @@ describe('新增主体深链', () => {
 
     await modal!.findAll('.onboarding-option')[1].trigger('click')
 
-    expect(modal!.find('.onboarding-option.active')!.text()).toContain('已记账公司')
+    expect(modal!.find('.onboarding-option.active')!.text()).toContain('接续旧账')
     expect(modal!.findAll('.onboarding-option')[0].classes()).not.toContain('active')
   })
 
@@ -196,11 +202,15 @@ describe('新增主体深链', () => {
   })
 })
 
-describe('新成立公司启用日期默认带入成立日期', () => {
+describe('新建账套：开始记账月份', () => {
   type Wrapper = Awaited<ReturnType<typeof mountPage>>
 
-  async function setDate(modal: ReturnType<typeof createModal>, placeholder: string, value: string) {
-    const input = modal!.find(`input[placeholder="${placeholder}"]`)
+  async function setDate(
+    modal: NonNullable<ReturnType<typeof createModal>>,
+    placeholder: string,
+    value: string,
+  ) {
+    const input = modal.find(`input[placeholder="${placeholder}"]`)
     expect(input.exists()).toBe(true)
     await input.setValue(value)
     await input.trigger('blur')
@@ -211,60 +221,128 @@ describe('新成立公司启用日期默认带入成立日期', () => {
     return mountPage({ create: 'new' })
   }
 
-  it('填写成立日期后启用日期自动带入，并提示来源', async () => {
+  function startPicker(modal: NonNullable<ReturnType<typeof createModal>>) {
+    return modal.findComponent(SoloMonthPicker)
+  }
+
+  /** 相对本月偏移的月份，YYYY-MM。 */
+  function monthAgo(offset: number): string {
+    const date = new Date()
+    date.setDate(1)
+    date.setMonth(date.getMonth() + offset)
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+  }
+
+  it('默认开始记账月份为当月 1 日，成立日期为空', async () => {
     const wrapper = await openCreate()
     const modal = createModal(wrapper)!
 
-    await setDate(modal, '选择公司成立日期（选填）', '2026-03-15')
-
-    const startInput = modal.find('input[placeholder="选择账套启用日期"]')
-    expect((startInput.element as HTMLInputElement).value).toBe('2026-03-15')
-    expect(modal.text()).toContain('已按公司成立日期带入')
+    expect(startPicker(modal).props('value')).toBe(currentMonthString())
+    expect(modal.findComponent(BookStartMonthField).props('startDate')).toBe(
+      `${currentMonthString()}-01`,
+    )
+    expect(modal.find('input[placeholder="选择公司成立日期（选填）"]').exists()).toBe(true)
+    expect((modal.find('input[placeholder="选择公司成立日期（选填）"]').element as HTMLInputElement).value)
+      .toBe('')
+    expect(modal.text()).toContain('第一笔账从')
   })
 
-  it('成立日期变化时，仍为自动值的启用日期跟着更新', async () => {
+  it('填写 2019 年成立日期不会改写开始记账月份', async () => {
     const wrapper = await openCreate()
     const modal = createModal(wrapper)!
 
-    await setDate(modal, '选择公司成立日期（选填）', '2026-03-15')
-    await setDate(modal, '选择公司成立日期（选填）', '2026-04-01')
+    await setDate(modal, '选择公司成立日期（选填）', '2019-05-20')
 
-    const startInput = modal.find('input[placeholder="选择账套启用日期"]')
-    expect((startInput.element as HTMLInputElement).value).toBe('2026-04-01')
-  })
-
-  it('启用日期原样确认自动值时，联动不会被断开', async () => {
-    const wrapper = await openCreate()
-    const modal = createModal(wrapper)!
-
-    await setDate(modal, '选择公司成立日期（选填）', '2026-03-15')
-    await setDate(modal, '选择账套启用日期', '2026-03-15')
-    await setDate(modal, '选择公司成立日期（选填）', '2026-04-01')
-
-    const startInput = modal.find('input[placeholder="选择账套启用日期"]')
-    expect((startInput.element as HTMLInputElement).value).toBe('2026-04-01')
-  })
-
-  it('用户手改启用日期后，不再被成立日期覆盖', async () => {
-    const wrapper = await openCreate()
-    const modal = createModal(wrapper)!
-
-    await setDate(modal, '选择账套启用日期', '2026-06-01')
-    await setDate(modal, '选择公司成立日期（选填）', '2026-03-15')
-
-    const startInput = modal.find('input[placeholder="选择账套启用日期"]')
-    expect((startInput.element as HTMLInputElement).value).toBe('2026-06-01')
+    expect(startPicker(modal).props('value')).toBe(currentMonthString())
+    expect(modal.text()).toContain('公司成立于 2019年5月')
     expect(modal.text()).not.toContain('已按公司成立日期带入')
   })
 
-  it('已记账公司不自动带入', async () => {
-    const wrapper = await mountPage({ create: 'migration' })
+  it('切换建账情况不重置已选月份', async () => {
+    const wrapper = await openCreate()
     const modal = createModal(wrapper)!
 
-    await setDate(modal, '选择公司成立日期（选填）', '2026-03-15')
+    modal.findComponent(BookStartMonthField).vm.$emit('update:startDate', '2026-03-01')
+    await flushPromises()
+    await modal.findAll('.onboarding-option')[1].trigger('click')
 
-    const startInput = modal.find('input[placeholder="选择账套启用日期"]')
-    expect((startInput.element as HTMLInputElement).value).toBe('')
+    expect(modal.findComponent(BookStartMonthField).props('startDate')).toBe('2026-03-01')
+    expect(modal.find('.onboarding-option.active')!.text()).toContain('接续旧账')
+  })
+
+  it('一年内成立的公司成立月可作为快捷项', async () => {
+    const wrapper = await openCreate()
+    const modal = createModal(wrapper)!
+    const incorporationMonth = monthAgo(-1)
+
+    await setDate(modal, '选择公司成立日期（选填）', `${incorporationMonth}-15`)
+
+    const chip = modal.findAll('button').find((button) => button.text().includes('公司成立月'))
+    expect(chip).toBeTruthy()
+    await chip!.trigger('click')
+
+    expect(modal.findComponent(BookStartMonthField).props('startDate')).toBe(
+      `${incorporationMonth}-01`,
+    )
+  })
+
+  it('成立月晚于开始月时内联报错并阻止提交', async () => {
+    const wrapper = await openCreate()
+    const modal = createModal(wrapper)!
+    harness.company.create.mockResolvedValue({ company_id: 'c_new', name: '测试公司' })
+
+    await setDate(modal, '选择公司成立日期（选填）', `${monthAgo(-1)}-15`)
+    await fillAndSubmit(wrapper, {
+      name: '测试公司',
+      taxId: '91330110MA2KEHHR0T',
+      month: monthAgo(-2),
+      taxPlaceholder: '15/17/18/20 位字母数字',
+    })
+
+    expect(modal.text()).toContain('不能晚于开始记账月份')
+    expect(harness.company.create).not.toHaveBeenCalled()
+    expect(harness.warning).toHaveBeenCalledWith(expect.stringContaining('不能晚于开始记账月份'))
+  })
+
+  it('同月成立、同月开始记账允许提交', async () => {
+    const wrapper = await openCreate()
+    const modal = createModal(wrapper)!
+    harness.company.create.mockResolvedValue({ company_id: 'c_new', name: '同月公司' })
+    const month = monthAgo(0)
+
+    await setDate(modal, '选择公司成立日期（选填）', `${month}-15`)
+    await fillAndSubmit(wrapper, {
+      name: '同月公司',
+      taxId: '91330110MA2KEHHR0T',
+      month,
+      taxPlaceholder: '15/17/18/20 位字母数字',
+    })
+
+    expect(modal.text()).not.toContain('不能晚于开始记账月份')
+    expect(harness.company.create).toHaveBeenCalledWith(
+      expect.objectContaining({ startDate: `${month}-01` }),
+    )
+  })
+
+  it('开始月早于本月一年以上时提示补记，但仍可提交', async () => {
+    const wrapper = await openCreate()
+    const modal = createModal(wrapper)!
+    harness.company.create.mockResolvedValue({ company_id: 'c_new', name: '老公司' })
+    const pastMonth = monthAgo(-13)
+
+    modal.findComponent(BookStartMonthField).vm.$emit('update:startDate', `${pastMonth}-01`)
+    await flushPromises()
+    expect(modal.text()).toContain('大量空期间')
+
+    await fillAndSubmit(wrapper, {
+      name: '老公司',
+      taxId: '91330110MA2KEHHR0T',
+      taxPlaceholder: '15/17/18/20 位字母数字',
+    })
+
+    expect(harness.company.create).toHaveBeenCalledWith(
+      expect.objectContaining({ startDate: `${pastMonth}-01` }),
+    )
   })
 })
 
@@ -291,7 +369,7 @@ describe('营业执照识别预填', () => {
     await flushPromises()
   }
 
-  it('识别后预填空白项，成立日期带入启用日期并提示核对', async () => {
+  it('识别后预填空白项，成立日期不会改写开始记账月份', async () => {
     harness.recognizeLicense.mockResolvedValue(OCR_RESULT)
     const wrapper = await mountPage({ create: 'new' })
     const modal = createModal(wrapper)!
@@ -302,9 +380,9 @@ describe('营业执照识别预填', () => {
       .toBe('杭州芥子星辰科技有限公司')
     expect((wrapper.find('input[placeholder="15/17/18/20 位字母数字"]').element as HTMLInputElement).value)
       .toBe('91330110MA2KEHHR0T')
-    // 新成立公司：启用日期跟随识别出的成立日期
-    expect((wrapper.find('input[placeholder="选择账套启用日期"]').element as HTMLInputElement).value)
-      .toBe('2019-05-20')
+    // 老执照的成立日期只作为损益累计说明，不能把开始记账月份拉回 2019 年
+    expect(modal.findComponent(SoloMonthPicker).props('value')).toBe(currentMonthString())
+    expect(modal.text()).toContain('公司成立于 2019年5月')
     // 注册地从住所推断，必须在状态行里请用户核对
     const status = modal.find('.license-ocr-status')
     expect(status.text()).toContain('已填入 5 项：公司名称 · 纳税人识别号')
@@ -351,12 +429,12 @@ describe('建账引导创建主体', () => {
     await fillAndSubmit(wrapper, {
       name: '测试公司',
       taxId: '91330110MA2KEHHR0T',
-      date: '2026-11-01',
+      month: '2026-11',
       taxPlaceholder: '15/17/18/20 位字母数字',
     })
 
     expect(harness.company.create).toHaveBeenCalledWith(
-      expect.objectContaining({ onboardingType: 'migration', name: '测试公司' }),
+      expect.objectContaining({ onboardingType: 'migration', name: '测试公司', startDate: '2026-11-01' }),
     )
     expect(harness.auth.switchCompanyContext).toHaveBeenCalledWith('c_new')
     expect(harness.push).toHaveBeenCalledWith('/mine/opening')
@@ -368,7 +446,7 @@ describe('建账引导创建主体', () => {
 
     await fillAndSubmit(wrapper, {
       name: '新公司',
-      date: '2026-11-01',
+      month: '2026-11',
       taxPlaceholder: '15/17/18/20 位字母数字',
     })
 
@@ -385,12 +463,18 @@ describe('建账引导创建主体', () => {
     await fillAndSubmit(wrapper, {
       name: '新公司',
       taxId: '91330110MA2KEHHR0T',
-      date: '2026-11-01',
+      month: '2026-11',
       taxPlaceholder: '15/17/18/20 位字母数字',
     })
 
     expect(harness.company.create).toHaveBeenCalledWith(
-      expect.objectContaining({ onboardingType: 'new', taxId: '91330110MA2KEHHR0T', province: '浙江省', city: '' }),
+      expect.objectContaining({
+        onboardingType: 'new',
+        taxId: '91330110MA2KEHHR0T',
+        province: '浙江省',
+        city: '',
+        startDate: '2026-11-01',
+      }),
     )
     expect(harness.auth.switchCompanyContext).toHaveBeenCalledWith('c_new')
     // 新成立公司建账完成后落点优先前往税费种认定
@@ -411,7 +495,7 @@ describe('主体管理页直接创建主体后的下一步行动指引', () => {
     await fillAndSubmit(wrapper, {
       name: '自动测试主体',
       taxId: '91330110MA2KEHHR0T',
-      date: '2026-11-01',
+      month: '2026-11',
       taxPlaceholder: '15/17/18/20 位字母数字',
     })
 
@@ -419,6 +503,8 @@ describe('主体管理页直接创建主体后的下一步行动指引', () => {
     expect(wrapper.text()).toContain('主体创建成功')
     expect(wrapper.text()).toContain('同步电子税务局税费种认定')
     expect(wrapper.text()).toContain('推荐第一步')
+    // 创建成功页把开始记账月份再说一遍，避免用户按旧账套的期次去结账
+    expect(wrapper.text()).toContain('记账起始月：2026年11月')
 
     // 点击前往税费种认定卡片
     const taxActionCard = wrapper.findAll('.next-step-card').find((card) => card.text().includes('税费种认定'))
@@ -426,6 +512,53 @@ describe('主体管理页直接创建主体后的下一步行动指引', () => {
     await taxActionCard!.trigger('click')
 
     expect(harness.push).toHaveBeenCalledWith('/tax-registration')
+  })
+
+  // 回归 2026-12 缺陷：自动切换账套后 PageTabs 推进 scopeEpoch 换 key 重挂载当前页，
+  // 页面内的成功面板被一起冲掉，用户创建完只看到弹窗消失、没有任何下一步引导。
+  it('切换账套导致页面重挂载后仍展示下一步引导', async () => {
+    const wrapper = await mountPage({})
+    const newBtn = wrapper.findAll('button').find((b) => b.text().includes('新增主体'))
+    await newBtn!.trigger('click')
+    harness.company.create.mockResolvedValue({ company_id: 'c_auto', name: '自动测试主体' })
+
+    await fillAndSubmit(wrapper, {
+      name: '自动测试主体',
+      taxId: '91330110MA2KEHHR0T',
+      month: '2026-11',
+      taxPlaceholder: '15/17/18/20 位字母数字',
+    })
+    expect(wrapper.text()).toContain('主体创建成功')
+
+    // 模拟换 key 重挂载：旧实例销毁，新实例必须从托管态恢复同一份引导
+    wrapper.unmount()
+    const remounted = await mountPage({})
+    expect(remounted.text()).toContain('主体创建成功')
+    expect(remounted.text()).toContain('「自动测试主体」已创建完成')
+    expect(remounted.text()).toContain('推荐第一步')
+    expect(remounted.text()).toContain('记账起始月：2026年11月')
+  })
+
+  it('关闭成功引导后重挂载不再弹出旧结果', async () => {
+    const wrapper = await mountPage({})
+    const newBtn = wrapper.findAll('button').find((b) => b.text().includes('新增主体'))
+    await newBtn!.trigger('click')
+    harness.company.create.mockResolvedValue({ company_id: 'c_auto', name: '自动测试主体' })
+
+    await fillAndSubmit(wrapper, {
+      name: '自动测试主体',
+      taxId: '91330110MA2KEHHR0T',
+      month: '2026-11',
+      taxPlaceholder: '15/17/18/20 位字母数字',
+    })
+    const closeBtn = wrapper.findAll('button').find((b) => b.text().includes('稍后处理，留在本页'))
+    expect(closeBtn).toBeDefined()
+    await closeBtn!.trigger('click')
+    await flushPromises()
+
+    wrapper.unmount()
+    const remounted = await mountPage({})
+    expect(remounted.text()).not.toContain('「自动测试主体」已创建完成')
   })
 })
 

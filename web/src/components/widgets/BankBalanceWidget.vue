@@ -3,15 +3,22 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import apiClient from '@/api/client'
+import { fetchCashAccountsSummary } from '@/api/bankAccounts'
 import { useAuthStore } from '@/stores/auth'
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import { formatMoney } from '@/utils/format'
+import {
+  buildWidgetAccountPills,
+  isMultiCashAccountSummary,
+  type CashAccountsSummary,
+} from '@/utils/cashAccounts'
 import { SoloSkeleton } from '@/components/ui'
 
 const router = useRouter()
 const authStore = useAuthStore()
 
 const loading = ref(false)
+const summary = ref<CashAccountsSummary | null>(null)
 const hasStatements = ref(false)
 const bankBalance = ref<number>(0)
 const unmatchedCount = ref(0)
@@ -22,6 +29,36 @@ async function loadBankData() {
   loading.value = true
   try {
     const month = new Date().toISOString().slice(0, 7)
+    const cashRes = await fetchCashAccountsSummary(month).catch(() => null)
+    if (cashRes && Array.isArray(cashRes.accounts)) {
+      summary.value = cashRes
+      hasStatements.value = Boolean(cashRes.hasBankStatements)
+      unmatchedCount.value = Number(cashRes.unmatchedBankCount || 0)
+      latestDate.value = String(cashRes.latestBankDate || '')
+
+      const hasAnyDiff = cashRes.accounts.some(
+        acct => acct.difference !== null && Math.abs(Number(acct.difference)) > 0.01,
+      )
+      const allReconciled = cashRes.accounts.length > 0
+        && cashRes.accounts.every(acct => acct.kind === 'cash' || acct.reconciled)
+      fullyReconciled.value = Boolean(cashRes.allBankReconciled) || (allReconciled && !hasAnyDiff)
+
+      if (isMultiCashAccountSummary(cashRes)) {
+        const displaySum = cashRes.accounts.reduce(
+          (sum, acct) => sum + Number(acct.actualBalance ?? acct.bookBalance ?? 0),
+          0,
+        )
+        bankBalance.value = cashRes.accounts.length > 0
+          ? displaySum
+          : Number(cashRes.totalBookBalance || 0)
+      } else if (cashRes.hasBankStatements) {
+        bankBalance.value = Number(cashRes.bankTotalActualBalance || 0)
+      } else {
+        bankBalance.value = Number(cashRes.bankTotalBookBalance || cashRes.totalBookBalance || 0)
+      }
+      return
+    }
+
     const [statementsRes, diffRes] = await Promise.allSettled([
       apiClient.get('/api/bank/statements'),
       apiClient.get('/api/bank/difference', { params: { month } }),
@@ -33,7 +70,6 @@ async function loadBankData() {
       if (Array.isArray(items) && items.length > 0) {
         foundStatements = true
         hasStatements.value = true
-        // 按照日期与行序升序排列，取最新一笔流水的实时结存余额
         const sorted = [...items].sort((a, b) => {
           const dateCmp = String(a.transaction_date || '').localeCompare(String(b.transaction_date || ''))
           if (dateCmp !== 0) return dateCmp
@@ -56,7 +92,6 @@ async function loadBankData() {
       unmatchedCount.value = Number(diffData?.bank_only_count || 0) + Number(diffData?.book_only_count || 0)
       fullyReconciled.value = Boolean(recon?.fully_reconciled)
 
-      // 如果尚未导入银行流水但账本银行存款有期初/记账余额，降级透出账本银行存款
       if (!foundStatements && recon?.book_bank_balance != null) {
         bankBalance.value = Number(recon.book_bank_balance || 0)
       }
@@ -72,8 +107,14 @@ onMounted(loadBankData)
 watch(() => authStore.currentCompanyId, loadBankData)
 usePageRefresh(loadBankData)
 
+const isMultiView = computed(() => isMultiCashAccountSummary(summary.value))
+const accountPills = computed(() => buildWidgetAccountPills(summary.value, 3))
+
 const statusMeta = computed(() => {
-  if (!hasStatements.value && bankBalance.value === 0) {
+  const hasAnyBalance = hasStatements.value
+    || bankBalance.value !== 0
+    || Boolean(summary.value?.accounts?.length)
+  if (!hasStatements.value && !hasAnyBalance) {
     return {
       text: '待导入',
       className: 'status-empty',
@@ -89,9 +130,20 @@ const statusMeta = computed(() => {
       hint: '存在未匹配收支，点击核对',
     }
   }
+  const diffAccounts = (summary.value?.accounts || []).filter(
+    acct => acct.difference !== null && Math.abs(Number(acct.difference)) > 0.01,
+  )
+  if (diffAccounts.length > 0) {
+    return {
+      text: `${diffAccounts.length} 户有差额`,
+      className: 'status-warning',
+      icon: 'ri-alert-line',
+      hint: '账面与实有余额存在差异，点击核对',
+    }
+  }
   if (fullyReconciled.value) {
     return {
-      text: '账银已对齐',
+      text: isMultiView.value ? '各户已平' : '账银已对齐',
       className: 'status-success',
       icon: 'ri-checkbox-circle-line',
       hint: latestDate.value ? `最新流水截至 ${latestDate.value}` : '本月流水与记账完全吻合',
@@ -101,7 +153,7 @@ const statusMeta = computed(() => {
     text: '已对齐',
     className: 'status-normal',
     icon: 'ri-bank-line',
-    hint: latestDate.value ? `最新流水截至 ${latestDate.value}` : '点击查看公户收支流水',
+    hint: latestDate.value ? `最新流水截至 ${latestDate.value}` : '点击查看资金账户与对账',
   }
 })
 
@@ -122,14 +174,14 @@ function handleKeydown(e: KeyboardEvent) {
     class="bank-balance-widget"
     role="button"
     tabindex="0"
-    aria-label="公司公户实时余额，点击进入银行流水与对账"
+    :aria-label="isMultiView ? '资金账户余额，点击进入多账户核对' : '公司公户实时余额，点击进入银行流水与对账'"
     @click="handleClick"
     @keydown="handleKeydown"
   >
     <div class="widget-header">
       <div class="widget-title">
         <i class="ri-bank-line title-icon" aria-hidden="true" />
-        <span>公司公户实时余额</span>
+        <span>{{ isMultiView ? '资金账户余额' : '公司公户实时余额' }}</span>
       </div>
       <div class="status-pill" :class="statusMeta.className">
         <i :class="statusMeta.icon" aria-hidden="true" />
@@ -141,6 +193,20 @@ function handleKeydown(e: KeyboardEvent) {
       <SoloSkeleton v-if="loading && !hasStatements && bankBalance === 0" variant="text" width="60%" />
       <span v-else class="balance-amount" :title="formatMoney(bankBalance)">
         {{ formatMoney(bankBalance) }}
+      </span>
+    </div>
+
+    <div v-if="isMultiView && accountPills.items.length > 0" class="widget-breakdown">
+      <span
+        v-for="(item, index) in accountPills.items"
+        :key="item.id"
+        class="breakdown-item"
+      >
+        <template v-if="index > 0"> · </template>
+        {{ item.name }} {{ formatMoney(item.amount) }}
+      </span>
+      <span v-if="accountPills.extraCount > 0" class="breakdown-extra">
+        等 {{ accountPills.items.length + accountPills.extraCount }} 户
       </span>
     </div>
 
@@ -243,6 +309,20 @@ function handleKeydown(e: KeyboardEvent) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.widget-breakdown {
+  font-size: 11.5px;
+  color: var(--solo-text-secondary);
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.breakdown-extra {
+  color: var(--solo-text-muted);
 }
 
 .widget-footer {

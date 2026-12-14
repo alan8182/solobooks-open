@@ -28,8 +28,10 @@ vi.mock('@/api/client', () => ({
 
 import {
   bindWechatWebPhone,
+  confirmWechatWebBind,
   exchangeWechatWebTicket,
   getWechatWebAuthorizeUrl,
+  getWechatWebBindAuthorizeUrl,
 } from '@/api/auth'
 
 beforeEach(() => {
@@ -95,6 +97,33 @@ describe('微信网站应用 API 契约', () => {
     const [path, body, config] = harness.post.mock.calls[0]
     expect(path).toBe('/api/auth/wechat/web/bind-phone')
     expect(body).toEqual({ phone: '13800138000', code: '123456', biz_id: 'biz_1' })
+    expect(config.withCredentials).toBe(true)
+  })
+
+  it('bind/authorize-url 把后端 authorize_url 归一化成 url 并携带 withCredentials', async () => {
+    harness.get.mockResolvedValue({
+      authorize_url: 'https://open.weixin.qq.com/connect/qrconnect?state=bind1',
+      expires_in: 600,
+    })
+
+    const result = await getWechatWebBindAuthorizeUrl()
+
+    expect(result).toEqual({ url: 'https://open.weixin.qq.com/connect/qrconnect?state=bind1' })
+    const [path, config] = harness.get.mock.calls[0]
+    expect(path).toBe('/api/auth/wechat/web/bind/authorize-url')
+    expect(config.withCredentials).toBe(true)
+  })
+
+  it('bind/confirm 调用 POST /api/auth/wechat/web/bind/confirm 并携带 withCredentials', async () => {
+    harness.post.mockResolvedValue({ success: true, wechat_web_bound: true })
+
+    await expect(confirmWechatWebBind()).resolves.toEqual({
+      success: true,
+      wechat_web_bound: true,
+    })
+    const [path, body, config] = harness.post.mock.calls[0]
+    expect(path).toBe('/api/auth/wechat/web/bind/confirm')
+    expect(body).toBeUndefined()
     expect(config.withCredentials).toBe(true)
   })
 })

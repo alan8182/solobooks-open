@@ -69,6 +69,7 @@ from services.account_service import (
     get_wechat_login_ticket,
     exchange_wechat_login_ticket,
     bind_phone_with_wechat_web,
+    bind_wechat_web_for_user,
     update_user_profile,
     create_company,
     get_company,
@@ -268,12 +269,20 @@ def _clear_wechat_web_cookie(response, key: str) -> None:
     )
 
 
-def _wechat_web_error_redirect(code: str, target: str = "/") -> RedirectResponse:
-    """扫码链路失败统一回登录页；只带短错误码，不透传敏感信息。"""
-    url = f"/login?wechat_error={quote(code, safe='')}"
-    redirect = _safe_redirect(target)
-    if redirect != "/":
-        url += f"&redirect={quote(redirect, safe='')}"
+def _wechat_web_error_redirect(
+    code: str, target: str = "/", *, mode: str = "login"
+) -> RedirectResponse:
+    """扫码链路失败统一回跳；登录模式回登录页，绑定模式回回调中转页由弹窗接管。"""
+    if mode == "account_bind":
+        url = (
+            f"{WECHAT_WEB_FRONTEND_CALLBACK_PATH}"
+            f"?wechat_error={quote(code, safe='')}&mode=bind"
+        )
+    else:
+        url = f"/login?wechat_error={quote(code, safe='')}"
+        redirect = _safe_redirect(target)
+        if redirect != "/":
+            url += f"&redirect={quote(redirect, safe='')}"
     response = RedirectResponse(url, status_code=302)
     _clear_wechat_web_cookie(response, WECHAT_WEB_STATE_COOKIE)
     if code in ("state_invalid", "state_expired", "ticket_expired"):
@@ -562,6 +571,12 @@ async def auth_me(ctx: AuthContext = Depends(require_user_auth)):
     opening_balance_required = False
     opening_balance_reason = None
     company_id = current_company.get("company_id")
+    # 若当前 JWT 携带的 company_id 已不在有效企业列表（被取消授权或退出），签发回退后的新 JWT，避免前端停留在旧 token 持续 403
+    refreshed_access_token: str | None = None
+    if ctx.company_id and not any(c.get("company_id") == ctx.company_id for c in companies):
+        refreshed_access_token = create_access_token(
+            {"sub": user["user_id"], "company_id": str(company_id or "")}
+        )
     if company_id and str(current_company.get("onboardingType") or "").strip() == "migration":
         from services.setup_readiness_service import migration_opening_status
 
@@ -586,6 +601,7 @@ async def auth_me(ctx: AuthContext = Depends(require_user_auth)):
         "current_posting_policy": (
             current_company.get("postingPolicy") or current_company.get("posting_policy") or "owner_self_post"
         ),
+        "refreshed_access_token": refreshed_access_token,
         "companies": companies,
         "opening_balance_required": opening_balance_required,
         "opening_balance_reason": opening_balance_reason,
@@ -673,6 +689,43 @@ async def wechat_web_authorize_url(
     return response
 
 
+@router.get("/wechat/web/bind/authorize-url", response_model=WechatWebAuthorizeResponse)
+async def wechat_web_bind_authorize_url(ctx: AuthContext = Depends(require_user_auth)):
+    """已登录用户生成网页微信绑定扫码 URL，并下发带 mode=account_bind 与 uid 的签名 state cookie。"""
+    if not wechat_web_login_enabled():
+        raise HTTPException(status_code=503, detail="微信扫码登录未启用")
+    profile = await get_user_profile(ctx.user_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if profile["user"].get("wechat_web_openid"):
+        raise HTTPException(status_code=409, detail="当前账号已绑定微信")
+    nonce, state_cookie = create_state(
+        redirect="/mine",
+        privacy_accepted_at="",
+        tos_version=DEFAULT_TOS_VERSION,
+        privacy_version=DEFAULT_PRIVACY_VERSION,
+        mode="account_bind",
+        user_id=ctx.user_id,
+    )
+    try:
+        url = build_authorize_url(nonce)
+    except WechatWebAuthError as exc:
+        raise HTTPException(status_code=503, detail=exc.detail) from exc
+    response = JSONResponse(
+        {"authorize_url": url, "expires_in": WECHAT_WEB_STATE_TTL_SECONDS}
+    )
+    response.set_cookie(
+        key=WECHAT_WEB_STATE_COOKIE,
+        value=state_cookie,
+        max_age=WECHAT_WEB_STATE_TTL_SECONDS,
+        path=WECHAT_WEB_COOKIE_PATH,
+        httponly=True,
+        secure=_wechat_web_cookie_secure(),
+        samesite="lax",
+    )
+    return response
+
+
 @router.get("/wechat/web/callback")
 async def wechat_web_callback(
     request: Request,
@@ -685,20 +738,24 @@ async def wechat_web_callback(
         payload = parse_state_cookie(request.cookies.get(WECHAT_WEB_STATE_COOKIE, ""))
     except WechatWebAuthError as exc:
         return _wechat_web_error_redirect(exc.code)
+    mode = str(payload.get("m") or "login")
+    state_user_id = str(payload.get("u") or "")
     expected_nonce = str(payload.get("n") or "")
     if not state or not expected_nonce or not hmac.compare_digest(state, expected_nonce):
-        return _wechat_web_error_redirect("state_invalid", str(payload.get("r") or "/"))
+        return _wechat_web_error_redirect(
+            "state_invalid", str(payload.get("r") or "/"), mode=mode
+        )
     target = _safe_redirect(str(payload.get("r") or "/"))
     if error:
-        return _wechat_web_error_redirect("access_denied", target)
+        return _wechat_web_error_redirect("access_denied", target, mode=mode)
     if not (code or "").strip():
-        return _wechat_web_error_redirect("code_missing", target)
+        return _wechat_web_error_redirect("code_missing", target, mode=mode)
 
     trace_id = uuid4().hex
     try:
         session = await exchange_code_for_token(code, trace_id=trace_id)
     except WechatWebAuthError as exc:
-        return _wechat_web_error_redirect(exc.code, target)
+        return _wechat_web_error_redirect(exc.code, target, mode=mode)
     openid = session["openid"]
     unionid = session.get("unionid") or ""
     profile = await fetch_userinfo(
@@ -713,7 +770,32 @@ async def wechat_web_callback(
             trace_id,
             _mask(openid),
         )
-        return _wechat_web_error_redirect("identity_conflict", target)
+        return _wechat_web_error_redirect("identity_conflict", target, mode=mode)
+
+    if mode == "account_bind":
+        if not state_user_id:
+            return _wechat_web_error_redirect("state_invalid", target, mode=mode)
+        if found is not None and found[0]["user_id"] != state_user_id:
+            return _wechat_web_error_redirect("wechat_already_bound", target, mode=mode)
+        ticket = await create_wechat_login_ticket(
+            openid=openid,
+            unionid=unionid,
+            nickname=profile.get("nickname", ""),
+            avatar=profile.get("avatar", ""),
+            purpose="account_bind",
+            user_id=state_user_id,
+        )
+        frontend_url = f"{WECHAT_WEB_FRONTEND_CALLBACK_PATH}?status=ready&mode=bind"
+        response = RedirectResponse(frontend_url, status_code=302)
+        _set_wechat_web_pending_cookie(response, ticket)
+        _clear_wechat_web_cookie(response, WECHAT_WEB_STATE_COOKIE)
+        logger.info(
+            "wechat web bind callback ok, trace_id=%s user_id=%s",
+            trace_id,
+            state_user_id,
+        )
+        return response
+
     if found is not None and found[0].get("is_disabled"):
         logger.warning(
             "wechat web disabled account rejected, trace_id=%s user_id=%s",
@@ -793,6 +875,45 @@ async def wechat_web_exchange(request: Request):
             "company_id": company["company_id"],
             "expires_in": str(JWT_EXPIRES_IN),
             "has_password": bool((user or {}).get("password_hash")),
+        }
+    )
+    _clear_wechat_web_cookie(response, WECHAT_WEB_PENDING_COOKIE)
+    return response
+
+
+@router.post("/wechat/web/bind/confirm")
+async def wechat_web_bind_confirm(
+    request: Request,
+    ctx: AuthContext = Depends(require_user_auth),
+):
+    """已登录用户用 HttpOnly pending cookie 里的 account_bind ticket 完成网站微信绑定。"""
+    pending = request.cookies.get(WECHAT_WEB_PENDING_COOKIE, "")
+    if not pending:
+        raise HTTPException(status_code=400, detail="微信绑定会话已失效，请重新扫码")
+    try:
+        user = await bind_wechat_web_for_user(pending, ctx.user_id)
+    except ValueError as exc:
+        msg = str(exc)
+        if "不可用" in msg:
+            status = 403
+        elif "已绑定" in msg or "冲突" in msg:
+            status = 409
+        else:
+            status = 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+
+    await log_action(
+        ctx.company_id or "",
+        ctx.user_id,
+        "bind_wechat_web",
+        "user",
+        ctx.user_id,
+        {"method": "wechat_web"},
+    )
+    response = JSONResponse(
+        {
+            "success": True,
+            "wechat_web_bound": bool(user.get("wechat_web_openid")),
         }
     )
     _clear_wechat_web_cookie(response, WECHAT_WEB_PENDING_COOKIE)

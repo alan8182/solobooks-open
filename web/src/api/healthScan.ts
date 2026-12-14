@@ -155,7 +155,15 @@ function balanceToAmount(v: unknown, row: number): number {
 
 // 严格白名单：仅保留会计科目语义，不上传自由文本中的人名或往来单位。
 function balanceSafeName(name: string): string {
-  const known = ['其他应收款', '其他应付款', '未分配利润', '管理费用', '研发支出', '研发费用', '累计折旧', '固定资产', '库存现金', '银行存款', '预收账款', '实收资本', '注册资本', '原材料', '库存商品', '周转材料', '备用金']
+  const known = [
+    '其他应收款', '其他应付款', '应收账款', '预付账款', '应付账款',
+    '未分配利润', '管理费用', '研发支出', '研发费用', '累计折旧',
+    '固定资产', '库存现金', '银行存款', '预收账款', '合同负债', '实收资本', '注册资本', '股本',
+    '原材料', '库存商品', '周转材料', '备用金',
+    '主营业务收入', '其他业务收入', '主营业务成本', '业务招待费', '销售费用', '财务费用', '本年利润',
+    '应交税费', '应交增值税', '销项税额', '进项税额', '小规模纳税人专用', '未交增值税',
+    '税金及附加', '应付职工薪酬',
+  ]
   const matches = known.filter(k => name.includes(k))
   return matches.length ? matches.join('-') : '已脱敏科目'
 }
@@ -188,6 +196,7 @@ export interface BalanceFilePreview {
   creditTotal: number
   warnings: string[]
   hasAmbiguity: boolean
+  hasYtdColumns?: boolean
   /** 零基列号；-1 表示不存在。 */
   selectedColumns: { code: number; name: number; direction: number; debit: number; credit: number; balance: number }
 }
@@ -256,21 +265,39 @@ export async function parseBalanceFileWithPreview(file: File): Promise<{ rows: R
   if (nameCol === -1) nameCol = findCol(l => l === '科目')
   const directionCol = findCol(l => l.includes('方向'))
 
-  // 按同一期别选择完整列组，不把期初与期末或发生额混用。
+  // 按同一期别选择完整余额列组，同时可选提取本年累计（或本期发生额）列用于损益与招待费限额计算。
   type BalanceType = BalanceFilePreview['balanceType']
   const candidates: Record<BalanceType, { debit: number[]; credit: number[]; balance: number[] }> = {
     ending: { debit: [], credit: [], balance: [] },
     opening: { debit: [], credit: [], balance: [] },
     unknown: { debit: [], credit: [], balance: [] },
   }
+  const ytdDebitCols: number[] = []
+  const ytdCreditCols: number[] = []
+  const periodDebitCols: number[] = []
+  const periodCreditCols: number[] = []
   for (let c = 0; c < width; c++) {
     const label = colLabel(c).replace(/\s/g, '')
-    if (/发生额|累计/.test(label)) continue
+    if (/本年累计|累计发生额|累计/.test(label)) {
+      if (/[借]/.test(label) && !/[贷]/.test(label)) ytdDebitCols.push(c)
+      else if (/[贷]/.test(label) && !/[借]/.test(label)) ytdCreditCols.push(c)
+      continue
+    }
+    if (/发生额/.test(label)) {
+      if (/[借]/.test(label) && !/[贷]/.test(label)) periodDebitCols.push(c)
+      else if (/[贷]/.test(label) && !/[借]/.test(label)) periodCreditCols.push(c)
+      continue
+    }
     const kind: BalanceType = /期初|年初|上年末/.test(label) ? 'opening' : /期末|年末|本期末/.test(label) ? 'ending' : 'unknown'
     if (/[借]/.test(label) && !/[贷]/.test(label) && (kind !== 'unknown' || /余额|^借方?$/.test(label))) candidates[kind].debit.push(c)
     else if (/[贷]/.test(label) && !/[借]/.test(label) && (kind !== 'unknown' || /余额|^贷方?$/.test(label))) candidates[kind].credit.push(c)
     else if (/余额|期末数|年末数|年初数|期初数/.test(label) && !/[借贷]/.test(label)) candidates[kind].balance.push(c)
   }
+  const hasYtdPair = ytdDebitCols.length === 1 && ytdCreditCols.length === 1
+  const hasPeriodPair = periodDebitCols.length === 1 && periodCreditCols.length === 1
+  const actDebitCol = hasYtdPair ? ytdDebitCols[0]! : hasPeriodPair ? periodDebitCols[0]! : -1
+  const actCreditCol = hasYtdPair ? ytdCreditCols[0]! : hasPeriodPair ? periodCreditCols[0]! : -1
+  const hasActivityCols = actDebitCol >= 0 && actCreditCol >= 0
   const kind = (['ending', 'unknown', 'opening'] as BalanceType[]).find(k =>
     candidates[k].debit.length || candidates[k].credit.length || (directionCol >= 0 && candidates[k].balance.length),
   )
@@ -317,35 +344,54 @@ export async function parseBalanceFileWithPreview(file: File): Promise<{ rows: R
     if (balanceIsSummaryRow(code, name)) continue
 
     seq += 1
+    let ytdDebit = 0
+    let ytdCredit = 0
+    let hasActivity = false
+    if (hasActivityCols) {
+      const drMissing = balanceAmountMissing(row[actDebitCol])
+      const crMissing = balanceAmountMissing(row[actCreditCol])
+      if (!drMissing) ytdDebit = balanceToAmount(row[actDebitCol], r + 1)
+      if (!crMissing) ytdCredit = balanceToAmount(row[actCreditCol], r + 1)
+      hasActivity = ytdDebit !== 0 || ytdCredit !== 0
+    }
+
     let debit = 0
     let credit = 0
     if (debitCol >= 0 || creditCol >= 0) {
-      if (balanceAmountMissing(row[debitCol]) && balanceAmountMissing(row[creditCol])) {
+      const balMissingBoth = balanceAmountMissing(row[debitCol]) && balanceAmountMissing(row[creditCol])
+      if (balMissingBoth && !hasActivity) {
         emptyRowSkipped += 1
         continue
       }
-      if (balanceAmountMissing(row[debitCol]) || balanceAmountMissing(row[creditCol])) singleSideMissing += 1
+      if (!balMissingBoth && (balanceAmountMissing(row[debitCol]) || balanceAmountMissing(row[creditCol]))) singleSideMissing += 1
       debit = debitCol >= 0 ? balanceToAmount(row[debitCol], r + 1) : 0
       credit = creditCol >= 0 ? balanceToAmount(row[creditCol], r + 1) : 0
     } else {
-      if (balanceAmountMissing(row[balanceCol])) {
+      if (balanceAmountMissing(row[balanceCol]) && !hasActivity) {
         emptyRowSkipped += 1
         continue
       }
-      const dir = balanceCellText(row[directionCol]).replace(/\s/g, '')
-      const amt = balanceToAmount(row[balanceCol], r + 1)
-      if (/^(贷|贷方)$/.test(dir)) credit = amt
-      else if (/^(借|借方)$/.test(dir)) debit = amt
-      else if (/^(平|平衡)$/.test(dir) && amt === 0) { /* 零余额平向 */ }
-      else throw new Error(`第 ${r + 1} 行余额方向未知，请核实借贷方向`)
+      if (!balanceAmountMissing(row[balanceCol])) {
+        const dir = balanceCellText(row[directionCol]).replace(/\s/g, '')
+        const amt = balanceToAmount(row[balanceCol], r + 1)
+        if (/^(贷|贷方)$/.test(dir)) credit = amt
+        else if (/^(借|借方)$/.test(dir)) debit = amt
+        else if (/^(平|平衡)$/.test(dir) && amt === 0) { /* 零余额平向 */ }
+        else throw new Error(`第 ${r + 1} 行余额方向未知，请核实借贷方向`)
+      }
     }
 
-    out.push({
+    const rowPayload: Record<string, unknown> = {
       account_code: /^\d{4,20}$/.test(code) ? code : `ACC-${seq}`,
       account_name: balanceSafeName(name),
       debit_balance: debit,
       credit_balance: credit,
-    })
+    }
+    if (hasActivityCols) {
+      rowPayload.ytd_debit = ytdDebit
+      rowPayload.ytd_credit = ytdCredit
+    }
+    out.push(rowPayload)
   }
 
   if (!out.length) {
@@ -426,6 +472,7 @@ export async function parseBalanceFileWithPreview(file: File): Promise<{ rows: R
       periodLabel: periodMatch?.[1] || '', balanceType: kind || 'unknown', unit,
       debitTotal: debitCents / 100, creditTotal: creditCents / 100,
       warnings, hasAmbiguity: warnings.some(w => !w.startsWith('已核验并排除')),
+      hasYtdColumns: hasActivityCols,
       selectedColumns: { code: codeCol, name: nameCol, direction: directionCol, debit: debitCol, credit: creditCol, balance: balanceCol },
     },
   }

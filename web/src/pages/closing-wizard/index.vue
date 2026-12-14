@@ -1,7 +1,7 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
 import { usePageRefresh } from '@/composables/usePageRefresh'
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, nextTick, watch, h } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NAlert,
@@ -28,12 +28,16 @@ import {
 } from 'naive-ui'
 import { formatMoney } from '@/utils/format'
 import {
+  ensurePlatformBillMetas,
   formatReviewVoucherLines,
   getReviewSelectOptions,
+  platformBillLabel as platformBillLabelOf,
   resolvePlatformReviewCardState,
 } from '@/utils/platformBill'
+import { supportsBillPartner } from '@/utils/platformBillPartner'
 import { SETTLEMENT_TYPE_LABELS, settlementTypeLabel } from '@/utils/settlementType'
 import GuideTrigger from '@/components/business/GuideTrigger.vue'
+import PlatformProfileWizardModal from './components/PlatformProfileWizardModal.vue'
 import GuideEntryLink from '@/components/business/GuideEntryLink.vue'
 import {
   amountClassForDirection,
@@ -43,14 +47,17 @@ import {
   formatDispositionExplanation,
   isSettledAsOfMonth,
   formatAccountPreviewLabel,
+  detectPlatformFeeDeductHint,
   formatMatchAccountLabel,
   formatMatchCategoryBasis,
   formatMatchExplanation,
   categoryPlainHint,
   parseBankStatementDisplay,
   openingPayrollActionLabel,
+  displayEntryTitle,
 } from '@/utils/closingWizard'
 import {
+  buildClosingImportChecklist,
   deriveMissingClosingImports,
   filterStatementsInMonth,
   formatMissingImportLabels,
@@ -59,6 +66,7 @@ import { useEntryStore } from '@/stores/entry'
 import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
 import apiClient from '@/api/client'
 import { useBackfillConfirm } from '@/composables/backfillConfirm'
+import { refreshClosingStatus } from '@/composables/useClosingStatus'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import {
@@ -74,9 +82,10 @@ import {
   type ClosingNotice,
   type ClosingNoticeRecord,
   type ClosingReadinessItem,
+  type ClosingTask,
   type ClosingTaskAction,
 } from '@/utils/closingReadiness'
-import { getFilingObligations, type FilingObligation, type FilingObligations } from '@/api/accounting'
+import { getFilingObligations, submitPeriodForReview, returnPeriodReview, type FilingObligation, type FilingObligations } from '@/api/accounting'
 import {
   BANK_RECEIPT_ACCEPT,
   relinkBankReceipts,
@@ -84,6 +93,7 @@ import {
   type BankReceiptUploadResult,
 } from '@/api/attachments'
 import { loadAccountMapping } from '@/utils/accounting'
+import { postingStatusPresentation } from '@/utils/postingStatus'
 import ReopenPeriodDialog from './ReopenPeriodDialog.vue'
 import AskAiPanel from './AskAiPanel.vue'
 import PayrollCheckCard from './components/PayrollCheckCard.vue'
@@ -93,6 +103,8 @@ import { useClosingFlow } from './composables/useClosingFlow'
 import { useBatchPost } from './composables/useBatchPost'
 import { useReconciliationWorkspace } from './composables/useReconciliationWorkspace'
 import FileDropzone from '@/components/business/FileDropzone.vue'
+import CfoReportModal from './components/CfoReportModal.vue'
+import ReceiptImportModal from './components/ReceiptImportModal.vue'
 import MailInboxCard from '@/components/business/MailInboxCard.vue'
 import MultiInvoiceMatchModal from '@/components/business/MultiInvoiceMatchModal.vue'
 import OpeningGateAlert from '@/components/business/OpeningGateAlert.vue'
@@ -115,6 +127,33 @@ function openClosingCopilot() {
     '需要处理时只创建待确认的修复草稿，不要声称已经入账或结账。',
     '最终锁账由我回到月度结账向导确认。',
   ].join('')
+  router.push({ path: '/copilot', query: { q: prompt } })
+}
+
+async function handleOpenOrGenerateDiagnosis() {
+  if (cfoDiagnosis.value) {
+    showDiagnosisModal.value = true
+    return
+  }
+  const ok = await generateDiagnosis(false)
+  if (ok) {
+    showDiagnosisModal.value = true
+  }
+}
+
+function openCfoDeepDive() {
+  const report = cfoDiagnosis.value
+  showDiagnosisModal.value = false
+  const headline = report?.headline ? `核心结论：${report.headline}。` : ''
+  const firstAction = report?.actionPlan?.[0]?.title
+    ? `最优先事项：${report.actionPlan[0].title}。`
+    : ''
+  const prompt = [
+    `请帮我深度复盘 ${targetMonth.value} 的 CFO 经营诊断报告。`,
+    headline,
+    firstAction,
+    '请结合本月损益结构、现金流变化和涉税风险，给出下个月最具体的改善方案与执行步骤。',
+  ].filter(Boolean).join('')
   router.push({ path: '/copilot', query: { q: prompt } })
 }
 
@@ -141,6 +180,11 @@ const currentCompany = computed(
 // 导入/对账遇到「所属期间已关账」时的补记确认（不静默换期）
 const backfillConfirm = useBackfillConfirm()
 
+/** 确认单据的过账标记：草稿不渲染，保持列表干净；已过账/待复核给出明确标签。 */
+function entryPostingStatus(entry: any) {
+  return postingStatusPresentation(entry?.voucherStatus || entry?.status)
+}
+
 const currentStep = ref(1)
 
 // 步骤变化同步到 URL：否则任何 loadAllData 刷新都会按旧的 query.step 把用户弹回第一步
@@ -151,6 +195,9 @@ watch(currentStep, (step) => {
 })
 const loading = ref(false)
 const periodCloseChecks = ref<any | null>(null)
+// 反结账只红冲期末损益结转，已过账业务凭证仍保持 posted。reopened 账期若只按
+// 「未结账」展示，会让人误以为系统在结账前就提前过账了，这里显式提示。
+const periodWasReopened = computed(() => periodCloseChecks.value?.periodStatus === 'reopened')
 // 结账按月、申报按税种：向导要告诉用户「这个月结完，本期该报什么」
 const filingInfo = ref<FilingObligations | null>(null)
 // Target Month options: every month from the company's book start month to the current month
@@ -374,11 +421,17 @@ const {
 // 三类导入流程（平台账单/发票/银行，状态与请求已拆入 composables/useClosingImports）
 const {
   platformBillPlatform,
+  platformBillSupportsPartner,
+  supportedPlatformsHint,
+  lastFailedPlatformBillFile,
   wechatBillRows,
   wechatBillSummary,
   wechatBillImported,
   wechatBillImporting,
   wechatImportMode,
+  billPartnerOptions,
+  billPartnerOptionsLoading,
+  applyRowBillPartner,
   wechatBillParseError,
   wechatBillParseWarnings,
   wechatBillParseErrors,
@@ -418,16 +471,30 @@ const showBankImportDetailModal = ref(false)
 watch(bankUploadResult, (res) => {
   if (!res) {
     showBankImportDetailModal.value = false
-  } else if (res.errors > 0 || res.skipped > 0) {
+  } else if (res.errors > 0 || res.skipped > 0 || res.dateSkips.totalDateSkipped > 0) {
     showBankImportDetailModal.value = true
   }
 })
 
-const platformBillLabel = computed(() => {
-  if (platformBillPlatform.value === 'alipay') return '支付宝'
-  if (platformBillPlatform.value === 'wechat') return '微信支付'
-  return '平台账单'
-})
+const platformBillLabel = computed(() => platformBillLabelOf(platformBillPlatform.value))
+const showPlatformProfileModal = ref(false)
+const platformProfileModalTab = ref<'wizard' | 'manage'>('wizard')
+
+function openPlatformProfileWizard(tab: 'wizard' | 'manage' = 'wizard') {
+  platformProfileModalTab.value = tab
+  showPlatformProfileModal.value = true
+}
+
+async function handlePlatformProfileSaved(payload: { profileKey: string; label: string; file: File | null }) {
+  await ensurePlatformBillMetas(true)
+  if (payload.file) {
+    await processWechatBillFile(payload.file)
+  }
+}
+
+async function handlePlatformProfileDeleted() {
+  await ensurePlatformBillMetas(true)
+}
 
 function reviewSelectOptions(flowDirection: 'inflow' | 'outflow', currentValue?: string): SelectOption[] {
   return getReviewSelectOptions(flowDirection, currentValue).map((o) => ({
@@ -487,11 +554,14 @@ const {
   showVoucherModal,
   voucherModalLoading,
   batchPostConfirmVisible,
+  showVerifiedEntries,
   batchPostWalkthrough,
   batchPostWalkthroughTotal,
   walkthroughIndex,
   currentVoucherEntry,
   batchPostEntries,
+  preCloseMetrics,
+  preCloseReviewGroups,
   openVoucherModal,
   openBatchPostConfirm,
   startWalkthrough,
@@ -539,6 +609,7 @@ const {
   hasBlockingReconciliationRisk,
   getAiSuggestion,
   hasExistingEntrySuggestion,
+  suggestedSubAccountOf,
   isFallbackSuggestion,
   pairCategoryPreview,
   CATEGORY_OPTIONS,
@@ -608,6 +679,7 @@ const {
   advancePayableOf,
   advancePayableSourceText,
   invoiceReimbursementOf,
+  statementPlatformFeeHintOf,
   fallbackMatchedEntriesOf,
   matchedFallbackCategoryOf,
   handleAdvanceAsNewExpense,
@@ -664,6 +736,8 @@ const {
   dispositionResettingId,
   employeePayerOptions,
   pendingEntryList,
+  redOffsetInvoicePairs,
+  isRedInvoiceEntry,
   bankMatchedPendingEntriesCount,
   entryIsOutflow,
   confirmedExceptionEntries,
@@ -684,6 +758,11 @@ const {
   expandedPriorPaidEntryId,
   loadPriorPaymentCandidates,
   priorPaidSuggestionOf,
+  dispositionOffsetAccount,
+  prepaidOffsetSuggestionOf,
+  prepaidOffsetOptionsFor,
+  setDispositionOffsetAccount,
+  beginPrepaidOffset,
   priorPaidListFor,
   priorPaidCandidateTitle,
   linkToPriorPayment,
@@ -844,9 +923,27 @@ const editVoucherPayerSummary = computed(() => {
     const name = payer.split(':')[1]
     return name ? `股东垫付（${name}）` : '股东垫付'
   }
+  if (payer === 'prepaid_deduct') return '预存扣款'
   if (payer === 'platform_balance') return '在平台未提现'
+  if (payer === 'platform_fee_deduct') return '平台收款坐扣（还原毛收入）'
+  if (payer === 'platform_fee_receivable') return '平台坐扣（冲减应收差额）'
   return outflow ? '公司账户付款' : '公司账户收款'
 })
+
+const platformFeeDeductOptions = [
+  { label: '还原毛收入（公户按净额入收入，未开全额销项票）', key: 'platform_fee_deduct' },
+  { label: '冲减应收差额（已开全额销项票，应收比实收多这笔）', key: 'platform_fee_receivable' },
+]
+
+function platformFeeDeductLabel(key: string): string {
+  return key === 'platform_fee_receivable'
+    ? '平台坐扣·冲减应收差额（核销应收账款）'
+    : '平台坐扣·还原毛收入（补足销售额与增值税）'
+}
+
+function platformFeeHintOf(entry: any) {
+  return detectPlatformFeeDeductHint(entry, monthStatements.value)
+}
 const editVoucherPayerNeedsReimbursement = computed(() => {
   const form = editVoucherForm.value
   if (form.paymentStatus === 'unpaid' || editVoucherIsOutflowEntry.value === false) return false
@@ -883,6 +980,27 @@ function importCardTagType(
 ): 'info' | 'success' | 'warning' | 'default' {
   if (hasData) return filledType
   return showImportGapWarning.value ? 'warning' : 'default'
+}
+
+// ── 其他入账凭证（财政非税票据 / 完税证明 / 境外账单 / 收据） ──
+const showReceiptImportModal = ref(false)
+const monthReceiptImportCount = computed(() =>
+  entryStore.activeEntries.filter((e: any) => {
+    const m = e.occurDate ? String(e.occurDate).substring(0, 7) : ''
+    return e.source === 'receipt_import' && m === targetMonth.value
+  }).length,
+)
+
+function receiptKindTagLabel(entry: any): string {
+  const kind = String(entry?.documentKind || '')
+  if (kind === 'fiscal_receipt') return '财政票据'
+  if (kind === 'tax_payment_cert') return '完税证明'
+  if (kind === 'foreign_invoice') return '境外账单'
+  return '其他凭证'
+}
+
+async function handleReceiptImported() {
+  await loadAllData()
 }
 
 // ── 银行电子回单 & 标准对账单上传 ──
@@ -954,7 +1072,24 @@ const skippedPlatformReviewItems = computed(() =>
 )
 
 const readinessItems = computed(() => getClosingReadiness(periodCloseChecks.value))
-const closingTasks = computed(() => deriveClosingTasks(periodCloseChecks.value))
+const closingTasks = computed<ClosingTask[]>(() => {
+  const tasks = deriveClosingTasks(periodCloseChecks.value)
+  if (pendingEntryList.value.length > 0) {
+    return [
+      {
+        id: 'pending-entries',
+        title: `还有 ${pendingEntryList.value.length} 笔单据待确认款项去向`,
+        count: pendingEntryList.value.length,
+        detail: '这些发票或日常收支在公户未查到对应流水，请先返回第二步确认实际收付款方式（未付款 / 老板垫付 / 私户收款等）后再结账。',
+        affects: ['资金与往来余额', '利润表与资产负债表'],
+        actions: [{ label: '返回第二步确认', kind: 'detail' }],
+        severity: 'blocked',
+      },
+      ...tasks,
+    ]
+  }
+  return tasks
+})
 const step2AllDone = computed(() =>
   unmatchedStatements.value.length === 0
   && pendingPlatformReviewItems.value.length === 0
@@ -967,6 +1102,23 @@ const step2AllDone = computed(() =>
 // 其余准备项（折旧、摊销、工资、关账顺序）仍在下方清单里逐项展开。
 const fiveCheckItems = computed(() => summarizeFiveChecks(readinessItems.value))
 const otherReadinessPending = computed(() => countOtherPendingReadiness(readinessItems.value))
+const preCloseEndorsements = computed(() => [
+  {
+    key: 'balanced',
+    label: preCloseMetrics.value.allBalanced ? '借贷已平衡' : '部分凭证待核对借贷',
+    ok: preCloseMetrics.value.allBalanced,
+  },
+  {
+    key: 'reconciled',
+    label: fiveCheckItems.value.some(item => item.status === 'blocked') ? '有核对项待处理' : '票流已勾稽',
+    ok: !fiveCheckItems.value.some(item => item.status === 'blocked'),
+  },
+  {
+    key: 'no-auto-tax',
+    label: '不涉及自动报税',
+    ok: true,
+  },
+])
 
 // 提示项：跨期未处理单据 / 本期补记。不阻断结账，只要求用户知情。
 const closingNotices = computed<ClosingNotice[]>(() => periodCloseChecks.value?.notices ?? [])
@@ -1181,6 +1333,11 @@ async function runTaskAction(action: ClosingTaskAction) {
     return
   }
   currentStep.value = 2
+  if (pendingEntryList.value.length > 0) {
+    void nextTick(() => {
+      document.getElementById('closing-pending-entries')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    })
+  }
 }
 
 function scrollIntoBank(statementId: string) {
@@ -1191,6 +1348,12 @@ function scrollIntoBank(statementId: string) {
 
 function scrollToPendingEntry(entryId: string) {
   if (!entryId) return
+  if (
+    pendingCategoryFilter.value !== 'all'
+    && !filteredPendingEntryList.value.some((item: any) => String(item.id) === String(entryId))
+  ) {
+    pendingCategoryFilter.value = 'all'
+  }
   void nextTick(() => {
     document.querySelector(`[data-pending-entry-id="${entryId}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   })
@@ -1248,13 +1411,16 @@ const {
   monthlyInterestIncome,
   cfoDiagnosis,
   diagnosisLoading,
+  cfoPdfLoading,
   closingVoucherRefs,
   vatExemptAmount,
   vatExemptVoucherRefs,
   closingTodos,
   fetchClosedMetrics,
   fetchClosingTodos,
+  fetchCachedDiagnosis,
   generateDiagnosis,
+  downloadCfoPdf,
   runClosing,
   downloadReport,
 } = useClosingFlow({
@@ -1266,12 +1432,14 @@ const {
   confirmZeroActivity,
   loadReconciliationHealth,
   hasBlockingReconciliationRisk: () => hasBlockingReconciliationRisk.value,
+  pendingEntryCount: () => pendingEntryList.value.length,
   entryStore,
 })
 
 const closingReady = computed(() => {
   if (!periodCloseChecks.value?.canClose && !canBatchPostDrafts(periodCloseChecks.value)) return false
   if (hasBlockingPayroll.value) return false
+  if (pendingEntryList.value.length > 0) return false
   if (isZeroRecordMonth.value && !confirmZeroActivity.value) return false
   return true
 })
@@ -1383,6 +1551,9 @@ async function loadAllData() {
   if (closed.value) {
     fetchClosedMetrics()
     fetchClosingTodos()
+    fetchCachedDiagnosis()
+  } else {
+    cfoDiagnosis.value = null
   }
   loadAiSuggestions()
   // 先付款后收票检测：发票在当月公户找不到扣款时，跨期找已入账的付款凭证
@@ -1427,8 +1598,76 @@ const reopenVisible = ref(false)
 async function handleReopened() {
   closingVoucherRefs.value = []
   closed.value = false
+  // 反结账后侧栏徽标同步回「待结」，与重新打开期间的结账状态一致
+  void refreshClosingStatus()
   await entryStore.fetchEntries()
   periodCloseChecks.value = await apiClient.get(`/api/periods/${targetMonth.value}/close-checks`)
+}
+
+// ── 财税机构月结审核协同（仅绑定财税机构时生效，独立老板完全无感） ──
+const isFirmManaged = computed(() => Boolean(periodCloseChecks.value?.firmManaged))
+const firmInfo = computed(() => periodCloseChecks.value?.firmInfo ?? null)
+const firmReview = computed(() => periodCloseChecks.value?.firmReview ?? null)
+const firmReviewStatus = computed(() => firmReview.value?.status || 'none')
+const closingPermissions = computed(() => periodCloseChecks.value?.closingPermissions ?? null)
+const canDirectClose = computed(() =>
+  isFirmManaged.value ? Boolean(closingPermissions.value?.canDirectClose) : true,
+)
+const canSubmitForReview = computed(() => Boolean(closingPermissions.value?.canSubmitForReview))
+const canReturnReview = computed(() => Boolean(closingPermissions.value?.canReturnReview))
+const canReopenPeriod = computed(() =>
+  isFirmManaged.value ? Boolean(closingPermissions.value?.canReopen) : true,
+)
+
+const submitReviewVisible = ref(false)
+const submitReviewNote = ref('')
+const submitReviewLoading = ref(false)
+
+const returnReviewVisible = ref(false)
+const returnReviewNote = ref('')
+const returnReviewLoading = ref(false)
+
+function openSubmitReviewModal() {
+  submitReviewNote.value = ''
+  submitReviewVisible.value = true
+}
+
+async function confirmSubmitForReview() {
+  submitReviewLoading.value = true
+  try {
+    const snapshot = await submitPeriodForReview(targetMonth.value, submitReviewNote.value.trim())
+    periodCloseChecks.value = snapshot as any
+    submitReviewVisible.value = false
+    message.success('已提交主办会计审核，审核期间账务暂由会计处理')
+  } catch (err: any) {
+    message.error(err?.response?.data?.detail?.message || err?.message || '提交审核失败')
+  } finally {
+    submitReviewLoading.value = false
+  }
+}
+
+function openReturnReviewModal() {
+  returnReviewNote.value = ''
+  returnReviewVisible.value = true
+}
+
+async function confirmReturnReview() {
+  const note = returnReviewNote.value.trim()
+  if (!note) {
+    message.warning('请填写退回修改原因')
+    return
+  }
+  returnReviewLoading.value = true
+  try {
+    const snapshot = await returnPeriodReview(targetMonth.value, note)
+    periodCloseChecks.value = snapshot as any
+    returnReviewVisible.value = false
+    message.success('已退回老板修改并解除锁定')
+  } catch (err: any) {
+    message.error(err?.response?.data?.detail?.message || err?.message || '退回失败')
+  } finally {
+    returnReviewLoading.value = false
+  }
 }
 
 // 用户主动的步骤跳转统一走 goStep：离开第 1 步前若有单据缺失先弹确认（可继续，不硬拦）。
@@ -1452,9 +1691,43 @@ function goStep(target: number) {
     importGapDialogOpen = true
     dialog.warning({
       title: '本月还有单据未上传',
-      content: `本月还未上传：${formatMissingImportLabels(missingImportGaps.value)}。如果本月确实没有这些单据，可以直接继续；否则建议先上传，系统才能自动记账与对账。`,
-      positiveText: '继续结账',
+      class: 'import-gap-dialog',
+      style: { width: '468px', maxWidth: '92vw' },
+      icon: () => h('span', { class: 'import-gap-dialog-icon', 'aria-hidden': 'true' }, [
+        h('i', { class: 'ri-file-warning-line' }),
+      ]),
+      content: () => {
+        const items = buildClosingImportChecklist({
+          invoiceCount: monthInvoiceRows.value.length,
+          wechatBillCount: wechatBillRecordsSummary.value.total || wechatBillRecords.value.length,
+          bankStatementCount: monthStatements.value.length,
+        })
+        return h('div', { class: 'import-gap-dialog-body' }, [
+          h('p', { class: 'import-gap-lead' }, `${targetMonth.value} 月结前建议先核对以下单据，补齐后系统可自动记账与对账：`),
+          h('ul', { class: 'import-gap-checklist' }, items.map((item) =>
+            h('li', { class: ['import-gap-row', item.uploaded ? 'is-uploaded' : 'is-missing'] }, [
+              h('span', { class: 'import-gap-row-icon', 'aria-hidden': 'true' }, [
+                h('i', { class: item.uploaded ? 'ri-checkbox-circle-fill' : 'ri-error-warning-line' }),
+              ]),
+              h('div', { class: 'import-gap-row-copy' }, [
+                h('span', { class: 'import-gap-row-label' }, item.label),
+                h('span', { class: 'import-gap-row-hint' }, item.hint),
+              ]),
+              h('span', {
+                class: [
+                  'import-gap-row-badge',
+                  item.uploaded ? 'is-uploaded' : (item.optional ? 'is-optional' : 'is-missing'),
+                ],
+              }, item.uploaded ? `已上传 ${item.count} ${item.unit}` : (item.optional ? '未上传 · 可选' : '未上传')),
+            ]),
+          )),
+          h('p', { class: 'import-gap-footnote' }, '若本月确实没有上述单据，可直接继续结账；后续仍可随时返回第一步补传。'),
+        ])
+      },
       negativeText: '返回上传',
+      negativeButtonProps: { type: 'primary', size: 'medium' },
+      positiveText: '继续结账',
+      positiveButtonProps: { type: 'default', secondary: true, size: 'medium' },
       maskClosable: false,
       onPositiveClick: () => {
         importGapConfirmed.value = true
@@ -1473,6 +1746,13 @@ function goStep(target: number) {
     } else {
       message.warning('本月在职员工工资尚未完成计提，请先计提后再结账（发放可延至次月）。')
     }
+    return
+  }
+  if (target === 3 && currentStep.value === 2 && pendingEntryList.value.length > 0) {
+    message.warning(`还有 ${pendingEntryList.value.length} 笔单据待确认款项去向，请先确认后再进入下一步。`)
+    void nextTick(() => {
+      document.getElementById('closing-pending-entries')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    })
     return
   }
   currentStep.value = target
@@ -1551,6 +1831,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         <NStep title="一键锁账" description="检查通过后封账归档" style="cursor: pointer;" @click="goStep(3)" />
       </NSteps>
     </NCard>
+
+    <!-- 反结账后的账期仍保留已过账业务凭证：明确说明，避免「结账前不应有过账凭证」的误解 -->
+    <NAlert v-if="!closed && periodWasReopened" type="warning" :bordered="false" class="mb-3">
+      <template #header>本期曾关账后反结账</template>
+      <div class="reopened-period-body">
+        <span>
+          反结账只自动红冲了期末损益结转凭证；已过账的业务凭证仍保持过账，不会退回草稿。如需修改，请到「记账凭证」对原凭证红冲后重记。
+        </span>
+        <NButton size="small" secondary type="primary" @click="router.push('/vouchers')">去记账凭证</NButton>
+      </div>
+    </NAlert>
 
     <!-- 本月进度条：资料汇总 + 邮箱免传快捷入口 + 下一步入口，与步骤导航分开；单据未齐时整体升为警告样式 -->
     <div v-if="!closed && currentStep === 1" class="step-status-bar mb-3" :class="{ 'step-status-bar--warning': showImportGapWarning }">
@@ -1644,6 +1935,14 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               >
                 {{ invoiceContinueUploadLabel }}
               </NButton>
+              <NButton
+                v-if="!openingBlocked"
+                size="tiny"
+                secondary
+                @click="showReceiptImportModal = true"
+              >
+                上传其他凭证 (图片/PDF)<template v-if="monthReceiptImportCount > 0"> ({{ monthReceiptImportCount }})</template>
+              </NButton>
               <NButton v-if="monthInvoiceRows.length > 0" text size="tiny" @click="showInvoiceDetails = !showInvoiceDetails">
                 {{ showInvoiceDetails ? '收起明细' : '展开明细' }}
               </NButton>
@@ -1668,7 +1967,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <tbody>
                 <tr v-for="inv in monthInvoiceRows" :key="inv.id" :style="inv.is_archive_only ? 'opacity: 0.7;' : ''">
                   <td>{{ inv.date }}</td>
-                  <td>{{ inv.title }}</td>
+                  <td>{{ displayEntryTitle(inv) }}</td>
                   <td>
                     <span>{{ inv.category || '系统未分类' }}</span>
                     <small
@@ -1713,7 +2012,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       type="error"
                       ghost
                       @click="confirmDelete({
-                        content: `确定删除发票“${inv.title || '未命名发票'}”吗？此操作不可撤销。`,
+                        content: `确定删除发票“${displayEntryTitle(inv) || '未命名发票'}”吗？此操作不可撤销。`,
                         onConfirm: () => handleDeleteInvoice(inv.id),
                       })"
                     >
@@ -1745,7 +2044,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </div>
           </div>
           <p class="report-subtitle">
-            微信 / 支付宝商家账单 CSV
+            {{ supportedPlatformsHint }}商家账单（CSV / Excel）
             <span class="report-subtitle-guides">
               <GuideTrigger guide="wechat-bill" label="微信账单怎么导出？" />
               <GuideTrigger guide="alipay-bill" label="支付宝账单怎么导出？" />
@@ -1761,10 +2060,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             v-else
             v-show="wechatBillRows.length === 0 && wechatBillStagedReviewPreview.length === 0"
             ref="wechatDropzone"
-            accept=".csv"
+            accept=".csv,.xlsx"
             icon="ri-file-chart-line"
             icon-color="var(--primary-color)"
-            title="点击或拖拽微信/支付宝账单 CSV 上传"
+            :title="`点击或拖拽${supportedPlatformsHint}账单上传（CSV / Excel）`"
             :loading="loading"
             @file="processWechatBillFile"
             @error="onFileError"
@@ -1772,7 +2071,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
 
           <div v-if="wechatBillRows.length === 0 && wechatBillStagedReviewPreview.length === 0" class="step1-card-footer">
             <span class="step1-optional-hint">可选 · 无商家账单可跳过</span>
-            <NButton text size="tiny" @click="openBetaContactModal">其他平台？联系反馈</NButton>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <NTooltip trigger="hover" placement="top" :style="{ maxWidth: '300px' }">
+                <template #trigger>
+                  <NButton text size="tiny" type="primary" @click="openPlatformProfileWizard('wizard')">
+                    其他平台账单？点此用 AI 识别
+                  </NButton>
+                </template>
+                支持美团、抖音、收钱吧、有赞等未列出的第三方平台：上传一次由 AI 自动生成识别规则，后续同类账单可直接导入；也可在此查看和管理已添加的平台。
+              </NTooltip>
+              <NButton text size="tiny" @click="openBetaContactModal">联系反馈</NButton>
+            </div>
           </div>
 
           <NAlert
@@ -1784,11 +2093,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             @close="wechatBillParseError = ''"
           >
             <div style="font-size: 13px; line-height: 1.6;">{{ wechatBillParseError }}</div>
-            <div v-if="wechatBillParseError.includes('支付宝')" style="margin-top: 8px;">
-              <GuideTrigger guide="alipay-bill" label="查看支付宝交易账单导出步骤" />
-            </div>
-            <div v-else-if="wechatBillParseError.includes('微信')" style="margin-top: 8px;">
-              <GuideTrigger guide="wechat-bill" label="查看微信账单导出步骤" />
+            <div style="margin-top: 8px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+              <NButton
+                v-if="lastFailedPlatformBillFile"
+                size="tiny"
+                type="primary"
+                @click="openPlatformProfileWizard('wizard')"
+              >
+                用 AI 识别这个平台的账单
+              </NButton>
+              <GuideTrigger v-if="wechatBillParseError.includes('支付宝')" guide="alipay-bill" label="查看支付宝交易账单导出步骤" />
+              <GuideTrigger v-else-if="wechatBillParseError.includes('微信')" guide="wechat-bill" label="查看微信账单导出步骤" />
             </div>
           </NAlert>
 
@@ -1851,6 +2166,12 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   </label>
                 </div>
               </div>
+              <div
+                v-if="platformBillSupportsPartner && wechatImportMode === 'summary'"
+                style="font-size: 12px; color: var(--text-tertiary); margin-bottom: 8px;"
+              >
+                账单汇总凭证无法拆分到客户；如需按客户核对「谁还没开票」，请切换到「逐笔明细记账」。
+              </div>
               <div style="display: flex; gap: 24px; font-size: 13px; flex-wrap: wrap;">
                 <div>订单总额：<strong>{{ formatMoney(wechatBillSummary.订单总金额 || wechatBillRows.filter(r => r.status === 'SUCCESS').reduce((s, r) => s + r.order_amount, 0)) }}</strong></div>
                 <div v-if="Number(wechatBillSummary.退款总金额 || 0) > 0" style="color: var(--solo-expense);">
@@ -1878,6 +2199,12 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   <tr>
                     <th class="date-cell">日期</th>
                     <th>商品名称</th>
+                    <th
+                      v-if="supportsBillPartner(platformBillPlatform, wechatImportMode, platformBillSupportsPartner)"
+                      style="width: 150px;"
+                    >
+                      客户（可选）
+                    </th>
                     <th style="text-align: center; width: 80px;">状态</th>
                     <th class="amount-cell" style="text-align: right;">订单金额</th>
                     <th class="amount-cell" style="text-align: right;">手续费</th>
@@ -1891,6 +2218,20 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     <td>
                       {{ row.product_name }}
                       <NTag v-if="row.is_duplicate" size="tiny" type="error" :bordered="false" style="margin-left: 6px;">系统已存在</NTag>
+                    </td>
+                    <td v-if="supportsBillPartner(platformBillPlatform, wechatImportMode, platformBillSupportsPartner)">
+                      <NSelect
+                        :value="row.partnerId || null"
+                        :options="billPartnerOptions"
+                        :loading="billPartnerOptionsLoading"
+                        clearable
+                        filterable
+                        tag
+                        size="tiny"
+                        placeholder="未归属"
+                        style="width: 140px;"
+                        @update:value="(value: string | null) => applyRowBillPartner(row, value)"
+                      />
                     </td>
                     <td style="text-align: center;">
                       <NTag v-if="row.status === 'SUCCESS'" size="small" type="success" :bordered="false">收款</NTag>
@@ -2045,8 +2386,8 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   <tr v-for="rec in wechatBillRecords" :key="rec.orderNo">
                     <td class="date-cell">{{ rec.date }}</td>
                     <td>
-                      <NTag size="tiny" :type="rec.platform === 'alipay' ? 'info' : 'success'" :bordered="false" style="margin-right: 6px;">
-                        {{ rec.platform === 'alipay' ? '支付宝' : '微信' }}
+                      <NTag size="tiny" :type="rec.platform === 'wechat' ? 'success' : 'info'" :bordered="false" style="margin-right: 6px;">
+                        {{ platformBillLabelOf(rec.platform) }}
                       </NTag>
                       {{ rec.title }}
                     </td>
@@ -2130,32 +2471,34 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           <div
             v-if="bankUploadResult"
             class="bank-upload-summary-bar mb-4"
-            :class="{ 'is-warn': bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 }"
+            :class="{ 'is-warn': bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 || bankUploadResult.dateSkips.totalDateSkipped > 0 }"
           >
             <div class="bank-upload-summary-left">
               <i
-                :class="bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 ? 'ri-error-warning-line' : 'ri-checkbox-circle-line'"
+                :class="bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 || bankUploadResult.dateSkips.totalDateSkipped > 0 ? 'ri-error-warning-line' : 'ri-checkbox-circle-line'"
                 class="bank-upload-summary-icon"
                 aria-hidden="true"
               />
               <span class="bank-upload-summary-title">
-                {{ bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 ? '本次文件解析完成（含异常）' : '本次文件解析与导入成功' }}
+                {{ bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 || bankUploadResult.dateSkips.totalDateSkipped > 0 ? '本次文件解析完成（含异常或跳过）' : '本次文件解析与导入成功' }}
               </span>
               <span class="bank-upload-summary-stats">
                 已导入 <strong class="stat-income">{{ bankUploadResult.imported }}</strong> 条 ·
                 失败 <strong class="stat-expense">{{ bankUploadResult.errors }}</strong> 条<template v-if="bankUploadResult.skipped > 0"> ·
-                跳过 <strong class="stat-warn">{{ bankUploadResult.skipped }}</strong> 条（无有效交易日期）</template>
+                跳过 <strong class="stat-warn">{{ bankUploadResult.skipped }}</strong> 条（无有效交易日期）</template><template v-if="bankUploadResult.dateSkips.skippedBeforeStartDate > 0"> ·
+                跳过 <strong class="stat-warn">{{ bankUploadResult.dateSkips.skippedBeforeStartDate }}</strong> 条（早于启用日期 {{ bankUploadResult.dateSkips.bookStartDate }}）</template><template v-if="bankUploadResult.dateSkips.skippedPreOpening > 0"> ·
+                跳过 <strong class="stat-warn">{{ bankUploadResult.dateSkips.skippedPreOpening }}</strong> 条（早于期初余额日期 {{ bankUploadResult.dateSkips.openingDate }}）</template>
               </span>
             </div>
             <div class="bank-upload-summary-actions">
               <NButton
-                v-if="bankUploadResult.rows?.length > 0"
+                v-if="bankUploadResult.rows?.length > 0 || bankUploadResult.dateSkips.details.length > 0"
                 size="tiny"
                 quaternary
                 type="primary"
                 @click="showBankImportDetailModal = true"
               >
-                查看本次明细（{{ bankUploadResult.rows.length }}）
+                查看本次明细（{{ (bankUploadResult.rows?.length || 0) + bankUploadResult.dateSkips.details.length }}）
               </NButton>
               <NButton
                 size="tiny"
@@ -2490,6 +2833,9 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             <template v-if="step2AllDone">
               资金进出已 100% 对应入账，可直接进入下一步进行关账合规检查。
             </template>
+            <template v-else-if="hasBlockingPayroll && pendingEntryList.length > 0">
+              流水已清空，请先完成上方员工薪酬计提，并确认下方 {{ pendingEntryList.length }} 笔待确认单据的资金去向。
+            </template>
             <template v-else-if="hasBlockingPayroll">
               流水已清空，请先完成上方员工薪酬计提后即可进入下一步。
             </template>
@@ -2718,10 +3064,25 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 class="plan-badge"
                 :class="isFallbackSuggestion(stmt) ? 'fallback' : 'standard'"
               >
-                <span class="plan-label">{{ isFallbackSuggestion(stmt) ? '系统兜底分类：' : '建议分类：' }}</span>
-                <strong class="plan-category">{{ effectiveSuggestion(stmt)?.suggestedEntry?.category }}</strong>
+                <span class="plan-label">{{
+                  suggestedSubAccountOf(stmt)
+                    ? '建议新建科目：'
+                    : isFallbackSuggestion(stmt)
+                      ? '系统兜底分类：'
+                      : '建议分类：'
+                }}</span>
+                <strong class="plan-category">{{
+                  suggestedSubAccountOf(stmt)?.name || effectiveSuggestion(stmt)?.suggestedEntry?.category
+                }}</strong>
                 <span
-                  v-if="formatAccountPreviewLabel(effectiveSuggestion(stmt)?.suggestedEntry?.category, suggestionAccountPreview(stmt))"
+                  v-if="suggestedSubAccountOf(stmt)"
+                  class="plan-account-preview"
+                >
+                  <i class="ri-arrow-right-line" style="font-size: 11px;"></i>
+                  {{ suggestedSubAccountOf(stmt)!.parentCode }} 下新建二级
+                </span>
+                <span
+                  v-else-if="formatAccountPreviewLabel(effectiveSuggestion(stmt)?.suggestedEntry?.category, suggestionAccountPreview(stmt))"
                   class="plan-account-preview"
                 >
                   <i class="ri-arrow-right-line" style="font-size: 11px;"></i>
@@ -2743,12 +3104,14 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     >
                       <i
                         :class="
-                          isFallbackSuggestion(stmt)
-                            || ['opening_balance_missing', 'salary_module_required'].includes(getPayrollSettlement(stmt)?.mode)
-                            ? 'ri-alert-line'
-                            : getAiSuggestion(stmt.id)?.rule === 'company_memory_rule'
-                              ? 'ri-bookmark-3-line'
-                              : 'ri-shield-check-line'
+                          suggestedSubAccountOf(stmt)
+                            ? 'ri-sparkling-2-line'
+                            : isFallbackSuggestion(stmt)
+                              || ['opening_balance_missing', 'salary_module_required'].includes(getPayrollSettlement(stmt)?.mode)
+                              ? 'ri-alert-line'
+                              : getAiSuggestion(stmt.id)?.rule === 'company_memory_rule'
+                                ? 'ri-bookmark-3-line'
+                                : 'ri-shield-check-line'
                         "
                         style="font-size: 11px;"
                       ></i>
@@ -2816,6 +3179,26 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   合并单据中有 {{ fallbackMatchedEntriesOf(stmt).length || (getAiSuggestion(stmt.id)?.matchedEntryIds?.length || 0) }} 笔仍归在兜底科目「其他支出」，请先点「修改待定单据」确认具体用途科目，再确认配对。
                 </span>
                 <span v-else>这张发票目前归在兜底科目「其他支出」，建议先点「修改单据」确认具体用途科目，再确认配对。</span>
+              </div>
+              <!-- 同主体服务费进项与公户收款对称提示：防止已开全额销项票时先点流水重复记收入 -->
+              <div
+                v-if="statementPlatformFeeHintOf(stmt)"
+                class="plan-advance-payable statement-platform-fee-hint"
+                :class="{ 'is-warn': statementPlatformFeeHintOf(stmt)!.state !== 'deducted' }"
+              >
+                <i
+                  :class="statementPlatformFeeHintOf(stmt)!.state === 'deducted' ? 'ri-exchange-funds-line' : 'ri-error-warning-line'"
+                  aria-hidden="true"
+                ></i>
+                <span>
+                  {{ statementPlatformFeeHintOf(stmt)!.reason }}
+                  <button
+                    v-if="statementPlatformFeeHintOf(stmt)!.state === 'pending' && statementPlatformFeeHintOf(stmt)!.matchedEntryId"
+                    type="button"
+                    class="plan-inline-link"
+                    @click="scrollToPendingEntry(statementPlatformFeeHintOf(stmt)!.matchedEntryId)"
+                  >查看下方发票</button>
+                </span>
               </div>
               </div>
 
@@ -3002,7 +3385,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   @click="handleAcceptSuggested(stmt)"
                 >
                   <template #icon><i class="ri-check-line" /></template>
-                  {{ advancePayableOf(stmt) ? '是，还他垫付款' : findRefundPairPartner(stmt) ? '一并冲抵入账' : isFallbackSuggestion(stmt) ? '按此入账' : '认可入账' }}
+                  {{
+                    advancePayableOf(stmt)
+                      ? '是，还他垫付款'
+                      : findRefundPairPartner(stmt)
+                        ? '一并冲抵入账'
+                        : suggestedSubAccountOf(stmt)
+                          ? '建科并入账'
+                          : isFallbackSuggestion(stmt)
+                            ? '按此入账'
+                            : '认可入账'
+                  }}
                 </NButton>
               </div>
             </div>
@@ -3242,7 +3635,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
 
         <!-- 待确认的发票与日常收支：仅列在上方公户流水尚未对上的孤儿单据，兜底确认垫付/挂账去向 -->
         <template v-if="pendingEntryList.length > 0">
-          <div class="feed-section-header" style="margin-top: 20px;">
+          <div id="closing-pending-entries" class="feed-section-header" style="margin-top: 20px;">
             <div style="font-weight: 600; font-size: 14px; color: var(--solo-text-primary); display: flex; align-items: center; gap: 6px;">
               <i class="ri-file-list-3-line" style="color: var(--solo-primary);"></i>
               <span>待确认款项的单据 ({{ pendingEntryList.length }})</span>
@@ -3337,6 +3730,16 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     :disabled="batchDispositionSubmitting"
                     @click="batchAcceptPendingDisposition({ payer: 'prepaid_deduct', label: '预存扣款（冲减前期预付余额）' })"
                   >预存扣款</NButton>
+                  <NDropdown
+                    trigger="click"
+                    :options="platformFeeDeductOptions"
+                    :disabled="batchDispositionSubmitting"
+                    @select="(key: string) => batchAcceptPendingDisposition({ payer: key, label: platformFeeDeductLabel(key) })"
+                  >
+                    <NButton size="tiny" round secondary :disabled="batchDispositionSubmitting">
+                      平台坐扣 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                    </NButton>
+                  </NDropdown>
                 </template>
                 <template v-else>
                   <NButton
@@ -3396,7 +3799,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               class="pending-entry-card"
               :class="{
                 'pending-entry-card--expanded': expandedDispositionEntryId === entry.id || expandedPriorPaidEntryId === entry.id,
-                'pending-entry-card--suggested': !!findStatementCandidateForEntry(entry) || !!priorPaidSuggestionOf(entry),
+                'pending-entry-card--suggested': !!findStatementCandidateForEntry(entry) || !!priorPaidSuggestionOf(entry) || !!prepaidOffsetSuggestionOf(entry) || !!platformFeeHintOf(entry),
               }"
             >
               <div class="pending-entry-header">
@@ -3409,13 +3812,19 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       :title="pendingCheckboxDisabledReason(entry) || '勾选参与批量确认'"
                       @update:checked="(checked: boolean) => togglePendingEntrySelected(entry, checked)"
                     />
-                    <NTag v-if="entry.source === 'invoice_import' || entry.invoiceNumber" size="small" :bordered="false" :type="entry.direction === 'income' ? 'success' : 'warning'">
+                    <NTag v-if="isRedInvoiceEntry(entry)" size="small" :bordered="false" type="error">
+                      {{ entry.direction === 'income' ? '销项红字' : '进项红字' }}
+                    </NTag>
+                    <NTag v-else-if="entry.source === 'invoice_import' || entry.invoiceNumber" size="small" :bordered="false" :type="entry.direction === 'income' ? 'success' : 'warning'">
                       {{ entry.direction === 'income' ? '销项发票' : '进项发票' }}
+                    </NTag>
+                    <NTag v-else-if="entry.source === 'receipt_import'" size="small" :bordered="false" :type="entry.documentKind === 'informal_receipt' ? 'default' : 'warning'">
+                      {{ receiptKindTagLabel(entry) }}
                     </NTag>
                     <NTag v-else size="small" :bordered="false" type="info">
                       {{ entry.direction === 'income' ? '日常收入' : '日常支出' }}
                     </NTag>
-                    <strong>{{ entry.title }}</strong>
+                    <strong>{{ displayEntryTitle(entry) }}</strong>
                     <span class="pending-entry-date">{{ entry.date }}</span>
                     <span class="pending-entry-category">用途分类：{{ entry.category || '日常经营' }}</span>
                   </div>
@@ -3456,8 +3865,41 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 >挂接到该凭证（不重复入账）</NButton>
               </div>
 
+              <!-- 期初/前期预付或往来借方挂账建议：点击一键以「预存扣款」冲抵该往来科目 -->
+              <div
+                v-if="expandedDispositionEntryId !== entry.id && prepaidOffsetSuggestionOf(entry)"
+                class="prior-paid-suggestion prepaid-offset-suggestion"
+              >
+                <i class="ri-wallet-3-line" aria-hidden="true"></i>
+                <span>
+                  检测到 {{ prepaidOffsetSuggestionOf(entry)?.accountCode }}
+                  {{ prepaidOffsetSuggestionOf(entry)?.accountName }}（{{ prepaidOffsetSuggestionOf(entry)?.partnerName }}）有前期借方挂账
+                  {{ formatMoney(Number(prepaidOffsetSuggestionOf(entry)?.availableBalance) || 0) }}
+                </span>
+                <NButton
+                  size="tiny"
+                  round
+                  type="primary"
+                  @click="beginPrepaidOffset(entry, prepaidOffsetSuggestionOf(entry)!)"
+                >冲抵该预付挂账</NButton>
+              </div>
+
+              <div
+                v-if="expandedDispositionEntryId !== entry.id && platformFeeHintOf(entry)"
+                class="statement-match-suggestion platform-fee-hint"
+              >
+                <i class="ri-exchange-funds-line" aria-hidden="true"></i>
+                <span :title="platformFeeHintOf(entry)!.reason">{{ platformFeeHintOf(entry)!.reason }}</span>
+              </div>
+
               <div v-if="expandedDispositionEntryId !== entry.id" class="pending-entry-footer">
                 <div class="pending-entry-actions">
+                  <template v-if="isRedInvoiceEntry(entry)">
+                    <span class="pending-entry-hint muted">
+                      红字发票已自动冲减原应收/应付；若实际发生银行退款，请到上方流水区关联对应退款流水。
+                    </span>
+                  </template>
+                  <template v-else>
                   <span class="pending-entry-hint muted">
                     {{
                       findStatementCandidateForEntry(entry) || priorPaidSuggestionOf(entry)
@@ -3519,6 +3961,21 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       :class="{ 'disposition-chip--active': dispositionChoice[entry.id]?.payer === 'prepaid_deduct' }"
                       @click="beginDisposition(entry, { payer: 'prepaid_deduct', label: '预存扣款（冲减前期预付余额）' })"
                     >预存扣款</NButton>
+                    <NDropdown
+                      trigger="click"
+                      :options="platformFeeDeductOptions"
+                      @select="(key: string) => beginDisposition(entry, { payer: key, label: platformFeeDeductLabel(key) })"
+                    >
+                      <NButton
+                        size="tiny"
+                        round
+                        :type="platformFeeHintOf(entry) ? 'primary' : 'default'"
+                        secondary
+                        :class="{ 'disposition-chip--active': dispositionChoice[entry.id]?.payer === 'platform_fee_deduct' || dispositionChoice[entry.id]?.payer === 'platform_fee_receivable' }"
+                      >
+                        平台坐扣 <i class="ri-arrow-down-s-line" style="font-size: 11px; margin-left: 2px;"></i>
+                      </NButton>
+                    </NDropdown>
                     <!-- 发票专用的第 5 选项：钱在前期已付并已入账，把票挂回原凭证而不是再记一笔 -->
                     <NButton
                       v-if="entry.source === 'invoice_import' || entry.invoiceNumber"
@@ -3577,6 +4034,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       @click="beginDisposition(entry, { payer: 'advance_offset', label: '冲前期预收（核销前期预收客户款）' })"
                     >冲前期预收</NButton>
                   </template>
+                  </template>
                 </div>
 
                 <!-- 手改分录入口降为轻量文字/幽灵按钮并右置，不再抢主 CTA 视觉权重 -->
@@ -3589,7 +4047,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <!-- 前期已付款候选列表：弱匹配/多候选时展开逐条挑，空列表说明前期没有等额付款 -->
               <div v-if="expandedPriorPaidEntryId === entry.id" class="prior-paid-panel">
                 <div v-if="priorPaidListFor(entry).length === 0" class="prior-paid-empty">
-                  未找到金额一致的前期已入账款项。若确定已在前期付款，请先检查前期流水是否已导入并入账；否则请选择上方付款方式。
+                  未找到金额一致的前期已入账款项。若确定已在前期付款，请先检查前期流水是否已导入并入账；若款项来自期初余额或前期预付挂账（尚未计入费用），请改选「预存扣款」冲抵预付/往来余额；否则请选择上方付款方式。
                 </div>
                 <div
                   v-for="candidate in priorPaidListFor(entry)"
@@ -3620,6 +4078,19 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       {{ dispositionChoice[entry.id]?.label || '已选付款方式' }}
                     </NTag>
                     <NButton text size="tiny" type="primary" @click="cancelDisposition(entry)">更改付款人</NButton>
+                  </div>
+                  <div
+                    v-if="dispositionChoice[entry.id]?.payer === 'prepaid_deduct'"
+                    class="pending-entry-plan-category pending-entry-plan-offset"
+                  >
+                    <span class="plan-label">冲减科目</span>
+                    <NSelect
+                      :value="dispositionOffsetAccount[entry.id] || '1123'"
+                      :options="prepaidOffsetOptionsFor(entry)"
+                      size="small"
+                      class="plan-category-select"
+                      @update:value="(value: string) => setDispositionOffsetAccount(entry, value)"
+                    />
                   </div>
                   <div class="pending-entry-plan-category">
                     <span class="plan-label">记入分类</span>
@@ -3771,17 +4242,26 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           <NCollapse>
             <NCollapseItem :title="`已确认入账去向的单据 (${confirmedExceptionEntries.length})`" name="confirmed_dispositions">
               <template #header-extra>
-                <span style="font-size: 12px; color: var(--solo-text-muted);">已自动归入对应往来账本；未过账记录可重新选择</span>
+                <span style="font-size: 12px; color: var(--solo-text-muted);">已自动归入对应往来账本；未过账可直接重新选择，已过账需到记账凭证红冲</span>
               </template>
               <div class="pending-entry-list" style="margin-top: 8px;">
                 <div v-for="entry in confirmedExceptionEntries" :key="entry.id" class="pending-entry-card pending-entry-card--compact" style="opacity: 0.92;">
                   <div class="pending-entry-main">
                     <div class="pending-entry-title">
-                      <NTag size="small" :bordered="false" type="info">{{ entry.source === 'invoice_import' ? '发票' : '账目' }}</NTag>
+                      <NTag size="small" :bordered="false" type="info">{{ entry.source === 'invoice_import' ? '发票' : (entry.source === 'receipt_import' ? receiptKindTagLabel(entry) : '账目') }}</NTag>
                       <span class="pending-entry-date">{{ entry.date }}</span>
-                      <strong>{{ entry.title }}</strong>
+                      <strong>{{ displayEntryTitle(entry) }}</strong>
                       <NTag size="small" type="success" :bordered="false" style="margin-left: 8px;">
                         {{ formatDispositionTag(entry) }}<template v-if="isSettledAsOfMonth(entry, targetMonth)"> · {{ entry.paymentStatus === 'unpaid' ? '已核销' : '已报销' }}</template>
+                      </NTag>
+                      <NTag
+                        v-if="entryPostingStatus(entry)"
+                        size="small"
+                        type="default"
+                        :bordered="false"
+                        style="margin-left: 6px;"
+                      >
+                        {{ entryPostingStatus(entry)?.label }}
                       </NTag>
                     </div>
                     <div class="pending-entry-meta">
@@ -3815,6 +4295,54 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     >
                       重新选择
                     </NButton>
+                  </div>
+                </div>
+              </div>
+            </NCollapseItem>
+          </NCollapse>
+        </div>
+
+        <!-- 已全额红冲相消的蓝红发票对（不需资金对账，关账时一并过账留痕） -->
+        <div v-if="redOffsetInvoicePairs.length > 0" style="margin-top: 12px; margin-bottom: 4px;">
+          <NCollapse>
+            <NCollapseItem
+              :title="`已红字冲抵的发票 (${redOffsetInvoicePairs.length} 对 / ${redOffsetInvoicePairs.length * 2} 张)`"
+              name="red_offset_invoices"
+            >
+              <template #header-extra>
+                <span style="font-size: 12px; color: var(--solo-text-muted);">
+                  蓝红全额相消（净额 ¥0.00），无需匹配银行流水；月度关账时将一并过账留档
+                </span>
+              </template>
+              <div class="pending-entry-list" style="margin-top: 8px;">
+                <div
+                  v-for="pair in redOffsetInvoicePairs"
+                  :key="`${pair.blue.id}-${pair.red.id}`"
+                  class="pending-entry-card pending-entry-card--compact"
+                  style="opacity: 0.92;"
+                >
+                  <div class="pending-entry-main">
+                    <div class="pending-entry-title">
+                      <NTag size="small" :bordered="false" type="default">
+                        {{ pair.direction === 'income' ? '销项红冲对' : '进项红冲对' }}
+                      </NTag>
+                      <strong>{{ displayEntryTitle(pair.blue) }}</strong>
+                    </div>
+                    <div class="pending-entry-meta">
+                      <span>
+                        蓝票 {{ String(pair.blue.occurDate || '').slice(0, 10) }}
+                        <template v-if="pair.blue.invoiceNumber">（{{ pair.blue.invoiceNumber }}）</template>
+                        ↔ 红票 {{ String(pair.red.occurDate || '').slice(0, 10) }}
+                        <template v-if="pair.red.invoiceNumber">（{{ pair.red.invoiceNumber }}）</template>
+                      </span>
+                      <span style="color: var(--solo-text-muted);">
+                        · 金额 ±{{ formatMoney(pair.amountAbs) }} → 净额 ¥0.00
+                      </span>
+                    </div>
+                  </div>
+                  <div class="pending-entry-actions">
+                    <NButton size="tiny" text @click="openVoucherModal(pair.blue.id)">查看蓝票</NButton>
+                    <NButton size="tiny" text @click="openVoucherModal(pair.red.id)">查看红票</NButton>
                   </div>
                 </div>
               </div>
@@ -3900,9 +4428,9 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           <NSpin :show="loading || closingLoading">
             <div class="readiness-heading">
               <div>
-                <p class="eyebrow">第三步：检查并锁账</p>
+                <p class="eyebrow">第三步：核对并封存本月账册</p>
                 <h3>{{ targetMonth }} 关账检查</h3>
-                <p class="report-subtitle">自动核验凭证、银行流水与报表勾稽关系，确认无误后锁定本期账册。</p>
+                <p class="report-subtitle">自动核验凭证、银行流水与报表勾稽关系，确认后封存本月账册并生成报表（报税前可随时反结账修改）。</p>
               </div>
               <div class="readiness-count" :class="{ ready: closingReady && !hasBlockingReconciliationRisk, zero: isZeroRecordMonth }">
                 <template v-if="isZeroRecordMonth">
@@ -3919,6 +4447,48 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 </template>
               </div>
             </div>
+
+            <!-- 财税机构月结审核状态条（仅绑定财税机构时展示） -->
+            <NAlert
+              v-if="isFirmManaged"
+              :type="firmReviewStatus === 'returned' ? 'warning' : firmReviewStatus === 'submitted' ? 'info' : 'default'"
+              :show-icon="true"
+              class="mb-4"
+            >
+              <template #header>
+                <template v-if="firmReviewStatus === 'submitted'">
+                  已提交会计审核（{{ firmInfo?.name || '财税机构' }}<template v-if="firmInfo?.assignedAccountantName"> · {{ firmInfo.assignedAccountantName }}</template>）
+                </template>
+                <template v-else-if="firmReviewStatus === 'returned'">
+                  会计已退回修改（{{ firmInfo?.name || '财税机构' }}）
+                </template>
+                <template v-else>
+                  财税托管账套 · {{ firmInfo?.name || '财税机构' }}<template v-if="firmInfo?.assignedAccountantName">（主办会计：{{ firmInfo.assignedAccountantName }}）</template>
+                </template>
+              </template>
+              <template v-if="firmReviewStatus === 'submitted'">
+                <template v-if="canDirectClose">
+                  老板已提交本期账务待审核。您可直接调整凭证后点击下方「审核确认并关账」，或点击「退回老板修改」。
+                </template>
+                <template v-else>
+                  审核期间老板端暂锁定账务修改，由主办会计复核调账后完成关账；如需修改请联系会计退回。
+                </template>
+                <div v-if="firmReview?.reviewNote" style="margin-top: 4px; opacity: 0.85;">
+                  提交备注：{{ firmReview.reviewNote }}
+                </div>
+              </template>
+              <template v-else-if="firmReviewStatus === 'returned'">
+                <div>退回说明：{{ firmReview?.reviewNote || '请根据会计意见补充或修改后重新提交审核' }}</div>
+              </template>
+              <template v-else>
+                <template v-if="canDirectClose">
+                  作为主办会计/机构主管，您可复核核对项后直接执行关账。
+                </template>
+                <template v-else>
+                  日常收支核对完成后，请点击下方「提交会计审核」，由主办会计复核无误后统一关账。
+                </template>
+              </template>
+            </NAlert>
 
             <!-- 五项核对常显条：关账前先看这五项，细节仍可在下方折叠清单展开 -->
             <div class="five-check-strip" role="group" aria-label="五项核对">
@@ -4131,35 +4701,78 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
 
             <!-- 关账操作栏 -->
             <div class="closing-action-box" style="text-align: center; padding: 24px 0 12px; border-top: 1px solid var(--solo-border-light);">
-              <NButton
-                type="primary"
-                size="large"
-                :loading="closingLoading"
-                :disabled="!closingReady || hasBlockingReconciliationRisk"
-                style="padding: 0 36px; font-weight: 600;"
-                @click="handleClickCloseMonth()"
-              >
-                <template #icon><i class="ri-lock-line" /></template>
-                <template v-if="hasBlockingPayroll">
-                  尚有 {{ employees.length }} 名员工工资待计提，暂无法结账
-                </template>
-                <template v-else-if="isZeroRecordMonth && !confirmZeroActivity">
-                  本月暂无记账，请先补录或确认零申报
-                </template>
-                <template v-else-if="isZeroRecordMonth && confirmZeroActivity">
-                  确认按【零业务/零申报】结账
-                </template>
-                <template v-else-if="closingReady && !hasBlockingReconciliationRisk">
-                  <template v-if="batchPostEntries.length > 0">核对账目并锁账（共 {{ batchPostEntries.length }} 笔）</template>
-                  <template v-else>确认一键完成本月结账</template>
-                </template>
-                <template v-else>
-                  请先完成上方 {{ closingTasks.length || 1 }} 项待办后再锁账
-                </template>
-              </NButton>
-              <p style="font-size: 12px; color: var(--solo-text-muted); margin-top: 8px;">
-                {{ isZeroRecordMonth ? '以零业务结账后，本期资产负债表与利润表将以零收支锁定归档' : '点击后先核对本月全部入账明细；确认无误后将自动为草稿凭证编号过账、生成期末损益结转并锁定本月账册。' }}
-              </p>
+              <!-- 财税托管账套 · 老板视角：提交会计审核 -->
+              <template v-if="isFirmManaged && !canDirectClose">
+                <NButton
+                  type="primary"
+                  size="large"
+                  :loading="submitReviewLoading"
+                  :disabled="!canSubmitForReview"
+                  style="padding: 0 36px; font-weight: 600;"
+                  @click="openSubmitReviewModal()"
+                >
+                  <template #icon><i class="ri-send-plane-line" /></template>
+                  <template v-if="firmReviewStatus === 'submitted'">
+                    已提交会计审核，等待关账
+                  </template>
+                  <template v-else-if="firmReviewStatus === 'returned'">
+                    重新提交会计审核
+                  </template>
+                  <template v-else>
+                    提交会计审核
+                  </template>
+                </NButton>
+                <p style="font-size: 12px; color: var(--solo-text-muted); margin-top: 8px;">
+                  {{ firmReviewStatus === 'submitted' ? '主办会计复核调账后会完成最终关账；如需修改请联系会计退回。' : '提交后本期账务将转交主办会计审核并锁定老板端修改，由会计确认无误后统一关账。' }}
+                </p>
+              </template>
+              <!-- 独立老板（原流程完全不变） 或 财税主办会计/主管视角 -->
+              <template v-else>
+                <div style="display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 12px;">
+                  <NButton
+                    v-if="isFirmManaged && canReturnReview"
+                    type="warning"
+                    secondary
+                    size="large"
+                    :loading="returnReviewLoading"
+                    style="padding: 0 24px; font-weight: 600;"
+                    @click="openReturnReviewModal()"
+                  >
+                    <template #icon><i class="ri-arrow-go-back-line" /></template>
+                    退回老板修改
+                  </NButton>
+                  <NButton
+                    type="primary"
+                    size="large"
+                    :loading="closingLoading"
+                    :disabled="!closingReady || hasBlockingReconciliationRisk"
+                    style="padding: 0 36px; font-weight: 600;"
+                    @click="handleClickCloseMonth()"
+                  >
+                    <template #icon><i class="ri-shield-check-line" /></template>
+                    <template v-if="hasBlockingPayroll">
+                      尚有 {{ employees.length }} 名员工工资待计提，暂无法结账
+                    </template>
+                    <template v-else-if="isZeroRecordMonth && !confirmZeroActivity">
+                      本月暂无记账，请先补录或确认零申报
+                    </template>
+                    <template v-else-if="isZeroRecordMonth && confirmZeroActivity">
+                      确认按【零业务/零申报】结账
+                    </template>
+                    <template v-else-if="closingReady && !hasBlockingReconciliationRisk">
+                      <template v-if="isFirmManaged">审核确认并关账</template>
+                      <template v-else-if="batchPostEntries.length > 0">核对账目并封存（共 {{ batchPostEntries.length }} 笔）</template>
+                      <template v-else>确认一键完成本月结账</template>
+                    </template>
+                    <template v-else>
+                      请先完成上方 {{ closingTasks.length || 1 }} 项待办后再封存
+                    </template>
+                  </NButton>
+                </div>
+                <p style="font-size: 12px; color: var(--solo-text-muted); margin-top: 8px;">
+                  {{ isZeroRecordMonth ? '以零业务结账后，本期资产负债表与利润表将以零收支锁定归档' : '点击后先预览本月收支大数与明细；封存仅用于生成报表、不会自动报税，报税前随时可反结账修改。' }}
+                </p>
+              </template>
             </div>
           </NSpin>
         </NCard>
@@ -4177,7 +4790,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <h2 class="ceremony-title">{{ targetMonth }} 结账成功</h2>
             </div>
             <p class="ceremony-desc">
-              本月流水全清、发票全齐、账目全平，账册已锁定归档。
+              本月流水、发票与账目已核对一致并合规封存，可随时用于报税与经营复盘（报税前仍支持反结账调整）。
             </p>
             <div class="ceremony-meta-tags">
               <NTag size="small" :bordered="false">
@@ -4238,28 +4851,45 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   <span class="action-card-sub">成果交付 · 经营复盘</span>
                 </div>
               </div>
-              <NTag size="tiny" :type="cfoDiagnosis ? 'success' : 'default'" :bordered="false">
-                {{ cfoDiagnosis ? '已生成' : '待生成' }}
-              </NTag>
+              <div style="display: flex; align-items: center; gap: 4px;">
+                <NTag
+                  v-if="cfoDiagnosis?.isStale"
+                  size="tiny"
+                  type="warning"
+                  :bordered="false"
+                >
+                  数据已变动
+                </NTag>
+                <NTag
+                  size="tiny"
+                  :type="!cfoDiagnosis ? 'default' : cfoDiagnosis.healthRating === 'healthy' ? 'success' : cfoDiagnosis.healthRating === 'warning' ? 'error' : 'warning'"
+                  :bordered="false"
+                >
+                  {{ cfoDiagnosis ? (cfoDiagnosis.healthLabel || '已生成') : '待生成' }}
+                </NTag>
+              </div>
             </div>
             <div class="action-card-body">
               <template v-if="diagnosisLoading">
                 <div class="action-card-loading">
                   <NSpin size="small" />
-                  <span>正在生成 AI 财务诊断…</span>
+                  <span>正在核对五维账务并生成 CFO 简报…</span>
                 </div>
               </template>
               <template v-else-if="cfoDiagnosis">
+                <div v-if="cfoDiagnosis.headline" style="font-size: 13px; font-weight: 600; color: var(--solo-text-primary); margin-bottom: 4px;">
+                  {{ cfoDiagnosis.headline }}
+                </div>
                 <p class="action-diagnosis-snippet">
-                  {{ cfoDiagnosis.diagnosis }}
+                  {{ cfoDiagnosis.executiveSummary || cfoDiagnosis.diagnosis }}
                 </p>
                 <div v-if="cfoDiagnosis.urgentActions?.length" class="action-urgent-tag">
-                  <i class="ri-error-warning-line" /> 关注：{{ cfoDiagnosis.urgentActions[0] }}
+                  <i class="ri-error-warning-line" /> 优先：{{ cfoDiagnosis.urgentActions[0] }}
                 </div>
               </template>
               <template v-else>
                 <p class="action-card-desc">
-                  按需调用 AI 深度分析本月利润走势、收支结构健康度，并生成经营改善建议与风险提示。
+                  按需生成五维深度 CFO 简报：盈利归因与成本结构、利现桥、老板垫付安全垫、税务红线与下月行动清单。
                 </p>
               </template>
             </div>
@@ -4270,10 +4900,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   secondary
                   size="small"
                   :loading="diagnosisLoading"
-                  @click="cfoDiagnosis ? (showDiagnosisModal = true) : generateDiagnosis()"
+                  @click="handleOpenOrGenerateDiagnosis"
                 >
                   <template #icon><i :class="cfoDiagnosis ? 'ri-eye-line' : 'ri-file-chart-line'" /></template>
-                  {{ cfoDiagnosis ? '查看完整诊断' : '生成 AI 诊断' }}
+                  {{ cfoDiagnosis ? '查看完整 CFO 报告' : '生成深度 CFO 诊断' }}
                 </NButton>
                 <NButton size="small" text type="primary" :loading="reportLoading" @click="downloadReport">
                   <template #icon><i class="ri-download-2-line" /></template>
@@ -4324,6 +4954,14 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   @click="mainFilingObligations.length ? goFilingPackage(mainFilingObligations[0]) : router.push('/tax-filing')"
                 >
                   查看申报底稿
+                </NButton>
+                <NButton
+                  size="small"
+                  text
+                  @click="router.push('/mine/audit-share')"
+                >
+                  <template #icon><i class="ri-shield-check-line" /></template>
+                  {{ isQuarterEndMonth ? '季报前发给会计协审' : '报税前请会计协审' }}
                 </NButton>
               </div>
             </div>
@@ -4414,10 +5052,12 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             <button type="button" class="footer-link-btn" @click="router.push('/mine/audit-share')">
               <i class="ri-shield-check-line" /> 专家协审链接
             </button>
-            <span class="footer-link-divider">·</span>
-            <button type="button" class="footer-link-btn is-warn" @click="reopenVisible = true">
-              <i class="ri-lock-unlock-line" /> 反结账本期
-            </button>
+            <template v-if="canReopenPeriod">
+              <span class="footer-link-divider">·</span>
+              <button type="button" class="footer-link-btn is-warn" @click="reopenVisible = true">
+                <i class="ri-lock-unlock-line" /> 反结账本期
+              </button>
+            </template>
           </div>
           <NButton v-if="nextClosingMonth" secondary type="primary" size="small" @click="goNextClosingMonth">
             继续结账 {{ nextClosingMonth }}
@@ -4442,6 +5082,53 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
     </div>
     <!-- ── Reopen Period Dialog（已拆入 ReopenPeriodDialog.vue） ────── -->
     <ReopenPeriodDialog v-model:show="reopenVisible" :month="targetMonth" @reopened="handleReopened" />
+
+    <!-- ── 提交会计审核弹窗 ────── -->
+    <NModal
+      v-model:show="submitReviewVisible"
+      preset="dialog"
+      title="提交会计审核"
+      positive-text="确认提交"
+      negative-text="取消"
+      :loading="submitReviewLoading"
+      @positive-click="confirmSubmitForReview"
+    >
+      <p style="margin: 0 0 12px; font-size: 13px; color: var(--solo-text-secondary);">
+        提交后 {{ targetMonth }} 账期将转交主办会计审核，审核期间老板端暂锁定账务修改。
+      </p>
+      <NInput
+        v-model:value="submitReviewNote"
+        type="textarea"
+        :rows="3"
+        maxlength="500"
+        show-count
+        placeholder="选填：给主办会计的备注（例如：本月有两笔大额采购发票待核对）"
+      />
+    </NModal>
+
+    <!-- ── 会计退回老板修改弹窗 ────── -->
+    <NModal
+      v-model:show="returnReviewVisible"
+      preset="dialog"
+      type="warning"
+      title="退回老板修改"
+      positive-text="确认退回"
+      negative-text="取消"
+      :loading="returnReviewLoading"
+      @positive-click="confirmReturnReview"
+    >
+      <p style="margin: 0 0 12px; font-size: 13px; color: var(--solo-text-secondary);">
+        退回后老板端将解除写锁，并看到您的修改说明。
+      </p>
+      <NInput
+        v-model:value="returnReviewNote"
+        type="textarea"
+        :rows="3"
+        maxlength="500"
+        show-count
+        placeholder="必填：请说明需要老板补充或修改的事项"
+      />
+    </NModal>
 
     <!-- ── Manual Classify Dialog ─────────────────────────────────── -->
     <NModal
@@ -4961,11 +5648,13 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 {{
                   editVoucherTargetEntry.source === 'invoice_import' || editVoucherTargetEntry.invoiceNumber
                     ? (editVoucherTargetEntry.direction === 'income' ? '销项发票' : '进项发票')
-                    : (!entryIsOutflow(editVoucherTargetEntry) ? '收款' : '付款')
+                    : editVoucherTargetEntry.source === 'receipt_import'
+                      ? receiptKindTagLabel(editVoucherTargetEntry)
+                      : (!entryIsOutflow(editVoucherTargetEntry) ? '收款' : '付款')
                 }}
               </NTag>
-              <span class="ellipsis" :title="editVoucherTargetEntry.title">
-                <strong>{{ editVoucherTargetEntry.title || currentVoucherEntry?.voucherRef || '单据' }}</strong>
+              <span class="ellipsis" :title="displayEntryTitle(editVoucherTargetEntry)">
+                <strong>{{ displayEntryTitle(editVoucherTargetEntry) || currentVoucherEntry?.voucherRef || '单据' }}</strong>
               </span>
             </div>
             <div v-if="editVoucherTargetEntry.date || editVoucherTargetEntry.occurDate" class="manual-stmt-banner-meta">
@@ -5276,15 +5965,48 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
       @accept="handleAskAiAccept"
     />
 
-    <!-- 关账前账目最终核对单：过账与关账合一，确认无误后统一封存 -->
-    <NModal v-model:show="batchPostConfirmVisible" style="width: 560px; max-width: 96vw;">
+    <!-- 关账前本月账目封存确认单：安全边界 + 大数预览 + 系统核验背书 + 分层明细 -->
+    <NModal v-model:show="batchPostConfirmVisible" style="width: 580px; max-width: 96vw;">
       <div class="batch-post-confirm">
         <div class="batch-post-confirm-header">
           <i class="ri-shield-check-line"></i>
-          <h3>{{ targetMonth }} 账目最终核对（共 {{ batchPostEntries.length }} 笔）</h3>
+          <h3>{{ targetMonth }} 本月账目封存确认（共 {{ batchPostEntries.length }} 笔）</h3>
         </div>
         <div class="batch-post-confirm-tip">
-          请最后核对本月收支分类与去向。点击任意一笔可查看分录或修改；确认无误后将一次性生成正式凭证号、结转损益并锁定本月账册。
+          封存仅用于生成本月报表，<strong>不会自动向税务局报税</strong>。在正式报税前，随时支持<strong>一键反结账</strong>修改；日常费用类目微调不影响利润总额与增值税。
+        </div>
+        <div class="batch-post-metrics-strip" aria-label="封存后经营大数预览">
+          <div class="batch-post-metric-card">
+            <span class="batch-post-metric-label">预计本月收入</span>
+            <strong class="batch-post-metric-val income">{{ formatMoney(preCloseMetrics.estimatedIncome) }}</strong>
+          </div>
+          <div class="batch-post-metric-card">
+            <span class="batch-post-metric-label">预计成本费用</span>
+            <strong class="batch-post-metric-val">{{ formatMoney(preCloseMetrics.estimatedExpense) }}</strong>
+          </div>
+          <div class="batch-post-metric-card">
+            <span class="batch-post-metric-label">预计账面净利</span>
+            <strong
+              class="batch-post-metric-val"
+              :class="preCloseMetrics.estimatedProfit >= 0 ? 'income' : 'expense'"
+            >
+              {{ preCloseMetrics.estimatedProfit >= 0 ? '+' : '' }}{{ formatMoney(preCloseMetrics.estimatedProfit) }}
+            </strong>
+          </div>
+        </div>
+        <div v-if="preCloseMetrics.balanceOnlyCount > 0" class="batch-post-metrics-note">
+          另有 {{ preCloseMetrics.balanceOnlyCount }} 笔资金往来/报销不计入损益
+        </div>
+        <div class="batch-post-endorsements" aria-label="系统预检背书">
+          <span
+            v-for="item in preCloseEndorsements"
+            :key="item.key"
+            class="batch-post-endorsement-pill"
+            :class="item.ok ? 'is-ok' : 'is-warn'"
+          >
+            <i :class="item.ok ? 'ri-checkbox-circle-fill' : 'ri-information-line'" />
+            {{ item.label }}
+          </span>
         </div>
         <div class="batch-post-confirm-summary">
           <span>
@@ -5293,29 +6015,77 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           <span>点击任意行可查看或调整</span>
         </div>
         <div class="batch-post-confirm-list">
-          <div
-            v-for="e in batchPostEntries"
-            :key="e.id"
-            class="batch-post-confirm-row"
-            @click="openVoucherModal(e.id)"
-          >
-            <div class="batch-post-confirm-main">
-              <div class="batch-post-confirm-title-line">
-                <span v-if="e.shortDate" class="batch-post-confirm-date">{{ e.shortDate }}</span>
-                <span class="batch-post-confirm-title">{{ e.displayTitle }}</span>
-                <NTag size="tiny" :bordered="false" :type="e.isDraft ? 'warning' : 'success'">
-                  {{ e.isDraft ? '待封存' : '已入账' }}
-                </NTag>
+          <template v-if="preCloseReviewGroups.attentionItems.length > 0">
+            <div class="batch-post-group-head is-attention">
+              <span>建议重点确认（{{ preCloseReviewGroups.attentionItems.length }} 笔）</span>
+              <small>主要影响分类准确度或税前扣除</small>
+            </div>
+            <div
+              v-for="e in preCloseReviewGroups.attentionItems"
+              :key="e.id"
+              class="batch-post-confirm-row is-attention"
+              @click="openVoucherModal(e.id)"
+            >
+              <div class="batch-post-confirm-main">
+                <div class="batch-post-confirm-title-line">
+                  <span v-if="e.shortDate" class="batch-post-confirm-date">{{ e.shortDate }}</span>
+                  <span class="batch-post-confirm-title">{{ e.displayTitle }}</span>
+                  <span class="batch-post-attention-badge">{{ e.attentionReason }}</span>
+                  <NTag size="tiny" :bordered="false" :type="e.isDraft ? 'warning' : 'success'">
+                    {{ e.isDraft ? '待封存' : '已入账' }}
+                  </NTag>
+                </div>
+                <span class="batch-post-confirm-cat">{{ e.subtitle }}</span>
               </div>
-              <span class="batch-post-confirm-cat">{{ e.subtitle }}</span>
+              <div class="batch-post-confirm-right">
+                <span class="batch-post-confirm-amt" :class="e.isOutflow ? 'expense' : 'income'">
+                  {{ e.isOutflow ? '-' : '+' }}{{ formatMoney(e.amount) }}
+                </span>
+                <i class="ri-arrow-right-s-line batch-post-row-arrow"></i>
+              </div>
             </div>
-            <div class="batch-post-confirm-right">
-              <span class="batch-post-confirm-amt" :class="e.isOutflow ? 'expense' : 'income'">
-                {{ e.isOutflow ? '-' : '+' }}{{ formatMoney(e.amount) }}
-              </span>
-              <i class="ri-arrow-right-s-line batch-post-row-arrow"></i>
+          </template>
+          <template v-if="preCloseReviewGroups.verifiedItems.length > 0">
+            <div
+              v-if="preCloseReviewGroups.attentionItems.length > 0 || preCloseReviewGroups.shouldCollapseVerifiedByDefault"
+              class="batch-post-group-head is-verified"
+            >
+              <span>系统已按规则核验（{{ preCloseReviewGroups.verifiedItems.length }} 笔）</span>
+              <button
+                type="button"
+                class="batch-post-toggle-btn"
+                @click="showVerifiedEntries = !showVerifiedEntries"
+              >
+                {{ showVerifiedEntries ? '收起明细' : '展开查看' }}
+                <i :class="showVerifiedEntries ? 'ri-arrow-up-s-line' : 'ri-arrow-down-s-line'" />
+              </button>
             </div>
-          </div>
+            <template v-if="showVerifiedEntries || (preCloseReviewGroups.attentionItems.length === 0 && !preCloseReviewGroups.shouldCollapseVerifiedByDefault)">
+              <div
+                v-for="e in preCloseReviewGroups.verifiedItems"
+                :key="e.id"
+                class="batch-post-confirm-row"
+                @click="openVoucherModal(e.id)"
+              >
+                <div class="batch-post-confirm-main">
+                  <div class="batch-post-confirm-title-line">
+                    <span v-if="e.shortDate" class="batch-post-confirm-date">{{ e.shortDate }}</span>
+                    <span class="batch-post-confirm-title">{{ e.displayTitle }}</span>
+                    <NTag size="tiny" :bordered="false" :type="e.isDraft ? 'warning' : 'success'">
+                      {{ e.isDraft ? '待封存' : '已入账' }}
+                    </NTag>
+                  </div>
+                  <span class="batch-post-confirm-cat">{{ e.subtitle }}</span>
+                </div>
+                <div class="batch-post-confirm-right">
+                  <span class="batch-post-confirm-amt" :class="e.isOutflow ? 'expense' : 'income'">
+                    {{ e.isOutflow ? '-' : '+' }}{{ formatMoney(e.amount) }}
+                  </span>
+                  <i class="ri-arrow-right-s-line batch-post-row-arrow"></i>
+                </div>
+              </div>
+            </template>
+          </template>
         </div>
         <div class="batch-post-confirm-footer">
           <NButton size="small" quaternary @click="startWalkthroughFromConfirm">
@@ -5325,8 +6095,8 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           <div style="flex: 1;"></div>
           <NButton size="small" @click="batchPostConfirmVisible = false">返回修改</NButton>
           <NButton size="small" type="primary" :loading="closingLoading" @click="confirmReviewAndClose">
-            <template #icon><i class="ri-lock-line" /></template>
-            确认无误并锁账
+            <template #icon><i class="ri-checkbox-circle-line" /></template>
+            确认并封存本月账册
           </NButton>
         </div>
       </div>
@@ -5378,7 +6148,18 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <span>期初 {{ acct.opening_balance }}</span>
               <span>收入 {{ acct.income_total }}</span>
               <span>支出 {{ acct.expense_total }}</span>
-              <span>期末 <b>{{ acct.bank_closing_balance }}</b></span>
+              <span>流水期末 <b>{{ acct.bank_closing_balance }}</b></span>
+              <span v-if="acct.book_bank_balance !== undefined && acct.book_bank_balance !== null">
+                账面 {{ acct.book_bank_balance }}
+              </span>
+              <NTag
+                v-if="acct.book_difference !== undefined && acct.book_difference !== null"
+                size="small"
+                :bordered="false"
+                :type="Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? 'success' : 'warning'"
+              >
+                {{ Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? '账银一致' : `账银差 ${acct.book_difference}` }}
+              </NTag>
             </div>
           </div>
         </div>
@@ -5397,20 +6178,58 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         <div class="bank-upload-modal-summary">
           <span>
             <i
-              :class="bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 ? 'ri-error-warning-line' : 'ri-checkbox-circle-line'"
-              :style="{ color: bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 ? 'var(--solo-warning)' : 'var(--solo-income)', marginRight: '4px' }"
+              :class="bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 || bankUploadResult.dateSkips.totalDateSkipped > 0 ? 'ri-error-warning-line' : 'ri-checkbox-circle-line'"
+              :style="{ color: bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 || bankUploadResult.dateSkips.totalDateSkipped > 0 ? 'var(--solo-warning)' : 'var(--solo-income)', marginRight: '4px' }"
               aria-hidden="true"
             />
-            {{ bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 ? '本次文件解析完成（含异常）' : '本次文件解析与导入成功' }}
+            {{ bankUploadResult.errors > 0 || bankUploadResult.skipped > 0 || bankUploadResult.dateSkips.totalDateSkipped > 0 ? '本次文件解析完成（含异常或跳过）' : '本次文件解析与导入成功' }}
           </span>
           <span class="bank-upload-summary-stats">
             已导入: <strong class="stat-income">{{ bankUploadResult.imported }}</strong> 条 |
             失败: <strong class="stat-expense">{{ bankUploadResult.errors }}</strong> 条<template v-if="bankUploadResult.skipped > 0"> |
-            跳过: <strong class="stat-warn">{{ bankUploadResult.skipped }}</strong> 条（无有效交易日期）</template>
+            跳过: <strong class="stat-warn">{{ bankUploadResult.skipped }}</strong> 条（无有效交易日期）</template><template v-if="bankUploadResult.dateSkips.skippedBeforeStartDate > 0"> |
+            跳过: <strong class="stat-warn">{{ bankUploadResult.dateSkips.skippedBeforeStartDate }}</strong> 条（早于启用日期 {{ bankUploadResult.dateSkips.bookStartDate }}）</template><template v-if="bankUploadResult.dateSkips.skippedPreOpening > 0"> |
+            跳过: <strong class="stat-warn">{{ bankUploadResult.dateSkips.skippedPreOpening }}</strong> 条（早于期初余额日期 {{ bankUploadResult.dateSkips.openingDate }}）</template>
           </span>
         </div>
 
-        <div class="report-table-wrapper" style="max-height: 55vh; overflow-y: auto;">
+        <div v-if="bankUploadResult.dateSkips.details.length > 0" style="margin-bottom: 14px;">
+          <NAlert type="warning" :bordered="false" style="margin-bottom: 10px;">
+            以下 {{ bankUploadResult.dateSkips.details.length }} 条流水未导入：
+            <template v-if="bankUploadResult.dateSkips.skippedBeforeStartDate > 0">
+              {{ bankUploadResult.dateSkips.skippedBeforeStartDate }} 条早于建账启用日期（{{ bankUploadResult.dateSkips.bookStartDate }}）
+            </template>
+            <template v-if="bankUploadResult.dateSkips.skippedBeforeStartDate > 0 && bankUploadResult.dateSkips.skippedPreOpening > 0">，</template>
+            <template v-if="bankUploadResult.dateSkips.skippedPreOpening > 0">
+              {{ bankUploadResult.dateSkips.skippedPreOpening }} 条早于期初余额日期（{{ bankUploadResult.dateSkips.openingDate }}）
+            </template>
+            。
+          </NAlert>
+          <div class="report-table-wrapper" style="max-height: 28vh; overflow-y: auto;">
+            <table class="report-table">
+              <thead>
+                <tr>
+                  <th style="width: 110px;">交易日期</th>
+                  <th>交易内容 (类型/摘要/对方)</th>
+                  <th style="text-align: right; width: 110px;">发生额</th>
+                  <th>跳过原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(item, idx) in bankUploadResult.dateSkips.details" :key="idx">
+                  <td>{{ (item.transactionDate || '').slice(0, 10) || '-' }}</td>
+                  <td>{{ item.description || '-' }}</td>
+                  <td class="amount-cell" :class="safeFloat(item.amount) >= 0 ? 'income' : 'expense'">
+                    {{ formatMoney(safeFloat(item.amount)) }}
+                  </td>
+                  <td style="color: var(--solo-text-secondary);">{{ item.reason }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div v-if="bankUploadResult.rows.length > 0" class="report-table-wrapper" style="max-height: 55vh; overflow-y: auto;">
           <table class="report-table">
             <thead>
               <tr>
@@ -5442,7 +6261,14 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         </div>
       </div>
       <template #footer>
-        <div style="display: flex; justify-content: flex-end;">
+        <div style="display: flex; justify-content: flex-end; gap: 8px;">
+          <NButton
+            v-if="bankUploadResult && bankUploadResult.dateSkips.skippedBeforeStartDate > 0"
+            size="small"
+            @click="showBankImportDetailModal = false; gotoAdjustStartDate()"
+          >
+            去调整启用日期
+          </NButton>
           <NButton type="primary" size="small" @click="showBankImportDetailModal = false">知道了</NButton>
         </div>
       </template>
@@ -5634,6 +6460,14 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
       </template>
     </NModal>
 
+    <PlatformProfileWizardModal
+      v-model:show="showPlatformProfileModal"
+      :initial-file="lastFailedPlatformBillFile"
+      :initial-tab="platformProfileModalTab"
+      @saved="handlePlatformProfileSaved"
+      @deleted="handlePlatformProfileDeleted"
+    />
+
     <!-- 往来款项明细穿透抽屉 (方案 B: 结账上下文穿透 + 外部业务台账直达) -->
     <SoloDrawer
       v-model:show="showBossLedgerDrawer"
@@ -5694,10 +6528,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             <div class="drawer-entry-main">
               <div class="drawer-entry-header-line">
                 <NTag size="small" :bordered="false" :type="entry.direction === 'income' ? 'success' : 'warning'">
-                  {{ entry.source === 'invoice_import' || entry.invoiceNumber ? (entry.direction === 'income' ? '销项发票' : '进项发票') : (entry.direction === 'income' ? '日常收入' : '日常支出') }}
+                  {{ entry.source === 'invoice_import' || entry.invoiceNumber ? (entry.direction === 'income' ? '销项发票' : '进项发票') : (entry.source === 'receipt_import' ? receiptKindTagLabel(entry) : (entry.direction === 'income' ? '日常收入' : '日常支出')) }}
                 </NTag>
                 <span class="drawer-entry-date">{{ entry.date }}</span>
-                <strong class="drawer-entry-title" :title="entry.title">{{ entry.title }}</strong>
+                <strong class="drawer-entry-title" :title="displayEntryTitle(entry)">{{ displayEntryTitle(entry) }}</strong>
                 <NTag size="small" type="success" :bordered="false" style="margin-left: 4px;">
                   {{ formatDispositionTag(entry) }}
                 </NTag>
@@ -5749,33 +6583,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
       </template>
     </SoloDrawer>
 
-    <!-- AI 财务官完整诊断弹窗 -->
-    <NModal
+    <!-- AI 财务官月度深度诊断简报弹窗 -->
+    <CfoReportModal
       v-model:show="showDiagnosisModal"
-      preset="card"
-      title="AI 财务官月度深度诊断点评"
-      style="width: min(640px, 94vw);"
-    >
-      <div v-if="cfoDiagnosis" class="diagnosis-modal-content">
-        <div class="diagnosis-modal-body">
-          {{ cfoDiagnosis.diagnosis }}
-        </div>
-        <div v-if="cfoDiagnosis.urgentActions?.length" class="diagnosis-urgent-section">
-          <div class="urgent-title">⚠️ 紧急关注事项：</div>
-          <ul>
-            <li v-for="(act, idx) in cfoDiagnosis.urgentActions" :key="idx">{{ act }}</li>
-          </ul>
-        </div>
-      </div>
-      <template #footer>
-        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
-          <NButton text size="tiny" :disabled="diagnosisLoading" @click="generateDiagnosis">
-            {{ diagnosisLoading ? '重新生成中…' : '↻ 重新生成诊断' }}
-          </NButton>
-          <NButton type="primary" size="small" @click="showDiagnosisModal = false">我知道了</NButton>
-        </div>
-      </template>
-    </NModal>
+      :month="targetMonth"
+      :report="cfoDiagnosis"
+      :loading="diagnosisLoading"
+      :pdf-loading="cfoPdfLoading"
+      @regenerate="generateDiagnosis(true)"
+      @export-pdf="downloadCfoPdf"
+      @ask-copilot="openCfoDeepDive"
+    />
 
     <!-- 多笔单据 / 个人垫付合并核销弹窗 -->
     <MultiInvoiceMatchModal
@@ -5786,6 +6604,12 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
       :submitting="multiMatchSubmitting"
       @confirm="handleConfirmMultiMatch"
       @open-voucher="openVoucherModal"
+    />
+
+    <!-- 其他入账凭证（非税票据 / 完税证明 / 境外账单 / 收据）上传与识别弹窗 -->
+    <ReceiptImportModal
+      v-model:show="showReceiptImportModal"
+      @imported="handleReceiptImported"
     />
   </div>
 </template>
@@ -5804,6 +6628,15 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
 .closing-title-row {
   display: flex;
   align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* 反结账提示：正文与「去记账凭证」按钮同一行，窄屏自动换行 */
+.reopened-period-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
 }
@@ -6369,7 +7202,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 /* 底部轻量辅助工具栏（右侧留白避让悬浮助手图标） */
@@ -7843,6 +8676,18 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   color: var(--solo-warning);
 }
 
+.plan-inline-link {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--solo-primary);
+  font-size: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .plan-alt-chip {
   display: inline-flex;
   align-items: center;
@@ -7942,10 +8787,137 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   line-height: 1.6;
   color: var(--solo-text-secondary);
   background: var(--solo-info-bg);
-  border: 1px solid rgba(23, 71, 176, 0.16);
+  border: 1px solid var(--solo-border-light);
   border-radius: 8px;
   padding: 8px 10px;
   margin-bottom: 10px;
+}
+
+.batch-post-confirm-tip strong {
+  color: var(--solo-primary);
+  font-weight: 600;
+}
+
+.batch-post-metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.batch-post-metric-card {
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.batch-post-metric-label {
+  font-size: 11px;
+  color: var(--solo-text-muted);
+}
+
+.batch-post-metric-val {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-post-metric-val.income {
+  color: var(--solo-income);
+}
+
+.batch-post-metric-val.expense {
+  color: var(--solo-expense);
+}
+
+.batch-post-metrics-note {
+  font-size: 11px;
+  color: var(--solo-text-muted);
+  margin-bottom: 8px;
+  padding: 0 2px;
+}
+
+.batch-post-endorsements {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.batch-post-endorsement-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.batch-post-endorsement-pill.is-ok {
+  background: var(--solo-income-bg);
+  color: var(--solo-income);
+}
+
+.batch-post-endorsement-pill.is-warn {
+  background: var(--solo-warning-bg);
+  color: var(--solo-warning);
+}
+
+.batch-post-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 2px 2px;
+}
+
+.batch-post-group-head.is-attention {
+  color: var(--solo-warning);
+}
+
+.batch-post-group-head.is-attention small {
+  font-weight: 400;
+  color: var(--solo-text-muted);
+}
+
+.batch-post-group-head.is-verified {
+  color: var(--solo-text-secondary);
+  margin-top: 2px;
+}
+
+.batch-post-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 11px;
+  color: var(--solo-primary);
+  cursor: pointer;
+}
+
+.batch-post-confirm-row.is-attention {
+  border-color: var(--solo-warning-bg);
+  background: var(--solo-bg-card);
+}
+
+.batch-post-attention-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--solo-warning);
+  background: var(--solo-warning-bg);
+  padding: 1px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
 }
 
 .batch-post-confirm-summary {

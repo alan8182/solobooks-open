@@ -7,11 +7,13 @@ import * as XLSX from 'xlsx'
 import type { AuxiliaryKind } from '@/api/auxiliary'
 import {
   getAuxiliaryBalances,
+  getAuxiliarySubLedger,
   getLedgerAccounts,
   type AuxiliaryBalanceRow,
   type AuxiliaryBalancesResponse,
   type LedgerAccountOption,
 } from '@/api/ledger'
+import ReclassifyVoucherModal from '@/components/business/ReclassifyVoucherModal.vue'
 import { getCurrentMonth } from '@/utils/format'
 import { directionLabel, ledgerMoney } from '@/utils/ledgerFormat'
 import { saveWorkbook } from '@/utils/export'
@@ -64,6 +66,74 @@ const accountTitle = computed(() => {
 
 const rows = computed(() => result.value?.items ?? [])
 const unassignedRow = computed(() => result.value?.unassigned ?? null)
+
+const reclassifyVisible = ref(false)
+const reclassifyInitial = ref<{
+  fromAccountCode: string
+  fromPartnerId: string
+  fromPartnerName: string
+  fromDirection: 'debit' | 'credit'
+  amount: number
+  toAccountCode: string
+  reason: string
+}>({
+  fromAccountCode: '',
+  fromPartnerId: '',
+  fromPartnerName: '',
+  fromDirection: 'debit',
+  amount: 0,
+  toAccountCode: '',
+  reason: '',
+})
+
+function suggestTargetAccountForPartner(partnerName: string): string {
+  const hasCode = (code: string) => allAccounts.value.some((a) => a.code === code && a.isLeaf)
+  if (/支付宝/.test(partnerName) && hasCode('1012002')) return '1012002'
+  if (/微信|财付通/.test(partnerName) && hasCode('1012001')) return '1012001'
+  return ''
+}
+
+function openHeaderReclassify() {
+  reclassifyInitial.value = {
+    fromAccountCode: accountCode.value || '',
+    fromPartnerId: '',
+    fromPartnerName: '',
+    fromDirection: 'debit',
+    amount: 0,
+    toAccountCode: '',
+    reason: '',
+  }
+  reclassifyVisible.value = true
+}
+
+async function openRowReclassify(row: AuxiliaryBalanceRow) {
+  let detectedCode = accountCode.value || ''
+  if (!detectedCode) {
+    try {
+      const sub = await getAuxiliarySubLedger({
+        kind: 'partner',
+        itemId: row.itemId,
+        month: month.value,
+      })
+      const codes = Array.from(
+        new Set((sub.lines || []).map((l) => l.accountCode).filter(Boolean)),
+      )
+      if (codes.length === 1) detectedCode = codes[0]
+    } catch {
+      // 无法自动识别单一科目时留空由用户选择
+    }
+  }
+  reclassifyInitial.value = {
+    fromAccountCode: detectedCode,
+    fromPartnerId: row.itemId,
+    fromPartnerName: row.itemName,
+    fromDirection: row.closingDirection === 'credit' ? 'credit' : 'debit',
+    amount: Math.abs(Number(row.closing) || 0),
+    toAccountCode: suggestTargetAccountForPartner(row.itemName),
+    reason: `将原挂账「${row.itemName}」余额重分类`,
+  }
+  reclassifyVisible.value = true
+}
 
 function amountOrDash(value: string) {
   return Number(value) === 0 ? '—' : ledgerMoney(Math.abs(Number(value)))
@@ -172,6 +242,10 @@ onMounted(async () => {
         </div>
       </div>
       <div class="report-header-right">
+        <NButton secondary type="primary" @click="openHeaderReclassify">
+          <template #icon><i class="ri-exchange-funds-line" /></template>
+          科目重分类
+        </NButton>
         <NButton secondary @click="router.push('/mine/contacts')">
           <template #icon><i class="ri-contacts-book-line" /></template>
           管理辅助档案
@@ -224,6 +298,7 @@ onMounted(async () => {
                 <th style="width: 125px; text-align: right;">本年借方</th>
                 <th style="width: 125px; text-align: right;">本年贷方</th>
                 <th style="width: 145px; text-align: right;">期末余额</th>
+                <th v-if="kind === 'partner'" class="no-print" style="width: 96px; text-align: center;">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -252,6 +327,18 @@ onMounted(async () => {
                   <span v-if="Number(row.closing) !== 0" class="dir-hint">{{ directionLabel(row.closingDirection) }}</span>
                   {{ amountOrDash(row.closing) }}
                 </td>
+                <td v-if="kind === 'partner'" class="no-print action-cell" @click.stop>
+                  <NButton
+                    v-if="!row.unassigned && Number(row.closing) !== 0"
+                    size="tiny"
+                    quaternary
+                    type="primary"
+                    @click.stop="openRowReclassify(row)"
+                  >
+                    重分类
+                  </NButton>
+                  <span v-else class="no-action">—</span>
+                </td>
               </tr>
               <tr
                 v-if="unassignedRow"
@@ -273,9 +360,10 @@ onMounted(async () => {
                   <span v-if="Number(unassignedRow.closing) !== 0" class="dir-hint">{{ directionLabel(unassignedRow.closingDirection) }}</span>
                   {{ amountOrDash(unassignedRow.closing) }}
                 </td>
+                <td v-if="kind === 'partner'" class="no-print action-cell">—</td>
               </tr>
               <tr v-if="rows.length === 0 && !unassignedRow">
-                <td colspan="8" class="report-empty-cell">本月该维度没有发生额或余额</td>
+                <td :colspan="kind === 'partner' ? 9 : 8" class="report-empty-cell">本月该维度没有发生额或余额</td>
               </tr>
             </tbody>
             <tfoot v-if="(rows.length > 0 || unassignedRow) && result">
@@ -293,6 +381,7 @@ onMounted(async () => {
                   <span v-if="Number(result.totalClosing) !== 0" class="dir-hint">{{ directionLabel(result.totalClosingDirection) }}</span>
                   {{ amountOrDash(result.totalClosing) }}
                 </td>
+                <td v-if="kind === 'partner'" class="no-print" />
               </tr>
             </tfoot>
           </table>
@@ -303,6 +392,20 @@ onMounted(async () => {
         </p>
       </NCard>
     </NSpin>
+
+    <ReclassifyVoucherModal
+      v-model:show="reclassifyVisible"
+      :accounts="allAccounts"
+      :initial-month="month"
+      :initial-from-account-code="reclassifyInitial.fromAccountCode"
+      :initial-from-partner-id="reclassifyInitial.fromPartnerId"
+      :initial-from-partner-name="reclassifyInitial.fromPartnerName"
+      :initial-from-direction="reclassifyInitial.fromDirection"
+      :initial-amount="reclassifyInitial.amount"
+      :initial-to-account-code="reclassifyInitial.toAccountCode"
+      :initial-reason="reclassifyInitial.reason"
+      @success="load"
+    />
   </div>
 </template>
 
@@ -333,6 +436,8 @@ onMounted(async () => {
 .inactive td { color: var(--solo-text-muted); }
 .inactive-tag { margin-left: 6px; }
 .unassigned-row td { color: var(--solo-text-muted); font-style: italic; }
+.action-cell { text-align: center; }
+.no-action { color: var(--solo-text-muted); }
 .hint { display: flex; align-items: center; gap: 6px; margin: 12px 0 0; font-size: 12px; color: var(--solo-text-muted); }
 .print-only { display: none; }
 .print-header { text-align: center; margin-bottom: 12px; }

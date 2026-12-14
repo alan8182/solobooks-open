@@ -1,6 +1,6 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { accountingErrorText } from '@/utils/errors'
 import {
@@ -10,6 +10,9 @@ import {
 import LegacyImportTab from './legacy-import.vue'
 import TrialBalanceTable from '@/components/business/TrialBalanceTable.vue'
 import FileDropzone from '@/components/business/FileDropzone.vue'
+import OpeningHealthBaselineDrawer, {
+  type OpeningHealthBaseline,
+} from '@/components/business/OpeningHealthBaselineDrawer.vue'
 import * as XLSX from 'xlsx'
 import apiClient from '@/api/client'
 import { getAuthMe, requestStepUp, updateCompany } from '@/api/auth'
@@ -36,6 +39,7 @@ import {
   isProfitLossCode,
   suggestMappingTarget,
   checkOpeningPeriod,
+  checkYtdProfitConsistency,
   describeExpectedPeriod,
   expectedOpeningPeriod,
   type DetectedBankAccount,
@@ -147,6 +151,148 @@ const taxRegistrationDone = ref(false)
 const completionModalVisible = ref(false)
 const completionMode = ref<OpeningCompletionMode>('posted')
 const zeroStartCompleted = ref(false)
+const healthBaseline = ref<OpeningHealthBaseline | null>(null)
+const previewBaseline = ref<OpeningHealthBaseline | null>(null)
+const previewBaselineLoading = ref(false)
+const previewAiLoading = ref(false)
+const baselineDrawerVisible = ref(false)
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewSeq = 0
+
+const activeBaseline = computed(() =>
+  isLocked.value ? healthBaseline.value : previewBaseline.value,
+)
+const isBaselinePreview = computed(() => !isLocked.value && Boolean(previewBaseline.value))
+
+function focusTitlesOf(baseline: OpeningHealthBaseline | null): string[] {
+  if (!baseline || baseline.status !== 'ready' || !Array.isArray(baseline.items)) return []
+  return baseline.items
+    .filter((item) => item.tier === 'focus')
+    .slice(0, 2)
+    .map((item) => (viewStore.isBoss ? item.bossTitle : item.accountingTitle))
+    .filter(Boolean)
+}
+
+function baselineScoreToneOf(
+  baseline: OpeningHealthBaseline | null,
+): 'healthy' | 'info' | 'attention' | 'high' | 'neutral' {
+  const level = baseline?.healthLevel
+  if (level === 'CLEAN_START' || level === 'HEALTHY') return 'healthy'
+  if (level === 'HEALTHY_WITH_FOCUS') return 'info'
+  if (level === 'ATTENTION') return 'attention'
+  if (level === 'HIGH_ATTENTION') return 'high'
+  return 'neutral'
+}
+
+function baselineFocusLineOf(baseline: OpeningHealthBaseline | null): string {
+  if (!baseline) return ''
+  const titles = focusTitlesOf(baseline)
+  if (titles.length === 0) return ''
+  const extra = baseline.counts.focus > titles.length ? `等 ${baseline.counts.focus} 项` : ''
+  return `${titles.join('、')}${extra}`
+}
+
+function clearPreviewBaseline() {
+  if (previewTimer) {
+    clearTimeout(previewTimer)
+    previewTimer = null
+  }
+  previewSeq += 1
+  previewBaseline.value = null
+  previewBaselineLoading.value = false
+  previewAiLoading.value = false
+}
+
+async function fetchPreviewBaseline() {
+  if (isLocked.value || !isBalanced.value || !authStore.currentCompanyId) {
+    clearPreviewBaseline()
+    return
+  }
+  const seq = ++previewSeq
+  previewBaselineLoading.value = true
+  previewAiLoading.value = false
+  const payload = {
+    fiscal_year: fiscalYear.value,
+    start_period: startPeriod.value,
+    items: balanceItems.value
+      .filter((i) => (Number(i.debit_balance) || 0) !== 0 || (Number(i.credit_balance) || 0) !== 0)
+      .map((i) => ({
+        account_code: i.account_code,
+        account_name: i.account_name,
+        debit_balance: Number(i.debit_balance) || 0,
+        credit_balance: Number(i.credit_balance) || 0,
+        partner_name: i.partner_name?.trim() || undefined,
+      })),
+    ytd_items: isMidYear.value
+      ? ytdItems.value
+          .filter((yi) => (Number(yi.debit_balance) || 0) !== 0 || (Number(yi.credit_balance) || 0) !== 0)
+          .map((yi) => ({
+            account_code: yi.account_code,
+            account_name: yi.account_name,
+            debit_balance: Number(yi.debit_balance) || 0,
+            credit_balance: Number(yi.credit_balance) || 0,
+          }))
+      : undefined,
+  }
+  try {
+    const res: any = await apiClient.post('/api/opening/health-baseline/preview', payload)
+    if (seq !== previewSeq) return
+    const nextBaseline = (res?.health_baseline as OpeningHealthBaseline | null) || null
+    previewBaseline.value = nextBaseline
+    previewBaselineLoading.value = false
+
+    // 确定性结果秒出后，异步叠加 AI 语义深度复核（不阻塞页面与锁账）
+    if (nextBaseline && nextBaseline.status === 'ready' && payload.items.length >= 3) {
+      previewAiLoading.value = true
+      try {
+        const aiRes: any = await apiClient.post('/api/opening/health-baseline/preview', {
+          ...payload,
+          use_ai: true,
+        })
+        if (seq === previewSeq && aiRes?.health_baseline?.aiReview && previewBaseline.value) {
+          previewBaseline.value = {
+            ...previewBaseline.value,
+            aiReview: aiRes.health_baseline.aiReview,
+          }
+        }
+      } catch {
+        // AI 深度复核失败静默降级，保留确定性体检结果
+      } finally {
+        if (seq === previewSeq) {
+          previewAiLoading.value = false
+        }
+      }
+    }
+  } catch {
+    // 预检为只读辅助能力，失败时不打断期初录入主流程
+  } finally {
+    if (seq === previewSeq) {
+      previewBaselineLoading.value = false
+    }
+  }
+}
+
+function schedulePreviewBaseline() {
+  if (isLocked.value || !isBalanced.value) {
+    clearPreviewBaseline()
+    return
+  }
+  if (previewTimer) clearTimeout(previewTimer)
+  previewTimer = setTimeout(() => {
+    previewTimer = null
+    void fetchPreviewBaseline()
+  }, 350)
+}
+
+function openBaselineDrawer() {
+  completionModalVisible.value = false
+  baselineDrawerVisible.value = true
+}
+
+function openPreviewBaselineDrawer() {
+  importModalVisible.value = false
+  baselineDrawerVisible.value = true
+}
 
 const showNextStepBanner = computed(() => isLocked.value || zeroStartCompleted.value)
 const hasOpeningPayroll = computed(() =>
@@ -349,6 +495,16 @@ const ytdTotalCredit = computed(() =>
 // 累计净利润 = 累计贷方(收入) - 累计借方(成本费用)
 const ytdNetProfit = computed(() =>
   Math.round((ytdTotalCredit.value - ytdTotalDebit.value) * 100) / 100
+)
+const ytdProfitCheck = computed(() =>
+  checkYtdProfitConsistency(balanceItems.value, ytdItems.value)
+)
+const hasOpeningYtdBlock = computed(() =>
+  isMidYear.value
+  && (
+    unmatchedYtdRows.value.length > 0
+    || (ytdProfitCheck.value.hasYtd && !ytdProfitCheck.value.consistent)
+  )
 )
 
 // 期初对账（只读）：年初快照 ↔ 期初余额。资产负债类的本年累计不落库，
@@ -556,7 +712,7 @@ const unmatchedMappingGroups = computed(() => {
   if (unmatchedYtdRows.value.length > 0) {
     groups.push({
       key: 'ytd',
-      title: `仅影响本年累计发生额（损益类 · ${unmatchedYtdRows.value.length} 项，不影响期初平衡）`,
+      title: `影响利润表本年累计与年底汇算（损益类 · ${unmatchedYtdRows.value.length} 项，必须完成映射，不可跳过）`,
       rows: unmatchedYtdRows.value,
     })
   }
@@ -959,6 +1115,7 @@ async function load() {
       serverLocked.value
       && items.value.some(i => (i.debit_balance || 0) > 0 || (i.credit_balance || 0) > 0)
     voucherNo.value = data.voucher_no || items.value.find(i => i.voucherRef)?.voucherRef || null
+    healthBaseline.value = (data.health_baseline as OpeningHealthBaseline | null) || null
 
     // 已保存的建账时间优先；没保存过就跟公司信息里的启用日期对齐，不要一律落到 1 月。
     // start_period 在没保存时是后端兜底的 "{year}-01"，不能当作用户选择。
@@ -1024,6 +1181,26 @@ function openSaveModal() {
       const oppLabel = side === 'debit' ? '贷方' : '借方'
       message.warning(
         `损益本年累计科目 ${label} 的${sideLabel}为负数（${value.toFixed(2)}），请将该行${sideLabel}改为 0，并在${oppLabel}填入 ${Math.abs(value).toFixed(2)} 后再提交`,
+      )
+      return
+    }
+    if (unmatchedYtdRows.value.length > 0) {
+      const sample = unmatchedYtdRows.value
+        .slice(0, 3)
+        .map(r => `${r.originalCode || ''} ${r.originalName || ''}`.trim())
+        .join('、')
+      const suffix = unmatchedYtdRows.value.length > 3 ? ' 等' : ''
+      importModalTab.value = 'mapping'
+      importModalVisible.value = true
+      message.warning(
+        `还有 ${unmatchedYtdRows.value.length} 项损益科目未完成映射（${sample}${suffix}），直接确认会导致利润表漏记发生额；请先完成映射并重算`,
+      )
+      return
+    }
+    if (ytdProfitCheck.value.hasYtd && !ytdProfitCheck.value.consistent) {
+      activeTab.value = 'ytd'
+      message.warning(
+        `${ytdStartMonth.value}-${Math.max(1, startMonthNum.value - 1)} 月损益累计净利润（¥${formatCurrency(ytdProfitCheck.value.ytdGrossNetProfit)}）与期初本年利润 3103（¥${formatCurrency(ytdProfitCheck.value.effective3103Net)}）相差 ¥${formatCurrency(Math.abs(ytdProfitCheck.value.diff))}，请核对损益明细与本年利润后再锁定`,
       )
       return
     }
@@ -1108,6 +1285,9 @@ async function confirmStepUpAction() {
       code.value = ''
       completionModalVisible.value = false
       zeroStartCompleted.value = false
+      baselineDrawerVisible.value = false
+      healthBaseline.value = null
+      clearPreviewBaseline()
       message.success('原期初凭证已红字冲销，现在可以重新编辑或导入期初余额')
       await load()
       await authStore.fetchProfile().catch(() => {})
@@ -1163,6 +1343,7 @@ async function confirmStepUpAction() {
                 opening_balance: Number(a.opening_balance) || 0,
               }))
             : undefined,
+        ai_review: previewBaseline.value?.aiReview || undefined,
       },
       {
         headers: {
@@ -1264,6 +1445,9 @@ watch(
     stepUpVisible.value = false
     completionModalVisible.value = false
     zeroStartCompleted.value = false
+    baselineDrawerVisible.value = false
+    healthBaseline.value = null
+    clearPreviewBaseline()
     taxRegistrationDone.value = false
     manualEntryExpanded.value = false
     importSummary.value = null
@@ -1289,6 +1473,27 @@ watch(
     }
   },
 )
+
+watch(
+  [
+    isLocked,
+    isBalanced,
+    totalDebit,
+    totalCredit,
+    ytdTotalDebit,
+    ytdTotalCredit,
+    startPeriod,
+    filledBalanceCount,
+  ],
+  () => {
+    schedulePreviewBaseline()
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  clearPreviewBaseline()
+})
 </script>
 
 <template>
@@ -1379,8 +1584,8 @@ watch(
           <NButton
             v-else
             size="medium"
-            :type="isBalanced ? 'primary' : 'default'"
-            :secondary="!isBalanced"
+            :type="isBalanced && !hasOpeningYtdBlock ? 'primary' : 'default'"
+            :secondary="!isBalanced || hasOpeningYtdBlock"
             :loading="saving"
             :disabled="!isBalanced"
             @click="openSaveModal"
@@ -1426,6 +1631,67 @@ watch(
         <NButton text type="primary" size="tiny" @click="goToSalarySetup">
           去录入员工
           <template #icon><i class="ri-arrow-right-line" /></template>
+        </NButton>
+      </div>
+    </div>
+
+    <!-- 期初健康基线常驻卡片（过账锁定且存在基线快照时展示） -->
+    <div
+      v-if="isLocked && healthBaseline"
+      class="opening-baseline-card"
+      role="region"
+      aria-label="期初健康基线快照"
+    >
+      <div class="baseline-card-left">
+        <div class="baseline-score-col">
+          <template v-if="healthBaseline.status === 'skipped'">
+            <span class="baseline-score-clean">干净起点</span>
+            <span class="baseline-score-label">期初健康基线</span>
+          </template>
+          <template v-else>
+            <div class="baseline-score-row">
+              <strong class="baseline-score-num" :class="`tone-${baselineScoreToneOf(healthBaseline)}`">
+                {{ healthBaseline.totalScore ?? '—' }}
+              </strong>
+              <span class="baseline-score-unit">/ 100</span>
+            </div>
+            <span class="baseline-score-label">期初健康分</span>
+          </template>
+        </div>
+        <div class="baseline-card-copy">
+          <div class="baseline-head-line">
+            <strong class="baseline-title">期初健康基线</strong>
+            <template v-if="healthBaseline.status === 'ready'">
+              <span class="baseline-stats">
+                <strong v-if="healthBaseline.counts.focus > 0" class="stat-focus">
+                  {{ healthBaseline.counts.focus }} 项待重点核对
+                </strong>
+                <span v-else class="stat-passed">未见重点风险</span>
+                <span class="stat-sep" aria-hidden="true">·</span>
+                <span>{{ healthBaseline.counts.notice }} 项常规提示</span>
+                <span class="stat-sep" aria-hidden="true">·</span>
+                <span>{{ healthBaseline.counts.passed }} 项通过</span>
+              </span>
+            </template>
+            <span class="baseline-meta">
+              启用前余额留痕
+              <template v-if="healthBaseline.aiReview?.findings?.length">
+                · 补充识别 {{ healthBaseline.aiReview.findings.length }} 项
+              </template>
+            </span>
+          </div>
+          <p v-if="baselineFocusLineOf(healthBaseline)" class="baseline-detail-line">
+            <span class="baseline-detail-label">主要问题：</span>{{ baselineFocusLineOf(healthBaseline) }}
+          </p>
+          <p v-else class="baseline-detail-line">
+            {{ viewStore.isBoss ? healthBaseline.summaryBoss : healthBaseline.summaryAccounting }}
+          </p>
+        </div>
+      </div>
+      <div class="baseline-card-actions">
+        <NButton size="small" @click="baselineDrawerVisible = true">
+          查看底稿
+          <template #icon><i class="ri-arrow-right-s-line" /></template>
         </NButton>
       </div>
     </div>
@@ -1570,26 +1836,35 @@ watch(
         <template v-if="isMidYear">
           <div class="metric-divider" />
           <div class="metric-item">
-            <template v-if="filledYtdCount > 0 && Math.abs(ytdNetProfit) < 0.01">
+            <template v-if="ytdProfitCheck.hasYtd">
               <span class="metric-label">
-                {{ ytdStartMonth }}-{{ Math.max(1, startMonthNum - 1) }}月损益累计
+                {{ ytdStartMonth }}-{{ Math.max(1, startMonthNum - 1) }}月损益累计净利润
               </span>
-              <span class="metric-value">
-                已填 {{ filledYtdCount }} 项
-                <small class="metric-sub-note">原账已结转至 3103</small>
+              <span
+                class="metric-value"
+                :class="ytdProfitCheck.ytdGrossNetProfit >= 0 ? 'text-income' : 'text-expense'"
+              >
+                {{ ytdProfitCheck.ytdGrossNetProfit >= 0 ? '+' : '-' }}¥ {{ formatCurrency(Math.abs(ytdProfitCheck.ytdGrossNetProfit)) }}
+                <small class="metric-sub-note">
+                  <template v-if="!ytdProfitCheck.consistent">
+                    与 3103 相差 ¥{{ formatCurrency(Math.abs(ytdProfitCheck.diff)) }}
+                  </template>
+                  <template v-else-if="Math.abs(ytdNetProfit) < 0.01">
+                    与期初 3103 一致
+                  </template>
+                  <template v-else>
+                    自动转入 3103
+                  </template>
+                </small>
               </span>
             </template>
             <template v-else>
               <span class="metric-label">
-                {{ viewStore.isBoss
-                  ? `${ytdStartMonth}-${Math.max(1, startMonthNum - 1)}月累计净利（自动结转）`
-                  : `${ytdStartMonth}-${Math.max(1, startMonthNum - 1)}月累计净损益（自动转入 3103）` }}
+                {{ ytdStartMonth }}-{{ Math.max(1, startMonthNum - 1) }}月损益累计
               </span>
-              <span
-                class="metric-value"
-                :class="ytdNetProfit >= 0 ? 'text-income' : 'text-expense'"
-              >
-                {{ ytdNetProfit >= 0 ? '+' : '' }}¥ {{ formatCurrency(ytdNetProfit) }}
+              <span class="metric-value">
+                待录入
+                <small class="metric-sub-note">未导 YTD 发生额</small>
               </span>
             </template>
           </div>
@@ -1601,6 +1876,28 @@ watch(
           <i class="ri-shield-check-line" />
           {{ viewStore.isBoss ? '初始余额已锁定' : '期初已过账锁定' }}
         </span>
+        <template v-else-if="isBalanced && hasOpeningYtdBlock">
+          <span class="verdict-badge badge-warning">
+            <i class="ri-error-warning-line" />
+            {{ unmatchedYtdRows.length > 0 ? `有 ${unmatchedYtdRows.length} 项损益待映射` : '损益累计与本年利润不平' }}
+          </span>
+          <NButton
+            v-if="unmatchedYtdRows.length > 0"
+            type="warning"
+            size="small"
+            @click="importModalTab = 'mapping'; importModalVisible = true"
+          >
+            去完成映射
+          </NButton>
+          <NButton
+            v-else
+            type="warning"
+            size="small"
+            @click="activeTab = 'ytd'"
+          >
+            核对损益累计
+          </NButton>
+        </template>
         <template v-else-if="isBalanced">
           <span class="verdict-badge badge-balanced">
             <i class="ri-checkbox-circle-line" />
@@ -1622,6 +1919,23 @@ watch(
       </div>
 
       <div
+        v-if="!isLocked && hasOpeningYtdBlock"
+        class="unmatched-impact-hint is-blocking"
+      >
+        <i class="ri-error-warning-line" />
+        <span v-if="unmatchedYtdRows.length > 0">
+          还有 {{ unmatchedYtdRows.length }} 项 {{ ytdStartMonth }}-{{ Math.max(1, startMonthNum - 1) }} 月损益科目未完成映射；
+          <template v-if="ytdProfitCheck.hasYtd && !ytdProfitCheck.consistent">
+            已导入损益净利润（¥{{ formatCurrency(ytdProfitCheck.ytdGrossNetProfit) }}）与期初本年利润 3103（¥{{ formatCurrency(ytdProfitCheck.effective3103Net) }}）相差 ¥{{ formatCurrency(Math.abs(ytdProfitCheck.diff)) }}。
+          </template>
+          请先在导入弹窗完成映射并重算，避免利润表漏记费用。
+        </span>
+        <span v-else>
+          {{ ytdStartMonth }}-{{ Math.max(1, startMonthNum - 1) }} 月损益累计净利润（¥{{ formatCurrency(ytdProfitCheck.ytdGrossNetProfit) }}）与期初本年利润 3103（¥{{ formatCurrency(ytdProfitCheck.effective3103Net) }}）相差 ¥{{ formatCurrency(Math.abs(ytdProfitCheck.diff)) }}，请核对损益累计与本年利润后再确认锁定。
+        </span>
+      </div>
+
+      <div
         v-if="!isLocked && !isBalanced && unmatchedBalanceImpact.count > 0"
         class="unmatched-impact-hint"
         :class="{ 'is-exact': diffExplainedByUnmatched }"
@@ -1636,6 +1950,74 @@ watch(
           ¥{{ formatCurrency(Math.abs(unmatchedBalanceImpact.net)) }}）未计入合计，其余差额仍需手工核对。
         </span>
       </div>
+    </div>
+
+    <!-- 锁账前只读预检：期初余额排查卡片（紧跟试算平衡栏，锁账前先看清历史问题） -->
+    <div
+      v-if="!isLocked && isBalanced && (previewBaselineLoading || previewBaseline)"
+      class="opening-baseline-card is-preview"
+      role="region"
+      aria-label="期初余额排查"
+    >
+      <div v-if="previewBaselineLoading && !previewBaseline" class="baseline-preview-loading">
+        <NSpin size="small" />
+        <span>正在核对当前导入的历史期初余额...</span>
+      </div>
+      <template v-else-if="previewBaseline">
+        <div class="baseline-card-left">
+          <div class="baseline-score-col">
+            <template v-if="previewBaseline.status === 'skipped'">
+              <span class="baseline-score-clean">干净起点</span>
+              <span class="baseline-score-label">期初余额排查</span>
+            </template>
+            <template v-else>
+              <div class="baseline-score-row">
+                <strong class="baseline-score-num" :class="`tone-${baselineScoreToneOf(previewBaseline)}`">
+                  {{ previewBaseline.totalScore ?? '—' }}
+                </strong>
+                <span class="baseline-score-unit">/ 100</span>
+              </div>
+              <span class="baseline-score-label">期初体检分</span>
+            </template>
+          </div>
+          <div class="baseline-card-copy">
+            <div class="baseline-head-line">
+              <strong class="baseline-title">期初余额排查</strong>
+              <template v-if="previewBaseline.status === 'ready'">
+                <span class="baseline-stats">
+                  <strong v-if="previewBaseline.counts.focus > 0" class="stat-focus">
+                    {{ previewBaseline.counts.focus }} 项待重点核对
+                  </strong>
+                  <span v-else class="stat-passed">未见重点风险</span>
+                  <span class="stat-sep" aria-hidden="true">·</span>
+                  <span>{{ previewBaseline.counts.notice }} 项常规提示</span>
+                  <span class="stat-sep" aria-hidden="true">·</span>
+                  <span>{{ previewBaseline.counts.passed }} 项通过</span>
+                </span>
+              </template>
+              <span class="baseline-meta">
+                锁账后自动留痕
+                <template v-if="previewAiLoading"> · 深度核对中...</template>
+                <template v-else-if="previewBaseline.aiReview?.findings?.length">
+                  · 补充识别 {{ previewBaseline.aiReview.findings.length }} 项
+                </template>
+              </span>
+            </div>
+            <p v-if="baselineFocusLineOf(previewBaseline)" class="baseline-detail-line">
+              <span class="baseline-detail-label">主要问题：</span>{{ baselineFocusLineOf(previewBaseline) }}
+            </p>
+            <p v-else class="baseline-detail-line">
+              {{ viewStore.isBoss ? previewBaseline.summaryBoss : previewBaseline.summaryAccounting }}
+            </p>
+          </div>
+        </div>
+        <div class="baseline-card-actions">
+          <NButton size="small" @click="baselineDrawerVisible = true">
+            查看明细
+            <template #icon><i class="ri-arrow-right-s-line" /></template>
+          </NButton>
+        </div>
+      </template>
     </div>
 
     <!-- 固定资产期初卡片接续与对账提示条 -->
@@ -2253,13 +2635,15 @@ watch(
       </div>
 
       <div v-else-if="importSummary" class="import-report-content">
-        <NAlert :type="importSummary.isBalanced ? 'success' : 'warning'" :bordered="false">
+        <NAlert :type="importSummary.isBalanced && unmatchedRows.length === 0 ? 'success' : 'warning'" :bordered="false">
           {{
-            importSummary.isBalanced
+            importSummary.isBalanced && unmatchedRows.length === 0
               ? (viewStore.isBoss
                   ? '导入成功且账已配平！核对无误后即可点击「确认并锁定期初」。'
                   : '导入成功且借贷已平衡！核对无误后即可生成期初凭证。')
-              : '已识别的数据已填入主表；请优先在「待确认映射」指定未匹配科目并重算，也可随时去主表手工调整。'
+              : importSummary.isBalanced && unmatchedRows.length > 0
+                ? `资产负债已平衡，但仍有 ${unmatchedRows.length} 项未匹配科目（含损益累计发生额）；请完成「待确认映射」并点击「按当前映射重新计算」，否则无法过账。`
+                : '已识别的数据已填入主表；请优先在「待确认映射」指定未匹配科目并重算，也可随时去主表手工调整。'
           }}
         </NAlert>
 
@@ -2305,6 +2689,47 @@ watch(
               }}
             </span>
           </div>
+        </div>
+
+        <!-- 导入弹窗内首屏：平衡后立即展示期初余额排查摘要 -->
+        <div
+          v-if="importSummary.isBalanced && (previewBaselineLoading || previewBaseline)"
+          class="import-baseline-card"
+        >
+          <div v-if="previewBaselineLoading && !previewBaseline" class="baseline-preview-loading">
+            <NSpin size="small" />
+            <span>正在核对导入的历史期初余额...</span>
+          </div>
+          <template v-else-if="previewBaseline">
+            <div class="baseline-strip-main">
+              <div class="baseline-strip-head">
+                <strong>期初余额排查</strong>
+                <span class="strip-score" :class="`tone-${baselineScoreToneOf(previewBaseline)}`">
+                  {{ previewBaseline.status === 'skipped' ? '干净起点' : `${previewBaseline.totalScore ?? '—'} 分` }}
+                </span>
+                <span class="stat-sep" aria-hidden="true">·</span>
+                <span class="strip-stat" :class="{ 'is-focus': previewBaseline.counts.focus > 0 }">
+                  {{ previewBaseline.counts.focus > 0 ? `${previewBaseline.counts.focus} 项待重点核对` : previewBaseline.levelLabel }}
+                </span>
+                <span class="baseline-meta">
+                  锁账后留痕
+                  <template v-if="previewAiLoading"> · 深度核对中...</template>
+                  <template v-else-if="previewBaseline.aiReview?.findings?.length">
+                    · 补充识别 {{ previewBaseline.aiReview.findings.length }} 项
+                  </template>
+                </span>
+              </div>
+              <p v-if="baselineFocusLineOf(previewBaseline)" class="baseline-strip-desc">
+                <span class="baseline-detail-label">主要问题：</span>{{ baselineFocusLineOf(previewBaseline) }}
+              </p>
+              <p v-else class="baseline-strip-desc">
+                {{ viewStore.isBoss ? previewBaseline.summaryBoss : previewBaseline.summaryAccounting }}
+              </p>
+            </div>
+            <NButton size="small" @click="openPreviewBaselineDrawer">
+              查看明细
+            </NButton>
+          </template>
         </div>
 
         <div
@@ -2439,10 +2864,11 @@ watch(
           <template v-if="periodCheck && !periodCheck.ok">
             <NButton @click="importModalVisible = false">放弃本次导入</NButton>
           </template>
-          <template v-else-if="importSummary && !importSummary.isBalanced">
-            <NButton @click="importModalVisible = false">保留已填数据，去主表手工调整</NButton>
+          <template v-else-if="unmatchedRows.length > 0">
+            <NButton @click="importModalVisible = false">
+              暂去主表查看（仍有 {{ unmatchedRows.length }} 项待映射）
+            </NButton>
             <NButton
-              v-if="unmatchedRows.length > 0"
               type="primary"
               :loading="loading"
               @click="reapplyMapping"
@@ -2450,15 +2876,10 @@ watch(
               按当前映射重新计算
             </NButton>
           </template>
+          <template v-else-if="importSummary && !importSummary.isBalanced">
+            <NButton @click="importModalVisible = false">保留已填数据，去主表手工调整</NButton>
+          </template>
           <template v-else>
-            <NButton
-              v-if="unmatchedRows.length > 0"
-              secondary
-              :loading="loading"
-              @click="reapplyMapping"
-            >
-              按当前映射重新计算
-            </NButton>
             <NButton type="primary" :disabled="!importSummary?.isBalanced" @click="importModalVisible = false">
               完成核对
             </NButton>
@@ -2500,10 +2921,10 @@ watch(
       <p class="step-up-note">
         <template v-if="stepUpMode === 'reset'">
           <template v-if="viewStore.isBoss">
-            确认后将解锁当前期初余额以便重新编辑或导入，系统底层会自动保留原期初的红字冲销记录以保证账目可追溯。
+            确认后将解锁当前期初余额以便重新编辑或导入，系统底层会自动保留原期初的红字冲销记录以保证账目可追溯；原期初健康基线快照也会随原凭证留痕归档，重新锁定期初后将自动生成新的健康基线。
           </template>
           <template v-else>
-            确认后系统将对当前已过账的<strong>期初凭证（含年中累计损益过渡凭证）</strong>生成红字冲销分录，并解除期初锁定以便重新编辑。
+            确认后系统将对当前已过账的<strong>期初凭证（含年中累计损益过渡凭证）</strong>生成红字冲销分录，并解除期初锁定以便重新编辑；原期初健康基线快照也会随原凭证留痕归档，重新锁定期初后将自动生成新的健康基线。
           </template>
         </template>
         <template v-else>
@@ -2544,6 +2965,33 @@ watch(
             <h3>{{ nextStepPlan.modalTitle }}</h3>
             <p>{{ nextStepPlan.modalSummary }}</p>
           </div>
+        </div>
+
+        <div
+          v-if="completionMode === 'posted' && healthBaseline"
+          class="opening-baseline-strip"
+        >
+          <div class="baseline-strip-main">
+            <div class="baseline-strip-head">
+              <strong>已留痕期初健康基线</strong>
+              <span class="strip-score" :class="`tone-${baselineScoreToneOf(healthBaseline)}`">
+                {{ healthBaseline.status === 'skipped' ? '干净起点' : `${healthBaseline.totalScore ?? '—'} 分` }}
+              </span>
+              <span class="stat-sep" aria-hidden="true">·</span>
+              <span class="strip-stat" :class="{ 'is-focus': healthBaseline.counts.focus > 0 }">
+                {{ healthBaseline.counts.focus > 0 ? `${healthBaseline.counts.focus} 项待重点核对` : healthBaseline.levelLabel }}
+              </span>
+            </div>
+            <p v-if="baselineFocusLineOf(healthBaseline)" class="baseline-strip-desc">
+              <span class="baseline-detail-label">主要问题：</span>{{ baselineFocusLineOf(healthBaseline) }}
+            </p>
+            <p v-else class="baseline-strip-desc">
+              {{ viewStore.isBoss ? healthBaseline.summaryBoss : healthBaseline.summaryAccounting }}
+            </p>
+          </div>
+          <NButton size="small" @click="openBaselineDrawer">
+            查看底稿
+          </NButton>
         </div>
 
         <div class="opening-next-cards">
@@ -2617,6 +3065,16 @@ watch(
         </div>
       </template>
     </NModal>
+
+    <OpeningHealthBaselineDrawer
+      v-model:show="baselineDrawerVisible"
+      :baseline="activeBaseline"
+      :is-preview="isBaselinePreview"
+      :ai-loading="isBaselinePreview && previewAiLoading"
+      :is-boss="viewStore.isBoss"
+      :company-name="currentCompany?.name || ''"
+      :voucher-no="voucherNo || ''"
+    />
     </div>
   </div>
 </template>
@@ -2935,6 +3393,10 @@ watch(
   background: var(--solo-expense-bg);
   color: var(--solo-expense);
 }
+.badge-warning {
+  background: var(--solo-warning-bg);
+  color: var(--solo-warning);
+}
 .unmatched-impact-hint {
   flex-basis: 100%;
   display: flex;
@@ -2950,6 +3412,10 @@ watch(
 .unmatched-impact-hint.is-exact {
   background: var(--solo-bg-blue-soft);
   color: var(--solo-primary);
+}
+.unmatched-impact-hint.is-blocking {
+  background: var(--solo-warning-bg);
+  color: var(--solo-warning);
 }
 .badge-empty {
   background: var(--solo-bg-soft);
@@ -2996,7 +3462,6 @@ watch(
   align-items: center;
   padding: 12px 20px;
   background: var(--solo-bg-card);
-  border-left: 3px solid var(--solo-primary);
 }
 .fa-notice-left {
   display: flex;
@@ -3635,9 +4100,8 @@ watch(
   padding: 14px 18px;
   margin-bottom: 16px;
   border: 1px solid var(--solo-border);
-  border-left: 3px solid var(--solo-primary);
-  border-radius: var(--solo-radius-control);
-  background: var(--solo-bg-blue-soft);
+  border-radius: var(--solo-radius-lg);
+  background: var(--solo-bg-card);
 }
 .opening-ready-left {
   display: flex;
@@ -3888,11 +4352,196 @@ watch(
   font-size: 12px;
   color: var(--solo-expense);
 }
+/* 期初健康基线 / 排查卡片（Flat-at-Rest 克制金融风格） */
+.opening-baseline-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius-lg);
+  background: var(--solo-bg-card);
+}
+.baseline-card-left {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex: 1;
+  min-width: 260px;
+}
+.baseline-score-col {
+  min-width: 84px;
+  padding-right: 18px;
+  border-right: 1px solid var(--solo-border-light);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.baseline-score-row {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.baseline-score-num {
+  font-size: 26px;
+  line-height: 1.05;
+  font-weight: 700;
+  color: var(--solo-text-primary);
+}
+.baseline-score-unit {
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
+}
+.baseline-score-clean {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--solo-income);
+}
+.baseline-score-label {
+  font-size: 11px;
+  color: var(--solo-text-muted);
+}
+.tone-healthy {
+  color: var(--solo-income);
+}
+.tone-info {
+  color: var(--solo-primary);
+}
+.tone-attention {
+  color: var(--solo-warning);
+}
+.tone-high {
+  color: var(--solo-expense);
+}
+.tone-neutral {
+  color: var(--solo-text-primary);
+}
+.baseline-card-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.baseline-head-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+}
+.baseline-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--solo-text-primary);
+}
+.baseline-stats {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.baseline-stats .stat-focus {
+  font-weight: 600;
+  color: var(--solo-expense);
+}
+.baseline-stats .stat-passed {
+  font-weight: 500;
+  color: var(--solo-income);
+}
+.stat-sep {
+  color: var(--solo-border);
+}
+.baseline-meta {
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
+}
+.baseline-detail-line {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--solo-text-secondary);
+}
+.baseline-detail-label {
+  color: var(--solo-text-muted);
+}
+.baseline-card-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.baseline-preview-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+}
+.opening-baseline-strip,
+.import-baseline-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 14px;
+  border-radius: var(--solo-radius);
+  border: 1px solid var(--solo-border);
+  background: var(--solo-bg-page);
+}
+.baseline-strip-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.baseline-strip-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--solo-text-primary);
+}
+.strip-score {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.strip-stat {
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.strip-stat.is-focus {
+  font-weight: 600;
+  color: var(--solo-expense);
+}
+.baseline-strip-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--solo-text-secondary);
+}
 @media (max-width: 760px) {
   .import-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .opening-next-card {
+  .baseline-score-col {
+    border-right: none;
+    padding-right: 0;
+  }
+  .opening-next-card,
+  .opening-baseline-strip,
+  .import-baseline-card {
     flex-direction: column;
     align-items: flex-start;
   }

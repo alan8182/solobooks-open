@@ -102,8 +102,75 @@ export function isReversalVoucher(entry: Entry): boolean {
   return entry.entryType === 'reversal' || Boolean(raw.isReversal) || Boolean(raw.reversalOf)
 }
 
+/** 是否允许在记账凭证页直接发起红字冲销（仅已过账且非冲销/期初/结转凭证）。 */
+export function canReverseVoucher(entry: Entry | null | undefined): boolean {
+  if (!entry) return false
+  if (entry.voucherStatus !== 'posted') return false
+  if (isReversalVoucher(entry)) return false
+  if (isClosingVoucher(entry)) return false
+  if (entry.entryType === 'opening') return false
+  return true
+}
+
+/** 发票凭证红冲后，后端会解除发票绑定、发票退回待重新入账的统一说明。 */
+export const INVOICE_REVERSAL_RELEASE_NOTICE =
+  '红冲只冲销凭证本身，发票会解除入账绑定并退回「待重新入账」列表；电子原件仍保留在发票上，可直接重新入账，无需重新导入。'
+
+/**
+ * 手动红冲这张凭证是否会解除发票绑定。
+ *
+ * 仅手动冲销路由会 release 发票（reverse_journal 的 release_invoice_binding=True）：
+ * 保留发票台账行、entry_id 置空并写入重记快照、来源单置 void，用户可在
+ * 「发票台账」一键重新入账。历史数据可能只有 ``source`` 或发票号而没有
+ * ``sourceType``，因此两个信号都认。
+ */
+export function manualReversalReleasesInvoice(entry: Entry | null | undefined): boolean {
+  if (!entry) return false
+  if (isReversalVoucher(entry)) return false
+  const raw = entry as unknown as Record<string, unknown>
+  const source = String(entry.sourceType || raw.source || '').trim()
+  return source === 'invoice_import' || Boolean(entry.invoiceNumber)
+}
+
+/** 内部调账 / 科目重分类凭证（无外部发票或银行收支单据流转） */
+export function isAdjustmentVoucher(entry: Entry): boolean {
+  const raw = entry as unknown as Record<string, unknown>
+  const source = String(entry.sourceType || raw.source || '').trim()
+  const category = String(entry.category || '').trim()
+  return (
+    source === 'reclassification' ||
+    source === 'manual_adjustment' ||
+    source === 'agent_manual_adjustment' ||
+    category === '科目重分类' ||
+    category === '科目调账'
+  )
+}
+
+/** 开票/单据结论：优先 invoiceTrackingStatus，缺失时回落 billingStatus 的同语义旧值。
+ *  reconciled 只表示银行对账，不是开票结论。 */
+const INVOICE_TRACKING_VALUES = new Set([
+  'no_document',
+  'no_invoice',
+  'has_invoice',
+  'issued',
+  'has_receipt',
+])
+
+export function effectiveInvoiceStatus(entry: Entry): string {
+  const raw = entry as unknown as Record<string, unknown>
+  const tracking = String(raw.invoiceTrackingStatus || raw.invoice_tracking_status || '').trim()
+  if (tracking) return tracking
+  const legacy = String(entry.billingStatus || '').trim()
+  return INVOICE_TRACKING_VALUES.has(legacy) ? legacy : ''
+}
+
 /** 是否有发票或收据等有效单据 */
 export function hasVoucherDocument(entry: Entry): boolean {
+  const raw = entry as unknown as Record<string, unknown>
+  const tracking = String(raw.invoiceTrackingStatus || raw.invoice_tracking_status || '').trim()
+  if (tracking) {
+    return tracking !== 'no_document' && tracking !== 'no_invoice'
+  }
   return Boolean(
     entry.billingStatus &&
     entry.billingStatus !== 'no_document' &&
@@ -113,7 +180,10 @@ export function hasVoucherDocument(entry: Entry): boolean {
 
 /** 单据状态中文标签 */
 export function voucherDocumentStatusLabel(entry: Entry): string {
-  if (entry.direction === 'income' && entry.billingStatus === 'no_invoice') {
+  if (isAdjustmentVoucher(entry)) {
+    return '内部调账'
+  }
+  if (entry.direction === 'income' && effectiveInvoiceStatus(entry) === 'no_invoice') {
     return '未开票收入'
   }
   return hasVoucherDocument(entry) ? '已有单据' : '待补单据'
@@ -201,9 +271,9 @@ export function filterAndSortVouchers(
     }
 
     if (filters.billingStatus === 'no_invoice') {
-      if (entry.direction !== 'income' || entry.billingStatus !== 'no_invoice') return false
+      if (entry.direction !== 'income' || effectiveInvoiceStatus(entry) !== 'no_invoice') return false
     } else if (filters.billingStatus === 'pending') {
-      if (hasVoucherDocument(entry)) return false
+      if (hasVoucherDocument(entry) || isAdjustmentVoucher(entry)) return false
     } else if (filters.billingStatus === 'complete') {
       if (!hasVoucherDocument(entry)) return false
     }
@@ -256,8 +326,8 @@ export function summarizeVouchers(
 
   for (const entry of entries) {
     if (!isPostedVoucher(entry)) pendingPostCount += 1
-    if (!hasVoucherDocument(entry)) pendingDocCount += 1
-    if (entry.direction === 'income' && entry.billingStatus === 'no_invoice') {
+    if (!hasVoucherDocument(entry) && !isAdjustmentVoucher(entry)) pendingDocCount += 1
+    if (entry.direction === 'income' && effectiveInvoiceStatus(entry) === 'no_invoice') {
       uninvoicedCount += 1
     }
 

@@ -119,6 +119,33 @@ vi.mock('@/api/accounting', () => ({
   getAvailablePeriods: vi.fn(async () => ({ months: [] })),
 }))
 
+// 分户余额是报表页的补充信息，单独异步加载；测试里固定返回空账户，避免真实网络请求
+vi.mock('@/api/bankAccounts', () => ({
+  fetchCashAccountsSummary: vi.fn(async () => ({
+    month: '2026-10',
+    totalBookBalance: 150000,
+    totalBookBalanceText: '150,000.00',
+    bankTotalBookBalance: 150000,
+    bankTotalBookBalanceText: '150,000.00',
+    bankTotalActualBalance: 150000,
+    bankTotalActualBalanceText: '150,000.00',
+    unassignedBankBookBalance: 0,
+    unassignedBankBookBalanceText: '0.00',
+    inTransitBalance: 0,
+    inTransitBalanceText: '0.00',
+    otherClearingBalance: 0,
+    otherClearingBalanceText: '0.00',
+    unmatchedBankCount: 0,
+    allBankReconciled: true,
+    hasBankStatements: true,
+    latestBankDate: '2026-10-31',
+    isMultiBankAccount: false,
+    alipayConfigured: false,
+    wechatConfigured: false,
+    accounts: [],
+  })),
+}))
+
 vi.mock('naive-ui', async (importOriginal) => ({
   ...await importOriginal<typeof import('naive-ui')>(),
   useMessage: () => ({

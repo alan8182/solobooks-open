@@ -119,6 +119,10 @@ async def get_company_role(session, *, user_id: str, company_id: str) -> str | N
     ).first()
     if owner is not None and owner[0] == user_id:
         return "owner"
+    from services.firm_service import is_firm_admin_for_company
+
+    if await is_firm_admin_for_company(session, user_id=user_id, company_id=company_id):
+        return "accountant"
     return None
 
 

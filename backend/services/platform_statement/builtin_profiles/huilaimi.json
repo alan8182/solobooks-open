@@ -1,0 +1,72 @@
+{
+  "key": "huilaimi",
+  "label": "汇来米",
+  "version": 1,
+  "match": {
+    "extensions": ["xlsx", "csv", "tsv"],
+    "keywords": ["汇来米", "huilaimi"],
+    "sheet": {
+      "required_headers": ["交易时间", "订单号", "交易金额", "结算金额"],
+      "any_of": [["手续费", "实收/实退金额"]],
+      "header_scan_rows": 20
+    }
+  },
+  "columns": {
+    "occurred_at": ["交易时间", "交易日期", "支付时间"],
+    "settled_at": ["入账日期", "入账时间", "结算日期"],
+    "settlement_batch": ["结算批次", "批次号"],
+    "order_no": ["订单号", "平台订单号", "交易流水号"],
+    "merchant_order_no": ["商户订单号"],
+    "trade_no": ["支付源订单号", "渠道订单号", "微信订单号", "支付宝交易号"],
+    "refund_no": ["退款单号", "退款订单号"],
+    "gross_amount": ["交易金额", "订单金额"],
+    "fee_amount": ["手续费"],
+    "net_amount": ["结算金额", "应结金额", "入账金额"],
+    "channel": ["交易类型", "支付方式", "收款方式"],
+    "status": ["交易状态", "状态"],
+    "store": ["门店名称"],
+    "merchant_account": ["商户号"],
+    "description": ["描述", "商品名称", "备注"]
+  },
+  "transforms": {
+    "date_formats": [
+      "%Y-%m-%d %H:%M:%S",
+      "%Y-%m-%d",
+      "%Y/%m/%d %H:%M:%S",
+      "%Y/%m/%d",
+      "%Y年%m月%d日"
+    ],
+    "amount_strip": ["¥", "￥", ",", "，"],
+    "status_map": {
+      "收款成功": "sale",
+      "支付成功": "sale",
+      "交易成功": "sale",
+      "退款成功": "refund",
+      "部分退款": "refund",
+      "已退款": "refund",
+      "交易关闭": "void",
+      "已关闭": "void",
+      "已撤销": "void",
+      "支付失败": "void"
+    },
+    "refund_keywords": ["退款"],
+    "negative_is_refund": true
+  },
+  "dedup": {
+    "fields": ["order_no"]
+  },
+  "accounting": {
+    "clearing_code": "1012099",
+    "clearing_name": "其他平台待结算",
+    "source": "huilaimi_bill",
+    "settlement_source": "huilaimi_settlement",
+    "supports_partner_detail": true
+  },
+  "reconciliation": {
+    "bank_keywords": ["汇来米", "合利宝", "Huilaimi"]
+  },
+  "period": {
+    "sheet_title_regex": "(\\d{4})(\\d{2})(\\d{2})\\s*-\\s*(\\d{4})(\\d{2})(\\d{2})"
+  },
+  "currency": "CNY"
+}

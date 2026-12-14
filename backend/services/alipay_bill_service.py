@@ -26,9 +26,10 @@ from typing import Any, Dict, List, Set
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.money import ZERO
-from db.models import PlatformBillReviewItem
+from core.money import ZERO, money, money_text
+from db.models import PlatformAccountSnapshot, PlatformBillReviewItem
 from db.session import session_scope
 from services.account_mapper import (
     CATEGORY_TO_ACCOUNT,
@@ -460,8 +461,11 @@ def _build_summary(
     fee_total: Decimal,
     revenue_total: Decimal,
     net_total: Decimal,
+    closing_balance: Decimal | None = None,
+    closing_balance_date: str = "",
+    monthly_balances: List[Dict[str, str]] | None = None,
 ) -> Dict[str, Any]:
-    return {
+    summary: Dict[str, Any] = {
         "platform": ALIPAY_PLATFORM,
         "billType": bill_type,
         "periodStart": period_start.isoformat() if period_start else "",
@@ -485,6 +489,12 @@ def _build_summary(
         "商家实收合计": received_net,
         "净结算合计": net_total,
     }
+    if closing_balance is not None:
+        summary["closingBalance"] = money_text(closing_balance)
+        summary["closingBalanceDate"] = closing_balance_date
+    if monthly_balances:
+        summary["monthlyBalances"] = monthly_balances
+    return summary
 
 
 def _parse_alipay_trade_bill(
@@ -707,6 +717,8 @@ def _parse_alipay_fund_bill(
     success_by_trade_no: Dict[str, Dict[str, Any]] = {}
     success_merchant_orders: Dict[str, str] = {}
     fee_candidates: List[Dict[str, Any]] = []
+    has_balance_col = _FUND_COL["balance"] in col_index
+    balance_rows: List[Dict[str, Any]] = []
 
     def _append_review_item(
         *,
@@ -783,6 +795,19 @@ def _parse_alipay_fund_bill(
         expense = _money(cell(cells, _FUND_COL["expense"]))
         raw_income_total = _money(raw_income_total + income)
         raw_expense_total = _money(raw_expense_total + expense)
+
+        occurred_on_probe = occurred_at[:10]
+        if has_balance_col and re.fullmatch(r"\d{4}-\d{2}-\d{2}", occurred_on_probe):
+            raw_bal = cell(cells, _FUND_COL["balance"])
+            if raw_bal != "":
+                balance_rows.append({
+                    "occurred_at": occurred_at,
+                    "occurred_on": occurred_on_probe,
+                    "row_no": row_no,
+                    "income": income,
+                    "expense": abs(expense) if expense != ZERO else ZERO,
+                    "balance": _money(raw_bal),
+                })
 
         if business_type == "账户开户" and income == ZERO and expense == ZERO:
             continue
@@ -1014,6 +1039,13 @@ def _parse_alipay_fund_bill(
     net_total = _money(received_net - fee_total)
 
     period_start, period_end = _build_period_range(meta, valid, review_items)
+    monthly_balances = _extract_monthly_closing_balances(balance_rows)
+    closing_balance: Decimal | None = None
+    closing_balance_date = ""
+    if monthly_balances:
+        last_mb = monthly_balances[-1]
+        closing_balance = _money(last_mb["closingBalance"])
+        closing_balance_date = last_mb["asOfDate"]
     summary = _build_summary(
         bill_type="fund",
         meta=meta,
@@ -1029,6 +1061,9 @@ def _parse_alipay_fund_bill(
         fee_total=fee_total,
         revenue_total=received_net,
         net_total=net_total,
+        closing_balance=closing_balance,
+        closing_balance_date=closing_balance_date,
+        monthly_balances=monthly_balances,
     )
 
     if valid or skipped_withdrawal_count > 0 or review_items:
@@ -2436,3 +2471,191 @@ async def list_alipay_bill_records(company_id: str, month: str) -> Dict[str, Any
         item["subsidy"] = float(item["subsidy"])
         item["settledAmount"] = float(item["settledAmount"])
     return {"month": month, "platform": ALIPAY_PLATFORM, "items": items, "summary": summary}
+
+
+def _order_balance_rows_chronologically(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按时间升序排列资金账单余额行；同秒多行时通过余额链连续性还原末笔真实顺序。"""
+    if len(rows) <= 1:
+        return list(rows)
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(str(row.get("occurred_at") or ""), []).append(row)
+
+    ordered: List[Dict[str, Any]] = []
+    prev_bal: Decimal | None = None
+    tol = Decimal("0.01")
+    for ts in sorted(groups):
+        bucket = sorted(groups[ts], key=lambda item: int(item.get("row_no") or 0))
+        if len(bucket) == 1:
+            ordered.append(bucket[0])
+            prev_bal = money(bucket[0]["balance"])
+            continue
+
+        asc = bucket
+        desc = list(reversed(bucket))
+
+        def _chain_score(seq: List[Dict[str, Any]]) -> int:
+            score = 0
+            cur_prev = prev_bal
+            for item in seq:
+                net = money(item["income"]) - money(item["expense"])
+                bal = money(item["balance"])
+                if cur_prev is not None and abs((cur_prev + net) - bal) <= tol:
+                    score += 1
+                cur_prev = bal
+            return score
+
+        chosen = asc if _chain_score(asc) >= _chain_score(desc) else desc
+        ordered.extend(chosen)
+        prev_bal = money(chosen[-1]["balance"])
+    return ordered
+
+
+def _extract_monthly_closing_balances(balance_rows: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """提取每个自然月最后一笔资金动账后的期末账户余额。"""
+    if not balance_rows:
+        return []
+    ordered = _order_balance_rows_chronologically(balance_rows)
+    by_month: Dict[str, Dict[str, Any]] = {}
+    for row in ordered:
+        occurred_on = str(row.get("occurred_on") or "")[:10]
+        if len(occurred_on) >= 7:
+            by_month[occurred_on[:7]] = row
+    return [
+        {
+            "month": month_key,
+            "asOfDate": str(by_month[month_key]["occurred_on"])[:10],
+            "closingBalance": money_text(by_month[month_key]["balance"]),
+        }
+        for month_key in sorted(by_month)
+    ]
+
+
+def _serialize_platform_snapshot(row: PlatformAccountSnapshot) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "companyId": row.company_id,
+        "platform": row.platform,
+        "month": row.period_month,
+        "asOfDate": row.as_of_date or "",
+        "closingBalance": float(money(row.closing_balance)),
+        "closingBalanceText": money_text(row.closing_balance),
+        "source": row.source or "manual",
+        "accountLabel": row.account_label or "",
+        "note": row.note or "",
+        "updatedBy": row.updated_by or "",
+        "updatedAt": row.updated_at.isoformat() if row.updated_at else "",
+    }
+
+
+async def upsert_platform_balance_snapshot(
+    company_id: str,
+    *,
+    platform: str,
+    period_month: str,
+    closing_balance: Any,
+    as_of_date: str = "",
+    source: str = "manual",
+    account_label: str = "",
+    note: str = "",
+    updated_by: str = "",
+    session: AsyncSession | None = None,
+) -> Dict[str, Any]:
+    """保存或更新三方资金账户（企业支付宝 / 微信商户号）月末实有余额快照（幂等）。"""
+    clean_platform = str(platform or "").strip().lower()
+    if clean_platform not in ("alipay", "wechat"):
+        raise ValueError("platform 仅支持 alipay 或 wechat")
+    clean_month = str(period_month or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}", clean_month):
+        raise ValueError("month 格式必须为 YYYY-MM")
+    clean_balance = money(closing_balance)
+    clean_source = "fund_bill" if str(source or "").strip().lower() == "fund_bill" else "manual"
+    clean_as_of = str(as_of_date or "").strip()[:16]
+    clean_label = str(account_label or "").strip()[:128]
+    clean_note = str(note or "").strip()
+    clean_user = str(updated_by or "").strip()[:128]
+
+    async def _run(s: AsyncSession) -> Dict[str, Any]:
+        if clean_user:
+            await ensure_tenant(s, company_id, clean_user)
+        existing = (
+            await s.execute(
+                select(PlatformAccountSnapshot).where(
+                    PlatformAccountSnapshot.company_id == company_id,
+                    PlatformAccountSnapshot.platform == clean_platform,
+                    PlatformAccountSnapshot.period_month == clean_month,
+                )
+            )
+        ).scalar_one_or_none()
+        now = datetime.now(timezone.utc)
+        if existing is not None:
+            existing.closing_balance = clean_balance
+            if clean_as_of:
+                existing.as_of_date = clean_as_of
+            existing.source = clean_source
+            if clean_label:
+                existing.account_label = clean_label
+            if note is not None and clean_note != "":
+                existing.note = clean_note
+            elif clean_source == "manual":
+                existing.note = clean_note
+            if clean_user:
+                existing.updated_by = clean_user
+            existing.updated_at = now
+            await s.flush()
+            return _serialize_platform_snapshot(existing)
+
+        created = PlatformAccountSnapshot(
+            id=f"pas-{uuid4().hex[:16]}",
+            company_id=company_id,
+            platform=clean_platform,
+            period_month=clean_month,
+            as_of_date=clean_as_of,
+            closing_balance=clean_balance,
+            source=clean_source,
+            account_label=clean_label,
+            note=clean_note,
+            updated_by=clean_user,
+            created_at=now,
+            updated_at=now,
+        )
+        s.add(created)
+        await s.flush()
+        return _serialize_platform_snapshot(created)
+
+    if session is not None:
+        return await _run(session)
+    async with session_scope() as scoped:
+        return await _run(scoped)
+
+
+async def list_platform_balance_snapshots(
+    company_id: str,
+    *,
+    up_to_month: str | None = None,
+    session: AsyncSession | None = None,
+) -> Dict[str, Dict[str, Any]]:
+    """获取各三方平台截至目标月的最新期末实有余额快照（当月优先，否则取最近一期）。"""
+    clean_month = str(up_to_month or "").strip()
+
+    async def _run(s: AsyncSession) -> Dict[str, Dict[str, Any]]:
+        stmt = select(PlatformAccountSnapshot).where(
+            PlatformAccountSnapshot.company_id == company_id
+        )
+        if clean_month and re.fullmatch(r"\d{4}-\d{2}", clean_month):
+            stmt = stmt.where(PlatformAccountSnapshot.period_month <= clean_month)
+        stmt = stmt.order_by(PlatformAccountSnapshot.period_month.desc())
+        rows = (await s.execute(stmt)).scalars().all()
+        result: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            if row.platform in result:
+                continue
+            item = _serialize_platform_snapshot(row)
+            item["isPriorMonth"] = bool(clean_month and row.period_month < clean_month)
+            result[row.platform] = item
+        return result
+
+    if session is not None:
+        return await _run(session)
+    async with session_scope() as scoped:
+        return await _run(scoped)

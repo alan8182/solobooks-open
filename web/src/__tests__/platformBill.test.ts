@@ -12,8 +12,19 @@ import {
   formatReviewVoucherLines,
   getReviewSelectOptions,
   parseReviewOptionValue,
+  platformBillLabel,
   resolvePlatformReviewCardState,
 } from '@/utils/platformBill'
+
+describe('platformBillLabel（平台展示名）', () => {
+  it('覆盖微信/支付宝/汇来米，未知平台回退通用名', () => {
+    expect(platformBillLabel('wechat')).toBe('微信支付')
+    expect(platformBillLabel('alipay')).toBe('支付宝')
+    expect(platformBillLabel('huilaimi')).toBe('汇来米')
+    expect(platformBillLabel('')).toBe('平台账单')
+    expect(platformBillLabel(undefined)).toBe('平台账单')
+  })
+})
 
 describe('emptyBillWarning（空账单提示）', () => {
   it('支付宝单日账单点名具体日期，不再误导成格式错误', () => {

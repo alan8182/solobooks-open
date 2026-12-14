@@ -152,6 +152,15 @@ R_DEFS = [
     ("R-08", "预收款未及时确认收入", "credit", 12),
     ("R-09", "实收资本实缴体现", "credit", 8),
     ("R-10", "存货负数（负库存）异常", "voucher", 14),
+    ("R-11", "业务招待费税前扣除限额", "voucher", 12),
+    ("R-12", "增值税科目口径与方向核对", "voucher", 12),
+    ("R-13", "小规模 500 万营收临界预警", "governance", 12),
+    ("R-15", "往来科目反向余额（借贷倒挂）", "voucher", 12),
+    ("R-16", "同科目借贷等额未对冲（疑似串户）", "governance", 10),
+    ("R-17", "往来科目缺失客商辅助核算", "governance", 6),
+    ("R-18", "大额预付账款占比异常", "capital", 10),
+    ("R-19", "累计亏损与所有者权益侵蚀", "credit", 10),
+    ("R-20", "零散小额往来尾差长期挂账", "governance", 6),
 ]
 
 
@@ -205,6 +214,8 @@ def _normalize_rows(rows: Any) -> List[Dict[str, Any]]:
             "name": name,
             "debit": side(("debit_balance", "debit", "opening_debit")),
             "credit": side(("credit_balance", "credit", "opening_credit")),
+            "ytd_debit": _money(row["ytd_debit"]) if row.get("ytd_debit") not in (None, "") else Decimal(0),
+            "ytd_credit": _money(row["ytd_credit"]) if row.get("ytd_credit") not in (None, "") else Decimal(0),
         })
     numeric = sorted(c for c in codes if re.fullmatch(r"\d{4,}", c))
     if any(b.startswith(a) for a, b in zip(numeric, numeric[1:])):
@@ -345,12 +356,17 @@ def evaluate_balance_rules(
     *,
     company_type: Optional[str] = None,
     accounting_standard: Optional[str] = None,
+    vat_type: Optional[str] = None,
+    partner_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     rows = _normalize_rows(rows)
     answers = _answers(answers)
     total_debit = sum((r["debit"] for r in rows), Decimal(0))
     total_credit = sum((r["credit"] for r in rows), Decimal(0))
-    nonzero = any(r["debit"] != 0 or r["credit"] != 0 for r in rows)
+    nonzero = any(
+        r["debit"] != 0 or r["credit"] != 0 or r["ytd_debit"] != 0 or r["ytd_credit"] != 0
+        for r in rows
+    )
 
     def select(prefixes: tuple[str, ...], names: tuple[str, ...]) -> List[Dict[str, Any]]:
         return [r for r in rows if r["code"].startswith(prefixes) or any(n in r["name"] for n in names)]
@@ -464,8 +480,9 @@ def evaluate_balance_rules(
     else:
         checks.append(_make_check("R-03", "未分配利润异常做平", "credit", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
 
-    # R-07: 库存现金过高（白条抵库信号）
+    # R-07: 库存现金过高（白条抵库信号）与现金高于银行存款倒挂
     cash_amt = net(cash)
+    bank_amt = net(select(("1002",), ("银行存款",)))
     if not nonzero:
         checks.append(_make_check("R-07", "库存现金过高风险", "capital", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
     elif cash_amt > Decimal("50000"):
@@ -476,6 +493,15 @@ def evaluate_balance_rules(
             severity="HIGH", pain_title="账面现金虚高（白条抵库信号）：疑似漏记支出或股东支用",
             amount_text=_fmt_yuan(cash_amt), legal_basis="现金盘点与账实相符基本规范",
             cta="盘点清理现金账", route="/mine/legacy-import",
+        ))
+    elif cash_amt >= Decimal("10000") and cash_amt > bank_amt:
+        checks.append(_make_check(
+            "R-07", "库存现金过高风险", "capital", "RISK",
+            f"账面「库存现金」{_fmt_yuan(cash_amt)} 高于「银行存款」{_fmt_yuan(bank_amt)}。常见于历史私户代收付或零星现金支出未及时入账。",
+            [], "结合实际现金盘点与零星经营票据，在后续月份规范清理现金挂账。", "科目余额表", 10,
+            severity="MEDIUM", pain_title="现金高于银行存款倒挂：疑有私户代收付或白条未报",
+            amount_text=_fmt_yuan(cash_amt), legal_basis="现金盘点与账实相符基本规范",
+            cta="核对现金与银行流水", route="/mine/legacy-import",
         ))
     else:
         checks.append(_make_check("R-07", "库存现金过高风险", "capital", "PASS", f"库存现金余额 {_fmt_yuan(cash_amt)}，在合理区间内", [], "保持现金账实一致。", "科目余额表"))
@@ -586,6 +612,310 @@ def evaluate_balance_rules(
     else:
         checks.append(_make_check("R-05", "研发费用辅助账归集", "governance", "NA", "未提供研发活动信息，本项不涉及", [], "如有技术研发投入建议建辅助账节税。", "科目余额表"))
 
+    # R-11: 业务招待费超营收 5‰ 税前扣除参考线（优先读本年累计发生额，回退末行净额）
+    rev_rows = select(("5001", "6001", "5051", "6051"), ("主营业务收入", "其他业务收入"))
+    ent_rows = select(("5602002", "6602002"), ("业务招待费",))
+    revenue = sum(
+        (
+            r["ytd_credit"] if (r["ytd_credit"] > 0 or r["ytd_debit"] > 0) else max(Decimal(0), r["credit"] - r["debit"])
+            for r in rev_rows
+        ),
+        Decimal(0),
+    )
+    entertainment = sum(
+        (
+            r["ytd_debit"] if (r["ytd_debit"] > 0 or r["ytd_credit"] > 0) else max(Decimal(0), r["debit"] - r["credit"])
+            for r in ent_rows
+        ),
+        Decimal(0),
+    )
+    if not nonzero:
+        checks.append(_make_check("R-11", "业务招待费税前扣除限额", "voucher", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif revenue <= 0 and entertainment <= 0:
+        checks.append(_make_check("R-11", "业务招待费税前扣除限额", "voucher", "NA", "表内未含损益发生额，暂不评估业务招待费扣除比例", [], "如需体检招待费限额，请上传含本年累计发生额的科目余额表。", "科目余额表"))
+    elif entertainment >= Decimal("1000") and entertainment > revenue * Decimal("0.005"):
+        deduct_limit = money(revenue * Decimal("0.005"))
+        checks.append(_make_check(
+            "R-11", "业务招待费税前扣除限额", "voucher", "RISK",
+            f"业务招待费累计 {_fmt_yuan(entertainment)}，对应营业收入 {_fmt_yuan(revenue)}（5‰ 税前扣除参考上限约 {_fmt_yuan(deduct_limit)}），超出部分汇算清缴需作纳税调增。",
+            [], "复核餐饮/礼品单据业务实质：将符合条件的出差餐补归入差旅费、内部团建聚餐归入职工福利费，避免误归招待费多交企业所得税。", "科目余额表", 12,
+            severity="HIGH", pain_title="业务招待费超营收 5‰ 参考线：年底恐需纳税调增",
+            amount_text=_fmt_yuan(entertainment), legal_basis="《企业所得税法实施条例》第四十三条（按发生额 60% 与营业收入 5‰ 孰低扣除）",
+            cta="复核费用归类", route="/mine/legacy-import",
+        ))
+    else:
+        checks.append(_make_check("R-11", "业务招待费税前扣除限额", "voucher", "PASS", f"业务招待费 {_fmt_yuan(entertainment)}（营收 {_fmt_yuan(revenue)}），未超 5‰ 参考线", [], "按真实业务实质规范区分招待费与差旅/福利费。", "科目余额表"))
+
+    # R-12: 增值税科目口径混用与销项税额方向倒挂
+    small_vat = [r for r in rows if r["code"].startswith("2221026") or "小规模纳税人专用" in r["name"]]
+    general_vat = [r for r in rows if r["code"].startswith("2221001") or any(k in r["name"] for k in ("销项税额", "进项税额"))]
+    output_vat_debit = [
+        r for r in rows
+        if (r["code"].startswith("222100105") or "销项税额" in r["name"]) and (r["debit"] - r["credit"] > 0)
+    ]
+    all_vat = [r for r in rows if r["code"].startswith("2221") or any(k in r["name"] for k in ("应交增值税", "销项税额", "进项税额"))]
+    is_small_scale = (str(vat_type or "").upper() == "SMALL_SCALE") or bool(small_vat)
+
+    if not nonzero:
+        checks.append(_make_check("R-12", "增值税科目口径与方向核对", "voucher", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif not all_vat:
+        checks.append(_make_check("R-12", "增值税科目口径与方向核对", "voucher", "NA", "表内未见应交增值税科目明细", [], "如有开票缴税业务可核对应交税费明细。", "科目余额表"))
+    elif output_vat_debit or (is_small_scale and general_vat):
+        issues: list[str] = []
+        if is_small_scale and general_vat:
+            codes_str = "、".join(f"{r['code']} {r['name']}".strip() for r in general_vat[:3])
+            issues.append(f"小规模账套混用了一般纳税人科目（{codes_str}），即使开具增值税专用发票也应计入 2221026，不应使用「销项税额」")
+        if output_vat_debit:
+            inv_amt = sum((r["debit"] - r["credit"] for r in output_vat_debit), Decimal(0))
+            issues.append(f"「销项税额」期末异常挂在借方 {_fmt_yuan(inv_amt)}（正常应在贷方），多为老账拆挂、缴税或红冲未对冲所致")
+        checks.append(_make_check(
+            "R-12", "增值税科目口径与方向核对", "voucher", "RISK",
+            "；".join(issues) + "。",
+            [], "核对近期增值税申报表与完税凭证：若确属历史遗留未对冲尾数或串科目，建议按规则通过调整分录结转归位，确保账面应交税费与申报表一致。", "科目余额表",
+            12 if output_vat_debit else 10,
+            severity="HIGH" if output_vat_debit else "MEDIUM",
+            pain_title="增值税科目串户或销项税额借方倒挂：账税口径疑似打架",
+            amount_text=_fmt_yuan(sum((abs(r["debit"] - r["credit"]) for r in (output_vat_debit or general_vat)), Decimal(0))),
+            legal_basis="《增值税会计处理规定》（财会〔2016〕22 号）",
+            cta="重构合规增值税账套", route="/mine/legacy-import",
+        ))
+    else:
+        checks.append(_make_check("R-12", "增值税科目口径与方向核对", "voucher", "PASS", "应交增值税科目口径与余额方向未见异常", [], "继续保持按纳税人资格规范核算。", "科目余额表"))
+
+    # R-13: 小规模纳税人 500 万一般纳税人临界预警
+    if not nonzero:
+        checks.append(_make_check("R-13", "小规模 500 万营收临界预警", "governance", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif is_small_scale and revenue > 0:
+        if revenue >= Decimal("4000000"):
+            checks.append(_make_check(
+                "R-13", "小规模 500 万营收临界预警", "governance", "RISK",
+                f"当前账面营业收入已达 {_fmt_yuan(revenue)}，接近或超过连续 12 个月 500 万元标准（小规模升级一般纳税人临界线），不主动转登记存在强转补税与税负陡增风险。",
+                [], "提前测算一般纳税人进项抵扣空间、合规成本发票筹划或业务拆分节奏，做好税负衔接。", "科目余额表", 12,
+                severity="HIGH", pain_title="逼近 500 万红线：小规模强制转一般纳税人倒计时",
+                amount_text=_fmt_yuan(revenue), legal_basis="财政部 税务总局关于统一小规模纳税人标准的规定（年应税销售额 500 万元）",
+                cta="评估一般纳税人衔接方案", route="/mine/legacy-import",
+            ))
+        else:
+            checks.append(_make_check("R-13", "小规模 500 万营收临界预警", "governance", "PASS", f"当前账面营收 {_fmt_yuan(revenue)}，距 500 万临界线尚有安全空间", [], "持续跟踪连续 12 个月滚动含税/不含税销售额。", "科目余额表"))
+    else:
+        checks.append(_make_check("R-13", "小规模 500 万营收临界预警", "governance", "NA", "未匹配到小规模纳税人或本年营收发生额，本项不涉及", [], "如属小规模纳税人，建议定期复核连续 12 个月累计销售额。", "科目余额表"))
+
+    # 客商/末级明细行视图（期初基线传入 partner_rows 保留完整客商粒度；公开余额表深扫直接用末级 rows）
+    detail_rows: List[Dict[str, Any]] = []
+    if partner_rows is not None:
+        for pr in partner_rows:
+            p_code = str(pr.get("account_code") or pr.get("code") or "").strip()
+            p_name = str(pr.get("account_name") or pr.get("name") or "").strip()
+            p_partner = str(pr.get("partner_name") or "").strip()
+            p_debit = _money(pr.get("debit_balance", pr.get("debit", 0)) or 0)
+            p_credit = _money(pr.get("credit_balance", pr.get("credit", 0)) or 0)
+            if p_debit == 0 and p_credit == 0:
+                continue
+            detail_rows.append({
+                "code": p_code,
+                "name": p_name,
+                "partner": p_partner,
+                "debit": p_debit,
+                "credit": p_credit,
+            })
+    else:
+        for r in rows:
+            if r["debit"] == 0 and r["credit"] == 0:
+                continue
+            detail_rows.append({
+                "code": r["code"],
+                "name": r["name"],
+                "partner": "",
+                "debit": r["debit"],
+                "credit": r["credit"],
+            })
+
+    ar_ap_asset_roots = ("1122", "1123", "1221")
+    ar_ap_liab_roots = ("2202", "2203", "2205", "2241")
+    ar_ap_all_roots = ar_ap_asset_roots + ar_ap_liab_roots
+    ar_ap_details = [r for r in detail_rows if r["code"][:4] in ar_ap_all_roots]
+
+    # R-15: 往来科目反向余额（应付/其他应付借方倒挂，或应收/预付/其他应收贷方倒挂）
+    reversed_items: List[tuple[Dict[str, Any], Decimal, str]] = []
+    for r in ar_ap_details:
+        root = r["code"][:4]
+        if root in ar_ap_liab_roots and (r["debit"] - r["credit"]) > Decimal("0.01"):
+            reversed_items.append((r, r["debit"] - r["credit"], "负债类挂借方"))
+        elif root in ar_ap_asset_roots and (r["credit"] - r["debit"]) > Decimal("0.01"):
+            reversed_items.append((r, r["credit"] - r["debit"], "资产类挂贷方"))
+    if not nonzero:
+        checks.append(_make_check("R-15", "往来科目反向余额（借贷倒挂）", "voucher", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif not ar_ap_details:
+        checks.append(_make_check("R-15", "往来科目反向余额（借贷倒挂）", "voucher", "NA", "表内未见应收/应付/预收/预付等往来明细", [], "如有往来余额可核对借贷方向。", "科目余额表"))
+    elif reversed_items:
+        rev_total = sum((amt for _, amt, _ in reversed_items), Decimal(0))
+        samples = "、".join(
+            f"{r['code']}{(' ' + r['partner']) if r['partner'] else (' ' + r['name'] if r['name'] else '')}（{kind} {_fmt_yuan(amt)}）"
+            for r, amt, kind in reversed_items[:3]
+        )
+        checks.append(_make_check(
+            "R-15", "往来科目反向余额（借贷倒挂）", "voucher", "RISK",
+            f"检测到 {len(reversed_items)} 笔往来科目方向倒挂，合计 {_fmt_yuan(rev_total)}（如 {samples}）。多为已付款未入票、费用错挂往来或收付款与开票串科目所致。",
+            [], "逐笔核对反向挂账客商的发票与收付款记录，区分预付/预收或未达票据，后续期间按规范重分类或核销。", "科目余额表", 12,
+            severity="HIGH" if rev_total >= Decimal("3000") or len(reversed_items) >= 2 else "MEDIUM",
+            pain_title=f"往来科目借贷倒挂（{len(reversed_items)} 笔）：疑似漏入票或串科目",
+            amount_text=_fmt_yuan(rev_total),
+            legal_basis="《小企业会计准则》资产负债表往来科目重分类与账实相符要求",
+            cta="清理反向往来挂账", route="/mine/legacy-import",
+        ))
+    else:
+        checks.append(_make_check("R-15", "往来科目反向余额（借贷倒挂）", "voucher", "PASS", "往来科目借贷方向均正常，未见反向挂账", [], "保持收付款与发票方向一致。", "科目余额表"))
+
+    # R-16: 同科目借贷等额未对冲（疑似同一客商拆挂/主体更名串户）
+    offset_pairs: List[tuple[str, Decimal, str, str]] = []
+    if nonzero and ar_ap_details:
+        by_root: Dict[str, List[Dict[str, Any]]] = {}
+        for r in ar_ap_details:
+            by_root.setdefault(r["code"][:4], []).append(r)
+        for root, grp in by_root.items():
+            dr_rows = [r for r in grp if (r["debit"] - r["credit"]) >= Decimal("100")]
+            cr_rows = [r for r in grp if (r["credit"] - r["debit"]) >= Decimal("100")]
+            used_cr: set[int] = set()
+            for dr in dr_rows:
+                dr_amt = dr["debit"] - dr["credit"]
+                for idx, cr in enumerate(cr_rows):
+                    if idx in used_cr:
+                        continue
+                    cr_amt = cr["credit"] - cr["debit"]
+                    if abs(dr_amt - cr_amt) <= Decimal("0.01"):
+                        used_cr.add(idx)
+                        dr_label = dr["partner"] or dr["code"]
+                        cr_label = cr["partner"] or cr["code"]
+                        offset_pairs.append((root, dr_amt, dr_label, cr_label))
+                        break
+    if not nonzero:
+        checks.append(_make_check("R-16", "同科目借贷等额未对冲（疑似串户）", "governance", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif not ar_ap_details:
+        checks.append(_make_check("R-16", "同科目借贷等额未对冲（疑似串户）", "governance", "NA", "表内未见往来明细，不涉及串户对冲核查", [], "无需处理。", "科目余额表"))
+    elif offset_pairs:
+        pair_total = sum((amt for _, amt, _, _ in offset_pairs), Decimal(0))
+        pair_desc = "、".join(
+            f"{root} 科目借方「{a}」与贷方「{b}」各 {_fmt_yuan(amt)}"
+            for root, amt, a, b in offset_pairs[:2]
+        )
+        checks.append(_make_check(
+            "R-16", "同科目借贷等额未对冲（疑似串户）", "governance", "RISK",
+            f"发现 {len(offset_pairs)} 组同科目借贷金额完全相等却未对冲（{pair_desc}），高度疑似同一往来单位因主体简称/更名挂成两户，导致往来虚增。",
+            [], "核实借贷双方是否为同一客商或关联主体；确认后在启用后的账期做一笔往来对冲凭证清零挂账。", "科目余额表", 10,
+            severity="HIGH",
+            pain_title=f"发现 {len(offset_pairs)} 组等额往来未对冲：疑似原代账客商串户",
+            amount_text=_fmt_yuan(pair_total),
+            legal_basis="《会计基础工作规范》往来款项定期核对与清理要求",
+            cta="核对并冲销串户往来", route="/mine/legacy-import",
+        ))
+    else:
+        checks.append(_make_check("R-16", "同科目借贷等额未对冲（疑似串户）", "governance", "PASS", "未发现同科目借贷等额未对冲的疑似串户记录", [], "保持同一客商统一名称核算。", "科目余额表"))
+
+    # R-17: 往来科目缺失客商辅助核算（仅在传入客商级明细 partner_rows 时适用）
+    if not nonzero:
+        checks.append(_make_check("R-17", "往来科目缺失客商辅助核算", "governance", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif partner_rows is None or not ar_ap_details:
+        checks.append(_make_check("R-17", "往来科目缺失客商辅助核算", "governance", "NA", "当前输入不含客商辅助明细，暂不评估客商缺失", [], "导入含辅助核算明细的余额表可进一步核查。", "科目余额表"))
+    else:
+        missing_partner = [r for r in ar_ap_details if not r["partner"]]
+        if missing_partner:
+            mp_amt = sum((abs(r["debit"] - r["credit"]) for r in missing_partner), Decimal(0))
+            mp_codes = "、".join(sorted({r["code"] for r in missing_partner})[:3])
+            checks.append(_make_check(
+                "R-17", "往来科目缺失客商辅助核算", "governance", "RISK",
+                f"有 {len(missing_partner)} 笔往来挂账（涉及科目 {mp_codes}，合计 {_fmt_yuan(mp_amt)}）未填写具体客商或个人名称，后续对账和催收/还款时难以追溯对手方。",
+                [], "核查原账明细账补明对手方姓名或单位，后续在账套中按客商辅助核算归集。", "科目余额表", 6,
+                severity="MEDIUM",
+                pain_title=f"往来挂账缺少客商明细（{len(missing_partner)} 笔）：存在无主挂账",
+                amount_text=_fmt_yuan(mp_amt),
+                legal_basis="《企业会计信息化工作规范》往来辅助核算管理要求",
+                cta="补齐往来客商信息", route="/mine/legacy-import",
+            ))
+        else:
+            checks.append(_make_check("R-17", "往来科目缺失客商辅助核算", "governance", "PASS", "所有非零往来科目均已挂接具体客商名称", [], "继续保持客商辅助核算完整。", "科目余额表"))
+
+    # R-18: 大额预付账款占比异常（针对小微企业引入相对资产/货币资金阈值）
+    prepay_rows = select(("1123",), ("预付账款",))
+    prepay_amt = sum((max(Decimal(0), r["debit"] - r["credit"]) for r in prepay_rows), Decimal(0))
+    cash_and_bank = max(Decimal(0), cash_amt) + max(Decimal(0), bank_amt)
+    total_assets = sum((max(Decimal(0), r["debit"] - r["credit"]) for r in rows if r["code"].startswith("1")), Decimal(0))
+    if not nonzero:
+        checks.append(_make_check("R-18", "大额预付账款占比异常", "capital", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif not prepay_rows or prepay_amt <= 0:
+        checks.append(_make_check("R-18", "大额预付账款占比异常", "capital", "NA", "表内无预付账款借方余额", [], "无需处理。", "科目余额表"))
+    elif prepay_amt >= Decimal("5000") and (
+        (cash_and_bank > 0 and prepay_amt > cash_and_bank)
+        or (total_assets > 0 and prepay_amt >= total_assets * Decimal("0.25"))
+    ):
+        ratio_text = f"占流动/总资产约 {int((prepay_amt / total_assets) * 100)}%" if total_assets > 0 else "高于账面货币资金"
+        checks.append(_make_check(
+            "R-18", "大额预付账款占比异常", "capital", "RISK",
+            f"「预付账款」余额达 {_fmt_yuan(prepay_amt)}（{ratio_text}，账面货币资金仅 {_fmt_yuan(cash_and_bank)}）。若对应外包、灵工或采购服务已实际发生但未取得发票入账，会导致成本少计、利润虚高。",
+            [], "逐户核对大额预付对应的合同与履约进度，已消费或已交付的服务尽快催收合规发票并结转成本费用。", "科目余额表", 10,
+            severity="HIGH" if (cash_and_bank > 0 and prepay_amt > cash_and_bank) else "MEDIUM",
+            pain_title="大额预付账款占比过高：疑似缺票导致成本滞后入账",
+            amount_text=_fmt_yuan(prepay_amt),
+            legal_basis="《企业所得税税前扣除凭证管理办法》及权责发生制成本配比原则",
+            cta="核查预付挂账与进项票", route="/mine/legacy-import",
+        ))
+    else:
+        checks.append(_make_check("R-18", "大额预付账款占比异常", "capital", "PASS", f"预付账款余额 {_fmt_yuan(prepay_amt)}，占比处于正常区间", [], "定期催票核销预付款。", "科目余额表"))
+
+    # R-19: 累计亏损与所有者权益侵蚀（资不抵债信号）
+    equity_rows = [r for r in rows if r["code"].startswith("3") or any(k in r["name"] for k in ("实收资本", "股本", "本年利润", "未分配利润", "盈余公积", "资本公积"))]
+    loss_rows = [r for r in rows if r["code"].startswith(("3103", "3104", "4103", "4104")) or any(k in r["name"] for k in ("本年利润", "未分配利润"))]
+    equity_net = net(equity_rows, "credit")
+    accum_loss = net(loss_rows, "debit")
+    if not nonzero:
+        checks.append(_make_check("R-19", "累计亏损与所有者权益侵蚀", "credit", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif not equity_rows:
+        checks.append(_make_check("R-19", "累计亏损与所有者权益侵蚀", "credit", "NA", "表内未列示所有者权益类科目", [], "无需处理。", "科目余额表"))
+    elif equity_net < 0:
+        checks.append(_make_check(
+            "R-19", "累计亏损与所有者权益侵蚀", "credit", "RISK",
+            f"账面所有者权益合计为负（{_fmt_yuan(equity_net)}，累计亏损 {_fmt_yuan(max(Decimal(0), accum_loss))}），呈现账面「资不抵债」状态，银行经营贷与商业授信极易被一票否决。",
+            [], "排查历史是否存在股东实缴未入实收资本（误挂其他应付款）或漏记收入；必要时按章程规范实缴注资改善净资产。", "科目余额表", 14,
+            severity="HIGH",
+            pain_title="账面净资产为负（资不抵债信号）：严重拖累融资与信用",
+            amount_text=_fmt_yuan(abs(equity_net)),
+            legal_basis="银行授信尽调净资产底线与财务持续经营评估口径",
+            cta="核对权益与实缴资本", route="/mine/legacy-import",
+        ))
+    elif accum_loss >= Decimal("10000") and (cash_and_bank <= 0 or accum_loss >= cash_and_bank):
+        checks.append(_make_check(
+            "R-19", "累计亏损与所有者权益侵蚀", "credit", "RISK",
+            f"账面累计未弥补亏损达 {_fmt_yuan(accum_loss)}，已超过当前货币资金余额（{_fmt_yuan(cash_and_bank)}），需关注持续经营现金流与连续亏损引发的税务/银行评估关注。",
+            [], "复核前期成本费用归集是否真实完整，并在后续经营期间跟踪真实盈亏与现金流安全垫。", "科目余额表", 8,
+            severity="MEDIUM",
+            pain_title="账面累计亏损偏高：侵蚀现金流与报表信用",
+            amount_text=_fmt_yuan(accum_loss),
+            legal_basis="金税四期持续亏损预警模型 & 银行尽调盈利要求",
+            cta="跟踪经营盈亏与现金流", route="/login",
+        ))
+    else:
+        checks.append(_make_check("R-19", "累计亏损与所有者权益侵蚀", "credit", "PASS", "所有者权益结构稳健，未见资不抵债或严重亏损侵蚀", [], "持续关注净资产与盈利沉淀。", "科目余额表"))
+
+    # R-20: 零散小额往来尾差长期挂账（支付渠道/手续费错挂往来信号）
+    small_tails = [r for r in ar_ap_details if Decimal("0.01") <= abs(r["debit"] - r["credit"]) <= Decimal("500")]
+    if not nonzero:
+        checks.append(_make_check("R-20", "零散小额往来尾差长期挂账", "governance", "UNKNOWN", "余额表全为零", ["非零余额表"], "补充非零余额表。", "科目余额表"))
+    elif not ar_ap_details:
+        checks.append(_make_check("R-20", "零散小额往来尾差长期挂账", "governance", "NA", "表内无往来明细，不涉及尾差核查", [], "无需处理。", "科目余额表"))
+    elif len(small_tails) >= 3:
+        tail_total = sum((abs(r["debit"] - r["credit"]) for r in small_tails), Decimal(0))
+        checks.append(_make_check(
+            "R-20", "零散小额往来尾差长期挂账", "governance", "RISK",
+            f"往来科目中存在 {len(small_tails)} 笔 500 元以下零散小额挂账（合计 {_fmt_yuan(tail_total)}），常见于银行手续费、支付平台沉淀款或零星尾差未及时清理。",
+            [], "梳理这批小额往来明细，确属手续费、通道费或无需收回/支付尾款的，在启用后按规定一次性清理核销。", "科目余额表", 6,
+            severity="LOW",
+            pain_title=f"存在 {len(small_tails)} 笔零散小额往来尾差：疑似手续费/渠道款未清",
+            amount_text=_fmt_yuan(tail_total),
+            legal_basis="《会计基础工作规范》往来账项及时清理原则",
+            cta="梳理并清理小额挂账", route="/mine/legacy-import",
+        ))
+    else:
+        checks.append(_make_check("R-20", "零散小额往来尾差长期挂账", "governance", "PASS", "往来科目未见大面积零散小额尾差堆积", [], "定期清理小额往来尾款。", "科目余额表"))
+
     return {
         "mode": "balance",
         "checks": checks,
@@ -630,8 +960,8 @@ def _deterministic_perspectives(
             "recommendedFix": "使用 90 秒快检或上传余额表获取针对性排雷建议。",
         }
 
-    tax_codes = {"Q-01", "Q-03", "Q-06", "R-01", "R-03", "R-05", "R-06", "R-07", "R-08", "R-10"}
-    bank_codes = {"Q-01", "Q-04", "Q-05", "R-01", "R-02", "R-03", "R-04", "R-09"}
+    tax_codes = {"Q-01", "Q-03", "Q-06", "R-01", "R-03", "R-05", "R-06", "R-07", "R-08", "R-10", "R-11", "R-12", "R-13", "R-15", "R-16", "R-18"}
+    bank_codes = {"Q-01", "Q-04", "Q-05", "R-01", "R-02", "R-03", "R-04", "R-09", "R-15", "R-18", "R-19"}
     tax_hits = [f for f in flags if f["code"] in tax_codes]
     bank_hits = [f for f in flags if f["code"] in bank_codes]
 
@@ -780,6 +1110,7 @@ def run_health_scan(
     balanceMeta: Optional[Dict[str, Any]] = None,
     use_ai: bool = False,
     client_ip: Optional[str] = None,
+    partner_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     del client_ip  # Ephemeral: never log or persist user inputs.
     if mode not in ("quiz", "balance"):
@@ -811,12 +1142,20 @@ def run_health_scan(
 
     company_type = (profile or {}).get("companyType") or answers.get("companyType") or None
     standard = (profile or {}).get("accountingStandard") or None
+    vat_type = (profile or {}).get("vatType") or None
     is_opening = bool(balanceMeta and balanceMeta.get("balanceType") == "opening")
 
     raw_result = (
         evaluate_quiz_rules(answers, company_type=company_type)
         if mode == "quiz"
-        else evaluate_balance_rules(rows, answers, company_type=company_type, accounting_standard=standard)
+        else evaluate_balance_rules(
+            rows,
+            answers,
+            company_type=company_type,
+            accounting_standard=standard,
+            vat_type=vat_type,
+            partner_rows=partner_rows,
+        )
     )
     checks = raw_result["checks"]
     flags = _build_flags(checks)
@@ -862,14 +1201,17 @@ def run_health_scan(
             "detail": dim_detail,
         })
 
+    total_deduction = sum(c["deduction"] for c in checks)
     if not can_score or not scored_dims:
         score = None
         level = "UNKNOWN"
         label = "余额全零，暂无法评估" if (mode == "balance" and not raw_result["metrics"].get("nonzero")) else "有效信息过少，暂不评分"
     else:
-        score = round(sum(scored_dims) / len(scored_dims))
+        score = max(15, 100 - total_deduction) if total_deduction > 0 else 100
+        has_high_flag = any(f["severity"] in ("CRITICAL", "HIGH") for f in flags)
         if score >= 85:
-            level, label = "HEALTHY", "账务较健康"
+            level = "HEALTHY"
+            label = "总体可控 · 含重点隐患" if has_high_flag else "账务较健康"
         elif score >= 65:
             level, label = "MEDIUM_RISK", "存在隐患待清理"
         else:
@@ -907,11 +1249,11 @@ def run_health_scan(
         "checks": public_checks,
         "coverage": {"completed": completed, "applicable": applicable, "percent": percent},
         "scoreBreakdown": {
-            "formula": "各适用维度=max(0,100-该维扣分之和)；总分=适用维度等权平均",
+            "formula": "各适用维度=max(0,100-该维扣分之和)；总分=max(15,100-全部风险扣分之和)",
             "dimensionBase": 100,
             "weights": {d["key"]: (active_weight if d["score"] is not None else 0) for d in dimensions},
             "deductions": [{"code": c["code"], "dimension": c["dimension"], "deduction": c["deduction"]} for c in checks if c["deduction"]],
-            "totalDeduction": sum(c["deduction"] for c in checks),
+            "totalDeduction": total_deduction,
             "scored": score is not None,
         },
         "urgentAction": perspectives["urgentAction"],

@@ -45,6 +45,7 @@ VIEWER_BLOCKED_TOOLS = frozenset({
     "update_company_profile",
     "propose_voucher",
     "propose_vouchers",
+    "propose_manual_voucher",
     "propose_statement_vouchers",
     "propose_company_setup",
 })
@@ -412,6 +413,7 @@ async def run_agent_stream(
                     and name in (
                         "propose_voucher",
                         "propose_vouchers",
+                        "propose_manual_voucher",
                         "propose_statement_vouchers",
                         "propose_match",
                         "propose_accrual",

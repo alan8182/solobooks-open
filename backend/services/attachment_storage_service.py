@@ -49,6 +49,10 @@ VOUCHER_ATTACHMENT_TYPES = {
     "reimbursement_form",
     "payroll_sheet",
     "contract",
+    "fiscal_receipt",
+    "tax_payment_cert",
+    "foreign_invoice",
+    "other_receipt",
     "other",
 }
 
@@ -926,6 +930,68 @@ async def attachment_counts_by_entries(company_id: str, entry_ids: list[str]) ->
     """凭证 → 真实附单据数（发票原件 + 匹配流水的银行回单 + 直接挂载附件，三路去重计数，A3 真相唯一）。"""
     grouped = await resolve_entry_attachments(company_id, entry_ids, include_void=False)
     return {entry_id: len(items) for entry_id, items in grouped.items() if items}
+
+
+async def attach_bytes_to_entry(
+    company_id: str,
+    user_id: str,
+    entry_id: str,
+    document_type: str,
+    file_name: str,
+    payload: bytes,
+    *,
+    parsed_json: dict[str, Any] | None = None,
+    period: str | None = None,
+    source: str = "receipt_import",
+) -> dict[str, Any]:
+    """将已识别/暂存的原始凭证字节流直接挂载到记账凭证（原子落盘 + SHA-256 幂等）。"""
+    doc_type = str(document_type or "other_receipt").strip() or "other_receipt"
+    if doc_type not in VOUCHER_ATTACHMENT_TYPES:
+        doc_type = "other_receipt"
+    clean_name = os.path.basename(str(file_name or "")) or "receipt.bin"
+    ext = _ext_of(clean_name) or "bin"
+    if not payload:
+        raise AttachmentError("空文件", 400)
+    if len(payload) > MAX_ATTACHMENT_BYTES:
+        raise AttachmentError(f"超过单文件 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB 上限", 400)
+    digest = _sha256(payload)
+    existing = await _existing_by_sha(company_id, [digest])
+    dup = existing.get(digest)
+    if dup is not None:
+        return _serialize(dup, relation="direct")
+
+    attachment_id = f"att-{uuid4().hex[:24]}"
+    _write_file(company_id, attachment_id, ext, payload)
+    try:
+        async with session_scope() as session:
+            row = Attachment(
+                id=attachment_id,
+                company_id=company_id,
+                journal_entry_id=entry_id,
+                period=period,
+                document_type=doc_type,
+                file_name=clean_name,
+                file_ext=ext,
+                size_bytes=len(payload),
+                content_sha256=digest,
+                stored_name=f"{attachment_id}.{ext}",
+                status="active",
+                parsed_json=parsed_json,
+                source=source,
+                created_by=user_id,
+            )
+            session.add(row)
+            await session.flush()
+            return _serialize(row, relation="direct")
+    except IntegrityError:
+        _unlink_quiet(company_id, attachment_id, ext)
+        existing_after = await _existing_by_sha(company_id, [digest])
+        if digest in existing_after:
+            return _serialize(existing_after[digest], relation="direct")
+        raise AttachmentError("该附件已上传过（同一文件不可重复归档）", 409)
+    except Exception:
+        _unlink_quiet(company_id, attachment_id, ext)
+        raise
 
 
 async def set_invoice_verify(company_id: str, user_id: str, invoice_id: str, *, verified: bool) -> dict[str, Any]:

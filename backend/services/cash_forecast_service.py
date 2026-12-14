@@ -130,10 +130,10 @@ async def calculate_cash_forecast(
         if entry.entry_type != "reversal" and str(entry.id) not in reversal_of_ids
     ]
 
-    # 3. 统计当前真金白银（货币资金：1001 库存现金 + 1002 银行存款）
+    # 3. 统计当前真金白银（货币资金：1001 库存现金 + 1002 银行存款 + 1012 其他货币资金含企业支付宝/微信）
     current_cash = ZERO
     for entry, line in active_rows:
-        if entry.occurred_on <= as_of_date and (line.account_code.startswith("1001") or line.account_code.startswith("1002")):
+        if entry.occurred_on <= as_of_date and line.account_code.startswith(("1001", "1002", "1012")):
             amt = money(line.amount)
             if line.direction == "debit":
                 current_cash += amt

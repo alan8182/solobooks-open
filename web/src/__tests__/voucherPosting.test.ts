@@ -278,4 +278,37 @@ describe('voucher posting workflow', () => {
 
     wrapper.unmount()
   })
+
+  it('warns that reversing an invoice entry returns it to the rebook list', async () => {
+    const invoiceEntry = {
+      id: 'draft',
+      title: '发票-测试',
+      amount: 100,
+      direction: 'expense',
+      category: '办公费',
+      occurDate: '2026-07-14',
+      voucherStatus: 'posted',
+      voucherRef: 'VOU-202607-000009',
+      sourceType: 'invoice_import',
+      invoiceNumber: 'INV-2026-001',
+      voucherLines: {
+        debit: [{ accountCode: '5602004', accountName: '管理费用-办公费', amount: 100 }],
+        credit: [{ accountCode: '1002', accountName: '银行存款', amount: 100 }],
+      },
+    }
+    h.store = { activeEntries: [invoiceEntry], fetchEntries: vi.fn(async () => {}) }
+    h.options.mockResolvedValue({ canPost: false, canReverse: true })
+
+    const wrapper = mount(EntryDetail)
+    await flushPromises()
+    const reverseBtn = wrapper.find('.header-right').findAll('button').find(b => b.text().trim() === '冲销')!
+    expect(reverseBtn, '冲销按钮应存在').toBeTruthy()
+    await reverseBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('这张凭证关联发票')
+    expect(wrapper.text()).toContain('退回「待重新入账」列表')
+
+    wrapper.unmount()
+  })
 })

@@ -92,6 +92,7 @@ const TOOL_LABELS: Record<string, string> = {
   get_company_profile: '读取公司画像',
   propose_voucher: '创建记账草稿',
   propose_vouchers: '批量创建记账草稿',
+  propose_manual_voucher: '起草调账凭证',
   propose_statement_vouchers: '按银行流水创建待确认记账',
   propose_company_setup: '创建主体建账确认卡',
   preview_asset_actions: '检查资产处理事项',

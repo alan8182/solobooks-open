@@ -73,11 +73,11 @@ describe('sidebar accordion behavior', () => {
     expect(wrapper.text()).toContain('电子账簿')
   })
 
-  it('renders vouchers and invoice ledger as direct top-level links in accounting view', async () => {
+  it('renders vouchers and invoice management as direct top-level links in accounting view', async () => {
     const { wrapper } = await mountSidebar()
 
     expect(navButton(wrapper, '记账凭证')?.exists()).toBe(true)
-    expect(navButton(wrapper, '发票台账')?.exists()).toBe(true)
+    expect(navButton(wrapper, '发票管理')?.exists()).toBe(true)
     expect(navButton(wrapper, '经营账本')).toBeUndefined()
   })
 
@@ -173,7 +173,7 @@ describe('sidebar workspace filtering', () => {
 
     // 专业入口不占主航，全部收在左下角「更多」
     expect(navLabels.some((label) => label.includes('记账凭证'))).toBe(false)
-    expect(navLabels.some((label) => label.includes('发票台账'))).toBe(false)
+    expect(navLabels.some((label) => label.includes('发票管理'))).toBe(false)
     expect(navLabels.some((label) => label.includes('账簿与归档'))).toBe(false)
     expect(navLabels.some((label) => label.includes('专项核算'))).toBe(false)
   })

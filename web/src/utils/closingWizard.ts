@@ -4,6 +4,7 @@
  */
 
 import { formatMoney } from './format'
+import { platformBillLabelBySource } from './platformBill'
 
 export interface ClosingWizardEntryLike {
   id?: string
@@ -246,6 +247,24 @@ function entryInvoiceCounterpartyName(entry?: ClosingWizardEntryLike | null): st
 }
 
 /**
+ * 历史已入库销项发票可能把标题落成了「发票-自己公司」，展示时兜底替换为购方客户名；
+ * 进项发票、非发票条目或手工自定义非「发票-」标题一律原样返回。
+ */
+export function displayEntryTitle(entry?: ClosingWizardEntryLike | null): string {
+  const title = String(entry?.title || '')
+  if (entry?.direction !== 'income') return title
+  const isInvoice = entry.source === 'invoice_import' || Boolean(entry.invoiceNumber)
+  if (!isInvoice) return title
+  const buyer = String(entry.buyer_name || entry.buyerName || '').trim()
+  if (!buyer) return title
+  const match = title.match(/^(.*?)发票-(.+)$/)
+  if (!match) return title
+  const [, prefix, suffix] = match
+  if (suffix.trim() === buyer || suffix.includes(buyer)) return title
+  return `${prefix}发票-${buyer}`
+}
+
+/**
  * 发票对手方（进项取销方、销项取购方）与流水是否相关。任一满足即相关：
  * - 流水「对方」与发票对手方互相包含（≥2 字）
  * - 去掉对方段后的描述与发票对手方有足够汉字交集：报销场景（描述含「报销/垫付」）
@@ -365,7 +384,7 @@ export function isNonBankSettledEntry(entry?: ClosingWizardEntryLike | null): bo
   const paymentStatus = String((entry as any).paymentStatus || '')
   if (paymentStatus === 'unpaid') return true
   if (payer === 'boss_personal' || payer.startsWith('employee_personal') || payer.startsWith('shareholder_personal')) return true
-  if (['prepaid_deduct', 'platform_balance', 'advance_offset'].includes(payer)) return true
+  if (['prepaid_deduct', 'platform_balance', 'advance_offset', 'platform_fee_deduct', 'platform_fee_receivable'].includes(payer)) return true
   return false
 }
 
@@ -625,7 +644,7 @@ export function invoiceRowStatus(row?: Record<string, any> | null): InvoiceRowSt
       payer === 'boss_personal'
       || payer.startsWith('employee_personal')
       || payer.startsWith('shareholder_personal')
-      || ['prepaid_deduct', 'platform_balance', 'advance_offset'].includes(payer)
+      || ['prepaid_deduct', 'platform_balance', 'advance_offset', 'platform_fee_deduct', 'platform_fee_receivable'].includes(payer)
     )
   )
   if (row.status === 'matched') {
@@ -669,6 +688,8 @@ export function formatDispositionTag(entry?: ClosingWizardEntryLike | null): str
   if (payer === 'prepaid_deduct') return '预存扣款'
   if (payer === 'platform_balance') return '平台未提现'
   if (payer === 'advance_offset') return '冲前期预收'
+  if (payer === 'platform_fee_deduct') return '平台收款坐扣'
+  if (payer === 'platform_fee_receivable') return '平台坐扣冲应收'
   return '已确认'
 }
 
@@ -697,7 +718,183 @@ export function formatDispositionExplanation(entry?: ClosingWizardEntryLike | nu
   if (payer === 'prepaid_deduct') return '直接冲减前期已充值的「预付账款」余额，无需再付款'
   if (payer === 'platform_balance') return '计入「微信/支付宝等平台待提现余额」，提现到公户时核销'
   if (payer === 'advance_offset') return '直接冲减前期已收到的「客户预收款」，无需客户再打款'
+  if (payer === 'platform_fee_deduct') return '服务费已在平台结算打款前直接扣除，同步补足对应主营业务收入与应交增值税，避免少报销售额'
+  if (payer === 'platform_fee_receivable') return '服务费已从客户回款中直接扣除，用于冲减已开全额销项票挂账的「应收账款」差额，不再重复记收入'
   return ''
+}
+
+const ACQUIRING_PLATFORM_RE = /支付科技|支付有限|银联商务|拉卡拉|合利宝|收钱吧|汇来米|富友支付|通联支付|连连银通|快钱支付|易宝支付/
+
+function _normalizePartyName(value: unknown): string {
+  return String(value || '')
+    .trim()
+    .replace(/[\s()（）\-_·•,，.。]/g, '')
+    .toLowerCase()
+}
+
+function _extractStatementParty(description: unknown): string {
+  const text = String(description || '').trim()
+  const match = text.match(/[(（]对方\s*[:：]\s*(.+?)[)）]\s*$/)
+  return match ? match[1].trim() : ''
+}
+
+function _extractEntrySellerName(entry?: Record<string, any> | null): string {
+  if (!entry) return ''
+  const rawTitle = String(entry.title || '').trim()
+  return String(
+    entry.sellerName
+      || entry.seller_name
+      || entry.counterparty
+      || (rawTitle.startsWith('发票-') ? rawTitle.slice(3) : ''),
+  ).trim()
+}
+
+export interface StatementPlatformFeeHint {
+  state: 'pending' | 'deducted' | 'receivable'
+  matchedEntryId: string
+  matchedEntryTitle: string
+  matchedCount: number
+  totalFeeAmount: number
+  reason: string
+}
+
+/**
+ * 识别第三方收单/支付平台服务费进项发票：
+ * 1. 当月公户收款流水存在同主体结算款 → 强提示「平台坐扣」
+ * 2. 销方为常见支付/收单机构 → 提示可选「平台坐扣」
+ */
+export function detectPlatformFeeDeductHint(
+  entry?: Record<string, any> | null,
+  statements: Array<Record<string, any>> = [],
+): { matchedStatementTitle?: string; reason: string } | null {
+  if (!entry || entry.direction !== 'expense') return null
+  const rawSeller = _extractEntrySellerName(entry)
+  const sellerNorm = _normalizePartyName(rawSeller)
+  if (sellerNorm.length >= 4) {
+    for (const stmt of statements || []) {
+      if (Number(stmt?.amount || 0) <= 0) continue
+      const desc = String(stmt?.description || '').trim()
+      if (!desc) continue
+      const stmtPartyNorm = _normalizePartyName(_extractStatementParty(desc))
+      const descNorm = _normalizePartyName(desc)
+      if (
+        (stmtPartyNorm && stmtPartyNorm === sellerNorm)
+        || descNorm.includes(sellerNorm)
+      ) {
+        return {
+          matchedStatementTitle: desc,
+          reason: '检测到公户有同主体收款结算，这笔服务费可能已在打款前直接坐扣，建议选「平台坐扣」',
+        }
+      }
+    }
+  }
+  if (rawSeller && ACQUIRING_PLATFORM_RE.test(rawSeller)) {
+    return {
+      reason: '销方为收单/支付平台，若公户仅收到扣费后净额，可选「平台坐扣」',
+    }
+  }
+  return null
+}
+
+/**
+ * 银行收款流水侧的对称提示：当月存在同主体服务费进项发票时，
+ * 在流水卡片上提醒用户如何配合下方发票处置（含未开票/已开票两种情况与顺序说明）。
+ */
+export function detectStatementPlatformFeeHint(
+  statement?: Record<string, any> | null,
+  entries: Array<Record<string, any>> = [],
+): StatementPlatformFeeHint | null {
+  if (!statement || Number(statement.amount || 0) <= 0) return null
+  const desc = String(statement.description || '').trim()
+  if (!desc) return null
+  const stmtPartyNorm = _normalizePartyName(_extractStatementParty(desc))
+  const descNorm = _normalizePartyName(desc)
+
+  const seenIds = new Set<string>()
+  const receivableMatches: Array<Record<string, any>> = []
+  const deductedMatches: Array<Record<string, any>> = []
+  const pendingMatches: Array<Record<string, any>> = []
+
+  for (const entry of entries || []) {
+    if (!entry || entry.direction !== 'expense' || isReversalLikeEntry(entry)) continue
+    const entryId = String(entry.id || '')
+    if (entryId) {
+      if (seenIds.has(entryId)) continue
+      seenIds.add(entryId)
+    }
+    const sellerNorm = _normalizePartyName(_extractEntrySellerName(entry))
+    if (sellerNorm.length < 4) continue
+    const isSameParty = (stmtPartyNorm && stmtPartyNorm === sellerNorm) || descNorm.includes(sellerNorm)
+    if (!isSameParty) continue
+
+    const payer = String(entry.payer || '')
+    if (payer === 'platform_fee_receivable') {
+      receivableMatches.push(entry)
+    } else if (payer === 'platform_fee_deduct') {
+      deductedMatches.push(entry)
+    } else if (
+      !isNonBankSettledEntry(entry)
+      && entry.billingStatus !== 'reconciled'
+      && !entry.matchedStatementId
+    ) {
+      pendingMatches.push(entry)
+    }
+  }
+
+  const summarize = (list: Array<Record<string, any>>) => {
+    const totalFeeAmount = Math.round(
+      list.reduce((sum, item) => sum + Math.abs(Number(item?.amount || 0)), 0) * 100,
+    ) / 100
+    const first = list[0]
+    return {
+      matchedEntryId: String(first?.id || ''),
+      matchedEntryTitle: String(first?.title || _extractEntrySellerName(first) || '服务费发票'),
+      matchedCount: list.length,
+      totalFeeAmount,
+      feeStr: totalFeeAmount.toFixed(2),
+    }
+  }
+
+  if (pendingMatches.length > 0) {
+    const info = summarize(pendingMatches)
+    const lead = info.matchedCount === 1
+      ? `下方有同主体服务费进项（¥${info.feeStr}）`
+      : `下方有 ${info.matchedCount} 笔同主体服务费进项（合计 ¥${info.feeStr}）`
+    return {
+      state: 'pending',
+      matchedEntryId: info.matchedEntryId,
+      matchedEntryTitle: info.matchedEntryTitle,
+      matchedCount: info.matchedCount,
+      totalFeeAmount: info.totalFeeAmount,
+      reason: `${lead}，疑似扣费后净额结算：未开全额销项票可直接按「主营业务收入」入账，再对下方发票选「平台坐扣 → 还原毛收入」（先后顺序不影响）；若已开全额销项票，请先「关联多票 / 改分类」核销应收，避免重复记收入。`,
+    }
+  }
+
+  if (receivableMatches.length > 0) {
+    const info = summarize(receivableMatches)
+    return {
+      state: 'receivable',
+      matchedEntryId: info.matchedEntryId,
+      matchedEntryTitle: info.matchedEntryTitle,
+      matchedCount: info.matchedCount,
+      totalFeeAmount: info.totalFeeAmount,
+      reason: `同主体服务费（¥${info.feeStr}）已按「平台坐扣·冲减应收差额」处理，请通过「关联多票 / 改分类」核销对应应收账款，勿再按主营业务收入重复入账。`,
+    }
+  }
+
+  if (deductedMatches.length > 0) {
+    const info = summarize(deductedMatches)
+    return {
+      state: 'deducted',
+      matchedEntryId: info.matchedEntryId,
+      matchedEntryTitle: info.matchedEntryTitle,
+      matchedCount: info.matchedCount,
+      totalFeeAmount: info.totalFeeAmount,
+      reason: `同主体服务费（¥${info.feeStr}）已按「平台坐扣·还原毛收入」补足毛收入，本笔若未开全额销项票可直接按「主营业务收入」入账。`,
+    }
+  }
+
+  return null
 }
 
 /** 凭证行摘要（toast 用）：「借 5602999 管理费用-其他 ¥481.33 ／ 贷 2241 其他应付款 ¥481.33」 */
@@ -726,6 +923,7 @@ export const DISPOSITION_EXCLUDED_CATEGORIES = new Set([
   '个税代缴',
   '微信支付结算',
   '支付宝结算',
+  '其他平台结算',
   '平台提现结算',
 ])
 
@@ -1029,6 +1227,10 @@ function cleanInvoiceItemName(raw?: string | null): string {
   return `${core.slice(0, 20)}…`
 }
 
+function platformBillSourceLabel(entry: any): string {
+  return platformBillLabelBySource(entry?.source)
+}
+
 /**
  * 为第二步「匹配单据（match）」卡片生成「来源 + 确认后果」白话说明，
  * 让用户在点「确认配对」前看懂原单日期、性质/品名以及点击后是否会新增报销凭证。
@@ -1045,11 +1247,21 @@ export function formatMatchExplanation(sug: any, liveEntry?: any): string {
     const total = entries.length > 0
       ? entries.reduce((sum: number, item: any) => sum + Math.abs(Number(item?.amount) || 0), 0)
       : Math.abs(Number(sug.statement?.amount) || 0)
+    const platformLabels = entries.map(platformBillSourceLabel)
+    const allPlatformBill = entries.length > 0 && platformLabels.every(Boolean)
     const allAdv = entries.length > 0 && entries.every((item: any) => {
       const p = String(item?.payer || '').trim()
       return Boolean(item?.isAdvancement) || p === 'boss_personal' || p === 'employee_personal' || p.startsWith('employee_personal:')
     })
     const totalText = formatMoney(total)
+    if (allPlatformBill) {
+      // 平台账单组按清算净额到账：收入记正、手续费记负（退款手续费为负费用，取反后回加）。
+      const net = entries.reduce((sum: number, item: any) => {
+        const amount = Number(item?.amount) || 0
+        return sum + (String(item?.direction || '') === 'expense' ? -amount : amount)
+      }, 0)
+      return `合并核销 ${ids.length} 笔${platformLabels[0]}账单原收入/手续费（净额 ${formatMoney(Math.abs(net))}）· 确认后生成结算凭证，将到账额转入银行存款，不重复记收入`
+    }
     return allAdv
       ? `合并匹配 ${ids.length} 笔垫付单据（合计 ${totalText}）· 确认后生成汇总报销还款凭证，不重复记费用`
       : `合并匹配 ${ids.length} 笔单据（合计 ${totalText}）· 确认后统一核销对应垫付/待付单据`
@@ -1065,6 +1277,11 @@ export function formatMatchExplanation(sug: any, liveEntry?: any): string {
   const datePrefix = dateText ? `${dateText} ` : ''
   const amountText = formatMoney(Math.abs(Number(entry.amount ?? sug.statement?.amount) || 0))
   const cleanItem = cleanInvoiceItemName(entry.item_name ?? entry.itemName)
+  const platformBillLabel = platformBillSourceLabel(entry)
+  if (platformBillLabel) {
+    return `${datePrefix}${platformBillLabel}账单原账目（${amountText}）· 确认后生成结算凭证，将到账额转入银行存款，不重复记收入`
+  }
+
   const payer = String(entry.payer || '').trim()
   const isPersonal = Boolean(entry.isAdvancement)
     || payer === 'boss_personal'
@@ -1234,13 +1451,19 @@ export function openingPayrollActionLabel(
  * 疑似流水匹配、前期已付款、研发费用、系统专用或未分类单据需要单独核对，不得被全选扫走。
  */
 export function batchDispositionBlockReason(
-  entry: { category?: string | null },
+  entry: { category?: string | null; source?: string | null; categorySource?: string | null },
   opts: { hasStatementCandidate?: boolean; hasPriorPaidSuggestion?: boolean } = {},
 ): string | null {
   if (opts.hasStatementCandidate) return '疑似匹配当月公户流水，请单独核对'
   if (opts.hasPriorPaidSuggestion) return '疑似前期已付款，请单独核对挂接'
   const category = String(entry?.category || '').trim()
   if (!category) return '尚未分类，请单独选择用途'
+  if (
+    String(entry?.source || '') === 'receipt_import'
+    && (String(entry?.categorySource || '') === 'fallback' || isFallbackInvoiceCategory(category))
+  ) {
+    return '其他入账凭证尚未确认费用/成本分类，请单独核对'
+  }
   if (category === RD_EXPENSE_CATEGORY) return '研发支出需单独指定项目与类别'
   if (DISPOSITION_EXCLUDED_CATEGORIES.has(category)) return '系统专用分类需单独处理'
   return null
@@ -1396,4 +1619,195 @@ export function mergeSearchableCategoryOptions(params: {
   }
 
   return baseOptions
+}
+
+const RED_OFFSET_INVOICE_NO_PATTERNS: RegExp[] = [
+  /被红冲蓝字(?:数电)?发票号码[：:\s]*(\d{8,20})/,
+  /对应正数发票(?:代码[：:\s]*\d+[，,\s]*)?号码[：:\s]*(\d{8,20})/,
+  /(?:原|蓝字|正数)(?:数电)?发票号码[：:\s]*(\d{8,20})/,
+]
+
+/** 从红字发票备注中提取被红冲的原蓝字发票号码（未命中返回空串）。 */
+export function extractRedOffsetInvoiceNumber(remark?: string | null): string {
+  const text = String(remark || '').trim()
+  if (!text) return ''
+  for (const pattern of RED_OFFSET_INVOICE_NO_PATTERNS) {
+    const match = pattern.exec(text)
+    if (match?.[1]) return match[1]
+  }
+  return ''
+}
+
+/** 是否为红字发票（负金额或带 isRedInvoice 标记的进项/销项发票）。 */
+export function isRedInvoiceEntry(entry?: ClosingWizardEntryLike | null): boolean {
+  if (!entry) return false
+  const raw = entry as Record<string, any>
+  const source = String(raw.source || raw.sourceType || '').trim()
+  const isInvoice = source === 'invoice_import' || Boolean(raw.invoiceNumber || raw.invoice_number)
+  if (!isInvoice) return false
+  if (entry.direction !== 'income' && entry.direction !== 'expense') return false
+  return Number(entry.amount) < 0 || Boolean(raw.isRedInvoice)
+}
+
+export interface RedInvoiceOffsetPair<T = any> {
+  blue: T
+  red: T
+  direction: 'income' | 'expense'
+  amountAbs: number
+  refInvoiceNumber: string
+  matchReason: 'invoice_number' | 'same_month_counterparty'
+}
+
+function normalizeRedOffsetCounterparty(entry: Record<string, any>): string {
+  const raw = entry.direction === 'income'
+    ? (entry.buyer_tax_id || entry.buyerTaxId || entry.buyer_name || entry.buyerName || '')
+    : (entry.seller_tax_id || entry.sellerTaxId || entry.merchant || entry.seller_name || entry.sellerName || '')
+  return String(raw || '')
+    .trim()
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/\s+/g, '')
+    .toLowerCase()
+}
+
+function entryDateStr(entry: Record<string, any>): string {
+  return String(entry.occurDate || entry.date || '').slice(0, 10)
+}
+
+/**
+ * 识别未关联公户资金流水的「蓝字发票 + 全额红字发票」对。
+ * - 第一优先级：精确匹配备注或 redOffsetInvoiceNumber 中的原蓝字票号；
+ * - 第二优先级：无备注票号时，按同月 + 同方向 + 同客商 + 等额一对一兜底。
+ */
+export function findFullRedInvoiceOffsetPairs<T extends ClosingWizardEntryLike>(
+  entries: T[],
+  options?: { upToMonth?: string; matchedIds?: Set<string> },
+): { pairs: RedInvoiceOffsetPair<T>[]; offsetEntryIds: Set<string> } {
+  const matchedIds = options?.matchedIds ?? new Set<string>()
+  const cleanMonth = String(options?.upToMonth || '').trim().slice(0, 7)
+
+  const redEntries: T[] = []
+  const blueEntries: T[] = []
+
+  for (const entry of entries || []) {
+    const raw = entry as Record<string, any>
+    const id = String(raw.id || '').trim()
+    if (!id || matchedIds.has(id)) continue
+    const source = String(raw.source || raw.sourceType || '').trim()
+    const invoiceNo = String(raw.invoiceNumber || raw.invoice_number || '').trim()
+    if (source !== 'invoice_import' && !invoiceNo) continue
+    if (raw.direction !== 'income' && raw.direction !== 'expense') continue
+    const entryType = String(raw.entryType || raw.entry_type || '').trim()
+    if (entryType === 'reversal' || entryType === 'opening' || entryType === 'closing') continue
+    if (String(raw.voucherStatus || '').trim() === 'reversed') continue
+    if (raw.is_archive_only || raw.isArchiveOnly) continue
+    const billingStatus = String(raw.billingStatus || raw.billing_status || '').trim()
+    if (billingStatus === 'reconciled') continue
+    const payer = String(raw.payer || '').trim()
+    if (
+      payer === 'boss_personal'
+      || payer === 'platform_balance'
+      || payer.startsWith('employee_personal')
+      || payer.startsWith('shareholder_personal')
+    ) continue
+    const occurMonth = entryDateStr(raw).slice(0, 7)
+    if (cleanMonth && occurMonth && occurMonth > cleanMonth) continue
+
+    const amtCents = Math.round(Number(raw.amount) * 100)
+    if (!Number.isFinite(amtCents) || amtCents === 0) continue
+    if (amtCents < 0) redEntries.push(entry)
+    else blueEntries.push(entry)
+  }
+
+  const pairs: RedInvoiceOffsetPair<T>[] = []
+  const offsetEntryIds = new Set<string>()
+  if (redEntries.length === 0 || blueEntries.length === 0) {
+    return { pairs, offsetEntryIds }
+  }
+
+  const usedBlueIds = new Set<string>()
+  const pairedRedIds = new Set<string>()
+
+  // 第一优先级：按原蓝字发票号码精确匹配
+  for (const red of redEntries) {
+    const redRaw = red as Record<string, any>
+    const redId = String(redRaw.id || '').trim()
+    const refNo = String(redRaw.redOffsetInvoiceNumber || '').trim()
+      || extractRedOffsetInvoiceNumber(redRaw.remark)
+    if (!refNo) continue
+    const redCents = Math.abs(Math.round(Number(redRaw.amount) * 100))
+    const redDate = entryDateStr(redRaw)
+    const hitBlue = blueEntries.find((blue) => {
+      const blueRaw = blue as Record<string, any>
+      const blueId = String(blueRaw.id || '').trim()
+      if (usedBlueIds.has(blueId)) return false
+      const blueNo = String(blueRaw.invoiceNumber || blueRaw.invoice_number || '').trim()
+      if (blueNo !== refNo || blueRaw.direction !== redRaw.direction) return false
+      if (Math.abs(Math.round(Number(blueRaw.amount) * 100)) !== redCents) return false
+      const blueDate = entryDateStr(blueRaw)
+      return !redDate || !blueDate || blueDate <= redDate
+    })
+    if (hitBlue) {
+      const blueId = String((hitBlue as Record<string, any>).id || '').trim()
+      usedBlueIds.add(blueId)
+      pairedRedIds.add(redId)
+      offsetEntryIds.add(blueId)
+      offsetEntryIds.add(redId)
+      pairs.push({
+        blue: hitBlue,
+        red,
+        direction: redRaw.direction,
+        amountAbs: Number((redCents / 100).toFixed(2)),
+        refInvoiceNumber: refNo,
+        matchReason: 'invoice_number',
+      })
+    }
+  }
+
+  // 第二优先级：无备注票号时，按同月 + 同方向 + 同客商 + 等额一对一兜底
+  for (const red of redEntries) {
+    const redRaw = red as Record<string, any>
+    const redId = String(redRaw.id || '').trim()
+    if (pairedRedIds.has(redId)) continue
+    const refNo = String(redRaw.redOffsetInvoiceNumber || '').trim()
+      || extractRedOffsetInvoiceNumber(redRaw.remark)
+    if (refNo) continue
+    const redCents = Math.abs(Math.round(Number(redRaw.amount) * 100))
+    const redDate = entryDateStr(redRaw)
+    const redMonth = redDate.slice(0, 7)
+    const redCp = normalizeRedOffsetCounterparty(redRaw)
+    if (!redMonth || !redCp) continue
+    const candidates = blueEntries
+      .filter((blue) => {
+        const blueRaw = blue as Record<string, any>
+        const blueId = String(blueRaw.id || '').trim()
+        if (usedBlueIds.has(blueId)) return false
+        if (blueRaw.direction !== redRaw.direction) return false
+        if (Math.abs(Math.round(Number(blueRaw.amount) * 100)) !== redCents) return false
+        if (normalizeRedOffsetCounterparty(blueRaw) !== redCp) return false
+        const blueDate = entryDateStr(blueRaw)
+        return blueDate.slice(0, 7) === redMonth && blueDate <= redDate
+      })
+      .sort((a, b) => entryDateStr(b as Record<string, any>).localeCompare(entryDateStr(a as Record<string, any>)))
+
+    if (candidates.length > 0) {
+      const hitBlue = candidates[0]!
+      const blueRaw = hitBlue as Record<string, any>
+      const blueId = String(blueRaw.id || '').trim()
+      usedBlueIds.add(blueId)
+      pairedRedIds.add(redId)
+      offsetEntryIds.add(blueId)
+      offsetEntryIds.add(redId)
+      pairs.push({
+        blue: hitBlue,
+        red,
+        direction: redRaw.direction,
+        amountAbs: Number((redCents / 100).toFixed(2)),
+        refInvoiceNumber: String(blueRaw.invoiceNumber || blueRaw.invoice_number || '').trim(),
+        matchReason: 'same_month_counterparty',
+      })
+    }
+  }
+
+  return { pairs, offsetEntryIds }
 }

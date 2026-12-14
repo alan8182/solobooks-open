@@ -1637,17 +1637,6 @@ async def _ensure_schema() -> None:
         )
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_employees_company ON employees(company_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_records_sheet ON salary_records(sheet_id)")
-        # 选填 PII 的并发导入兜底：同一账套非空身份证号唯一（PG 由 Alembic 建索引）
-        try:
-            await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_company_idcard_nonempty "
-                "ON employees(company_id, id_card_no) "
-                "WHERE id_card_no IS NOT NULL AND id_card_no != ''"
-            )
-        except Exception as exc:  # noqa: BLE001
-            message = str(exc).lower()
-            if "already exists" not in message and "duplicate" not in message:
-                raise
         # 增量列：社保/个税缴纳凭证（2026-09-30 补丁）；业主标记（经营所得 B 表
         # 业主工资自动识别，2026-10-18 补丁）。对已有库幂等。
         for table, column, ddl in (
@@ -1682,6 +1671,19 @@ async def _ensure_schema() -> None:
                 message = str(exc).lower()
                 if "duplicate column" in message or "already exists" in message:
                     continue
+                raise
+        # 选填 PII 的并发导入兜底：同一账套非空身份证号唯一（PG 由 Alembic 建索引）。
+        # 必须放在增量列之后：空库的 employees 初始建表不含 id_card_no，
+        # 先建索引会报 "no such column: id_card_no"（2026-12-09）。
+        try:
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_company_idcard_nonempty "
+                "ON employees(company_id, id_card_no) "
+                "WHERE id_card_no IS NOT NULL AND id_card_no != ''"
+            )
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            if "already exists" not in message and "duplicate" not in message:
                 raise
         await conn.commit()
     finally:

@@ -676,3 +676,84 @@ export function matchBankAccountOption<T extends BankAccountMatchCandidate>(
   }
   return null
 }
+
+export interface BankImportSkippedDetail {
+  transactionDate: string
+  description: string
+  amount: string
+  balance: string
+  sourceRowIndex: number | null
+  reason: string
+  kind: 'pre_opening' | 'before_start_date'
+}
+
+export interface BankImportDateSkipSummary {
+  skippedPreOpening: number
+  openingDate: string
+  skippedBeforeStartDate: number
+  bookStartDate: string
+  totalDateSkipped: number
+  details: BankImportSkippedDetail[]
+}
+
+function normalizeDateSkipDetails(
+  rawList: unknown,
+  kind: BankImportSkippedDetail['kind'],
+): BankImportSkippedDetail[] {
+  if (!Array.isArray(rawList)) return []
+  return rawList.map(item => ({
+    transactionDate: String(item?.transactionDate || ''),
+    description: String(item?.description || ''),
+    amount: String(item?.amount || '0.00'),
+    balance: String(item?.balance || '0.00'),
+    sourceRowIndex: typeof item?.sourceRowIndex === 'number' ? item.sourceRowIndex : null,
+    reason: String(item?.reason || ''),
+    kind,
+  }))
+}
+
+export function extractBankDateSkips(
+  result: Record<string, any> | null | undefined,
+): BankImportDateSkipSummary {
+  const skippedPreOpening = Number(result?.skippedPreOpening) || 0
+  const openingDate = String(result?.openingDate || '')
+  const skippedBeforeStartDate = Number(result?.skippedBeforeStartDate) || 0
+  const bookStartDate = String(result?.bookStartDate || '')
+  const details = [
+    ...normalizeDateSkipDetails(result?.skippedPreOpeningDetails, 'pre_opening'),
+    ...normalizeDateSkipDetails(result?.skippedBeforeStartDateDetails, 'before_start_date'),
+  ]
+  return {
+    skippedPreOpening,
+    openingDate,
+    skippedBeforeStartDate,
+    bookStartDate,
+    totalDateSkipped: skippedPreOpening + skippedBeforeStartDate,
+    details,
+  }
+}
+
+export function formatBankDateSkipHints(skips: BankImportDateSkipSummary): string[] {
+  const hints: string[] = []
+  if (skips.skippedPreOpening > 0) {
+    hints.push(`跳过 ${skips.skippedPreOpening} 条早于期初余额日期（${skips.openingDate || ''}）的历史流水`)
+  }
+  if (skips.skippedBeforeStartDate > 0) {
+    hints.push(`跳过 ${skips.skippedBeforeStartDate} 条早于建账启用日期（${skips.bookStartDate || ''}）的历史流水`)
+  }
+  return hints
+}
+
+export function filterNonDateSkippedBankRows<T extends { source_row_index?: number }>(
+  rows: T[],
+  skips: BankImportDateSkipSummary,
+): T[] {
+  const skippedIndices = new Set<number>()
+  for (const item of skips.details) {
+    if (typeof item.sourceRowIndex === 'number') {
+      skippedIndices.add(item.sourceRowIndex)
+    }
+  }
+  if (skippedIndices.size === 0) return rows
+  return rows.filter(row => typeof row.source_row_index !== 'number' || !skippedIndices.has(row.source_row_index))
+}

@@ -165,6 +165,11 @@ describe('税费种认定页', () => {
     const text = wrapper.text()
     expect(text).toContain('税费种认定')
     expect(text).toContain('还没有同步税局认定表')
+    expect(text).toContain('报税清单')
+    expect(text).toContain('文化事业建设费')
+    expect(text).toContain('0 元')
+    expect(text).toContain('市区 7%')
+    expect(text).toContain('按月报')
     expect(text).toContain('从电子税务局同步')
     expect(text).toContain('去同步')
     expect(text).toContain('暂不同步，先去月度结账')
@@ -257,5 +262,69 @@ describe('税费种认定页', () => {
     expect(goDashboardBtn).toBeTruthy()
     await goDashboardBtn?.trigger('click')
     expect(harness.push).toHaveBeenCalledWith('/')
+  })
+
+  it('supports 3-question small-business template onboarding and highlights templateOnly verification reminder', async () => {
+    harness.list.mockResolvedValue({
+      items: [],
+      stats: { total: 0, active: 0, verifiedCount: 0, templateOnly: false, groups: {} },
+    })
+    harness.preview.mockResolvedValue(emptyPreview())
+    const generatedRows = [
+      { levyItem: '增值税', filingCycle: '季' },
+      { levyItem: '城市维护建设税', levyCategory: '县城、镇（增值税附征）', taxRate: '0.05', filingCycle: '季' },
+      { levyItem: '水利建设基金', levyCategory: '地方水利建设基金', filingCycle: '季' },
+    ]
+    harness.template.mockResolvedValue({
+      entityType: 'ltd',
+      notice: 'demo',
+      items: [],
+      rows: generatedRows,
+    })
+
+    const wrapper = mount(Page, { attachTo: document.body })
+    await flushPromises()
+
+    const startTplBtn = wrapper.findAll('button').find((b) => b.text().includes('先按小微模板暂启'))
+    expect(startTplBtn).toBeTruthy()
+    await startTplBtn?.trigger('click')
+    await flushPromises()
+
+    expect(document.body.textContent).toContain('城市维护建设税税率')
+    expect(document.body.textContent).toContain('水利建设基金')
+
+    // 选县镇 5% 并勾选水利建设基金，点确认暂启
+    const fivePctBtn = Array.from(document.body.querySelectorAll('.n-radio-button')).find((el) =>
+      el.textContent?.includes('5%'),
+    ) as HTMLElement | undefined
+    fivePctBtn?.click()
+    const waterCheckbox = Array.from(document.body.querySelectorAll('.n-checkbox')).find((el) =>
+      el.textContent?.includes('水利建设基金'),
+    ) as HTMLElement | undefined
+    waterCheckbox?.click()
+    await flushPromises()
+
+    harness.list.mockResolvedValue({
+      items: [registrationRow({ source: 'template' })],
+      stats: { total: 1, active: 1, verifiedCount: 0, templateOnly: true, groups: { vat: 1 } },
+    })
+    harness.preview.mockResolvedValue(previewWith('2026-Q3', '2026-10-22', '2026-10'))
+
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('确认暂启'),
+    ) as HTMLButtonElement | undefined
+    confirmBtn?.click()
+    await flushPromises()
+
+    expect(harness.template).toHaveBeenCalledWith(
+      expect.objectContaining({
+        urbanTaxRate: 0.05,
+        includeWaterFund: true,
+        vatCycle: 'quarter',
+      }),
+    )
+    expect(harness.importRows).toHaveBeenCalledWith(generatedRows, 'replace', 'template')
+    expect(wrapper.text()).toContain('当前使用小微模板暂估口径（尚未核对电子税务局）')
+    wrapper.unmount()
   })
 })

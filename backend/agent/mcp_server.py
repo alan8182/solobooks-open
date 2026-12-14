@@ -75,6 +75,7 @@ MCP_WRITE_TOOLS = frozenset(
     {
         "propose_voucher",
         "propose_vouchers",
+        "propose_manual_voucher",
         "propose_statement_vouchers",
         "propose_match",
         "propose_accrual",

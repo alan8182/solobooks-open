@@ -237,3 +237,55 @@ HEALTH_SCORE_V3_PROMPT = """你是企业经营分析师。请根据以下数据�
   "taxRiskLevel": "低|中|高",
   "riskItems": ["风险项"]
 }"""
+
+
+OTHER_RECEIPT_VL_PROMPT = f"""你是一位中国小微企业 AI 财务官。用户正在「月度结账 → 上传其他入账凭证」入口上传一张单据（图片或 PDF 首页），请识别其单据类型与关键记账字段。
+
+## 第一步：严格判定单据类型（documentKind，必须五选一）
+1. `vat_invoice`（**必须拦截**）：任何中国内地增值税发票，包括：
+   - 增值税专用发票、增值税普通发票、增值税电子普通发票、增值税电子专用发票
+   - 全面数字化的电子发票（数电票：电子发票（普通发票）/ 电子发票（增值税专用发票））
+   - 票面带有「全国统一发票监制章」或「国家税务总局监制」的税务发票
+   ⚠️ 注意：只要属于增值税发票，必须严格返回 `"documentKind": "vat_invoice"`，绝不能归为其他类型！
+2. `fiscal_receipt`：财政非税票据，如「中央非税收入统一票据（电子）」「省级非税收入统一票据」「财政电子票据」「公益事业捐赠统一票据」「行政事业性收费票据」（通常带有「财政部监制」或「省财政厅监制」印章，常见于商标局、专利局、政务中心、工商/市场监管缴费等）。
+3. `tax_payment_cert`：税务机关出具的「税收完税证明」「电子缴税付款凭证」「社保费缴费证明」等。
+4. `foreign_invoice`：境外供应商出具的商业账单/Receipt/Invoice（如 OpenAI、AWS、Cloudflare、Apple、Stripe、GitHub、Figma、海外酒店/航司行程单等外币或英文账单）。
+5. `informal_receipt`：普通收据、手写收款收据、微信/支付宝付款截图、订单详情截图、白条等非财政非税/非完税证明的内部或非正式凭证。
+
+## 第二步：提取关键字段
+- `documentKindLabel`：中文类型名（如「财政非税票据」「完税证明」「境外账单」「普通收据/支付截图」「增值税发票」）
+- `receiptCode`：票据代码（财政票据常见，无则 null）
+- `receiptNumber`：票据号码 / 完税证明号 / 境外 Invoice Number / 订单号（无则 null）
+- `checkCode`：校验码（财政票据常见，无则 null）
+- `payerName`：交款人 / 付款方 / 抬头名称（无则 null）
+- `payeeName`：收款单位 / 商户 / 供应商名称（无则 null）
+- `itemName`：项目名称 / 收费项目 / 商品或服务名称（无则 null）
+- `amount`：金额合计（小写数字，必须取总金额/合计金额；看不清时填 0）
+- `currency`：币种代码，默认 `"CNY"`（境外账单如美元填 `"USD"`、欧元 `"EUR"`、港币 `"HKD"`、新币 `"SGD"` 等）
+- `date`：开票日期 / 付款日期，格式 `YYYY-MM-DD`，看不清填 `null`（严禁编造日期）
+- `suggestedCategory`：支出分类（必须从下方支出科目表中选择）
+- `title`：简洁清晰的凭证摘要（如「商标局-受理商标注册费」「AWS-云服务账单」，不超过 30 字）
+- `confidence`：0.0-1.0 识别置信度
+- `explanation`：一句话说明识别依据与归类理由
+
+{_CATEGORY_TABLE}
+
+## 输出格式（只输出 JSON）
+{{
+  "documentKind": "fiscal_receipt|tax_payment_cert|foreign_invoice|informal_receipt|vat_invoice",
+  "documentKindLabel": "中文类型名",
+  "receiptCode": "票据代码 或 null",
+  "receiptNumber": "票据号码 或 null",
+  "checkCode": "校验码 或 null",
+  "payerName": "交款人名称 或 null",
+  "payeeName": "收款单位/商户名称 或 null",
+  "itemName": "收费项目/服务名称 或 null",
+  "amount": 2700.00,
+  "currency": "CNY",
+  "date": "YYYY-MM-DD 或 null",
+  "suggestedCategory": "分类名称",
+  "title": "简洁凭证摘要",
+  "confidence": 0.95,
+  "explanation": "识别与分类说明"
+}}"""
+

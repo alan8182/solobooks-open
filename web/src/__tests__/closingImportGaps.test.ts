@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  buildClosingImportChecklist,
   deriveMissingClosingImports,
   filterStatementsInMonth,
   formatMissingImportLabels,
@@ -71,5 +72,44 @@ describe('filterStatementsInMonth', () => {
     // 空日期流水不归属任何月份，避免被误算进「已导入 N 笔」
     const result = filterStatementsInMonth(statements, '2026-10')
     expect(result).toEqual([{ transaction_date: '2026-10-05 09:30:00' }])
+  })
+})
+
+describe('buildClosingImportChecklist', () => {
+  it('returns all three categories in fixed order with upload status and optional flag', () => {
+    const checklist = buildClosingImportChecklist({
+      invoiceCount: 3,
+      wechatBillCount: 0,
+      bankStatementCount: 0,
+    })
+    expect(checklist).toEqual([
+      {
+        key: 'invoice',
+        label: '发票',
+        hint: '税局进项 / 销项 Excel',
+        unit: '张',
+        count: 3,
+        uploaded: true,
+        optional: false,
+      },
+      {
+        key: 'wechat',
+        label: '平台账单',
+        hint: '微信 / 支付宝商家账单',
+        unit: '笔',
+        count: 0,
+        uploaded: false,
+        optional: true,
+      },
+      {
+        key: 'bank',
+        label: '银行流水',
+        hint: '公户网银明细，用于资金对账',
+        unit: '笔',
+        count: 0,
+        uploaded: false,
+        optional: false,
+      },
+    ])
   })
 })

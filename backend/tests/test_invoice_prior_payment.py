@@ -22,10 +22,17 @@ from sqlalchemy.pool import StaticPool
 import db.models  # noqa: F401
 from core.errors import AccountingError
 from db.base import Base
-from db.models import AuditEvent, Invoice, JournalEntry, LegacyEntryProjection
-from services.accounting_core_service import create_entry, ensure_tenant, period_close_checks, preview_voucher_lines
+from db.models import AuditEvent, Invoice, JournalEntry, JournalLine, LegacyEntryProjection, Partner
+from services.accounting_core_service import (
+    create_entry,
+    ensure_tenant,
+    period_close_checks,
+    preview_voucher_lines,
+    update_draft,
+)
 from services.invoice_prior_payment_service import (
     find_duplicate_prior_payment_invoices,
+    find_prepaid_offset_candidates,
     find_prior_payment_candidates,
     link_prior_payment,
 )
@@ -631,3 +638,226 @@ async def test_period_close_checks_emits_duplicate_prior_payment_notice(sessions
             assert dup_notice["amount"] == "500.00"
             assert dup_notice["records"][0]["entryId"] == "invoice-dup-602"
             assert dup_notice["records"][0]["priorEntryId"] == "prior-pay-1"
+
+
+@pytest.mark.asyncio
+async def test_prepaid_offset_candidates_detects_misclassified_2203_debit_balance(sessions):
+    """期初 2203 借方挂错的供应商预付余额，应被 prepaidOffsets 探测并标记 isMisclassified。"""
+    async with sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, COMPANY, "owner")
+            supplier = Partner(
+                id="partner-saio",
+                company_id=COMPANY,
+                code="P-SAIO",
+                name="湖北赛欧企业咨询有限公司",
+                type="supplier",
+                is_active=True,
+            )
+            session.add(supplier)
+            opening = JournalEntry(
+                id="opening-2026-10",
+                company_id=COMPANY,
+                entry_type="opening",
+                status="posted",
+                occurred_on=date(2026, 10, 1),
+                period_start=date(2026, 10, 1),
+                summary="期初余额",
+                created_by="owner",
+                metadata_json={"source": "opening_balance"},
+            )
+            session.add(opening)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    id="op-l1", company_id=COMPANY, journal_entry_id=opening.id, line_no=1,
+                    direction="debit", account_id=f"acct-{COMPANY}-2203", account_code="2203", account_name="预收账款",
+                    amount=Decimal("1200.00"),
+                    auxiliary={"partner_id": supplier.id, "partner_name": supplier.name},
+                ),
+                JournalLine(
+                    id="op-l2", company_id=COMPANY, journal_entry_id=opening.id, line_no=2,
+                    direction="debit", account_id=f"acct-{COMPANY}-1123", account_code="1123", account_name="预付账款",
+                    amount=Decimal("35.51"), auxiliary={},
+                ),
+                JournalLine(
+                    id="op-l3", company_id=COMPANY, journal_entry_id=opening.id, line_no=3,
+                    direction="credit", account_id=f"acct-{COMPANY}-1002", account_code="1002", account_name="银行存款",
+                    amount=Decimal("1235.51"), auxiliary={},
+                ),
+            ])
+
+            inv_payload = invoice_draft_payload("invoice-saio-1", occurred="2026-10-15", amount="1200.00")
+            inv_payload["merchant"] = "湖北赛欧企业咨询有限公司"
+            await create_entry(
+                session, inv_payload, company_id=COMPANY, user_id="owner", request_id="req-saio-1", confirm=False,
+            )
+            await add_invoice_row(
+                session, "invoice-saio-1", seller_name="湖北赛欧企业咨询有限公司", amount="1200.00",
+            )
+
+            offsets = await find_prepaid_offset_candidates(
+                session, company_id=COMPANY, invoice_entry_id="invoice-saio-1"
+            )
+            assert len(offsets) == 1
+            assert offsets[0]["accountCode"] == "2203"
+            assert offsets[0]["partnerId"] == supplier.id
+            assert offsets[0]["partnerName"] == "湖北赛欧企业咨询有限公司"
+            assert offsets[0]["availableBalance"] == "1200.00"
+            assert offsets[0]["coversFullAmount"] is True
+            assert offsets[0]["exactAmountMatch"] is True
+            assert offsets[0]["isMisclassified"] is True
+
+
+@pytest.mark.asyncio
+async def test_prepaid_deduct_offset_account_preview_and_update_attaches_partner(sessions):
+    """prepaid_deduct 指定 offsetAccountCode=2203 时，预览、草稿落账及已过账重记均应贷 2203 并挂供应商 partner_id。"""
+    async with sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, COMPANY, "owner")
+            supplier = Partner(
+                id="partner-saio",
+                company_id=COMPANY,
+                code="P-SAIO",
+                name="湖北赛欧企业咨询有限公司",
+                type="supplier",
+                is_active=True,
+            )
+            session.add(supplier)
+            opening = JournalEntry(
+                id="opening-2026-10",
+                company_id=COMPANY,
+                entry_type="opening",
+                status="posted",
+                occurred_on=date(2026, 10, 1),
+                period_start=date(2026, 10, 1),
+                summary="期初余额",
+                created_by="owner",
+                metadata_json={"source": "opening_balance"},
+            )
+            session.add(opening)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    id="op-l1", company_id=COMPANY, journal_entry_id=opening.id, line_no=1,
+                    direction="debit", account_id=f"acct-{COMPANY}-2203", account_code="2203", account_name="预收账款",
+                    amount=Decimal("1200.00"),
+                    auxiliary={"partner_id": supplier.id, "partner_name": supplier.name},
+                ),
+                JournalLine(
+                    id="op-l2", company_id=COMPANY, journal_entry_id=opening.id, line_no=2,
+                    direction="debit", account_id=f"acct-{COMPANY}-1123", account_code="1123", account_name="预付账款",
+                    amount=Decimal("35.51"), auxiliary={},
+                ),
+                JournalLine(
+                    id="op-l3", company_id=COMPANY, journal_entry_id=opening.id, line_no=3,
+                    direction="credit", account_id=f"acct-{COMPANY}-1002", account_code="1002", account_name="银行存款",
+                    amount=Decimal("1235.51"), auxiliary={},
+                ),
+            ])
+
+            inv_payload = invoice_draft_payload("invoice-saio-1", occurred="2026-10-15", amount="1200.00")
+            inv_payload["merchant"] = "湖北赛欧企业咨询有限公司"
+            await create_entry(
+                session, inv_payload, company_id=COMPANY, user_id="owner", request_id="req-saio-2", confirm=False,
+            )
+            await add_invoice_row(
+                session, "invoice-saio-1", seller_name="湖北赛欧企业咨询有限公司", amount="1200.00",
+            )
+
+            # 1) 预览：2203 余额充足，不报 PREPAID_BALANCE_INSUFFICIENT 且带出客商名
+            prev_2203 = await preview_voucher_lines(
+                session,
+                "invoice-saio-1",
+                company_id=COMPANY,
+                payer="prepaid_deduct",
+                category="咨询费",
+                offset_account_code="2203",
+            )
+            assert prev_2203["credit"][0]["accountCode"] == "2203"
+            assert prev_2203["credit"][0]["partnerName"] == "湖北赛欧企业咨询有限公司"
+            assert not any(w["code"] == "PREPAID_BALANCE_INSUFFICIENT" for w in prev_2203["warnings"])
+
+            # 2) 预览：1123 按该供应商余额为 0，应提示余额不足
+            prev_1123 = await preview_voucher_lines(
+                session,
+                "invoice-saio-1",
+                company_id=COMPANY,
+                payer="prepaid_deduct",
+                category="咨询费",
+                offset_account_code="1123",
+            )
+            assert any(w["code"] == "PREPAID_BALANCE_INSUFFICIENT" for w in prev_1123["warnings"])
+
+            # 3) 预览：白名单外科目应 422 拒绝
+            with pytest.raises(AccountingError) as exc_info:
+                await preview_voucher_lines(
+                    session,
+                    "invoice-saio-1",
+                    company_id=COMPANY,
+                    payer="prepaid_deduct",
+                    category="咨询费",
+                    offset_account_code="9999",
+                )
+            assert exc_info.value.status_code == 422
+            assert exc_info.value.code == "INVALID_OFFSET_ACCOUNT"
+
+            # 4) 草稿落账：贷 2203 并强制挂供应商 partner_id
+            updated = await update_draft(
+                session,
+                "invoice-saio-1",
+                {"payer": "prepaid_deduct", "offsetAccountCode": "2203", "category": "咨询费"},
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-saio-upd",
+            )
+            lines = (
+                await session.execute(
+                    select(JournalLine).where(JournalLine.journal_entry_id == updated.id)
+                )
+            ).scalars().all()
+            credit_line = next(l for l in lines if l.direction == "credit")
+            assert credit_line.account_code == "2203"
+            assert (credit_line.auxiliary or {}).get("partner_id") == supplier.id
+            assert (credit_line.auxiliary or {}).get("partner_name") == "湖北赛欧企业咨询有限公司"
+
+            # 5) 已过账凭证 autoReverseRepost 切换冲减科目：重记凭证仍保留供应商 partner_id
+            posted_payload = invoice_draft_payload(
+                "invoice-saio-posted",
+                occurred="2026-10-18",
+                amount="1200.00",
+                invoice_number="26332000004655508587",
+            )
+            posted_payload["merchant"] = "湖北赛欧企业咨询有限公司"
+            posted_payload["payer"] = "boss_personal"
+            await create_entry(
+                session, posted_payload, company_id=COMPANY, user_id="owner", request_id="req-saio-p", confirm=True,
+            )
+            await add_invoice_row(
+                session,
+                "invoice-saio-posted",
+                invoice_id="inv-saio-posted",
+                seller_name="湖北赛欧企业咨询有限公司",
+                amount="1200.00",
+            )
+            reposted = await update_draft(
+                session,
+                "invoice-saio-posted",
+                {
+                    "payer": "prepaid_deduct",
+                    "offsetAccountCode": "2203",
+                    "category": "咨询费",
+                    "autoReverseRepost": True,
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-saio-repost",
+            )
+            reposted_lines = (
+                await session.execute(
+                    select(JournalLine).where(JournalLine.journal_entry_id == reposted.id)
+                )
+            ).scalars().all()
+            reposted_credit = next(l for l in reposted_lines if l.direction == "credit")
+            assert reposted_credit.account_code == "2203"
+            assert (reposted_credit.auxiliary or {}).get("partner_id") == supplier.id

@@ -30,12 +30,14 @@ from models.schemas import (
     CorrectCategoryRequest,
     JournalReverseRequest,
     PeriodReopenRequest,
+    ReclassificationCreateRequest,
     StrictRequestModel,
 )
 from services.accounting_core_service import (
     POSTING_ROLES,
     approve_journal,
     available_periods,
+    create_reclassification_entry,
     ensure_tenant,
     get_idempotent_response,
     get_journal,
@@ -43,10 +45,12 @@ from services.accounting_core_service import (
     post_journal,
     record_audit,
     reopen_period,
+    return_period_review,
     reverse_journal,
     save_idempotent_response,
     serialize_journal,
     submit_journal_for_review,
+    submit_period_for_review,
 )
 
 
@@ -453,6 +457,46 @@ async def create_accrual_route(
     return {"entry": await serialize_journal(session, entry)}
 
 
+@router.post("/api/reclassifications")
+async def create_reclassification_route(
+    body: ReclassificationCreateRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """科目重分类调整凭证：一借一贷等额调账（支持往来客商等辅助核算）。"""
+    payload = body.model_dump()
+    operation = "create_reclassification"
+    cached = await get_idempotent_response(
+        session,
+        company_id=ctx.company_id,
+        key=idempotency_key,
+        operation=operation,
+        payload=payload,
+    )
+    if cached is not None:
+        return cached
+    entry = await create_reclassification_entry(
+        session,
+        payload,
+        company_id=ctx.company_id,
+        user_id=ctx.user_id,
+        request_id=_request_id(request),
+    )
+    response = {"entry": await serialize_journal(session, entry)}
+    await save_idempotent_response(
+        session,
+        company_id=ctx.company_id,
+        key=idempotency_key,
+        operation=operation,
+        payload=payload,
+        status=200,
+        response=response,
+    )
+    return response
+
+
 @router.post("/api/accruals/{entry_id}/reverse")
 async def reverse_accrual_route(
     entry_id: str,
@@ -705,6 +749,50 @@ async def reopen_period_route(
         response=response,
     )
     return response
+
+
+class SubmitPeriodReviewRequest(StrictRequestModel):
+    note: str = Field(default="", max_length=500)
+
+
+class ReturnPeriodReviewRequest(StrictRequestModel):
+    note: str = Field(..., min_length=1, max_length=500)
+
+
+@router.post("/api/periods/{month}/submit-review")
+async def submit_period_review_route(
+    month: str,
+    body: SubmitPeriodReviewRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await submit_period_for_review(
+        session,
+        ctx.company_id,
+        month,
+        user_id=ctx.user_id,
+        request_id=_request_id(request),
+        note=body.note,
+    )
+
+
+@router.post("/api/periods/{month}/return-review")
+async def return_period_review_route(
+    month: str,
+    body: ReturnPeriodReviewRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await return_period_review(
+        session,
+        ctx.company_id,
+        month,
+        user_id=ctx.user_id,
+        request_id=_request_id(request),
+        note=body.note,
+    )
 
 
 class FiscalYearReopenRequest(StrictRequestModel):

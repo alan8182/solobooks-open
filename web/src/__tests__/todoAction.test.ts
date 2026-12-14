@@ -12,6 +12,7 @@ import {
   fixedAssetTodoRoute,
   formatTodoCardDesc,
   formatTodoCardTitle,
+  formatInvoiceIdentity,
   getActionLabel,
   getActionRoute,
   intangibleAssetTodoRoute,
@@ -172,6 +173,45 @@ describe('todo card presentation helpers', () => {
       meta: { ruleId: 'invoice_unpaid' },
     })
     expect(formatTodoCardDesc(item)).toBe('此发票在流水中未找到对应支出。请确认是否已付款。')
+  })
+
+  it('builds invoice identity from date, number and item name', () => {
+    const item = todo({
+      meta: {
+        ruleId: 'invoice_unpaid',
+        invoiceDate: '2026-06-02',
+        invoiceDateLabel: '开票日期',
+        invoiceNumber: '26332000000123456789',
+        itemName: '信息技术服务*API 调用服务',
+      },
+    })
+    expect(formatInvoiceIdentity(item)).toEqual([
+      { label: '开票日期', value: '2026-06-02' },
+      { label: '票号', value: '2633…456789', title: '票号 26332000000123456789' },
+      { label: '品名', value: '信息技术服务*API 调用服务', title: '信息技术服务*API 调用服务' },
+    ])
+  })
+
+  it('falls back to the occurrence-date label and omits missing identity fields', () => {
+    const item = todo({
+      meta: { ruleId: 'invoice_unpaid', invoiceDate: '2026-06-05', invoiceDateLabel: '发生日期' },
+    })
+    expect(formatInvoiceIdentity(item)).toEqual([{ label: '发生日期', value: '2026-06-05' }])
+  })
+
+  it('returns no identity line for non-invoice todos', () => {
+    const item = todo({
+      meta: { ruleId: 'missing_document', invoiceNumber: '26332000000123456789', invoiceDate: '2026-06-02' },
+    })
+    expect(formatInvoiceIdentity(item)).toEqual([])
+  })
+
+  it('truncates long item names with the full value kept in the tooltip', () => {
+    const itemName = '信息技术服务*大数据模型推理与训练平台调用服务费'
+    const item = todo({ meta: { ruleId: 'invoice_unpaid', itemName } })
+    const [part] = formatInvoiceIdentity(item)
+    expect(part.value.endsWith('…')).toBe(true)
+    expect(part.title).toBe(itemName)
   })
 
   it('assigns semantic badges for invoice_unpaid instead of flooding urgent tags', () => {

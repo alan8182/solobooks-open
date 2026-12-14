@@ -3,7 +3,141 @@
  * Licensed under the SoloBooks License v2.0.
  */
 
-import type { PlatformBillReviewSuggestion } from '@/api/platform-bill'
+import { ref } from 'vue'
+import {
+  fetchPlatformBillPlatforms,
+  type PlatformBillMeta,
+  type PlatformBillReviewSuggestion,
+} from '@/api/platform-bill'
+
+const DEFAULT_PLATFORM_METAS: PlatformBillMeta[] = [
+  {
+    key: 'wechat',
+    label: '微信支付',
+    source: 'wechat_bill',
+    settlementSource: 'wechat_settlement',
+    clearingCode: '1012001',
+    clearingName: '微信支付待结算',
+    bankKeywords: ['微信', '财付通', 'WeChat', 'Tenpay'],
+    supportsPartnerDetail: false,
+    supportsSummary: true,
+    orderField: 'wechat_order_no',
+  },
+  {
+    key: 'alipay',
+    label: '支付宝',
+    source: 'alipay_bill',
+    settlementSource: 'alipay_settlement',
+    clearingCode: '1012002',
+    clearingName: '支付宝待结算',
+    bankKeywords: ['支付宝', '蚂蚁金服', 'Alipay'],
+    supportsPartnerDetail: false,
+    supportsSummary: true,
+    orderField: 'platform_order_no',
+  },
+  {
+    key: 'huilaimi',
+    label: '汇来米',
+    source: 'huilaimi_bill',
+    settlementSource: 'huilaimi_settlement',
+    clearingCode: '1012099',
+    clearingName: '其他平台待结算',
+    bankKeywords: ['汇来米', '合利宝', 'Huilaimi'],
+    supportsPartnerDetail: true,
+    supportsSummary: true,
+    orderField: 'platform_order_no',
+  },
+]
+
+/** 全局共享的平台账单元数据缓存（带内置兜底，加载 /platforms 后自动刷新）。 */
+export const platformBillMetas = ref<PlatformBillMeta[]>([...DEFAULT_PLATFORM_METAS])
+
+let _platformMetasLoaded = false
+let _platformMetasPromise: Promise<PlatformBillMeta[]> | null = null
+
+export function registerPlatformBillMeta(
+  partial: Partial<PlatformBillMeta> & { key: string; label: string },
+): void {
+  const key = String(partial.key || '').trim()
+  if (!key) return
+  const existing = platformBillMetas.value.find((item) => item.key === key)
+  if (existing) {
+    existing.label = partial.label || existing.label
+    if (typeof partial.supportsPartnerDetail === 'boolean') {
+      existing.supportsPartnerDetail = partial.supportsPartnerDetail
+    }
+    if (partial.source) existing.source = partial.source
+    if (partial.settlementSource) existing.settlementSource = partial.settlementSource
+    return
+  }
+  platformBillMetas.value = [
+    ...platformBillMetas.value,
+    {
+      key,
+      label: partial.label || key,
+      source: partial.source || `${key}_bill`,
+      settlementSource: partial.settlementSource || `${key}_settlement`,
+      clearingCode: partial.clearingCode || '1012099',
+      clearingName: partial.clearingName || '其他平台待结算',
+      bankKeywords: partial.bankKeywords || [],
+      supportsPartnerDetail: partial.supportsPartnerDetail ?? true,
+      supportsSummary: partial.supportsSummary ?? true,
+      orderField: partial.orderField || 'platform_order_no',
+    },
+  ]
+}
+
+export async function ensurePlatformBillMetas(force = false): Promise<PlatformBillMeta[]> {
+  if (_platformMetasLoaded && !force) return platformBillMetas.value
+  if (_platformMetasPromise && !force) return _platformMetasPromise
+  _platformMetasPromise = Promise.resolve()
+    .then(() => (typeof fetchPlatformBillPlatforms === 'function' ? fetchPlatformBillPlatforms() : undefined))
+    .then((res) => {
+      if (Array.isArray(res?.items) && res.items.length > 0) {
+        platformBillMetas.value = res.items
+      }
+      _platformMetasLoaded = true
+      return platformBillMetas.value
+    })
+    .catch(() => platformBillMetas.value)
+    .finally(() => {
+      _platformMetasPromise = null
+    })
+  return _platformMetasPromise
+}
+
+export function findPlatformBillMeta(platform?: string | null): PlatformBillMeta | undefined {
+  const key = String(platform || '').trim()
+  if (!key) return undefined
+  return platformBillMetas.value.find((item) => item.key === key)
+}
+
+export function findPlatformBillMetaBySource(source?: string | null): PlatformBillMeta | undefined {
+  const src = String(source || '').trim()
+  if (!src) return undefined
+  return platformBillMetas.value.find(
+    (item) => item.source === src || item.settlementSource === src,
+  )
+}
+
+/** 平台账单展示名，页面与提示文案统一走这里，避免各处三元表达式漂移。 */
+export function platformBillLabel(platform?: string | null): string {
+  const meta = findPlatformBillMeta(platform)
+  if (meta) return meta.label
+  return '平台账单'
+}
+
+export function platformBillLabelBySource(source?: string | null): string {
+  return findPlatformBillMetaBySource(source)?.label || ''
+}
+
+export function platformSupportsPartnerDetail(platform?: string | null): boolean {
+  return Boolean(findPlatformBillMeta(platform)?.supportsPartnerDetail)
+}
+
+export function supportedPlatformsText(separator = ' / '): string {
+  return platformBillMetas.value.map((item) => item.label).join(separator)
+}
 
 /**
  * 平台账单「解析成功但 0 笔交易」的提示文案。

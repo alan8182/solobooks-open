@@ -182,7 +182,7 @@ apiClient.interceptors.response.use(
       const rawDetail = error.response?.data?.detail
       const detailText = typeof rawDetail === 'string' ? rawDetail : ''
       notifyForbidden(error.response?.data)
-      if (detailText.includes('无权访问该企业账套')) {
+      if (detailText.includes('无权访问该企业账套') && window.location.pathname !== '/mine/companies') {
         window.setTimeout(() => {
           window.location.assign('/mine/companies')
         }, 1200)

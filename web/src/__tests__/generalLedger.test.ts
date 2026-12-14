@@ -296,4 +296,95 @@ describe('总分类账页（P7-S2 命名对齐 + P7-S1 整册口径）', () => {
     const wrapper = await mountPage()
     expect(wrapper.html()).toContain('本年度无科目发生额')
   })
+
+  it('科目余额表默认隐藏无余额且无发生额科目，保留有余额或有本期发生额科目', async () => {
+    const items = [
+      balanceRow({ accountCode: '1002', accountName: '银行存款', hasActivity: false, hasBalance: true, openingBalance: '300.00', debitTotal: '0.00', creditTotal: '0.00', closingBalance: '300.00' }),
+      balanceRow({ accountCode: '1122', accountName: '应收账款', hasActivity: true, hasBalance: false, openingBalance: '0.00', debitTotal: '100.00', creditTotal: '100.00', closingBalance: '0.00' }),
+      balanceRow({ accountCode: '1001', accountName: '库存现金', hasActivity: false, hasBalance: false, openingBalance: '0.00', debitTotal: '0.00', creditTotal: '0.00', closingBalance: '0.00' }),
+      balanceRow({ accountCode: '1403', accountName: '原材料', hasActivity: false, hasBalance: false, openingBalance: '0.00', debitTotal: '0.00', creditTotal: '0.00', closingBalance: '0.00' }),
+    ]
+    harness.get.mockImplementation((url: string, config?: { params?: Record<string, unknown> }) => {
+      if (url === '/api/ledger/accounts') return Promise.resolve({ accounts: [] })
+      if (url === '/api/ledger/book') {
+        const book = mockBook([generalPage()], items)
+        if (config?.params?.show_zero_rows) return Promise.resolve(book)
+        return Promise.resolve(book)
+      }
+      return Promise.resolve({})
+    })
+
+    const wrapper = await mountPage()
+    const tab = wrapper.findAll('button').find((item) => item.text() === '科目余额表')
+    await tab!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('银行存款')
+    expect(text).toContain('应收账款')
+    expect(text).not.toContain('库存现金')
+    expect(text).not.toContain('原材料')
+    expect(text).toContain('已隐藏 2 个无余额科目')
+    expect(text).toContain('显示无余额科目（2）')
+  })
+
+  it('科目余额表支持点击展开全部和收起无余额科目', async () => {
+    const items = [
+      balanceRow({ accountCode: '1002', accountName: '银行存款', hasActivity: false, hasBalance: true, openingBalance: '300.00', debitTotal: '0.00', creditTotal: '0.00', closingBalance: '300.00' }),
+      balanceRow({ accountCode: '1001', accountName: '库存现金', hasActivity: false, hasBalance: false, openingBalance: '0.00', debitTotal: '0.00', creditTotal: '0.00', closingBalance: '0.00' }),
+    ]
+    harness.get.mockImplementation((url: string) => {
+      if (url === '/api/ledger/accounts') return Promise.resolve({ accounts: [] })
+      if (url === '/api/ledger/book') return Promise.resolve(mockBook([generalPage()], items))
+      return Promise.resolve({})
+    })
+
+    const wrapper = await mountPage()
+    await wrapper.findAll('button').find((item) => item.text() === '科目余额表')!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('库存现金')
+
+    const expandBtn = wrapper.find('[data-testid="expand-zero-summary-rows"]')
+    expect(expandBtn.exists()).toBe(true)
+    await expandBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('库存现金')
+
+    const collapseBtn = wrapper.find('[data-testid="collapse-zero-summary-rows"]')
+    expect(collapseBtn.exists()).toBe(true)
+    await collapseBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('库存现金')
+  })
+
+  it('本月全部科目均为零余额时展示空态并可一键展开全部', async () => {
+    const items = [
+      balanceRow({ accountCode: '1001', accountName: '库存现金', hasActivity: false, hasBalance: false, openingBalance: '0.00', debitTotal: '0.00', creditTotal: '0.00', closingBalance: '0.00' }),
+      balanceRow({ accountCode: '1002', accountName: '银行存款', hasActivity: false, hasBalance: false, openingBalance: '0.00', debitTotal: '0.00', creditTotal: '0.00', closingBalance: '0.00' }),
+    ]
+    harness.get.mockImplementation((url: string) => {
+      if (url === '/api/ledger/accounts') return Promise.resolve({ accounts: [] })
+      if (url === '/api/ledger/book') return Promise.resolve(mockBook([generalPage()], items))
+      return Promise.resolve({})
+    })
+
+    const wrapper = await mountPage()
+    await wrapper.findAll('button').find((item) => item.text() === '科目余额表')!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('本月无有余额或发生额的科目（已隐藏 2 个无余额科目）')
+    const emptyExpandBtn = wrapper.find('.report-empty-cell button')
+    expect(emptyExpandBtn.exists()).toBe(true)
+    await emptyExpandBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('库存现金')
+    expect(wrapper.text()).toContain('银行存款')
+  })
 })

@@ -187,13 +187,13 @@ class TestPatTokenService:
 
 class TestMcpToolRegistration:
     async def test_open_tools_registered(self):
-        """MCP 暴露 24 个只读工具与 7 个草稿/对账闭环工具，但不暴露锁账工具。"""
+        """MCP 暴露 24 个只读工具与 8 个草稿/对账闭环工具，但不暴露锁账工具。"""
         from agent.mcp_server import MCP_READ_TOOLS, MCP_WRITE_TOOLS, mcp
 
         tools = await mcp.list_tools()
         names = {t.name for t in tools}
         assert names == MCP_READ_TOOLS | MCP_WRITE_TOOLS
-        assert len(names) == 31
+        assert len(names) == 32
         assert "get_advance_balances" in names
         assert "list_intangible_assets" in names
         assert "list_private_expenses" in names
@@ -636,6 +636,8 @@ class TestOptimizations:
         from agent.tools import _ANALYSIS_CACHE, _run_close_checks, ToolContext
         from services import closing_workflow_service
 
+        # 共享测试库里 c1 可能已属于其他用例；补成员行，避免租户校验按用例顺序误判 403。
+        await _ensure_user("mcp_cache_u")
         ctx = ToolContext(user_id="mcp_cache_u", company_id="c1")
         _ANALYSIS_CACHE.clear()
         monkeypatch.setattr(

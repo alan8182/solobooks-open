@@ -17,7 +17,7 @@ import { computed, h, ref, watch, type Ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
 import apiClient from '@/api/client'
-import { previewEntryVoucher, updateEntry, fetchPriorPaymentCandidates, linkPriorPayment, type PriorPaymentCandidate } from '@/api/record'
+import { previewEntryVoucher, updateEntry, fetchPriorPaymentCandidates, linkPriorPayment, type PriorPaymentCandidate, type PrepaidOffsetCandidate } from '@/api/record'
 import { applySalaryPayment, applyPayrollLiability } from '@/api/salary'
 import { reverseEntry } from '@/api/accounting'
 import { accountingErrorText } from '@/utils/errors'
@@ -37,6 +37,8 @@ import {
   computeBossLedgerSummary,
   type AdvanceBalancesSnapshot,
   isReversalLikeEntry,
+  isRedInvoiceEntry,
+  findFullRedInvoiceOffsetPairs,
   canResetEntryDisposition,
   isLiveInvoiceEntry,
   invoiceDedupKey,
@@ -54,6 +56,7 @@ import {
   classifyMultiMatchCandidate,
   collectSuggestedMatchedEntryIds,
   isFallbackInvoiceCategory,
+  detectStatementPlatformFeeHint,
   batchDispositionBlockReason,
   pendingEntryCategoryBuckets,
   summarizeBatchDisposition,
@@ -63,17 +66,11 @@ import {
   type ChartAccountOptionInput,
 } from '@/utils/closingWizard'
 import { getEntryNaturePresentation } from '@/utils/entryNature'
+import { isSettlementType } from '@/utils/settlementType'
 import { accountForCategory, getAccountMappingItems, getAmbiguityGroup } from '@/utils/accounting'
 import { useBackfillConfirm, isBackfillCancelled } from '@/composables/backfillConfirm'
 import type { useEntryStore } from '@/stores/entry'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
-
-/** 平台净额结算凭证类型：微信 / 支付宝 / 历史其他货币资金。 */
-const SETTLEMENT_RECONCILIATION_TYPES = new Set([
-  'wechat_settlement',
-  'alipay_settlement',
-  'platform_settlement',
-])
 
 export function useReconciliationWorkspace(options: {
   month: Ref<string>
@@ -121,6 +118,7 @@ const reconciliationHealthLoading = ref(false)
 // 跨期搜索「金额一致 + 日期不晚于发票日 + 公户已入账」的凭证供一键挂接，
 // 挂接后本月不再生成重复费用（DeepSeek 等充值即开票的常态场景）。
 const priorPaidCandidates = ref<Record<string, PriorPaymentCandidate[]>>({})
+const prepaidOffsetCandidates = ref<Record<string, PrepaidOffsetCandidate[]>>({})
 const priorPaidCandidatesLoading = ref(false)
 const priorPaidLinkingId = ref<string | null>(null)
 const expandedPriorPaidEntryId = ref<string | null>(null)
@@ -165,7 +163,10 @@ function filterUnmatchedData() {
       voucherRef: (e as any).voucherRef || (e as any).voucher_no || '',
       payer: (e as any).payer || 'company_account',
       is_archive_only: (e as any).is_archive_only || (e as any).isArchiveOnly || false,
+      source: (e as any).source || 'invoice_import',
       invoiceNumber: (e as any).invoiceNumber || '',
+      buyer_name: (e as any).buyer_name || '',
+      buyerName: (e as any).buyerName || '',
       // billingStatus='reconciled' 由后端在报销垫付核销时写入（流水指向 reim- 账目，原发票账目同步结清），视为已对上
       status: confirmedEntryIds.has(e.id) || e.billingStatus === 'reconciled' ? 'matched' : linkedEntryIds.has(e.id) ? 'pending_confirmation' : 'unmatched',
     }
@@ -507,7 +508,7 @@ function buildPersistedMatchedPairs() {
         matchedEntryId: matchedEntryIds[0],
         matchedEntryIds,
         entries: pairEntries,
-        settlement: entries.find((item) => SETTLEMENT_RECONCILIATION_TYPES.has(item.reconciliationType)),
+        settlement: entries.find((item) => isSettlementType(item.reconciliationType)),
         invoice: pairEntries[0],
         bank: {
           id: statement.id,
@@ -530,9 +531,26 @@ function buildPersistedMatchedPairs() {
   }
 }
 
+const redOffsetResult = computed(() => {
+  const matchedIds = new Set(rawStatements.value.flatMap((statement) => getStatementMatchedEntryIds(statement)))
+  return findFullRedInvoiceOffsetPairs(entryStore.activeEntries as any[], {
+    upToMonth: targetMonth.value,
+    matchedIds,
+  })
+})
+
+const redOffsetInvoicePairs = computed(() =>
+  redOffsetResult.value.pairs.filter((pair) => {
+    const blueMonth = String((pair.blue as any).occurDate || (pair.blue as any).date || '').slice(0, 7)
+    const redMonth = String((pair.red as any).occurDate || (pair.red as any).date || '').slice(0, 7)
+    return blueMonth === targetMonth.value || redMonth === targetMonth.value
+  }),
+)
+
 const allUnmatchedEntries = computed(() => {
   try {
     const matchedIds = new Set(rawStatements.value.flatMap((statement) => getStatementMatchedEntryIds(statement)))
+    const redOffsetIds = redOffsetResult.value.offsetEntryIds
     // 冲销红字凭证（entryType=reversal）不参与对账；被红字冲销的原凭证同样
     // 与红字完全抵消、无剩余资金影响，一并退出对账候选（与待办去噪同口径）
     const reversalIds = new Set(entryStore.activeEntries
@@ -547,9 +565,14 @@ const allUnmatchedEntries = computed(() => {
       const isNotReconciled = e.billingStatus !== 'reconciled' && (e as any).billing_status !== 'reconciled'
       // ponytail: 非公户结算（垫付、未付款挂账、预存扣款、平台未提现等）无需且无法匹配公户银行流水
       const isNonBank = isNonBankSettledEntry(e as any)
+      const isOpening =
+        (e as any).source === 'opening'
+        || (e as any).entryType === 'opening'
+        || (e as any).entry_type === 'opening'
       const isReversal = (e as any).entryType === 'reversal' || (e as any).entry_type === 'reversal'
       const isReversedOriginal = reversalIds.has(String(e.id))
-      return isBeforeOrInMonth && isNotMatched && isNotArchiveOnly && isNotReconciled && !isNonBank && !isReversal && !isReversedOriginal
+      const isRedOffset = redOffsetIds.has(String(e.id))
+      return isBeforeOrInMonth && isNotMatched && isNotArchiveOnly && isNotReconciled && !isNonBank && !isOpening && !isReversal && !isReversedOriginal && !isRedOffset
     }).map(e => ({
       id: e.id,
       title: e.title,
@@ -559,8 +582,17 @@ const allUnmatchedEntries = computed(() => {
       direction: e.direction,
       category: (e as any).category || '',
       source: (e as any).source || 'manual',
+      documentKind: (e as any).documentKind || '',
+      documentKindLabel: (e as any).documentKindLabel || '',
+      receiptNumber: (e as any).receiptNumber || '',
+      receiptCode: (e as any).receiptCode || '',
       paymentStatus: (e as any).paymentStatus || '',
       invoiceNumber: (e as any).invoiceNumber || '',
+      remark: (e as any).remark || '',
+      isRedInvoice: Boolean((e as any).isRedInvoice),
+      redOffsetInvoiceNumber: (e as any).redOffsetInvoiceNumber || '',
+      buyer_name: (e as any).buyer_name || '',
+      buyerName: (e as any).buyerName || '',
       voucherLines: (e as any).voucherLines || null,
       payer: (e as any).payer || 'company_account',
       voucherStatus: (e as any).voucherStatus || '',
@@ -695,8 +727,20 @@ function editableMatchedEntryOf(stmt: any) {
   return entry
 }
 
-/** 低置信 / 兜底草稿不是 AI 的判断，不能按「建议分类」展示。 */
+function suggestedSubAccountOf(stmt: any): { parentCode: string; name: string } | null {
+  if (!stmt || rowCategoryChoice.value[stmt.id]) return null
+  const sug = effectiveSuggestion(stmt)
+  if (!sug || sug.type !== 'new') return null
+  const sub = sug.suggestedEntry?.suggestedSubAccount
+  const parentCode = String(sub?.parentCode || '').trim()
+  const name = String(sub?.name || '').trim()
+  if (!/^\d{4}$/.test(parentCode) || !name) return null
+  return { parentCode, name }
+}
+
+/** 低置信 / 兜底草稿不是 AI 的判断，不能按「建议分类」展示；含有效新建二级科目建议的除外。 */
 function isFallbackSuggestion(stmt: any) {
+  if (suggestedSubAccountOf(stmt)) return false
   const sug = getAiSuggestion(stmt.id)
   if (!sug || sug.type !== 'new') return false
   return Number(sug.confidence || 0) < 0.5
@@ -805,6 +849,7 @@ const CATEGORY_OPTIONS_RAW = [
 const INTERNAL_DROPDOWN_EXCLUDED = new Set([
   '微信支付结算',
   '支付宝结算',
+  '其他平台结算',
   '平台提现结算',
   '股东垫付报销',
   '股东取现',
@@ -2114,8 +2159,9 @@ function fallbackMatchedEntriesOf(stmt: any): any[] {
     resolved.push(sug.matchedEntry)
   }
   return resolved.filter((entry: any) => {
+    const entrySource = String(entry.source || sug.matchedEntry?.source || '')
     const isExpenseInvoice =
-      String(entry.source || sug.matchedEntry?.source || '') === 'invoice_import'
+      (entrySource === 'invoice_import' || entrySource === 'receipt_import')
       && String(entry.direction || sug.matchedEntry?.direction || 'expense') === 'expense'
     return (Boolean(sug.fallbackCategory) || isExpenseInvoice) && isFallbackInvoiceCategory(entry.category)
   })
@@ -2187,14 +2233,29 @@ function isPayrollSettlementSuggestion(stmt: any): boolean {
   return Boolean(getPayrollSettlement(stmt))
 }
 
+function statementPlatformFeeHintOf(stmt: any) {
+  // 已有可合并核销的原账目时，这笔到账是平台结算划转，不是新收入；
+  // 「可直接按主营业务收入入账」的对称提示会把老板往重复记收入上引。
+  if (getAiSuggestion(stmt.id)?.type === 'match') return null
+  return detectStatementPlatformFeeHint(stmt, [
+    ...pendingEntryList.value,
+    ...confirmedExceptionEntries.value,
+  ])
+}
+
 function isSelectableForBatch(stmt: any): boolean {
   const sug = getAiSuggestion(stmt.id)
   if (!sug) return false
   if (isReviewRequiredForStatement(stmt)) return false
   if (isFallbackSuggestion(stmt)) return false
+  if (suggestedSubAccountOf(stmt)) return false
   if (isPayrollSettlementSuggestion(stmt)) return false
   if (effectivePayrollKind(stmt)) return false
   if (sug.type === 'new' && sug.suggestedEntry?.category === '研发支出-费用化支出') return false
+  const platformFeeHint = sug.type === 'new' ? statementPlatformFeeHintOf(stmt) : null
+  if (platformFeeHint && (platformFeeHint.state === 'pending' || platformFeeHint.state === 'receivable')) {
+    return false
+  }
   // 模糊分类行必须逐笔决断（点选候选后才恢复批量资格），不能混进批量静默入账
   if (isAmbiguityActive(stmt)) return false
   return Number(sug.confidence || 0) >= 0.5
@@ -2208,6 +2269,11 @@ function isNeedsAttentionStatement(stmt: any): boolean {
   const payroll = getPayrollSettlement(stmt)
   if (payroll && (payroll.mode === 'opening_balance_missing' || payroll.mode === 'salary_module_required')) return true
   if (isFallbackSuggestion(stmt)) return true
+  if (suggestedSubAccountOf(stmt)) return true
+  const platformFeeHint = sug.type === 'new' ? statementPlatformFeeHintOf(stmt) : null
+  if (platformFeeHint && (platformFeeHint.state === 'pending' || platformFeeHint.state === 'receivable')) {
+    return true
+  }
   if (ambiguityGroupOf(stmt).length > 0 && !rowCategoryChoice.value[stmt.id]) return true
   return false
 }
@@ -2226,6 +2292,7 @@ function suggestionBadgeLabel(stmt: any): string {
   if (sug.counterpartyMismatch) return Number(stmt.amount || 0) > 0 ? '对方与购方不一致' : '对方与销方不一致'
   if (matchedFallbackCategoryOf(stmt)) return '待确认科目'
   if (sug.requiresReview) return '规则待复核'
+  if (suggestedSubAccountOf(stmt)) return 'AI 建议建科'
   // 规则类建议展示真实置信度：写死 100% 会误导用户以为行已被完全决断，
   // 而低置信(<0.95)的模糊行勾选框其实被禁用、需点候选 chip 逐笔确认
   const ruleConf = `${Math.round(Number(sug.confidence || 0) * 100)}%`
@@ -2355,6 +2422,20 @@ async function confirmSuggested(
     )
   }
   const suggestedEntry = sug.suggestedEntry || {}
+  const sub = !rowCategoryChoice.value[stmt.id] ? suggestedSubAccountOf(stmt) : null
+  let accountCode: string | undefined
+  let accountName: string | undefined
+  if (sub) {
+    const created: any = await apiClient.post('/api/ledger/accounts/ensure-sub', {
+      parent_code: sub.parentCode,
+      name: sub.name,
+    })
+    if (!created?.code || !created?.name) {
+      throw new Error('自动创建二级科目失败，请重试或通过「改分类」手动指定')
+    }
+    accountCode = String(created.code)
+    accountName = String(created.name)
+  }
   // 垫付报销等往来分类的方向必须保留 owner_transfer：按流水正负硬判成 expense 会把
   // 2241 冲减凭证改成费用凭证（后端会按 category 重算借贷，方向错了科目就错了）。
   const suggestedDirection = String(suggestedEntry.direction || '').trim()
@@ -2368,6 +2449,8 @@ async function confirmSuggested(
       new_entry: {
         title: suggestedEntry.title || cleanStatementTitle(stmt),
         category: suggestedEntry.category || (stmt.amount > 0 ? '其他业务收入' : '其他支出'),
+        ...(accountCode ? { accountCode } : {}),
+        ...(accountName ? { accountName } : {}),
         amount: Math.abs(stmt.amount),
         direction,
         occurDate: stmt.transaction_date ? stmt.transaction_date.slice(0, 10) : '',
@@ -2856,7 +2939,7 @@ async function handleEntryPaid(entry: any) {
 }
 
 /** ── 待确认款项两步流：第一步选"谁付的钱"，第二步确认"算什么支出" ── */
-type DispositionChoice = { payer?: string; paymentStatus?: 'unpaid'; label: string }
+type DispositionChoice = { payer?: string; paymentStatus?: 'unpaid'; label: string; offsetAccountCode?: string }
 type DispositionPreviewState = {
   loading: boolean
   /** 过期响应守卫：连点换分类时只认最后一次请求 */
@@ -2869,6 +2952,7 @@ type DispositionPreviewState = {
 
 const expandedDispositionEntryId = ref<string | null>(null)
 const dispositionChoice = ref<Record<string, DispositionChoice>>({})
+const dispositionOffsetAccount = ref<Record<string, string>>({})
 const dispositionRecommendation = ref<Record<string, { category: string; reason: string } | 'loading' | 'none'>>({})
 const dispositionCategorySelected = ref<Record<string, string>>({})
 const dispositionResettingId = ref<string | null>(null)
@@ -2940,6 +3024,9 @@ function dispositionPayload(
 ): Record<string, string> {
   return {
     ...(choice?.payer ? { payer: choice.payer } : {}),
+    ...(choice?.payer === 'prepaid_deduct' && choice?.offsetAccountCode
+      ? { offsetAccountCode: choice.offsetAccountCode }
+      : {}),
     ...(choice?.paymentStatus ? { paymentStatus: choice.paymentStatus } : {}),
     ...(category ? { category } : {}),
     ...rdFields,
@@ -3050,7 +3137,15 @@ const priorConflictAcknowledged = ref<Record<string, boolean>>({})
 
 function openDispositionPanel(entry: any, choice: DispositionChoice) {
   const id = String(entry.id)
-  dispositionChoice.value = { ...dispositionChoice.value, [id]: choice }
+  let normalizedChoice = choice
+  if (choice.payer === 'prepaid_deduct') {
+    const offsetCode = choice.offsetAccountCode || dispositionOffsetAccount.value[id] || '1123'
+    dispositionOffsetAccount.value = { ...dispositionOffsetAccount.value, [id]: offsetCode }
+    normalizedChoice = { ...choice, offsetAccountCode: offsetCode }
+  } else {
+    delete dispositionOffsetAccount.value[id]
+  }
+  dispositionChoice.value = { ...dispositionChoice.value, [id]: normalizedChoice }
   expandedDispositionEntryId.value = id
   if (!dispositionCategorySelected.value[id]) {
     dispositionCategorySelected.value = {
@@ -3178,6 +3273,7 @@ function setDispositionCategory(entry: any, value: string) {
 function clearDispositionState(id: string) {
   if (expandedDispositionEntryId.value === id) expandedDispositionEntryId.value = null
   delete dispositionChoice.value[id]
+  delete dispositionOffsetAccount.value[id]
   delete dispositionRecommendation.value[id]
   delete dispositionCategorySelected.value[id]
   delete dispositionManualCategory.value[id]
@@ -3336,7 +3432,7 @@ const aiSuggestedMatchedEntryIds = computed(() =>
 
 const allPendingEntryCandidates = computed(() =>
   unmatchedEntries.value.filter((entry: any) => {
-    const isInvoice = entry.source === 'invoice_import' || !!entry.invoiceNumber
+    const isInvoice = entry.source === 'invoice_import' || entry.source === 'receipt_import' || !!entry.invoiceNumber
     if (isInvoice) return true
     // 银行导入的账目本身就是公户流水，去向已确定，应走「待处理银行流水」的关联疑似流水，
     // 不需要在这里再问谁付的钱（否则误选老板垫付会把公户付款改记成股东垫付，流水再认领会重复入账）
@@ -3352,7 +3448,7 @@ const allPendingEntryCandidates = computed(() =>
     const voucher = entry.voucherLines
     if (voucher) {
       const codes = [...(voucher.debit || []), ...(voucher.credit || [])].map((l: any) => String(l.accountCode || ''))
-      if (codes.includes('1012001') || codes.includes('1012')) return false
+      if (codes.some((code) => code.startsWith('1012'))) return false
     }
     return true
   })
@@ -3368,9 +3464,13 @@ const bankMatchedPendingEntriesCount = computed(() =>
   allPendingEntryCandidates.value.length - pendingEntryList.value.length
 )
 
-/** 资金流出：支出，或负数的资本往来（股东取现等）；股东投入按流入显示 */
-const entryIsOutflow = (entry: any) =>
-  entry.direction === 'expense' || (entry.direction !== 'income' && Number(entry.amount) < 0)
+/** 资金流出：正数支出，负数收入（销项红字），或负数的资本往来（股东取现等） */
+const entryIsOutflow = (entry: any) => {
+  const amt = Number(entry.amount) || 0
+  if (entry.direction === 'expense') return amt >= 0
+  if (entry.direction === 'income') return amt < 0
+  return amt < 0
+}
 
 // ── 前期已付款（先付款后收票）───────────────────────────────────────────────
 
@@ -3381,18 +3481,79 @@ async function loadPriorPaymentCandidates() {
     .map((entry: any) => String(entry.id))
   if (!invoiceEntryIds.length) {
     priorPaidCandidates.value = {}
+    prepaidOffsetCandidates.value = {}
     return
   }
   priorPaidCandidatesLoading.value = true
   try {
     const res = await fetchPriorPaymentCandidates(invoiceEntryIds)
     priorPaidCandidates.value = res.candidates || {}
+    prepaidOffsetCandidates.value = res.prepaidOffsets || {}
   } catch (err: any) {
     console.error('[loadPriorPaymentCandidates] 前期付款检测失败:', err)
     priorPaidCandidates.value = {}
+    prepaidOffsetCandidates.value = {}
   } finally {
     priorPaidCandidatesLoading.value = false
   }
+}
+
+const PREPAID_OFFSET_ACCOUNTS_META: ReadonlyArray<{ code: string; name: string }> = [
+  { code: '1123', name: '预付账款' },
+  { code: '122199', name: '其他应收款-其他往来' },
+  { code: '2202', name: '应付账款' },
+  { code: '2203', name: '预收账款' },
+]
+
+/** 检测到该供应商有可用预付/往来借方挂账时，在卡片上直接给出建议条。 */
+function prepaidOffsetSuggestionOf(entry: any): PrepaidOffsetCandidate | null {
+  if (!entry || entry.direction !== 'expense') return null
+  const list = prepaidOffsetCandidates.value[String(entry.id)] || []
+  if (!list.length) return null
+  return (
+    list.find((c) => c.isMisclassified && c.coversFullAmount)
+    || list.find((c) => c.coversFullAmount)
+    || list[0]
+    || null
+  )
+}
+
+/** 「预存扣款」确认区下拉：展示四个允许冲减的往来科目及各科目可用借方余额。 */
+function prepaidOffsetOptionsFor(entry: any): Array<{ label: string; value: string }> {
+  const list = prepaidOffsetCandidates.value[String(entry?.id)] || []
+  const byCode = new Map(list.map((c) => [c.accountCode, c]))
+  return PREPAID_OFFSET_ACCOUNTS_META.map(({ code, name }) => {
+    const cand = byCode.get(code)
+    const label = cand
+      ? `${code} ${cand.accountName || name}（${cand.partnerName} 借余 ${formatMoney(Number(cand.availableBalance) || 0)}）`
+      : `${code} ${name}`
+    return { label, value: code }
+  })
+}
+
+function setDispositionOffsetAccount(entry: any, code: string) {
+  const id = String(entry.id)
+  const nextCode = String(code || '1123').trim() || '1123'
+  dispositionOffsetAccount.value = { ...dispositionOffsetAccount.value, [id]: nextCode }
+  const current = dispositionChoice.value[id]
+  if (current) {
+    dispositionChoice.value = {
+      ...dispositionChoice.value,
+      [id]: { ...current, offsetAccountCode: nextCode },
+    }
+  }
+  void loadDispositionPreview(entry)
+}
+
+function beginPrepaidOffset(entry: any, candidate: PrepaidOffsetCandidate) {
+  const id = String(entry.id)
+  priorConflictAcknowledged.value = { ...priorConflictAcknowledged.value, [id]: true }
+  dispositionOffsetAccount.value = { ...dispositionOffsetAccount.value, [id]: candidate.accountCode }
+  beginDisposition(entry, {
+    payer: 'prepaid_deduct',
+    label: '预存扣款',
+    offsetAccountCode: candidate.accountCode,
+  })
 }
 
 /** 强置信候选：卡片上直接给建议，不必展开列表挑。 */
@@ -3633,11 +3794,17 @@ function mapExceptionEntryRow(e: any) {
     direction: e.direction,
     category: e.category || '',
     source: e.source || 'manual',
+    documentKind: e.documentKind || '',
+    documentKindLabel: e.documentKindLabel || '',
+    receiptNumber: e.receiptNumber || '',
+    receiptCode: e.receiptCode || '',
     payer: e.payer || 'company_account',
     paymentStatus: e.paymentStatus || '',
     billingStatus: e.billingStatus || e.billing_status || '',
     paymentDate: e.paymentDate || e.payment_date || '',
     invoiceNumber: e.invoiceNumber || '',
+    buyer_name: e.buyer_name || '',
+    buyerName: e.buyerName || '',
     status: e.status || '',
     voucherStatus: e.voucherStatus || '',
     entryType: e.entryType || e.entry_type || '',
@@ -3737,7 +3904,7 @@ const multiMatchBasePool = computed(() => {
       const payer = String(e.payer || '')
       const paymentStatus = String(e.paymentStatus || '')
       if (paymentStatus === 'unpaid') return false
-      if (['prepaid_deduct', 'platform_balance', 'advance_offset'].includes(payer)) return false
+      if (['prepaid_deduct', 'platform_balance', 'advance_offset', 'platform_fee_deduct', 'platform_fee_receivable'].includes(payer)) return false
 
       const poolInfo = classifyMultiMatchCandidate(e)
       if (!poolInfo) return false
@@ -3754,6 +3921,9 @@ const multiMatchBasePool = computed(() => {
       direction: e.direction || 'expense',
       category: e.category || '',
       source: e.source || 'manual',
+      invoiceNumber: e.invoiceNumber || '',
+      buyer_name: e.buyer_name || '',
+      buyerName: e.buyerName || '',
       payer: e.payer || 'company_account',
       paymentStatus: e.paymentStatus || '',
       voucherLines: e.voucherLines || null,
@@ -3826,6 +3996,7 @@ const bossExpenseOptions = [
 const bossIncomeOptions = [
   { label: '微信支付结算（提现到账）', value: '微信支付结算' },
   { label: '支付宝结算（提现到账）', value: '支付宝结算' },
+  { label: '其他平台结算（汇来米等提现到账）', value: '其他平台结算' },
   { label: '退款冲销（收回暂付款）', value: '往来退款' },
   { label: '主营业务收入（货款/服务费）', value: '主营业务收入' },
   { label: '银行存款结息（利息收入）', value: '利息收入' },
@@ -3874,6 +4045,7 @@ const bossIncomeOptions = [
   hasBlockingReconciliationRisk,
   getAiSuggestion,
   hasExistingEntrySuggestion,
+  suggestedSubAccountOf,
   isFallbackSuggestion,
   findEntryById,
   pairCategoryPreview,
@@ -3962,6 +4134,7 @@ const bossIncomeOptions = [
   matchedFallbackCategoryOf,
   handleAdvanceAsNewExpense,
   isPayrollSettlementSuggestion,
+  statementPlatformFeeHintOf,
   isSelectableForBatch,
   isNeedsAttentionStatement,
   suggestionBadgeLabel,
@@ -4025,6 +4198,8 @@ const bossIncomeOptions = [
   loadShareholderOptions,
   SYSTEM_MANUAL_CATEGORIES,
   pendingEntryList,
+  redOffsetInvoicePairs,
+  isRedInvoiceEntry,
   bankMatchedPendingEntriesCount,
   entryIsOutflow,
   confirmedExceptionEntries,
@@ -4040,6 +4215,12 @@ const bossIncomeOptions = [
   bossExpenseOptions,
   bossIncomeOptions,
   priorPaidCandidates,
+  prepaidOffsetCandidates,
+  dispositionOffsetAccount,
+  prepaidOffsetSuggestionOf,
+  prepaidOffsetOptionsFor,
+  setDispositionOffsetAccount,
+  beginPrepaidOffset,
   priorPaidCandidatesLoading,
   priorPaidLinkingId,
   expandedPriorPaidEntryId,

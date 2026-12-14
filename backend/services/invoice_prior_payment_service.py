@@ -29,9 +29,10 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
+from core.chart_policy import is_person_advance_account
 from core.errors import AccountingError
 from core.money import ZERO, money, money_text
-from db.models import Invoice, JournalEntry, JournalLine, LegacyEntryProjection
+from db.models import ChartAccount, Invoice, JournalEntry, JournalLine, LegacyEntryProjection, Partner
 
 # 银行存款科目：前期付款凭证的标志是「贷 1002 且金额与票面一致」
 BANK_ACCOUNT_CODE = "1002"
@@ -41,6 +42,18 @@ AMOUNT_TOLERANCE = Decimal("0.01")
 PAYMENT_LINKABLE_STATUSES = ("draft", "pending_review", "posted")
 # 这些来源的凭证是发票本体或发票付款，不是「待挂接的付款」
 NON_PAYMENT_SOURCES = {"invoice_import", "invoice_payment"}
+# 预存扣款允许冲抵的往来科目白名单（含误挂在 2203/2202/122199 的期初/前期预付借方余额）
+PREPAID_OFFSET_ACCOUNT_CODES = ("1123", "122199", "2202", "2203")
+PREPAID_OFFSET_ACCOUNT_NAMES = {
+    "1123": "预付账款",
+    "122199": "其他应收款-其他往来",
+    "2202": "应付账款",
+    "2203": "预收账款",
+}
+
+
+def _norm_partner_name(value: Any) -> str:
+    return str(value or "").strip().replace("（", "(").replace("）", ")").lower()
 
 
 def _tolerant_equal(a: Decimal, b: Decimal) -> bool:
@@ -295,6 +308,167 @@ async def find_prior_payment_candidates(
     candidates.sort(key=lambda item: str(item["occurredOn"]), reverse=True)
     candidates.sort(key=lambda item: rank.get(str(item["confidence"]), 3))
     return {"candidates": candidates[:limit]}
+
+
+async def _resolve_invoice_supplier_partner(
+    session,
+    *,
+    company_id: str,
+    invoice_entry: JournalEntry,
+    invoices: list[Invoice],
+) -> tuple[str, str] | None:
+    """解析进项发票对应的供应商往来档案 (partner_id, partner_name)，只读不建档。"""
+    for inv in invoices:
+        pid = str(inv.partner_id or "").strip()
+        if pid:
+            partner = await session.get(Partner, pid)
+            name = str(partner.name) if partner else str(inv.seller_name or "").strip()
+            return pid, name
+
+    entry_lines = (
+        await session.execute(
+            select(JournalLine).where(
+                JournalLine.company_id == company_id,
+                JournalLine.journal_entry_id == invoice_entry.id,
+            )
+        )
+    ).scalars().all()
+    for line in entry_lines:
+        if is_person_advance_account(line.account_code):
+            continue
+        aux = dict(line.auxiliary or {})
+        pid = str(aux.get("partner_id") or "").strip()
+        if pid:
+            partner = await session.get(Partner, pid)
+            name = str(partner.name) if partner else str(aux.get("partner_name") or "").strip()
+            return pid, name
+
+    meta = dict(invoice_entry.metadata_json or {})
+    candidate_names = [str(inv.seller_name or "").strip() for inv in invoices if str(inv.seller_name or "").strip()]
+    merchant = str(meta.get("merchant") or "").strip()
+    if merchant:
+        candidate_names.append(merchant)
+    normalized_targets = {_norm_partner_name(name) for name in candidate_names if _norm_partner_name(name)}
+    if not normalized_targets:
+        return None
+    partners = (
+        await session.execute(
+            select(Partner).where(
+                Partner.company_id == company_id,
+                Partner.is_active.is_(True),
+            )
+        )
+    ).scalars().all()
+    for partner in partners:
+        if _norm_partner_name(partner.name) in normalized_targets:
+            return str(partner.id), str(partner.name)
+    return None
+
+
+async def find_prepaid_offset_candidates(
+    session,
+    *,
+    company_id: str,
+    invoice_entry_id: str,
+) -> list[dict[str, Any]]:
+    """只读检测进项发票供应商在 1123/122199/2202/2203 上的前期/期初借方挂账余额。"""
+    invoice_entry = await session.get(JournalEntry, invoice_entry_id)
+    if invoice_entry is None or invoice_entry.company_id != company_id:
+        return []
+    meta = dict(invoice_entry.metadata_json or {})
+    if str(meta.get("direction") or "") != "expense":
+        return []
+    invoices = (
+        await session.execute(
+            select(Invoice).where(
+                Invoice.company_id == company_id,
+                Invoice.entry_id == invoice_entry_id,
+            )
+        )
+    ).scalars().all()
+    if str(meta.get("source") or "") != "invoice_import" and not invoices:
+        return []
+
+    amount = money(meta.get("amount") or ZERO)
+    if amount <= ZERO:
+        amount = sum((inv.amount_incl_tax for inv in invoices), ZERO)
+    if amount <= ZERO:
+        return []
+
+    resolved_partner = await _resolve_invoice_supplier_partner(
+        session,
+        company_id=company_id,
+        invoice_entry=invoice_entry,
+        invoices=invoices,
+    )
+    if not resolved_partner:
+        return []
+    partner_id, partner_name = resolved_partner
+
+    rows = (
+        await session.execute(
+            select(JournalLine)
+            .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+            .where(
+                JournalEntry.company_id == company_id,
+                JournalEntry.status.in_(("posted", "reversed")),
+                JournalEntry.period_start <= invoice_entry.period_start,
+                JournalEntry.id != invoice_entry_id,
+                JournalLine.company_id == company_id,
+                JournalLine.account_code.in_(PREPAID_OFFSET_ACCOUNT_CODES),
+            )
+        )
+    ).scalars().all()
+
+    net_by_account: dict[str, Decimal] = {}
+    for line in rows:
+        aux = line.auxiliary or {}
+        if str(aux.get("partner_id") or "").strip() != partner_id:
+            continue
+        code = str(line.account_code)
+        delta = money(line.amount) if line.direction == "debit" else -money(line.amount)
+        net_by_account[code] = net_by_account.get(code, ZERO) + delta
+
+    positive_codes = [code for code, bal in net_by_account.items() if bal > ZERO]
+    if not positive_codes:
+        return []
+
+    chart_rows = (
+        await session.execute(
+            select(ChartAccount).where(
+                ChartAccount.company_id == company_id,
+                ChartAccount.code.in_(positive_codes),
+            )
+        )
+    ).scalars().all()
+    chart_names = {row.code: str(row.name) for row in chart_rows}
+
+    out: list[dict[str, Any]] = []
+    for code in positive_codes:
+        net_debit = net_by_account[code]
+        out.append(
+            {
+                "accountCode": code,
+                "accountName": chart_names.get(code) or PREPAID_OFFSET_ACCOUNT_NAMES.get(code, code),
+                "partnerId": partner_id,
+                "partnerName": partner_name,
+                "availableBalance": money_text(net_debit),
+                "coversFullAmount": net_debit >= amount - AMOUNT_TOLERANCE,
+                "exactAmountMatch": abs(net_debit - amount) <= AMOUNT_TOLERANCE,
+                "isMisclassified": code in ("2202", "2203"),
+            }
+        )
+
+    out.sort(
+        key=lambda item: (
+            bool(item["exactAmountMatch"]),
+            bool(item["coversFullAmount"]),
+            item["accountCode"] == "1123",
+            money(item["availableBalance"]),
+        ),
+        reverse=True,
+    )
+    return out
 
 
 async def link_prior_payment(

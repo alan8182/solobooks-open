@@ -40,7 +40,22 @@ export interface TaxRegistrationRow {
 
 export interface TaxRegistrationList {
   items: TaxRegistrationRow[]
-  stats: { total: number; active: number; groups: Record<string, number> }
+  stats: {
+    total: number
+    active: number
+    verifiedCount?: number
+    templateOnly?: boolean
+    groups: Record<string, number>
+  }
+}
+
+export interface TaxRegistrationTemplateOptions {
+  entityType?: string
+  vatCycle?: 'month' | 'quarter'
+  urbanTaxRate?: number
+  includeCultureFee?: boolean
+  includeWaterFund?: boolean
+  includeDisabilityFund?: boolean
 }
 
 export interface ScheduleItem {
@@ -156,13 +171,18 @@ export async function importTaxRegistrations(
   return data as unknown as ImportResult
 }
 
-export async function buildTaxRegistrationTemplate(entityType?: string): Promise<{
+export async function buildTaxRegistrationTemplate(
+  options?: string | TaxRegistrationTemplateOptions,
+): Promise<{
   entityType: string
   notice: string
   items: TaxRegistrationRow[]
   rows: Array<Record<string, string>>
 }> {
-  const data = await apiClient.post('/api/tax-registrations/template', entityType ? { entityType } : {})
+  const payload = typeof options === 'string'
+    ? (options ? { entityType: options } : {})
+    : (options || {})
+  const data = await apiClient.post('/api/tax-registrations/template', payload)
   return data as unknown as {
     entityType: string
     notice: string

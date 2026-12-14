@@ -93,6 +93,22 @@ export function bindWechatWebPhone(data: WechatWebBindPhoneRequest): Promise<Aut
   })
 }
 
+/** 已登录账号手动绑定网站微信：生成授权 URL 并下发签名 state cookie。 */
+export async function getWechatWebBindAuthorizeUrl(): Promise<WechatWebAuthorizeUrlResponse> {
+  const data = await apiClient.get<{ url?: string; authorize_url?: string }>(
+    '/api/auth/wechat/web/bind/authorize-url',
+    { withCredentials: true },
+  )
+  return { url: data?.url || data?.authorize_url || '' }
+}
+
+/** 已登录账号用 pending cookie 里的 account_bind ticket 完成网站微信绑定。 */
+export function confirmWechatWebBind(): Promise<{ success: boolean; wechat_web_bound: boolean }> {
+  return apiClient.post('/api/auth/wechat/web/bind/confirm', undefined, {
+    withCredentials: true,
+  })
+}
+
 export function getAuthMe(): Promise<UserProfile> {
   return apiClient.get('/api/auth/me')
 }

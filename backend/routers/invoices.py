@@ -9,8 +9,9 @@
 from __future__ import annotations
 
 from typing import Optional
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import StrictRequestModel
@@ -18,8 +19,10 @@ from services.audit_service import log_action
 from services.attachment_storage_service import AttachmentError, set_invoice_verify
 from services.invoice_ledger_service import (
     backfill_invoices,
+    discard_invoice,
     invoice_summary,
     list_invoices_with_attachments,
+    rebook_invoice,
 )
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"], dependencies=[Depends(require_auth)])
@@ -36,7 +39,9 @@ async def get_invoices(
     direction: Optional[str] = Query(None, description="income / expense"),
     keyword: Optional[str] = Query(None, description="发票号/对方/项目模糊匹配"),
     status: Optional[str] = Query(None, description="normal / red / reversed"),
-    posting: Optional[str] = Query(None, description="pending（待过账）/ posted（已过账）"),
+    posting: Optional[str] = Query(
+        None, description="pending（待过账）/ posted（已过账）/ rebook（红冲待重新入账）"
+    ),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
     ctx: AuthContext = Depends(require_auth),
@@ -85,3 +90,37 @@ async def verify_invoice(
     except AttachmentError as exc:
         status = exc.status_code if exc.status_code in (404,) else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+
+def _request_id(request: Request) -> str:
+    return request.headers.get("X-Request-ID") or str(uuid4())
+
+
+@router.post("/{invoice_id}/rebook")
+async def rebook_invoice_route(
+    invoice_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_write_role),
+):
+    """手动红冲后的发票重新生成一张草稿凭证（不重新导入、不静默过账）。"""
+    return await rebook_invoice(
+        invoice_id,
+        company_id=ctx.company_id,
+        user_id=ctx.user_id,
+        request_id=_request_id(request),
+    )
+
+
+@router.delete("/{invoice_id}")
+async def discard_invoice_route(
+    invoice_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_write_role),
+):
+    """红冲后确认不再入账：删除未关联有效凭证的发票台账行，原件退回暂存。"""
+    return await discard_invoice(
+        invoice_id,
+        company_id=ctx.company_id,
+        user_id=ctx.user_id,
+        request_id=_request_id(request),
+    )

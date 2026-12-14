@@ -250,3 +250,31 @@ def test_small_scale_vat_above_threshold_applies_half_surcharges():
     assert result["educationSurcharge"] == Decimal("60.00")
     assert result["localEducationSurcharge"] == Decimal("40.00")
     assert result["surchargeTotal"] == Decimal("240.00")
+
+
+def test_special_invoice_recognized_from_snake_case_invoice_type():
+    """历史或导入凭证仅带 snake_case invoice_type 时，仍须识别为专票并参与红蓝对冲。"""
+    entries = [
+        entry(
+            "sp-blue-1", "2026-10-26", "1122", "5001", "1782.18",
+            invoice_type="数电发票（增值税专用发票）", invoiceNumber="SP-BLUE-1",
+            vatSalesCategory="services", vatSeparated=True,
+        ),
+        entry(
+            "sp-red-1", "2026-10-26", "5001", "1122", "1782.18",
+            invoice_type="数电发票（增值税专用发票）", invoiceNumber="SP-RED-1",
+            vatSalesCategory="services", vatSeparated=True,
+        ),
+        entry(
+            "sp-blue-2", "2026-10-28", "1122", "5001", "5841.58",
+            invoice_type="数电发票（增值税专用发票）", invoiceNumber="SP-BLUE-2",
+            vatSalesCategory="services", vatSeparated=True,
+        ),
+    ]
+
+    result = build_small_scale_vat_assist(entries, "2026-Q4", "quarter")
+
+    assert result["isBelowThreshold"] is True
+    assert result["specialInvoiceSales"] == Decimal("5841.58")
+    assert result["totalVatPayable"] == Decimal("58.42")
+    assert result["vatExemption"] == Decimal("0.00")

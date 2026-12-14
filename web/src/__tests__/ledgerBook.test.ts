@@ -307,6 +307,11 @@ function makeBook(overrides: Partial<LedgerBook> = {}): LedgerBook {
   }
 }
 
+// 账簿页挂载时会给滚动高亮排一个 80ms 定时器；测试不卸载时它会在
+// jsdom 环境销毁后才触发并访问 document（Vitest 记为 unhandled error）。
+// 统一记录并按测试卸载，让组件 onBeforeUnmount 清掉定时器。
+const mountedWrappers: Array<ReturnType<typeof mount>> = []
+
 async function mountBook(
   book: LedgerBook = makeBook(),
   query: Record<string, string> = {},
@@ -324,6 +329,7 @@ async function mountBook(
     return Promise.resolve({ ...book, balance: { ...book.balance, items: rows } })
   })
   const wrapper = mount(BookPage)
+  mountedWrappers.push(wrapper)
   await flushPromises()
   await flushPromises()
   return wrapper
@@ -334,6 +340,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  while (mountedWrappers.length > 0) {
+    mountedWrappers.pop()?.unmount()
+  }
   vi.clearAllMocks()
 })
 

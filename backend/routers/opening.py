@@ -15,6 +15,7 @@ from services.opening_balance_service import (
     check_balanced,
     get_opening_balances,
     get_opening_details,
+    preview_opening_health_baseline,
     reset_opening_balances,
     save_opening_balances,
     save_tax_opening_memory,
@@ -35,6 +36,8 @@ class OpeningBalanceItem(BaseModel):
     # 期初分录不做辅助核算归一化，partner_id 只能由调用方带进来。
     # 缺失时服务层按 partner_name 解析（见 _resolve_opening_partners）。
     partner_id: Optional[str] = None
+    bank_account_id: Optional[str] = None
+    bank_account_name: Optional[str] = None
 
 
 class TaxOpeningMemory(BaseModel):
@@ -91,6 +94,17 @@ class SaveOpeningRequest(BaseModel):
     trial_balance_columns: Optional[dict[str, str]] = None
     # 期初余额表识别出的多对公银行账户（可选，随期初保存一键建档）
     bank_accounts: Optional[List[OpeningBankAccountItem]] = None
+    # 锁账前预检缓存的 AI 语义复核结果（经服务端二次校验防伪造，不阻塞锁账）
+    ai_review: Optional[dict[str, Any]] = None
+
+
+class PreviewOpeningBaselineRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    fiscal_year: int
+    start_period: Optional[str] = None
+    items: List[OpeningBalanceItem]
+    ytd_items: Optional[List[OpeningBalanceItem]] = None
+    use_ai: bool = False
 
 
 class ResetOpeningRequest(BaseModel):
@@ -141,6 +155,13 @@ async def save_balances(
     if cached is not None:
         return cached
 
+    synced_bank_accounts = None
+    if req.bank_accounts:
+        synced_bank_accounts = await sync_bank_accounts_from_opening(
+            ctx.company_id,
+            [acct.model_dump() for acct in req.bank_accounts],
+            session=session,
+        )
     entry = await save_opening_balances(
         ctx.company_id,
         req.fiscal_year,
@@ -162,16 +183,13 @@ async def save_balances(
             else None
         ),
         trial_balance_columns=req.trial_balance_columns,
+        bank_accounts=synced_bank_accounts,
+        cached_ai_review=req.ai_review,
         session=session,
     )
-    synced_bank_accounts = None
-    if req.bank_accounts:
-        synced_bank_accounts = await sync_bank_accounts_from_opening(
-            ctx.company_id,
-            [acct.model_dump() for acct in req.bank_accounts],
-            session=session,
-        )
     response = {"ok": True, "entry": entry}
+    if entry.get("healthBaseline") is not None:
+        response["health_baseline"] = entry["healthBaseline"]
     if synced_bank_accounts is not None:
         response["bankAccounts"] = synced_bank_accounts
     await save_idempotent_response(
@@ -205,6 +223,25 @@ async def reset_balances(
         reason=req.reason or "期初数据冲销重置",
         session=session,
     )
+
+
+@router.post("/health-baseline/preview")
+async def preview_health_baseline(
+    req: PreviewOpeningBaselineRequest,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """锁账前实时预览期初健康基线（无写库副作用，供导入与试算平衡后即时展示）。"""
+    baseline = await preview_opening_health_baseline(
+        ctx.company_id,
+        req.fiscal_year,
+        [item.model_dump() for item in req.items],
+        start_period=req.start_period,
+        ytd_items=[item.model_dump() for item in req.ytd_items] if req.ytd_items else None,
+        use_ai=req.use_ai,
+        session=session,
+    )
+    return {"ok": True, "health_baseline": baseline}
 
 
 @router.get("/balanced")

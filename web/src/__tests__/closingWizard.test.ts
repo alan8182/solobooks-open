@@ -27,6 +27,8 @@ import {
   invoiceNeedsAttention,
   formatDispositionTag,
   formatDispositionExplanation,
+  detectPlatformFeeDeductHint,
+  detectStatementPlatformFeeHint,
   formatAccountPreviewLabel,
   categoryPlainHint,
   parseBankStatementDisplay,
@@ -38,6 +40,10 @@ import {
   formatMatchCategoryBasis,
   isFallbackInvoiceCategory,
   openingPayrollActionLabel,
+  displayEntryTitle,
+  extractRedOffsetInvoiceNumber,
+  findFullRedInvoiceOffsetPairs,
+  isRedInvoiceEntry,
   statementSellerAffinity,
   reconciliationDifference,
   voucherLinesSummary,
@@ -352,6 +358,8 @@ describe('non-bank settled entries disposition check', () => {
     expect(isNonBankSettledEntry({ payer: 'prepaid_deduct' })).toBe(true)
     expect(isNonBankSettledEntry({ payer: 'platform_balance' })).toBe(true)
     expect(isNonBankSettledEntry({ payer: 'advance_offset' })).toBe(true)
+    expect(isNonBankSettledEntry({ payer: 'platform_fee_deduct' })).toBe(true)
+    expect(isNonBankSettledEntry({ payer: 'platform_fee_receivable' })).toBe(true)
 
     expect(isNonBankSettledEntry({ payer: 'company_account', paymentStatus: null })).toBe(false)
     expect(isNonBankSettledEntry(null)).toBe(false)
@@ -367,6 +375,8 @@ describe('non-bank settled entries disposition check', () => {
     expect(formatDispositionTag({ payer: 'prepaid_deduct' })).toBe('预存扣款')
     expect(formatDispositionTag({ payer: 'platform_balance' })).toBe('平台未提现')
     expect(formatDispositionTag({ payer: 'advance_offset' })).toBe('冲前期预收')
+    expect(formatDispositionTag({ payer: 'platform_fee_deduct' })).toBe('平台收款坐扣')
+    expect(formatDispositionTag({ payer: 'platform_fee_receivable' })).toBe('平台坐扣冲应收')
   })
 
   it('excludes reversal chains from confirmed disposition resets', () => {
@@ -421,6 +431,98 @@ describe('non-bank settled entries disposition check', () => {
     expect(formatDispositionExplanation({ paymentStatus: 'unpaid', direction: 'expense' })).toContain('待付供应商款')
     expect(formatDispositionExplanation({ payer: 'employee_personal:王五', direction: 'expense' })).toContain('公司欠王五报销款')
     expect(formatDispositionExplanation({ payer: 'platform_balance', direction: 'income' })).toContain('平台待提现余额')
+    expect(formatDispositionExplanation({ payer: 'platform_fee_deduct', direction: 'expense' })).toContain('主营业务收入与应交增值税')
+    expect(formatDispositionExplanation({ payer: 'platform_fee_receivable', direction: 'expense' })).toContain('应收账款')
+  })
+
+  it('detects third-party acquiring/platform fee invoices via same-counterparty income statement or platform keywords', () => {
+    const helipayInvoice = {
+      id: 'inv-helipay',
+      direction: 'expense',
+      title: '发票-广州合利宝支付科技有限公司',
+      sellerName: '广州合利宝支付科技有限公司',
+    }
+    const matchedHint = detectPlatformFeeDeductHint(helipayInvoice, [
+      { id: 's-1', amount: 677.96, description: '小额普通 · 汇来米结算款 (对方: 广州合利宝支付科技有限公司)' },
+    ])
+    expect(matchedHint?.reason).toContain('同主体收款结算')
+
+    const keywordHint = detectPlatformFeeDeductHint(
+      { id: 'inv-lkl', direction: 'expense', title: '发票-拉卡拉支付股份有限公司' },
+      [],
+    )
+    expect(keywordHint?.reason).toContain('收单/支付平台')
+
+    const ordinary = detectPlatformFeeDeductHint(
+      { id: 'inv-normal', direction: 'expense', title: '发票-阿里云计算有限公司' },
+      [{ id: 's-2', amount: 1000, description: '货款 (对方: 某客户有限公司)' }],
+    )
+    expect(ordinary).toBeNull()
+  })
+
+  it('detects symmetric bank-receipt hints across pending, deducted, receivable, and ignored entries', () => {
+    const stmt = {
+      id: 'stmt-helipay-in',
+      amount: 677.96,
+      description: '小额普通 · 汇来米结算款 (对方: 广州合利宝支付科技有限公司)',
+    }
+    const pendingFee = {
+      id: 'inv-helipay-1',
+      direction: 'expense',
+      amount: 22.02,
+      title: '发票-广州合利宝支付科技有限公司',
+      sellerName: '广州合利宝支付科技有限公司',
+      billingStatus: '',
+    }
+    const pendingHint = detectStatementPlatformFeeHint(stmt, [pendingFee])
+    expect(pendingHint).toMatchObject({
+      state: 'pending',
+      matchedEntryId: 'inv-helipay-1',
+      matchedCount: 1,
+      totalFeeAmount: 22.02,
+    })
+    expect(pendingHint?.reason).toContain('下方有同主体服务费进项（¥22.02）')
+    expect(pendingHint?.reason).toContain('先后顺序不影响')
+
+    const multiPendingHint = detectStatementPlatformFeeHint(stmt, [
+      pendingFee,
+      {
+        id: 'inv-helipay-2',
+        direction: 'expense',
+        amount: 10.5,
+        title: '发票-广州合利宝支付科技有限公司',
+        sellerName: '广州合利宝支付科技有限公司',
+      },
+      // Duplicate ID must not double-count
+      pendingFee,
+    ])
+    expect(multiPendingHint).toMatchObject({
+      state: 'pending',
+      matchedCount: 2,
+      totalFeeAmount: 32.52,
+    })
+    expect(multiPendingHint?.reason).toContain('下方有 2 笔同主体服务费进项（合计 ¥32.52）')
+
+    const deductedHint = detectStatementPlatformFeeHint(stmt, [
+      { ...pendingFee, payer: 'platform_fee_deduct' },
+    ])
+    expect(deductedHint?.state).toBe('deducted')
+    expect(deductedHint?.reason).toContain('已按「平台坐扣·还原毛收入」补足毛收入')
+
+    const receivableHint = detectStatementPlatformFeeHint(stmt, [
+      { ...pendingFee, payer: 'platform_fee_receivable' },
+    ])
+    expect(receivableHint?.state).toBe('receivable')
+    expect(receivableHint?.reason).toContain('勿再按主营业务收入重复入账')
+
+    // 付款流水、以及已通过个人垫付/已银行配对的同主体进项不触发收款侧提示
+    expect(detectStatementPlatformFeeHint({ ...stmt, amount: -100 }, [pendingFee])).toBeNull()
+    expect(
+      detectStatementPlatformFeeHint(stmt, [
+        { ...pendingFee, payer: 'boss_personal' },
+        { ...pendingFee, id: 'inv-helipay-reconciled', billingStatus: 'reconciled' },
+      ]),
+    ).toBeNull()
   })
 })
 
@@ -887,6 +989,21 @@ describe('multi-invoice and advancement reimbursement helpers', () => {
         { id: 'a2', amount: 281.33, payer: 'boss_personal' },
       ],
     })).toBe('合并匹配 2 笔垫付单据（合计 ¥481.33）· 确认后生成汇总报销还款凭证，不重复记费用')
+
+    // 平台账单结算到账：说明是原收入/手续费合并核销，确认后生成结算凭证而非新增收入
+    expect(formatMatchExplanation({
+      type: 'match',
+      matchedEntryIds: ['hui-in', 'hui-fee'],
+      matchedEntries: [
+        { id: 'hui-in', amount: 680, direction: 'income', source: 'huilaimi_bill' },
+        { id: 'hui-fee', amount: 2.04, direction: 'expense', source: 'huilaimi_bill' },
+      ],
+    })).toBe('合并核销 2 笔汇来米账单原收入/手续费（净额 ¥677.96）· 确认后生成结算凭证，将到账额转入银行存款，不重复记收入')
+    expect(formatMatchExplanation({
+      type: 'match',
+      matchedEntryId: 'hui-in',
+      matchedEntry: { id: 'hui-in', occurDate: '2026-10-27', amount: 677.96, source: 'huilaimi_bill' },
+    })).toBe('2026-10-27 汇来米账单原账目（¥677.96）· 确认后生成结算凭证，将到账额转入银行存款，不重复记收入')
   })
 
   it('extracts matched entry account label for single matches', () => {
@@ -1236,5 +1353,206 @@ describe('multi-invoice and advancement reimbursement helpers', () => {
     })
     expect(selectedPersist.some((o) => o.label === '── 当前科目 ──')).toBe(true)
     expect(selectedPersist.some((o) => o.value === 'expense|销售费用-差旅费|5601006|销售费用-差旅费')).toBe(true)
+  })
+})
+
+describe('displayEntryTitle', () => {
+  it('replaces own-company seller with buyer on legacy income invoice titles without affecting expense invoices', () => {
+    expect(displayEntryTitle({
+      direction: 'income',
+      source: 'invoice_import',
+      invoiceNumber: '2633001',
+      title: '发票-杭州惠保信网络科技有限公司',
+      buyer_name: '某客户有限公司',
+    })).toBe('发票-某客户有限公司')
+
+    expect(displayEntryTitle({
+      direction: 'income',
+      source: 'invoice_import',
+      invoiceNumber: '2633002',
+      title: '[补记前期未入账] 发票-杭州惠保信网络科技有限公司',
+      buyerName: '某客户有限公司',
+    })).toBe('[补记前期未入账] 发票-某客户有限公司')
+
+    // 进项发票即使带有 buyer_name 也绝不被改写
+    expect(displayEntryTitle({
+      direction: 'expense',
+      source: 'invoice_import',
+      invoiceNumber: '2633003',
+      title: '发票-供应商甲',
+      buyer_name: '杭州惠保信网络科技有限公司',
+    })).toBe('发票-供应商甲')
+
+    // 手工改过的非「发票-」标题或已包含购方名时原样返回
+    expect(displayEntryTitle({
+      direction: 'income',
+      source: 'invoice_import',
+      invoiceNumber: '2633004',
+      title: '手工备注-客户回款',
+      buyer_name: '某客户有限公司',
+    })).toBe('手工备注-客户回款')
+
+    expect(displayEntryTitle({
+      direction: 'income',
+      source: 'invoice_import',
+      invoiceNumber: '2633005',
+      title: '发票-某客户有限公司',
+      buyer_name: '某客户有限公司',
+    })).toBe('发票-某客户有限公司')
+  })
+})
+
+describe('red-letter invoice full offset detection', () => {
+  it('extracts original blue invoice number from remark without capturing confirmation id', () => {
+    expect(
+      extractRedOffsetInvoiceNumber(
+        '被红冲蓝字数电发票号码：26462000000764570551 红字发票信息确认单编号：46010626101000511677',
+      ),
+    ).toBe('26462000000764570551')
+    expect(extractRedOffsetInvoiceNumber('对应正数发票号码: 99887766')).toBe('99887766')
+    expect(extractRedOffsetInvoiceNumber('普通备注')).toBe('')
+  })
+
+  it('pairs exact-number and same-month counterparty full red-offset invoices while protecting cross-month, partial, and reconciled invoices', () => {
+    const entries = [
+      // 1) 2 蓝 + 2 红精确按备注原票号一对一配对
+      {
+        id: 'b1',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-14',
+        amount: 1800,
+        invoiceNumber: '26462000000764570551',
+        buyer_name: '三亚临春第壹城市更新开发建设有限公司',
+        billingStatus: 'has_invoice',
+      },
+      {
+        id: 'r1',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-20',
+        amount: -1800,
+        invoiceNumber: '26462000000773671216',
+        remark: '被红冲蓝字数电发票号码：26462000000764570551 红字发票信息确认单编号：46010626101000511677',
+        buyer_name: '三亚临春第壹城市更新开发建设有限公司',
+        billingStatus: 'has_invoice',
+      },
+      {
+        id: 'b2',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-20',
+        amount: 1800,
+        invoiceNumber: '26462000000777254806',
+        buyer_name: '三亚临春第壹城市更新开发建设有限公司',
+        billingStatus: 'has_invoice',
+      },
+      {
+        id: 'r2',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-26',
+        amount: -1800,
+        invoiceNumber: '26462000000789959791',
+        remark: '被红冲蓝字数电发票号码：26462000000777254806 红字发票信息确认单编号：46010626101001216311',
+        buyer_name: '三亚临春第壹城市更新开发建设有限公司',
+        billingStatus: 'has_invoice',
+      },
+      // 2) 无备注票号，同月同客商等额进项兜底配对
+      {
+        id: 'eb1',
+        direction: 'expense',
+        source: 'invoice_import',
+        occurDate: '2026-10-08',
+        amount: 520,
+        invoiceNumber: 'EXP-1',
+        merchant: '杭州某供应商',
+        billingStatus: 'has_invoice',
+      },
+      {
+        id: 'er1',
+        direction: 'expense',
+        source: 'invoice_import',
+        occurDate: '2026-10-18',
+        amount: -520,
+        invoiceNumber: 'EXP-2',
+        merchant: '杭州某供应商',
+        billingStatus: 'has_invoice',
+      },
+      // 3) 部分红冲不应配对
+      {
+        id: 'pb',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-03',
+        amount: 10000,
+        invoiceNumber: 'PART-1',
+        billingStatus: 'has_invoice',
+      },
+      {
+        id: 'pr',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-12',
+        amount: -2000,
+        invoiceNumber: 'PART-2',
+        remark: '被红冲蓝字数电发票号码：PART-1',
+        billingStatus: 'has_invoice',
+      },
+      // 4) 已收款蓝票不参与自动抵消
+      {
+        id: 'rb',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-04',
+        amount: 900,
+        invoiceNumber: 'REC-1',
+        billingStatus: 'reconciled',
+      },
+      {
+        id: 'rr',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-16',
+        amount: -900,
+        invoiceNumber: 'REC-2',
+        remark: '被红冲蓝字数电发票号码：REC-1',
+        billingStatus: 'has_invoice',
+      },
+    ]
+
+    expect(isRedInvoiceEntry(entries[1])).toBe(true)
+    expect(isRedInvoiceEntry(entries[0])).toBe(false)
+
+    const res = findFullRedInvoiceOffsetPairs(entries, { upToMonth: '2026-10' })
+    expect(res.pairs).toHaveLength(3)
+    expect(Array.from(res.offsetEntryIds).sort()).toEqual(['b1', 'b2', 'eb1', 'er1', 'r1', 'r2'])
+    expect(res.pairs[0]?.matchReason).toBe('invoice_number')
+    expect(res.pairs[2]?.matchReason).toBe('same_month_counterparty')
+
+    // 跨月边界：10 月蓝字、11 月红字 -> 查 10 月不抵消，查 11 月才抵消
+    const cross = [
+      {
+        id: 'cb',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-10-25',
+        amount: 2000,
+        invoiceNumber: '26460000000000000001',
+        billingStatus: 'has_invoice',
+      },
+      {
+        id: 'cr',
+        direction: 'income',
+        source: 'invoice_import',
+        occurDate: '2026-11-02',
+        amount: -2000,
+        invoiceNumber: '26460000000000000002',
+        remark: '被红冲蓝字数电发票号码：26460000000000000001',
+        billingStatus: 'has_invoice',
+      },
+    ]
+    expect(findFullRedInvoiceOffsetPairs(cross, { upToMonth: '2026-10' }).pairs).toHaveLength(0)
+    expect(findFullRedInvoiceOffsetPairs(cross, { upToMonth: '2026-11' }).pairs).toHaveLength(1)
   })
 })

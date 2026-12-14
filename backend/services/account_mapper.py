@@ -114,6 +114,12 @@ CATEGORY_TO_ACCOUNT = {
         "accountType": "损益-成本",
         "defaultCounterparty": "1002"
     },
+    "服务外包成本": {
+        "accountCode": "5401002",
+        "accountName": "主营业务成本-生产",
+        "accountType": "损益-成本",
+        "defaultCounterparty": "1002"
+    },
     "差旅费": {
         "accountCode": "5602006",
         "accountName": "管理费用-差旅费",
@@ -274,8 +280,8 @@ CATEGORY_TO_ACCOUNT = {
         "defaultCounterparty": "1002"
     },
     "通讯费": {
-        "accountCode": "5602005",
-        "accountName": "管理费用-水电费",
+        "accountCode": "5602004",
+        "accountName": "管理费用-办公费",
         "accountType": "损益-费用",
         "defaultCounterparty": "1002"
     },
@@ -562,6 +568,13 @@ CATEGORY_TO_ACCOUNT = {
         "accountType": "资产",
         "defaultCounterparty": "1002"
     },
+    # 汇来米等通用模板接入的平台：待结算统一挂 1012099，到账时借 1002 贷 1012099。
+    "其他平台结算": {
+        "accountCode": "1012099",
+        "accountName": "其他平台待结算",
+        "accountType": "资产",
+        "defaultCounterparty": "1002"
+    },
     "自有账户互转": {
         "accountCode": "1012003",
         "accountName": "银行互转在途",
@@ -598,6 +611,7 @@ COUNTERPARTY_ACCOUNTS = {
 
 from typing import Any, Optional
 
+from core.errors import AccountingError
 from core.money import ZERO, money
 from services.vat_service import (
     VAT_PAYABLE_ACCOUNT,
@@ -605,6 +619,14 @@ from services.vat_service import (
     is_vat_sales_entry,
     split_income_vat,
 )
+
+PREPAID_OFFSET_ACCOUNT_CODES = ("1123", "122199", "2202", "2203")
+PREPAID_OFFSET_ACCOUNT_NAMES = {
+    "1123": "预付账款",
+    "122199": "其他应收款-其他往来",
+    "2202": "应付账款",
+    "2203": "预收账款",
+}
 
 # 未知分类兜底：支出落"管理费用-其他"，收入必须落收入科目。
 # 历史缺陷：收入分类没命中映射时会落到 5602999，把收入记成负的费用。
@@ -646,6 +668,7 @@ CATEGORY_ALIASES: set[str] = {
 INTERNAL_SETTLEMENT_CATEGORIES: set[str] = {
     "微信支付结算",
     "支付宝结算",
+    "其他平台结算",
     "平台提现结算",
     "股东垫付报销",
     "员工垫付报销",
@@ -745,6 +768,7 @@ CATEGORY_GROUPS: dict[str, str] = {
     "员工垫付报销": "往来",
     "微信支付结算": "收入",
     "支付宝结算": "收入",
+    "其他平台结算": "收入",
     "平台提现结算": "收入",
 }
 
@@ -772,6 +796,7 @@ _CATEGORY_DIRECTION_OVERRIDES: dict[str, str] = {
     "员工垫付报销": "owner_transfer",
     "微信支付结算": "owner_transfer",
     "支付宝结算": "owner_transfer",
+    "其他平台结算": "owner_transfer",
     "平台提现结算": "owner_transfer",
 }
 
@@ -972,6 +997,10 @@ def normalize_payer(payer: Any) -> str:
         return "advance_offset"
     if raw in ("receivable", "accounts_receivable", "待到账", "挂应收", "应收账款", "待收款", "挂账"):
         return "receivable"
+    if raw in ("platform_fee_deduct", "平台坐扣", "平台收款坐扣", "平台坐扣还原"):
+        return "platform_fee_deduct"
+    if raw in ("platform_fee_receivable", "平台坐扣冲应收", "坐扣冲应收"):
+        return "platform_fee_receivable"
     if raw == EMPLOYEE_PAYER_PREFIX:
         return EMPLOYEE_PAYER_PREFIX
     if raw.startswith(f"{EMPLOYEE_PAYER_PREFIX}:"):
@@ -1059,6 +1088,8 @@ def get_voucher_hint(
     payment_status: Any = None,
     account_code: Any = None,
     account_name: Any = None,
+    sales_vat_rate: Any = None,
+    offset_account_code: Any = None,
 ) -> dict:
     """
     生成借贷提示（凭证草稿原始数据）
@@ -1148,8 +1179,18 @@ def get_voucher_hint(
             payable_name = "其他应付款"
     elif payer == "prepaid_deduct":
         if direction == "expense":
-            counterparty = "1123"
-            payable_name = "预付账款"
+            raw_offset = str(offset_account_code or "").strip()
+            if raw_offset and raw_offset not in PREPAID_OFFSET_ACCOUNT_CODES:
+                raise AccountingError(
+                    "INVALID_OFFSET_ACCOUNT",
+                    f"预存扣款不支持冲减科目 {raw_offset}，仅支持 {', '.join(PREPAID_OFFSET_ACCOUNT_CODES)}",
+                    422,
+                )
+            counterparty = raw_offset or "1123"
+            payable_name = (
+                COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName")
+                or PREPAID_OFFSET_ACCOUNT_NAMES.get(counterparty, "预付账款")
+            )
         else:
             counterparty = acct.get("defaultCounterparty", "1002")
             payable_name = COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName", "银行存款")
@@ -1174,6 +1215,20 @@ def get_voucher_hint(
         else:
             counterparty = acct.get("defaultCounterparty", "1002")
             payable_name = COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName", "银行存款")
+    elif payer == "platform_fee_receivable":
+        if direction == "expense":
+            counterparty = "1122"
+            payable_name = "应收账款"
+        else:
+            counterparty = acct.get("defaultCounterparty", "1002")
+            payable_name = COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName", "银行存款")
+    elif payer == "platform_fee_deduct":
+        if direction == "expense":
+            counterparty = "5001"
+            payable_name = "主营业务收入"
+        else:
+            counterparty = acct.get("defaultCounterparty", "1002")
+            payable_name = COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName", "银行存款")
     else:
         counterparty = acct.get("defaultCounterparty", "1002")
         payable_name = acct_name if acct_code == "2241" else "其他应付款"
@@ -1183,7 +1238,7 @@ def get_voucher_hint(
         counterparty = acct.get("defaultCounterparty", "1002")
 
     cp_name = COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName", payable_name)
-    if counterparty in ("2241", "122102", "122103", "1123", "1012099", "2203", "1122"):
+    if counterparty in ("2241", "122102", "122103", "1123", "122199", "2202", "1012099", "2203", "1122", "5001"):
         cp_name = payable_name
 
     if direction == "income":
@@ -1204,6 +1259,23 @@ def get_voucher_hint(
             "credit": credit_lines,
         }
     elif direction == "expense":
+        # 平台收款坐扣（未开全额销项票）：借费用，贷主营业务收入 + 应交增值税（按公司自身征收率价税分离）
+        if payer == "platform_fee_deduct" and payment_status_str != "unpaid":
+            net_amount = amount
+            tax_amount = ZERO
+            if sales_vat_rate not in (None, ""):
+                net_amount, tax_amount = split_income_vat(amount, sales_vat_rate)
+            credit_lines = [{"accountCode": "5001", "accountName": "主营业务收入", "amount": net_amount}]
+            if tax_amount > ZERO:
+                credit_lines.append({
+                    "accountCode": VAT_PAYABLE_ACCOUNT,
+                    "accountName": VAT_PAYABLE_ACCOUNT_NAME,
+                    "amount": tax_amount,
+                })
+            return {
+                "debit": [{"accountCode": acct_code, "accountName": acct_name, "amount": amount}],
+                "credit": credit_lines,
+            }
         # 借: 管理费用-XX  贷: 银行存款 / 其他应付款
         return {
             "debit": [{"accountCode": acct_code, "accountName": acct_name, "amount": amount}],

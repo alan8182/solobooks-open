@@ -13,7 +13,12 @@ from typing import Any, Dict, List, Tuple
 
 from config import WECHAT_WEB_TICKET_TTL_SECONDS
 from db.session import database_url
-from core.errors import AccountingError, START_DATE_CONFLICT
+from core.errors import (
+    INCORPORATION_AFTER_START_MONTH,
+    INVALID_START_MONTH,
+    AccountingError,
+    START_DATE_CONFLICT,
+)
 from services.database import get_conn
 
 
@@ -845,6 +850,101 @@ async def bind_phone_with_wechat_web(
         await conn.close()
 
 
+async def bind_wechat_web_for_user(token: str, user_id: str) -> Dict:
+    """已登录账号手动绑定网站微信身份（一次性 account_bind ticket，仅写 wechat_web_* 字段）。
+
+    严禁覆盖已有微信绑定或非空昵称；与小程序 ``openid`` 严格隔离。
+    """
+    await _ensure_db_ready()
+    conn = await get_conn()
+    try:
+        ticket = await _consume_wechat_login_ticket(conn, token, "account_bind")
+        if ticket is None:
+            await conn.rollback()
+            raise ValueError("绑定会话已失效，请重新扫码")
+        if (ticket.get("user_id") or "") != user_id:
+            await conn.rollback()
+            raise ValueError("绑定会话与当前登录账号不匹配，请重新扫码")
+
+        openid = (ticket.get("openid") or "").strip()
+        unionid = (ticket.get("unionid") or "").strip()
+        if not openid:
+            await conn.rollback()
+            raise ValueError("微信身份缺失，请重新扫码")
+
+        cursor = await conn.execute("SELECT * FROM auth_users WHERE user_id = ?", (user_id,))
+        row = await cursor.fetchone()
+        if row is None or bool(row["is_disabled"]):
+            await conn.rollback()
+            raise ValueError("账号不可用")
+
+        user = _row_to_user(row)
+        if user.get("wechat_web_openid"):
+            if user["wechat_web_openid"] == openid:
+                await conn.commit()
+                return user
+            await conn.rollback()
+            raise ValueError("当前账号已绑定其他微信账号")
+
+        cursor = await conn.execute(
+            "SELECT user_id FROM auth_users WHERE wechat_web_openid = ? "
+            "OR (wechat_unionid != '' AND wechat_unionid = ?)",
+            (openid, unionid),
+        )
+        occupied = await cursor.fetchone()
+        if occupied is not None and occupied["user_id"] != user_id:
+            await conn.rollback()
+            raise ValueError("该微信已绑定其他账号")
+
+        now = _now_iso()
+        nickname = (ticket.get("nickname") or "")[:255]
+        avatar = ticket.get("avatar") or ""
+        try:
+            cursor = await conn.execute(
+                "UPDATE auth_users SET "
+                "wechat_web_openid = ?, wechat_unionid = ?, wechat_web_bound_at = ?, "
+                "nickname = CASE WHEN nickname = '' THEN ? ELSE nickname END, "
+                "avatar = CASE WHEN avatar = '' THEN ? ELSE avatar END, "
+                "updated_at = ? "
+                "WHERE user_id = ? AND is_disabled = FALSE "
+                "AND (wechat_web_openid = '' OR wechat_web_openid = ?) "
+                "AND (wechat_unionid = '' OR wechat_unionid = ?)",
+                (
+                    openid,
+                    unionid,
+                    now,
+                    nickname,
+                    avatar,
+                    now,
+                    user_id,
+                    openid,
+                    unionid,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - 区分唯一索引冲突
+            if not _is_unique_violation(exc):
+                raise
+            await conn.rollback()
+            raise ValueError("该微信已绑定其他账号") from exc
+
+        if int(getattr(cursor, "rowcount", 0) or 0) != 1:
+            await conn.rollback()
+            raise ValueError("绑定冲突，请重试")
+
+        cursor = await conn.execute("SELECT * FROM auth_users WHERE user_id = ?", (user_id,))
+        updated_row = await cursor.fetchone()
+        if updated_row is None:
+            await conn.rollback()
+            raise ValueError("账号不可用")
+        await conn.commit()
+        return _row_to_user(updated_row)
+    except Exception:
+        await conn.rollback()
+        raise
+    finally:
+        await conn.close()
+
+
 async def set_user_password(user_id: str, password_hash: str) -> None:
     """写入密码哈希。密码列不参与 _persist_user 的覆盖更新，只能从这里改。"""
     await _ensure_db_ready()
@@ -927,6 +1027,29 @@ async def set_user_current_company(user_id: str, company_id: str) -> Tuple[Dict,
         )
         company = await cursor.fetchone()
         if not company:
+            try:
+                cursor = await db.execute(
+                    """
+                    SELECT ac.*, 'accountant' AS member_role
+                    FROM auth_companies ac
+                    INNER JOIN firm_clients fc
+                        ON fc.company_id = ac.company_id AND fc.status = 'active'
+                    INNER JOIN firms f
+                        ON f.id = fc.firm_id AND f.status = 'active'
+                    INNER JOIN firm_members fm
+                        ON fm.firm_id = f.id
+                       AND fm.user_id = ?
+                       AND fm.role = 'admin'
+                       AND fm.status = 'active'
+                    WHERE ac.company_id = ?
+                    LIMIT 1
+                    """,
+                    (user_id, company_id),
+                )
+                company = await cursor.fetchone()
+            except Exception:
+                company = None
+        if not company:
             return None
         co = _hydrate_company_row(company, user_id)
         if co is None:
@@ -964,6 +1087,52 @@ async def update_user_profile(
         await conn.close()
 
 
+def _normalize_create_start_month(extra: dict) -> dict:
+    """新建账套时把开始记账月份收敛到该月 1 日，并校验成立月不晚于起账月。
+
+    只在新数据写入前生效；update_company 不改，避免影响存量账套。
+    接受 YYYY-MM 与 YYYY-MM-DD：移动端历史上传月份、Agent/API 传完整日期。
+    """
+    raw = str(extra.get("startDate") or "").strip()
+    if not raw:
+        return extra
+    parsed = None
+    for fmt in ("%Y-%m-%d", "%Y-%m"):
+        try:
+            parsed = datetime.strptime(raw, fmt)
+            break
+        except ValueError:
+            continue
+    if parsed is None:
+        raise AccountingError(
+            INVALID_START_MONTH,
+            "开始记账月份格式无效，请选择年月",
+            422,
+        )
+    start_month = parsed.strftime("%Y-%m")
+    incorporation_raw = str(extra.get("incorporationDate") or "").strip()
+    if incorporation_raw:
+        incorporation = None
+        for fmt in ("%Y-%m-%d", "%Y-%m"):
+            try:
+                incorporation = datetime.strptime(incorporation_raw, fmt)
+                break
+            except ValueError:
+                continue
+        # OCR/旧数据可能带脏成立日期：解析不了就不做先后比较，不阻断建账。
+        if incorporation is not None and incorporation.strftime("%Y-%m") > start_month:
+            raise AccountingError(
+                INCORPORATION_AFTER_START_MONTH,
+                "开始记账月份不能早于公司成立月份",
+                422,
+                {
+                    "startMonth": start_month,
+                    "incorporationMonth": incorporation.strftime("%Y-%m"),
+                },
+            )
+    return {**extra, "startDate": f"{start_month}-01"}
+
+
 async def create_company(user_id: str, name: str, extra: dict | None = None) -> Dict:
     await _ensure_db_ready()
     from services.industry_template_service import normalize_company_industry_payload
@@ -971,6 +1140,7 @@ async def create_company(user_id: str, name: str, extra: dict | None = None) -> 
     extra_clean = {k: v for k, v in (extra or {}).items() if k != "employeeCount"}
     extra_clean.update(_normalize_vat_fields(extra_clean))
     extra_clean = await normalize_company_industry_payload(extra_clean)
+    extra_clean = _normalize_create_start_month(extra_clean)
     conn = await get_conn()
     try:
         company = {
@@ -996,7 +1166,9 @@ async def create_company(user_id: str, name: str, extra: dict | None = None) -> 
 async def _assert_start_date_not_before_entries(conn, company_id: str, start_date: Any) -> None:
     """启用日期后移不得越过已有最早分录，否则会出现"账未启用已有账"的矛盾口径。
 
-    期初凭证（opening）承载启用日之前的历史，不参与比较。
+    期初凭证（opening）承载启用日之前的历史，不参与比较；已冲销的原分录与冲销
+    分录净额为零，也不参与——否则「先冲销启用前错账、再把启用日期改到其后」这条
+    正常更正路径会被自己的冲销记录永久挡住。
     """
     raw = str(start_date or "").strip()
     if not raw:
@@ -1006,7 +1178,9 @@ async def _assert_start_date_not_before_entries(conn, company_id: str, start_dat
     except ValueError:
         return
     cursor = await conn.execute(
-        "SELECT MIN(occurred_on) FROM journal_entries WHERE company_id = ? AND entry_type != 'opening'",
+        "SELECT MIN(occurred_on) FROM journal_entries "
+        "WHERE company_id = ? AND entry_type NOT IN ('opening', 'reversal') "
+        "AND status != 'reversed'",
         (company_id,),
     )
     row = await cursor.fetchone()

@@ -42,6 +42,7 @@ from services.json_utils import json_dumps
 from services.platform_bill_common import (
     ALIPAY_CLEARING_CODE,
     LEGACY_PLATFORM_CLEARING_CODE,
+    OTHER_PLATFORM_CLEARING_CODE,
     PLATFORM_CLEARING_CODES,
     WECHAT_CLEARING_CODE,
 )
@@ -64,9 +65,17 @@ _EXPLICIT_IT_SERVICE_RE = re.compile(
 _PREPAYMENT_RE = re.compile(r"预付|预缴|定金|保证金|押金")
 _PROCUREMENT_RE = re.compile(r"货款|材料款|采购款|商品尾款|采购订单|采购合同|应付账款")
 _BANK_FEE_RE = re.compile(
-    r"手续费|转账费|账户管理费|短信费|企业银行各项费用|网上企业银行服务费|网银服务费|"
-    r"对公中间业务|小额账户管理费|电子回单费|工本费|密码器|U盾",
+    r"手续费|转账费|汇划费|汇费|账户管理费|小额账户管理费|账户维护费|对公年费|网银年费|"
+    r"短信(?:收|服务|通知)?费|短信通|动账短信|(?<![a-z0-9])smsp(?![a-z0-9])|"
+    r"企业银行各项费用|网上企业银行服务费|网银服务费|对公中间业务|电子回单费|回单箱|"
+    r"工本费|密码器|U盾",
     re.I,
+)
+_NON_BANK_ENTITY_RE = re.compile(
+    r"有限公司|有限责任公司|股份有限公司|合伙企业|事务所|工作室|经营部|商店|物业|集团"
+)
+_BANK_INSTITUTION_RE = re.compile(
+    r"银行|农商行|农信社|信用社|银联|清算|财付通|支付宝|网联"
 )
 _COUNTERPARTY_IT_INDUSTRY_RE = re.compile(
     r"人工智能|信息技术|软件开发|软件服务|软件科技|云计算|数据服务|数据科技|网络科技|互联网科技",
@@ -105,6 +114,7 @@ _RULE_DIRECTIONAL_REVIEW_CATEGORIES = {
     "个税代缴",
     "微信支付结算",
     "支付宝结算",
+    "其他平台结算",
     "平台提现结算",
     "往来退款",
 }
@@ -206,6 +216,7 @@ _NON_RULE_CATEGORIES = {
     "个税代缴",
     "微信支付结算",
     "支付宝结算",
+    "其他平台结算",
     "平台提现结算",
     # 退款对冲是上下文相关的（跟具体哪笔付款配对），沉淀成对手方规则
     # 会把以后真正的收入也吞掉
@@ -866,6 +877,8 @@ def build_multi_account_balance_reconciliation(
     *,
     accounts: List[Dict[str, Any]] | None = None,
     prior_latest_by_account: Dict[str, Dict[str, Any]] | None = None,
+    book_balance_by_account: Dict[str, Decimal] | None = None,
+    unassigned_book_balance: Decimal = ZERO,
 ) -> Dict[str, Any]:
     """按对公账户分别校验余额连续性，并汇总各账户期末余额与总账 1002 核对。
 
@@ -895,6 +908,30 @@ def build_multi_account_balance_reconciliation(
         base = build_balance_reconciliation(month_statements, book_bank_balance)
         single_item = None
         if default_acct:
+            acct_book_bal = (
+                money(book_balance_by_account.get(default_id, ZERO))
+                if book_balance_by_account is not None
+                else money(book_bank_balance)
+            )
+            if month_statements:
+                single_opening = base["opening_balance"]
+                single_calculated = base["calculated_closing_balance"]
+                single_closing = base["bank_closing_balance"]
+                single_flow_balanced = base["flow_balanced"]
+                single_source = "month_statement"
+            elif prior_map.get(default_id) is not None:
+                closing = safe_money(prior_map[default_id].get("balance"))
+                single_opening = money(closing)
+                single_calculated = money(closing)
+                single_closing = money(closing)
+                single_flow_balanced = True
+                single_source = "prior_statement"
+            else:
+                single_opening = ZERO
+                single_calculated = ZERO
+                single_closing = ZERO
+                single_flow_balanced = True
+                single_source = "none"
             single_item = {
                 "account_id": default_id,
                 "account_name": str(default_acct.get("name") or "默认对公账户"),
@@ -902,20 +939,23 @@ def build_multi_account_balance_reconciliation(
                 "account_no_last4": str(default_acct.get("accountNoLast4") or ""),
                 "statement_count": len(month_statements),
                 "has_data": base["has_data"],
-                "opening_balance": base["opening_balance"],
+                "opening_balance": single_opening,
                 "income_total": base["income_total"],
                 "expense_total": base["expense_total"],
-                "calculated_closing_balance": base["calculated_closing_balance"],
-                "bank_closing_balance": base["bank_closing_balance"],
+                "calculated_closing_balance": single_calculated,
+                "bank_closing_balance": single_closing,
+                "book_bank_balance": acct_book_bal,
+                "book_difference": money(single_closing - acct_book_bal),
                 "flow_difference": base["flow_difference"],
-                "flow_balanced": base["flow_balanced"],
-                "balance_source": "month_statement" if month_statements else "opening_balance",
+                "flow_balanced": single_flow_balanced,
+                "balance_source": single_source,
                 "opening_continuity_ok": True,
                 "expected_opening_balance": None,
                 "opening_difference": ZERO,
             }
         base["is_multi_account"] = False
         base["accounts"] = [single_item] if single_item else []
+        base["unassigned_book_balance"] = money(unassigned_book_balance)
         return base
 
     acct_by_id = {str(a["id"]): a for a in acct_list}
@@ -995,6 +1035,11 @@ def build_multi_account_balance_reconciliation(
                 "opening_difference": ZERO,
             }
 
+        if book_balance_by_account is not None:
+            acct_book = money(book_balance_by_account.get(aid, ZERO))
+            item["book_bank_balance"] = acct_book
+            item["book_difference"] = money(item["bank_closing_balance"] - acct_book)
+
         per_account.append(item)
         total_opening += item["opening_balance"]
         total_income += item["income_total"]
@@ -1006,6 +1051,7 @@ def build_multi_account_balance_reconciliation(
             all_flow_balanced = False
 
     book_bal = money(book_bank_balance)
+    unassigned_bal = money(unassigned_book_balance)
     if not has_any_month_stmt:
         return {
             "has_data": False,
@@ -1019,6 +1065,7 @@ def build_multi_account_balance_reconciliation(
             "flow_difference": ZERO,
             "book_bank_balance": book_bal,
             "book_difference": money(total_bank_closing - book_bal),
+            "unassigned_book_balance": unassigned_bal,
             "flow_balanced": False,
         }
 
@@ -1034,11 +1081,16 @@ def build_multi_account_balance_reconciliation(
         "flow_difference": money(total_flow_diff),
         "book_bank_balance": book_bal,
         "book_difference": money(total_bank_closing - book_bal),
+        "unassigned_book_balance": unassigned_bal,
         "flow_balanced": all_flow_balanced,
     }
 
 
-def identify_statement_fast_rule(stmt: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def identify_statement_fast_rule(
+    stmt: Dict[str, Any],
+    *,
+    extra_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
     """Fast rule classifier for routine bank statement records (100% confidence).
 
     Identifies:
@@ -1046,6 +1098,7 @@ def identify_statement_fast_rule(stmt: Dict[str, Any]) -> Optional[Dict[str, Any
     2. 支付宝提现 -> 支付宝结算 (1012002)
     3. 银行存款结息 -> 利息收入 (5603005)
     4. 企业实名打款验证微额 (<= 1.00 RMB) -> 营业外收入 (5301)
+    5. 银行自身手续费/网银费/短信费 -> 银行及金融手续费 (5603002)
     """
     desc = str(stmt.get("description") or "").strip()
     amount = safe_money(stmt.get("amount"))
@@ -1091,6 +1144,32 @@ def identify_statement_fast_rule(stmt: Dict[str, Any]) -> Optional[Dict[str, Any
             "reason": "检测到支付宝提现到账，自动计入平台划转（借:银行存款 贷:支付宝待结算）",
         }
 
+    # 2b. 其他通用收单/聚合平台结算到账（由 Profile 的 reconciliation.bank_keywords 驱动，
+    #     默认挂 1012099 其他平台待结算）。退款/验证两类沿用上面的排除口径；真正记账前
+    #     仍会先找该平台账单原收入/手续费合并核销。
+    if amount > ZERO and not is_refund and not is_verification:
+        from services.platform_bill_registry import get_platform_bank_rules
+
+        for bank_rule in get_platform_bank_rules(extra_profiles=extra_profiles):
+            if bank_rule["key"] in ("wechat", "alipay"):
+                continue
+            keywords = bank_rule.get("bankKeywords") or []
+            if not keywords:
+                continue
+            pattern = "|".join(re.escape(k) for k in keywords)
+            if re.search(pattern, desc, re.I):
+                label = bank_rule["label"]
+                title_prefix = bank_rule["titlePrefix"]
+                clearing_name = bank_rule["clearingName"]
+                return {
+                    "type": "new",
+                    "category": bank_rule["category"],
+                    "title": f"{title_prefix}-{date_str}" if date_str else title_prefix,
+                    "confidence": 1.0,
+                    "rule": bank_rule["rule"],
+                    "reason": f"检测到{label}结算到账，自动计入平台划转（借:银行存款 贷:{clearing_name}）",
+                }
+
     # 3. 银行利息/结息
     if any(k in desc for k in ["结息", "利息", "存款利息"]) and amount > ZERO:
         return {
@@ -1114,6 +1193,34 @@ def identify_statement_fast_rule(stmt: Dict[str, Any]) -> Optional[Dict[str, Any
             "rule": "micro_auth",
             "reason": "金额极小（≤1.00 元）且非退款，判定为验证/测试类小额打款，计入营业外收入",
         }
+
+    # 5. 银行自身手续费/网银费/短信费（仅支出方向；排除退款、预付、采购、罚款与非银行第三方公司）
+    if (
+        amount < ZERO
+        and not is_refund
+        and not _PREPAYMENT_RE.search(desc)
+        and not _PROCUREMENT_RE.search(desc)
+        and not _PENALTY_EXPENSE_RE.search(desc)
+    ):
+        fee_match = _BANK_FEE_RE.search(desc)
+        if fee_match:
+            counterparty = extract_statement_counterparty(desc)
+            is_non_bank_vendor = bool(
+                counterparty
+                and _NON_BANK_ENTITY_RE.search(counterparty)
+                and not _BANK_INSTITUTION_RE.search(counterparty)
+            )
+            if not is_non_bank_vendor:
+                return {
+                    "type": "new",
+                    "category": "银行及金融手续费",
+                    "accountCode": "5603002",
+                    "accountName": "财务费用-手续费",
+                    "title": f"银行手续费-{date_str}" if date_str else "银行手续费",
+                    "confidence": 0.98,
+                    "rule": "bank_fee",
+                    "reason": f"银行摘要命中「{fee_match.group(0)}」，自动计入财务费用-手续费（5603002）",
+                }
 
     return None
 
@@ -1335,17 +1442,19 @@ def _direction_matches_statement(stmt_amount: Any, direction: str) -> bool:
 
 
 def _entry_not_after_statement(entry_occur_date: Any, stmt_date: Any) -> bool:
-    """候选凭证日期不得晚于流水日期。
+    """候选凭证所属月不得晚于流水所属月（按记账期间口径，不按自然日）。
 
-    晚于即"先付款、后收票/后补记"（如 5 月付款、6 月收发票）：应走往来暂付
-    模型（当期挂 122199、收票时冲销），而不是把 5 月流水跨期配到 6 月凭证——
-    那会让两个月的银行核对都关不上。空日期无法判定时放行。
+    月份晚于流水才是跨期配对（如 5 月付款、6 月收发票）：应走往来暂付模型
+    （当期挂 122199、收票时冲销），而不是把 5 月流水跨期配到 6 月凭证——
+    那会让两个月的银行核对都关不上。同一期间内的先付款后开票（如 11-09
+    付款、11-10 收票）月度银行余额与损益完全等价，应当允许配对；按自然日
+    比较会把这种正常业务误判为跨期。空日期无法判定时放行。
     """
-    entry_day = str(entry_occur_date or "")[:10]
-    stmt_day = str(stmt_date or "")[:10]
-    if not entry_day or not stmt_day:
+    entry_month = str(entry_occur_date or "")[:7]
+    stmt_month = str(stmt_date or "")[:7]
+    if not entry_month or not stmt_month:
         return True
-    return entry_day <= stmt_day
+    return entry_month <= stmt_month
 
 
 async def _load_reversed_entry_ids(company_id: str) -> set:
@@ -1537,6 +1646,29 @@ def _classification_confidence(classification: Dict[str, Any], default: float = 
     return min(max(value, 0.0), 1.0)
 
 
+_ALLOWED_SUGGESTED_SUB_PARENTS = frozenset({
+    "5001", "5051", "5301", "5401", "5402", "5601", "5602", "5603", "5711",
+})
+
+
+def _sanitize_suggested_sub_account(classification: Dict[str, Any]) -> Dict[str, Any]:
+    """校验 LLM 返回的 suggestedSubAccount；合法且有效时保底提升置信度避免被当成无信息兜底。"""
+    cleaned = dict(classification or {})
+    raw = cleaned.get("suggestedSubAccount")
+    if isinstance(raw, dict):
+        parent = str(raw.get("parentCode") or "").strip()
+        name = str(raw.get("name") or "").strip()[:60]
+        if parent in _ALLOWED_SUGGESTED_SUB_PARENTS and len(name) >= 2:
+            cleaned["suggestedSubAccount"] = {"parentCode": parent, "name": name}
+            if _classification_confidence(cleaned, 0.5) < 0.5:
+                cleaned["confidence"] = 0.78
+            return cleaned
+        cleaned["suggestedSubAccount"] = None
+    elif "suggestedSubAccount" in cleaned:
+        cleaned["suggestedSubAccount"] = None
+    return cleaned
+
+
 def _ensure_classification_direction(stmt: Dict[str, Any], classification: Dict[str, Any]) -> Dict[str, Any]:
     """校正模型分类的收支方向。
 
@@ -1560,14 +1692,14 @@ def _ensure_classification_direction(stmt: Dict[str, Any], classification: Dict[
         reason = str(cleaned.get("reason") or "").strip()
         cleaned["reason"] = f"{reason}（方向按流水收支推断）" if reason else "方向按流水收支推断"
         cleaned.setdefault("title", stmt.get("description", ""))
-        return cleaned
+        return _sanitize_suggested_sub_account(cleaned)
 
     if _direction_matches_statement(stmt_amount, direction):
         cleaned["direction"] = direction
         cleaned["confidence"] = _classification_confidence(cleaned)
         if not str(cleaned.get("title") or "").strip():
             cleaned["title"] = stmt.get("description", "")
-        return cleaned
+        return _sanitize_suggested_sub_account(cleaned)
 
     fallback = _fallback_classification_for_statement(stmt)
     original_reason = str(cleaned.get("reason") or "").strip()
@@ -1644,6 +1776,12 @@ PLATFORM_CLEARING_INFO: Dict[str, Dict[str, str]] = {
         "category": "支付宝结算", "reconciliationType": "alipay_settlement",
         "titlePrefix": "支付宝净额结算",
     },
+    OTHER_PLATFORM_CLEARING_CODE: {
+        "platform": "other_platform", "clearingCode": OTHER_PLATFORM_CLEARING_CODE,
+        "label": "其他平台", "clearingName": "其他平台待结算",
+        "category": "其他平台结算", "reconciliationType": "platform_settlement",
+        "titlePrefix": "其他平台净额结算",
+    },
     LEGACY_PLATFORM_CLEARING_CODE: {
         "platform": "platform", "clearingCode": LEGACY_PLATFORM_CLEARING_CODE,
         "label": "平台", "clearingName": "其他货币资金",
@@ -1651,6 +1789,19 @@ PLATFORM_CLEARING_INFO: Dict[str, Dict[str, str]] = {
         "titlePrefix": "平台净额结算",
     },
 }
+
+
+def _clearing_info_from_rule(rule: Dict[str, Any], clearing_code: str = "") -> Dict[str, str]:
+    code = clearing_code or str(rule.get("clearingCode") or OTHER_PLATFORM_CLEARING_CODE)
+    return {
+        "platform": str(rule["key"]),
+        "clearingCode": code,
+        "label": str(rule["label"]),
+        "clearingName": str(rule["clearingName"]),
+        "category": str(rule["category"]),
+        "reconciliationType": str(rule["settlementSource"]),
+        "titlePrefix": str(rule["settlementTitlePrefix"]),
+    }
 
 
 def _platform_clearing_code(voucher: Dict[str, Any]) -> str:
@@ -1673,13 +1824,46 @@ def platform_clearing_code_for_payloads(payloads: List[Dict[str, Any]]) -> str:
     return next(iter(codes)) if len(codes) == 1 else ""
 
 
-def platform_clearing_info(statement: Dict[str, Any], payloads: List[Dict[str, Any]]) -> Dict[str, str]:
-    """清算科目优先取凭证事实；凭证缺失时按流水摘要兜底（存量数据修复用）。"""
+def platform_clearing_info(
+    statement: Dict[str, Any],
+    payloads: List[Dict[str, Any]],
+    *,
+    extra_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, str]:
+    """清算科目优先取凭证事实与具体平台元数据；共用 1012099 时按凭证平台/流水摘要区分，不再硬编码汇来米。"""
+    from services.platform_bill_registry import get_platform_bank_rules, get_platform_by_source
+
     code = platform_clearing_code_for_payloads(payloads)
-    if code not in PLATFORM_CLEARING_INFO:
-        description = str(statement.get("description") or "")
-        code = ALIPAY_CLEARING_CODE if re.search(r"支付宝|Alipay|蚂蚁金服", description, re.I) else WECHAT_CLEARING_CODE
-    return PLATFORM_CLEARING_INFO[code]
+    rules_by_key = {item["key"]: item for item in get_platform_bank_rules(extra_profiles=extra_profiles)}
+
+    # 1. 优先从待核销凭证识别唯一具体平台（解决 1012099 多平台共用时的标题与来源识别）
+    platform_keys: set[str] = set()
+    for payload in payloads:
+        pkey = str(payload.get("platform") or "").strip()
+        if pkey in rules_by_key:
+            platform_keys.add(pkey)
+            continue
+        meta = get_platform_by_source(str(payload.get("source") or ""), extra_profiles=extra_profiles)
+        if meta and meta["key"] in rules_by_key:
+            platform_keys.add(meta["key"])
+    if len(platform_keys) == 1:
+        only_key = next(iter(platform_keys))
+        return _clearing_info_from_rule(rules_by_key[only_key], clearing_code=code)
+
+    # 2. 凭证未标明具体平台时，按流水摘要匹配各平台银行关键词
+    description = str(statement.get("description") or "")
+    for rule in rules_by_key.values():
+        keywords = rule.get("bankKeywords") or []
+        if not keywords:
+            continue
+        pattern = "|".join(re.escape(k) for k in keywords)
+        if re.search(pattern, description, re.I):
+            return _clearing_info_from_rule(rule, clearing_code=code)
+
+    # 3. 兜底：按科目默认映射（历史 1012 / 1012001 / 1012002 / 1012099）
+    if code in PLATFORM_CLEARING_INFO:
+        return PLATFORM_CLEARING_INFO[code]
+    return PLATFORM_CLEARING_INFO[WECHAT_CLEARING_CODE]
 
 
 def _entry_group_reconciliation_effect(payload: Dict[str, Any]) -> Decimal:
@@ -2447,10 +2631,13 @@ async def import_statements_core(
     真正的重复不再静默吞掉：默认返回 skippedDetails 供用户确认，
     带 ``force_duplicates=True`` 才强制导入。
     """
-    from services.accounting_core_service import ensure_tenant, record_audit
+    from services.accounting_core_service import book_start_date, ensure_tenant, record_audit
     from services.bank_account_service import ensure_default_bank_account, resolve_bank_account_id
+    from services.opening_balance_service import get_opening_cutoff_date
 
-    await ensure_tenant(session, company_id, user_id)
+    company, _ = await ensure_tenant(session, company_id, user_id)
+    opening_date = await get_opening_cutoff_date(session, company_id)
+    start_date = book_start_date(company)
     has_account_col = True
     try:
         async with session.begin_nested():
@@ -2472,8 +2659,12 @@ async def import_statements_core(
 
     imported = 0
     skipped = 0
+    skipped_pre_opening = 0
+    skipped_before_start = 0
     errors = 0
     skipped_details: list[dict[str, Any]] = []
+    skipped_pre_opening_details: list[dict[str, Any]] = []
+    skipped_before_start_details: list[dict[str, Any]] = []
     batch_id = statement_id.strip() or f"bank-batch-{company_id}-{int(datetime.now(timezone.utc).timestamp() * 1000000)}"
     now = _now_iso()
 
@@ -2496,6 +2687,33 @@ async def import_statements_core(
             except (TypeError, ValueError):
                 source_row_index = None
             source_row_index = normalized_row_indices.get(pos, source_row_index)
+            # 硬防线：早于已过账资产负债期初生效日的银行流水已体现在期初 1002 余额中，
+            # 直接补记 1002 会破坏银行账实相符，一律跳过并向用户给出明细说明。
+            if opening_date is not None and txn_date < opening_date:
+                skipped_pre_opening += 1
+                skipped_pre_opening_details.append({
+                    "transactionDate": txn_date_text,
+                    "description": desc,
+                    "amount": money_text(signed_amount),
+                    "balance": money_text(balance),
+                    "sourceRowIndex": source_row_index,
+                    "reason": f"早于期初余额日期（{opening_date.isoformat()}），已体现在期初银行存款余额中，已跳过以防重复入账",
+                })
+                continue
+            if start_date is not None and txn_date < start_date:
+                skipped_before_start += 1
+                skipped_before_start_details.append({
+                    "transactionDate": txn_date_text,
+                    "description": desc,
+                    "amount": money_text(signed_amount),
+                    "balance": money_text(balance),
+                    "sourceRowIndex": source_row_index,
+                    "reason": (
+                        f"早于建账启用日期（{start_date.isoformat()}），已跳过；"
+                        "如需导入请先到「我的 → 主体管理」前移启用日期"
+                    ),
+                })
+                continue
             duplicate = None
             if not force_duplicates:
                 # 判重三支（限定在同一银行账户内；默认账户兼容历史 bank_account_id IS NULL 行）：
@@ -2652,6 +2870,8 @@ async def import_statements_core(
             after={
                 "imported": imported,
                 "skipped": skipped,
+                "skippedPreOpening": skipped_pre_opening,
+                "skippedBeforeStartDate": skipped_before_start,
                 "errors": errors,
                 "bankAccountId": resolved_account_id,
             },
@@ -2660,6 +2880,12 @@ async def import_statements_core(
         "imported": imported,
         "skipped": skipped,
         "skippedDetails": skipped_details,
+        "skippedPreOpening": skipped_pre_opening,
+        "skippedPreOpeningDetails": skipped_pre_opening_details,
+        "openingDate": opening_date.isoformat() if opening_date else None,
+        "skippedBeforeStartDate": skipped_before_start,
+        "skippedBeforeStartDateDetails": skipped_before_start_details,
+        "bookStartDate": start_date.isoformat() if start_date else None,
         "errors": errors,
         "bankAccountId": resolved_account_id,
         "statement_id": batch_id,
@@ -3096,10 +3322,12 @@ def _han_set(text: str) -> set:
 
 
 def entry_seller_name(entry: Dict) -> str:
-    """发票类候选的销方名：标题「发票-」前缀之后的部分（导入即以此生成标题）。"""
+    """发票/其他凭证类候选的收款方名：发票取「发票-」后缀，其他凭证取 merchant。"""
     title = str(entry.get("title") or "")
     if "发票-" in title:
         return title.rsplit("发票-", 1)[1].strip()
+    if str(entry.get("source") or "") == "receipt_import":
+        return str(entry.get("merchant") or "").strip()
     return ""
 
 
@@ -3402,6 +3630,11 @@ async def get_difference_report(company_id: str, month: str) -> dict:
             book_bank_balance += _account_effect_from_voucher(voucher, "1002")
         if not occur_date.startswith(month):
             continue
+        if entry_type == "opening" or str(payload.get("sourceType") or "") in {
+            "opening_balance",
+            "opening_balance_ytd",
+        }:
+            continue
 
         has_bank = any(
             l.get("accountCode") == "1002"
@@ -3461,11 +3694,29 @@ async def get_difference_report(company_id: str, month: str) -> dict:
         month,
         default_account_id=str(default_acct["id"]) if default_acct else "",
     )
+    book_balance_by_account: Dict[str, Decimal] | None = None
+    unassigned_book_balance = ZERO
+    try:
+        from db.session import session_scope
+        from services.cash_account_summary_service import compute_bank_book_balances_by_account
+
+        async with session_scope() as aux_session:
+            bank_book_info = await compute_bank_book_balances_by_account(
+                aux_session, company_id, month
+            )
+        if bank_book_info["hasLines"]:
+            book_balance_by_account = bank_book_info["byAccount"]
+            unassigned_book_balance = bank_book_info["unassigned"]
+            book_bank_balance = bank_book_info["total"]
+    except Exception as exc:
+        logger.debug("跳过分账户账面余额汇总（兼容无权威表测试夹具）: %s", exc)
     balance_reconciliation = build_multi_account_balance_reconciliation(
         month_statements,
         book_bank_balance,
         accounts=bank_accounts,
         prior_latest_by_account=prior_latest,
+        book_balance_by_account=book_balance_by_account,
+        unassigned_book_balance=unassigned_book_balance,
     )
     balance_reconciliation["fully_reconciled"] = (
         balance_reconciliation["has_data"]
@@ -3543,9 +3794,12 @@ async def repair_matched_statement_effect(
         repair_type = str(issue["type"])
 
         if repair_type == "missing_settlement_voucher":
+            from services.platform_statement.profile_store import load_company_profile_map
+
             repair_entry_id = f"bank-settlement-{statement_id}"
             amount = abs(statement_amount)
-            clearing_info = platform_clearing_info(statement, payloads)
+            extra_profiles = await load_company_profile_map(company_id)
+            clearing_info = platform_clearing_info(statement, payloads, extra_profiles=extra_profiles)
             clearing_code = clearing_info["clearingCode"]
             if statement_amount > 0:
                 voucher_lines = {
@@ -3781,23 +4035,47 @@ async def get_statement_ids(company_id: str) -> List[str]:
         await conn.close()
 
 
-# 银行摘要 → 平台账单来源与订单号字段。提现到账先挂各自待结算科目，
-# 候选匹配只在该平台的账单凭证里找原收入/手续费，不能跨平台混配。
-_PLATFORM_CANDIDATE_RULES = (
-    ("alipay", re.compile(r"支付宝|Alipay|蚂蚁金服", re.I), "alipay_bill", "platform_order_no"),
-    ("wechat", re.compile(r"微信|财付通|WeChat|Tenpay", re.I), "wechat_bill", "wechat_order_no"),
-)
-_PLATFORM_WITHDRAWAL_RULES = {"wechat_withdrawal", "alipay_withdrawal"}
+def _platform_candidate_rules(
+    *, extra_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[tuple[str, re.Pattern[str], str, str]]:
+    """银行摘要 → 平台账单来源与订单号字段（动态读取已注册平台元数据）。"""
+    from services.platform_bill_registry import get_platform_bank_rules
+
+    rules: List[tuple[str, re.Pattern[str], str, str]] = []
+    for item in get_platform_bank_rules(extra_profiles=extra_profiles):
+        keywords = item.get("bankKeywords") or []
+        if not keywords:
+            continue
+        pattern = re.compile("|".join(re.escape(k) for k in keywords), re.I)
+        rules.append((str(item["key"]), pattern, str(item["source"]), str(item["orderField"])))
+    return rules
+
+
+def _platform_withdrawal_meta(
+    *, extra_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, tuple[str, str]]:
+    """提现/结算快捷规则名 → (平台键, 用户可读平台名)，动态读取已注册平台。"""
+    from services.platform_bill_registry import get_platform_bank_rules
+
+    result: Dict[str, tuple[str, str]] = {}
+    for item in get_platform_bank_rules(extra_profiles=extra_profiles):
+        label = "微信" if item["key"] == "wechat" else str(item["label"])
+        result[str(item["rule"])] = (str(item["key"]), label)
+    return result
 
 
 async def get_platform_settlement_candidates(
     company_id: str, statement: Dict[str, Any], platform: str = "",
 ) -> List[List[Dict[str, Any]]]:
     """Read complete order/day groups; a candidate is never an automatic match."""
+    from services.platform_statement.profile_store import load_company_profile_map
+
     description = str(statement.get("description") or "")
-    rule = next((item for item in _PLATFORM_CANDIDATE_RULES if item[0] == platform), None)
+    extra_profiles = await load_company_profile_map(company_id)
+    candidate_rules = _platform_candidate_rules(extra_profiles=extra_profiles)
+    rule = next((item for item in candidate_rules if item[0] == platform), None)
     if rule is None:
-        rule = next((item for item in _PLATFORM_CANDIDATE_RULES if item[1].search(description)), None)
+        rule = next((item for item in candidate_rules if item[1].search(description)), None)
     # 显式传入平台时也要核对摘要：调用方（快捷规则）已判定，但兼容入口不能
     # 把“其他客户收款”配到微信/支付宝账单上。
     if rule is None or not rule[1].search(description):
@@ -4163,12 +4441,16 @@ async def ai_suggest_matches(
             continue
 
         # A. 系统关键词快规则（自有账户同名互转 + 明确 IT/平台/利息/微额验证）
+        from services.platform_statement.profile_store import load_company_profile_map
+
+        _tenant_profiles = await load_company_profile_map(company_id)
         fast_rule = (
             identify_internal_transfer_rule(stmt, company_name=company_name, own_accounts=own_accounts)
             or identify_explicit_it_service_rule(stmt)
-            or identify_statement_fast_rule(stmt)
+            or identify_statement_fast_rule(stmt, extra_profiles=_tenant_profiles)
         )
-        if fast_rule and fast_rule["rule"] not in _PLATFORM_WITHDRAWAL_RULES:
+        withdrawal_meta = _platform_withdrawal_meta(extra_profiles=_tenant_profiles)
+        if fast_rule and fast_rule["rule"] not in withdrawal_meta:
             suggested_entry_payload: Dict[str, Any] = {
                 "title": fast_rule["title"],
                 "category": fast_rule["category"],
@@ -4198,9 +4480,8 @@ async def ai_suggest_matches(
             })
             continue
 
-        if fast_rule and fast_rule["rule"] in _PLATFORM_WITHDRAWAL_RULES:
-            platform = "alipay" if fast_rule["rule"] == "alipay_withdrawal" else "wechat"
-            platform_label = "支付宝" if platform == "alipay" else "微信"
+        if fast_rule and fast_rule["rule"] in withdrawal_meta:
+            platform, platform_label = withdrawal_meta[fast_rule["rule"]]
             matched_group = None
             try:
                 settlement_candidates = await get_platform_settlement_candidates(company_id, stmt, platform)
@@ -4445,10 +4726,13 @@ def _try_rule_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
         # 发票销方 ↔ 流水对手方守门：金额+日期吻合但销方与「对方」毫无关系时
         # （社保金库扣款 vs 科技公司发票），金额巧合不构成配对证据——
         # 降置信并在理由里写明，让人工核实而不是当成高置信建议推。
-        if entry.get("source") == "invoice_import":
+        if entry.get("source") in ("invoice_import", "receipt_import"):
             affine = seller_affinity(str(stmt.get("description", "")), entry)
-            party_label = "购方" if entry_dir == "income" else "销方"
-            affinity_note = "" if affine else f"；流水对方与发票{party_label}不一致，请人工核实"
+            if entry.get("source") == "receipt_import":
+                affinity_note = "" if affine else "；流水对方与凭证收款方不一致，请人工核实"
+            else:
+                party_label = "购方" if entry_dir == "income" else "销方"
+                affinity_note = "" if affine else f"；流水对方与发票{party_label}不一致，请人工核实"
         else:
             affine = True
             affinity_note = ""
@@ -4584,7 +4868,7 @@ def _try_multi_invoice_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
         if entry.get("isAdvancement"):
             payer_key = str(entry.get("payer") or "").strip() or "personal"
             pool_key = f"adv:{payer_key}"
-        elif entry.get("isPendingInvoice") or entry.get("source") == "invoice_import":
+        elif entry.get("isPendingInvoice") or entry.get("source") in ("invoice_import", "receipt_import"):
             pool_key = "pending_invoice"
         else:
             continue
@@ -4696,7 +4980,7 @@ def _normalize_statement_classification(
         result["requiresSalarySettlement"] = True
     elif category == "工资发放":
         result["requiresSalarySettlement"] = True
-    return result
+    return _sanitize_suggested_sub_account(result)
 
 
 def _context_fallback_classification(stmt: Dict[str, Any], context: str) -> Dict[str, Any]:
@@ -4810,11 +5094,14 @@ async def classify_single_statement(
         if stmt_amount < ZERO and is_ambiguous_tax_channel_description(stmt["description"]):
             # 无业务说明时也只给税费模糊组，交用户在候选里拍板；补充说明后走 LLM
             return _normalize_statement_classification(_tax_channel_classification(stmt), entity_type=entity_type)
+        from services.platform_statement.profile_store import load_company_profile_map
+
         company_name, own_accounts = await _load_company_name_and_accounts(company_id)
+        _tenant_profiles = await load_company_profile_map(company_id)
         fast_rule = (
             identify_internal_transfer_rule(stmt, company_name=company_name, own_accounts=own_accounts)
             or identify_explicit_it_service_rule(stmt)
-            or identify_statement_fast_rule(stmt)
+            or identify_statement_fast_rule(stmt, extra_profiles=_tenant_profiles)
         )
         if fast_rule:
             payload_rule: Dict[str, Any] = {
@@ -5934,7 +6221,7 @@ async def _enrich_invoice_reimbursement_suggestions(
         if safe_money(stmt_meta.get("amount")) >= ZERO:
             continue
         entry = sug.get("matchedEntry") or {}
-        if str(entry.get("source") or "") != "invoice_import":
+        if str(entry.get("source") or "") not in ("invoice_import", "receipt_import"):
             continue
         if str(entry.get("direction") or "expense") != "expense":
             continue
@@ -6059,7 +6346,7 @@ def _is_fallback_invoice_entry(entry: Dict[str, Any]) -> bool:
     """判断配对候选是否仍处于发票导入兜底科目，需由用户确认具体用途后再核销。"""
     if not isinstance(entry, dict):
         return False
-    if str(entry.get("source") or "") != "invoice_import":
+    if str(entry.get("source") or "") not in ("invoice_import", "receipt_import"):
         return False
     if str(entry.get("direction") or "expense") != "expense":
         return False
@@ -6166,6 +6453,7 @@ async def _handle_payroll_guard_in_confirm(
             "amount": abs_amount,
             "title": str(entry_data.get("title") or "").strip() or default_title,
             "remark": remark,
+            **({"bankAccountId": str(dict(stmt).get("bank_account_id") or "").strip()} if dict(stmt).get("bank_account_id") else {}),
             "voucherLines": {
                 "debit": debit_allocations,
                 "credit": [{"accountCode": "1002", "accountName": "银行存款", "amount": abs_amount}],
@@ -6301,7 +6589,13 @@ async def _restore_entry_status_sqlite(
     if previous_status is None and current_status != "reconciled":
         previous_status = current_status
     if previous_status is None and isinstance(payload, dict):
-        if payload.get("source") == "invoice_import" or payload.get("invoiceNumber"):
+        if payload.get("source") == "receipt_import":
+            previous_status = (
+                "no_invoice"
+                if str(payload.get("documentKind") or "") == "informal_receipt"
+                else "has_receipt"
+            )
+        elif payload.get("source") == "invoice_import" or payload.get("invoiceNumber"):
             previous_status = "has_invoice"
     if previous_status:
         await conn.execute(
@@ -6487,8 +6781,7 @@ async def confirm_suggestion_flow(
         conn = await get_conn()
         try:
             cursor = await conn.execute(
-                "SELECT id, amount, matched_entry_id, transaction_date, description "
-                "FROM bank_statements WHERE id = ? AND company_id = ?",
+                "SELECT * FROM bank_statements WHERE id = ? AND company_id = ?",
                 (req.statement_id, company_id),
             )
             stmt = await cursor.fetchone()
@@ -6787,6 +7080,7 @@ async def confirm_suggestion_flow(
                     "source": "bank_import",
                     "reimbursedEntryIds": list(requested_ids),
                     "reimbursedEntryStates": reimbursed_states,
+                    **({"bankAccountId": str(dict(stmt).get("bank_account_id") or "").strip()} if dict(stmt).get("bank_account_id") else {}),
                 }
                 await save_entry(reim_data, user_id=user_id, company_id=company_id)
                 if isinstance(session, AsyncSession):
@@ -6888,7 +7182,7 @@ async def confirm_suggestion_flow(
         conn = await get_conn()
         try:
             cursor = await conn.execute(
-                "SELECT amount, matched_entry_id, transaction_date, description FROM bank_statements WHERE id = ? AND company_id = ?",
+                "SELECT * FROM bank_statements WHERE id = ? AND company_id = ?",
                 (req.statement_id, company_id),
             )
             stmt = await cursor.fetchone()
@@ -6955,7 +7249,7 @@ async def confirm_suggestion_flow(
                 sync_core=sync_core,
             )
 
-        if entry_data.get("category") not in ("微信支付结算", "支付宝结算", "平台提现结算"):
+        if entry_data.get("category") not in ("微信支付结算", "支付宝结算", "其他平台结算", "平台提现结算"):
             settlement_candidates = await get_platform_settlement_candidates(company_id, dict(stmt))
             if settlement_candidates:
                 raise HTTPException(status_code=409, detail={
@@ -6984,7 +7278,7 @@ async def confirm_suggestion_flow(
 
         stmt_amount = money(stmt["amount"] or ZERO)
         direction = str(entry_data.get("direction") or "")
-        if entry_data.get("category") in ("微信支付结算", "支付宝结算", "平台提现结算") and not direction:
+        if entry_data.get("category") in ("微信支付结算", "支付宝结算", "其他平台结算", "平台提现结算") and not direction:
             direction = "income" if stmt_amount > ZERO else "expense"
             entry_data["direction"] = direction
         if entry_data.get("direction") == "expense" and entry_data.get("category") in (
@@ -7033,6 +7327,9 @@ async def confirm_suggestion_flow(
         entry_data["payer"] = entry_data.get("payer", "company_account")
         entry_data["billingStatus"] = "reconciled"
         entry_data["paymentDate"] = str(stmt["transaction_date"][:10])
+        stmt_ba_id = str(dict(stmt).get("bank_account_id") or "").strip()
+        if stmt_ba_id and not entry_data.get("bankAccountId"):
+            entry_data["bankAccountId"] = stmt_ba_id
         if "amount" in entry_data:
             raw_amount = money(entry_data["amount"])
             if entry_data.get("direction") in ("income", "expense"):

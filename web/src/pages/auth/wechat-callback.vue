@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { exchangeWechatWebTicket } from '@/api/auth'
+import { confirmWechatWebBind, exchangeWechatWebTicket } from '@/api/auth'
 import type { WechatWebExchangeResult } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { safeRedirectTarget } from '@/router/guards'
@@ -30,6 +30,7 @@ const ERROR_TEXT: Record<string, string> = {
   ticket_expired: '登录已超时，请返回登录页重新扫码',
   ticket_invalid: '登录已失效，请返回登录页重新扫码',
   identity_conflict: '该微信已绑定其他账号，请使用手机号登录或联系客服',
+  wechat_already_bound: '该微信已绑定其他账号，请更换微信号后重试',
   account_disabled: '该账号已被停用，请联系客服',
   network: '微信服务暂时不可用，请稍后重试',
   wechat_error: '微信授权失败，请返回登录页重试',
@@ -39,18 +40,20 @@ const ERROR_FALLBACK = '微信登录失败，请返回登录页重试或使用�
 const route = useRoute()
 const authStore = useAuthStore()
 
-const statusText = ref('正在完成微信登录…')
-const statusHint = ref('')
-const succeeded = ref(false)
-/** 失败时展示「返回登录页」兜底链接（自动跳转被浏览器拦截时仍可点） */
-const failedRedirect = ref('')
-
 function queryString(key: string): string {
   const raw = route.query[key]
   if (typeof raw === 'string') return raw
   if (Array.isArray(raw) && raw.length > 0) return String(raw[0] ?? '')
   return ''
 }
+
+const isBindMode = queryString('mode') === 'bind'
+
+const statusText = ref(isBindMode ? '正在完成微信绑定…' : '正在完成微信登录…')
+const statusHint = ref('')
+const succeeded = ref(false)
+/** 失败时展示「返回登录页 / 返回个人设置」兜底链接（自动跳转被浏览器拦截时仍可点） */
+const failedRedirect = ref('')
 
 function errorText(code: string): string {
   return ERROR_TEXT[code] || ERROR_FALLBACK
@@ -144,11 +147,34 @@ onMounted(async () => {
     }
     succeeded.value = !upstreamError
     statusText.value = upstreamError ? errorText(upstreamError) : '微信授权成功'
-    statusHint.value = '正在返回登录页…'
+    statusHint.value = isBindMode ? '正在返回个人设置…' : '正在返回登录页…'
     return
   }
 
-  // 整页回退路径：没有 opener 也不是内嵌，自己换登录态
+  // 整页回退路径：没有 opener 也不是内嵌
+  if (isBindMode) {
+    if (upstreamError) {
+      failedRedirect.value = '/mine'
+      statusText.value = errorText(upstreamError)
+      statusHint.value = '正在返回个人设置…'
+      window.location.replace('/mine')
+      return
+    }
+    try {
+      await confirmWechatWebBind()
+      await authStore.fetchProfile()
+      succeeded.value = true
+      statusText.value = '微信绑定成功'
+      statusHint.value = '正在返回个人设置…'
+      window.location.replace('/mine')
+    } catch (err: unknown) {
+      failedRedirect.value = '/mine'
+      statusText.value = errorText(exchangeErrorCode(err))
+      statusHint.value = '请返回个人设置重试'
+    }
+    return
+  }
+
   if (upstreamError) {
     goLogin(upstreamError)
     return
@@ -183,7 +209,7 @@ onMounted(async () => {
       <p class="status-text">{{ statusText }}</p>
       <p v-if="statusHint" class="status-hint">{{ statusHint }}</p>
       <a v-if="!succeeded && failedRedirect" class="back-link" :href="failedRedirect">
-        返回登录页
+        {{ isBindMode ? '返回个人设置' : '返回登录页' }}
       </a>
     </div>
   </div>

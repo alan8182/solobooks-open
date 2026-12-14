@@ -24,11 +24,27 @@ export interface ClosingImportGap {
   label: string
 }
 
+export interface ClosingImportChecklistItem {
+  key: ClosingImportCategoryKey
+  label: string
+  hint: string
+  unit: string
+  count: number
+  uploaded: boolean
+  optional: boolean
+}
+
 /** 三类单据的展示名与判定顺序固定：发票 → 平台账单 → 银行流水，与第 1 步卡片编号一致 */
-const IMPORT_CATEGORY_LABELS: ReadonlyArray<{ key: ClosingImportCategoryKey; label: string }> = [
-  { key: 'invoice', label: '发票' },
-  { key: 'wechat', label: '平台账单' },
-  { key: 'bank', label: '银行流水' },
+const IMPORT_CATEGORY_META: ReadonlyArray<{
+  key: ClosingImportCategoryKey
+  label: string
+  hint: string
+  unit: string
+  optional: boolean
+}> = [
+  { key: 'invoice', label: '发票', hint: '税局进项 / 销项 Excel', unit: '张', optional: false },
+  { key: 'wechat', label: '平台账单', hint: '微信 / 支付宝商家账单', unit: '笔', optional: true },
+  { key: 'bank', label: '银行流水', hint: '公户网银明细，用于资金对账', unit: '笔', optional: false },
 ]
 
 /**
@@ -41,7 +57,28 @@ export function deriveMissingClosingImports(counts: ClosingImportCounts): Closin
     wechat: counts.wechatBillCount,
     bank: counts.bankStatementCount,
   }
-  return IMPORT_CATEGORY_LABELS.filter(({ key }) => !(countOf[key] > 0))
+  return IMPORT_CATEGORY_META
+    .filter(({ key }) => !(countOf[key] > 0))
+    .map(({ key, label }) => ({ key, label }))
+}
+
+/**
+ * 同源派生三类单据核对清单，用于确认弹窗逐项展示已上传 / 未上传状态。
+ */
+export function buildClosingImportChecklist(counts: ClosingImportCounts): ClosingImportChecklistItem[] {
+  const countOf: Record<ClosingImportCategoryKey, number> = {
+    invoice: Math.max(0, Number(counts.invoiceCount) || 0),
+    wechat: Math.max(0, Number(counts.wechatBillCount) || 0),
+    bank: Math.max(0, Number(counts.bankStatementCount) || 0),
+  }
+  return IMPORT_CATEGORY_META.map((item) => {
+    const count = countOf[item.key]
+    return {
+      ...item,
+      count,
+      uploaded: count > 0,
+    }
+  })
 }
 
 /** 「发票、银行流水」形式的缺失清单文案，用于状态条与确认弹窗 */

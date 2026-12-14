@@ -84,8 +84,14 @@ export function updateCompanyMember(
 export function removeCompanyMember(
   companyId: string,
   userId: string,
-): Promise<{ userId: string; role: CompanyRole; status: string }> {
+): Promise<{ userId: string; role: CompanyRole; status: string; removed?: boolean }> {
   return apiClient.delete(`/api/auth/companies/${companyId}/members/${userId}`)
+}
+
+export function leaveCompany(
+  companyId: string,
+): Promise<{ companyId: string; userId: string; left: boolean }> {
+  return apiClient.post(`/api/auth/companies/${companyId}/leave`)
 }
 
 export function fetchCompanyInvitations(

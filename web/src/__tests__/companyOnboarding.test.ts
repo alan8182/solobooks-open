@@ -5,10 +5,16 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  assessBookStartMonth,
   companyCreateLandingPath,
   createSuccessSwitchNotice,
-  deriveStartDateFromIncorporation,
+  currentMonthString,
+  describeBookStartMonth,
+  formatStartMonth,
   inferEntityTypeFromCompanyName,
+  monthFirstDay,
+  monthOf,
+  monthsBetween,
   parseCompanyCreateQuery,
 } from '@/utils/companyOnboarding'
 
@@ -43,50 +49,108 @@ describe('company onboarding entry', () => {
   })
 })
 
-describe('新成立公司启用日期默认带入成立日期', () => {
-  const base = {
-    onboardingType: 'new' as const,
-    incorporationDate: '2026-03-15',
-    startDate: null,
-    startDateAuto: true,
-  }
+describe('开始记账月份工具', () => {
+  const now = new Date(2026, 11, 9) // 2026-12-09
 
-  it('未填启用日期时带入成立日期', () => {
-    expect(deriveStartDateFromIncorporation(base)).toEqual({
-      startDate: '2026-03-15',
-      startDateAuto: true,
-    })
+  it('月份与月初日期互转，非法值返回 null', () => {
+    expect(monthOf('2026-12-15')).toBe('2026-12')
+    expect(monthOf('2026-12')).toBe('2026-12')
+    expect(monthOf('2026-13')).toBeNull()
+    expect(monthOf('2026/12')).toBeNull()
+    expect(monthFirstDay('2026-12')).toBe('2026-12-01')
+    expect(monthsBetween('2026-03', '2026-12')).toBe(9)
+    expect(formatStartMonth('2026-12')).toBe('2026年12月')
+    expect(currentMonthString(now)).toBe('2026-12')
   })
 
-  it('成立日期变化时同步仍为自动值的启用日期', () => {
+  it('未选月份或格式非法时阻断', () => {
     expect(
-      deriveStartDateFromIncorporation({
-        ...base,
-        incorporationDate: '2026-04-01',
-        startDate: '2026-03-15',
+      assessBookStartMonth({
+        startDate: null,
+        incorporationDate: null,
+        onboardingType: 'new',
+        now,
       }),
-    ).toEqual({ startDate: '2026-04-01', startDateAuto: true })
+    ).toMatchObject({ level: 'block', code: 'MISSING' })
+    expect(
+      assessBookStartMonth({
+        startDate: '2026-13-01',
+        incorporationDate: null,
+        onboardingType: 'new',
+        now,
+      }),
+    ).toMatchObject({ level: 'block', code: 'INVALID' })
   })
 
-  it('用户手改过启用日期后不再被成立日期覆盖', () => {
+  it('成立月晚于开始月时阻断', () => {
     expect(
-      deriveStartDateFromIncorporation({
-        ...base,
-        startDate: '2026-06-01',
-        startDateAuto: false,
+      assessBookStartMonth({
+        startDate: '2026-02-01',
+        incorporationDate: '2026-03-15',
+        onboardingType: 'new',
+        now,
+      }),
+    ).toMatchObject({ level: 'block', code: 'INCORPORATION_AFTER_START' })
+  })
+
+  it('同月成立/启用不误判：3 月 15 日成立、3 月 1 日启用合法', () => {
+    expect(
+      assessBookStartMonth({
+        startDate: '2026-03-01',
+        incorporationDate: '2026-03-15',
+        onboardingType: 'new',
+        now,
       }),
     ).toBeNull()
   })
 
-  it('已记账公司不参与带入，没有成立日期时也不改动', () => {
-    expect(deriveStartDateFromIncorporation({ ...base, onboardingType: 'migration' })).toBeNull()
-    expect(deriveStartDateFromIncorporation({ ...base, incorporationDate: null })).toBeNull()
+  it('未来月份阻断', () => {
+    expect(
+      assessBookStartMonth({
+        startDate: '2027-01-01',
+        incorporationDate: null,
+        onboardingType: 'new',
+        now,
+      }),
+    ).toMatchObject({ level: 'block', code: 'FUTURE_MONTH' })
   })
 
-  it('自动值与成立日期已一致时不重复写入', () => {
+  it('从零记账早于本月 12 个月以上给警告，接续旧账不警告', () => {
     expect(
-      deriveStartDateFromIncorporation({ ...base, startDate: '2026-03-15' }),
+      assessBookStartMonth({
+        startDate: '2025-12-01',
+        incorporationDate: null,
+        onboardingType: 'new',
+        now,
+      }),
+    ).toMatchObject({ level: 'warn', code: 'TOO_EARLY_FOR_NEW' })
+    expect(
+      assessBookStartMonth({
+        startDate: '2025-12-01',
+        incorporationDate: null,
+        onboardingType: 'migration',
+        now,
+      }),
     ).toBeNull()
+  })
+
+  it('预览文案区分从零记账、接续旧账和早期成立日期', () => {
+    expect(
+      describeBookStartMonth({
+        startDate: '2026-12-01',
+        incorporationDate: '2019-05-20',
+        onboardingType: 'new',
+        now,
+      }).join(' '),
+    ).toContain('公司成立于 2019年5月')
+    expect(
+      describeBookStartMonth({
+        startDate: '2026-12-01',
+        incorporationDate: null,
+        onboardingType: 'migration',
+        now,
+      }).join(' '),
+    ).toContain('2026年11月 月末')
   })
 })
 

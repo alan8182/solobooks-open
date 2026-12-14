@@ -238,6 +238,7 @@ def is_tax_deductible(
     direction: str = "expense",
     billing_status: str | None = None,
     has_invoice_number: bool = False,
+    document_kind: str | None = None,
 ) -> bool | None:
     """是否可税前扣除（三态）。
 
@@ -252,4 +253,5 @@ def is_tax_deductible(
         rules.get("requiredBilling"),
         billing_status,
         has_invoice_number,
+        document_kind=document_kind,
     )

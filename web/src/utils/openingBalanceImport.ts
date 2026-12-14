@@ -164,24 +164,43 @@ const NON_PARTNER_SUFFIX_KEYWORDS = [
   '待付款', '暂估', '待认证', '待抵扣', '进项税额', '销项税额', '其他',
 ]
 
+const PARENT_PARTNER_ACCOUNT_NAMES = new Set([
+  '应收账款', '预付账款', '其他应收款', '应付账款', '预收账款', '其他应付款',
+  '实收资本', '股东', '员工往来', '待收款项',
+])
+
+const SUB_ACCOUNT_NON_PARTNER_KEYWORDS = [
+  '手续费', '押金', '保证金', '备用金', '往来', '待确认', '代扣', '代缴', '税费', '借款',
+]
+
 /**
  * 从第三方余额表的子级科目名后缀切出往来单位名。
  *
- * 第三方导出把单位名拼在科目名里（「应收账款-梧桐树保险经纪有限公司」），
- * 而本系统把客商存成独立档案，所以要在这里把单位名切出来。切不出实体
- * （无分隔符、或命中非往来单位关键词）时返回空串——宁可不挂，也不要把
- * 「社保费」变成一张假档案（与后端 `link_opening_partners` 的克制一致）。
+ * 第三方导出常有两种格式：
+ * 1) 带分隔符拼在科目名里（「应收账款-梧桐树保险经纪有限公司」）；
+ * 2) 无分隔符直接写末级单位名（「海南宏翔金属处理材料有限公司」，由子科目编码 length > 4 识别）。
+ * 切不出实体（无分隔符的非子级行、或命中非往来单位关键词）时返回空串——宁可不挂，
+ * 也不要把「社保费」「平台手续费」变成一张假档案（与后端 `link_opening_partners` 的克制一致）。
  */
-export function partnerFromAccountName(name: string): string {
+export function partnerFromAccountName(
+  name: string,
+  options?: { isSubAccount?: boolean },
+): string {
   const text = String(name || '').trim()
   if (!text) return ''
   // 分隔符：半角连字符 / 全角连字符 / 长破折号 / 半角与全角下划线
   const idx = text.search(/[-－—_＿]/)
-  if (idx < 0) return ''
-  const suffix = text.slice(idx + 1).trim()
-  if (!suffix) return ''
-  if (NON_PARTNER_SUFFIX_KEYWORDS.some(keyword => suffix.includes(keyword))) return ''
-  return suffix
+  if (idx >= 0) {
+    const suffix = text.slice(idx + 1).trim()
+    if (!suffix) return ''
+    if (NON_PARTNER_SUFFIX_KEYWORDS.some(keyword => suffix.includes(keyword))) return ''
+    return suffix
+  }
+  if (!options?.isSubAccount) return ''
+  if (PARENT_PARTNER_ACCOUNT_NAMES.has(text)) return ''
+  if (NON_PARTNER_SUFFIX_KEYWORDS.some(keyword => text.includes(keyword))) return ''
+  if (SUB_ACCOUNT_NON_PARTNER_KEYWORDS.some(keyword => text.includes(keyword))) return ''
+  return text
 }
 
 const CODE_ALIASES = ['科目编码', '科目代码', '科目编号', '代码', '编码', 'account_code', 'code']
@@ -336,8 +355,8 @@ export function parseOpeningRows(
   ): { account_code: string; account_name: string } | undefined {
     const code = rawCode.trim()
     const name = rawName.trim()
-    if (code.length < 4 || !name.includes('-') || isPartnerAccountCode(code)) return undefined
-    const leafName = name.split('-').pop()?.trim() || ''
+    if (code.length <= 4 || !name || isPartnerAccountCode(code)) return undefined
+    const leafName = name.includes('-') ? (name.split('-').pop()?.trim() || '') : name
     if (!leafName || GENERIC_LEAF_NAMES.has(leafName)) return undefined
     const family = code.slice(0, 4)
     const candidates = uniqueSystemAccounts.filter(
@@ -489,14 +508,34 @@ export function parseOpeningRows(
     netByCode.set(code, Math.round(((netByCode.get(code) || 0) + debit - credit) * 100) / 100)
   }
 
+  const SEMANTIC_1221_RULES: Record<string, RegExp> = {
+    '122101': /社保|社会保险|五险|公积金|代扣|代缴/,
+    '122102': /股东|法人|老板|实控/,
+    '122103': /员工|职员|备用金|报销|借款/,
+  }
+
+  function isSemantic1221Collision(rawName: string, targetCode: string): boolean {
+    const rule = SEMANTIC_1221_RULES[targetCode]
+    if (!rule) return false
+    const name = rawName.trim()
+    if (!name) return false
+    const targetName = codeMap.get(targetCode)?.account_name || ''
+    if (targetName && (targetName === name || targetName.includes(name) || name.includes(targetName))) {
+      return false
+    }
+    return !rule.test(name)
+  }
+
   function matchesSystem(code: string, name: string): boolean {
     if (!code && !name) return false
     const mapped = mapping?.[code] || mapping?.[name]
     if (mapped && codeMap.has(mapped)) return true
     const cleanCode = code.replace(/[.\-_]/g, '')
-    if (code && (codeMap.has(code) || codeMap.has(cleanCode))) return true
+    const codeTarget = code ? (codeMap.get(code) || codeMap.get(cleanCode)) : undefined
+    if (codeTarget && !isSemantic1221Collision(name, codeTarget.account_code)) return true
     const prefixCode = code.includes('.') ? code.split('.')[0] : code.includes('-') ? code.split('-')[0] : ''
-    if (prefixCode && codeMap.has(prefixCode)) return true
+    const prefixTarget = prefixCode ? codeMap.get(prefixCode) : undefined
+    if (prefixTarget && !isSemantic1221Collision(name, prefixTarget.account_code)) return true
     if (name && nameMap.has(name)) return true
     if (findUniqueFamilyLeafMatch(code, name)) return true
     return false
@@ -624,9 +663,9 @@ export function parseOpeningRows(
         }
       }
     }
-    // 无独立客商列时（第三方科目余额表通常没有），从子级科目名后缀切出单位名
+    // 无独立客商列时（第三方科目余额表通常没有），从子级科目名切出单位名（兼容带分隔符与纯末级单位名）
     if (!rawPartner && isPartnerAccountCode(rawCode)) {
-      rawPartner = partnerFromAccountName(rawName)
+      rawPartner = partnerFromAccountName(rawName, { isSubAccount: rawCode.length > 4 })
     }
 
     // 过滤掉总计行/空行
@@ -677,7 +716,7 @@ export function parseOpeningRows(
       continue
     }
 
-    // 匹配系统科目（映射优先 -> 精准 -> 清洗 -> 前缀 -> 撞码时同名优先 -> 中文名称）
+    // 匹配系统科目（映射优先 -> 精准 -> 清洗 -> 前缀 -> 撞码时同名优先 -> 1221 撞人名防护 -> 往来子码回退 -> 中文名称）
     const mappedCode = mapping?.[rawCode] || mapping?.[rawName]
     let target = mappedCode ? codeMap.get(mappedCode) : undefined
     if (!target) {
@@ -701,18 +740,38 @@ export function parseOpeningRows(
           target = sameName
         }
       }
+      // 1221* 序号子码撞人名/具体往来单位时，拒绝按编码硬映成社保/股东/员工往来容器
+      let semantic1221Blocked = false
+      if (target && isSemantic1221Collision(rawName, target.account_code)) {
+        target = undefined
+        semantic1221Blocked = true
+      }
       // 往来科目子码回退到 4 位父科目：第三方导出的是 1122001（单位名在科目名里），
       // 本系统只有一级 1122。单位身份由客商承载，科目落回 1122——
       // 这正是不建二级科目也能按单位出账龄的落点。
-      if (!target && isPartnerAccountCode(rawCode) && rawCode.length > 4) {
+      if (!semantic1221Blocked && !target && isPartnerAccountCode(rawCode) && rawCode.length > 4) {
         target = codeMap.get(rawCode.slice(0, 4))
       }
-      if (!target && rawName) {
+      if (!semantic1221Blocked && !target && rawName) {
         target = nameMap.get(rawName)
       }
-      if (!target) {
+      if (!semantic1221Blocked && !target) {
         target = findUniqueFamilyLeafMatch(rawCode, rawName)
       }
+    }
+
+    // 第三方余额表常把第三方支付钱包余额（如「支付宝账户」「微信支付」）编在 1122/1221 往来科目下；
+    // 期初导入不静默跨一级改科目以保证与原表一致，但温和提醒建账后调入 1012 其他货币资金。
+    if (
+      target
+      && (debit !== 0 || credit !== 0)
+      && (target.account_code.startsWith('1122') || target.account_code.startsWith('1221'))
+      && /支付宝|微信支付|微信商户|财付通/.test(rawName)
+      && !/手续费/.test(rawName)
+    ) {
+      warnings.push(
+        `原表科目 [${rawCode || '-'}] ${rawName} 当前归入 ${target.account_code}（${target.account_name || '往来科目'}）；若属公司平台资金余额，建议建账后在当期调整至 1012 其他货币资金（如 1012002 支付宝待结算 / 1012001 微信支付待结算）`,
+      )
     }
 
     // 第三方余额表常将银行利息收入记在「财务费用-利息」借方红字（如 560302 利息 借 -13.78）；
@@ -959,6 +1018,74 @@ export function parseOpeningRows(
   }
 }
 
+export interface YtdProfitConsistencyResult {
+  hasYtd: boolean
+  ytdGrossNetProfit: number
+  opening3103Net: number
+  ytdUnclosedPlug: number
+  effective3103Net: number
+  diff: number
+  consistent: boolean
+}
+
+const YTD_REVENUE_PREFIXES = ['5001', '5051', '5111', '5301']
+const YTD_CONTRA_EXPENSE_PREFIXES = ['5603005']
+
+/**
+ * 核对「损益本年累计净利润」与「期初本年利润 3103」是否同源一致（分口径整数运算）。
+ * 与后端 `_ytd_profit_consistency` 及 `tax_filing_export_service._profit_items_gross` 完全同口径。
+ */
+export function checkYtdProfitConsistency(
+  balanceItems: Array<{ account_code: string; debit_balance?: number | string; credit_balance?: number | string }>,
+  ytdItems: Array<{ account_code: string; debit_balance?: number | string; credit_balance?: number | string }>,
+): YtdProfitConsistencyResult {
+  const toCents = (v: unknown) => Math.round((Number(v) || 0) * 100)
+  const fromCents = (c: number) => Math.round(c) / 100
+
+  let hasYtd = false
+  let sumYtdDebitCents = 0
+  let sumYtdCreditCents = 0
+  let ytdGrossNetCents = 0
+
+  for (const yi of ytdItems || []) {
+    const code = String(yi.account_code || '').trim()
+    if (!code || code === '3103' || code === '3104006') continue
+    const d = toCents(yi.debit_balance)
+    const c = toCents(yi.credit_balance)
+    if (d === 0 && c === 0) continue
+    hasYtd = true
+    sumYtdDebitCents += d
+    sumYtdCreditCents += c
+    if (
+      YTD_REVENUE_PREFIXES.some(p => code.startsWith(p))
+      || YTD_CONTRA_EXPENSE_PREFIXES.some(p => code.startsWith(p))
+    ) {
+      ytdGrossNetCents += c
+    } else {
+      ytdGrossNetCents -= d
+    }
+  }
+
+  let opening3103NetCents = 0
+  for (const item of balanceItems || []) {
+    if (String(item.account_code || '').trim() !== '3103') continue
+    opening3103NetCents += toCents(item.credit_balance) - toCents(item.debit_balance)
+  }
+
+  const ytdUnclosedPlugCents = sumYtdCreditCents - sumYtdDebitCents
+  const effective3103NetCents = opening3103NetCents + ytdUnclosedPlugCents
+  const diffCents = ytdGrossNetCents - effective3103NetCents
+  return {
+    hasYtd,
+    ytdGrossNetProfit: fromCents(ytdGrossNetCents),
+    opening3103Net: fromCents(opening3103NetCents),
+    ytdUnclosedPlug: fromCents(ytdUnclosedPlugCents),
+    effective3103Net: fromCents(effective3103NetCents),
+    diff: fromCents(diffCents),
+    consistent: !hasYtd || Math.abs(diffCents) <= 1,
+  }
+}
+
 /**
  * 旧软件科目 → 本系统科目的名称关键词映射建议。
  *
@@ -972,17 +1099,32 @@ export function suggestMappingTarget(
   allAccounts: { account_code: string; account_name?: string }[],
   direction?: 'debit' | 'credit',
 ): string | undefined {
+  const code = sourceCode.trim()
   const name = sourceName.trim()
-  if (!name && !sourceCode.trim()) return undefined
+  if (!name && !code) return undefined
 
   // 同名叶子分布在多个科目家族（如「单位社保」同时存在于 221102 与 5602016），
-  // 按来源编码前缀推断家族名前缀消歧
+  // 按来源编码前缀或名称特征推断家族前缀，严禁跨家族错映（如把 560201 工资映到负债 221101）
   const familyNamePrefix = (() => {
-    if (sourceCode.startsWith('2211')) return '应付职工薪酬-'
-    if (/^(50|51|53|54|56|57|58|4301)/.test(sourceCode)) return '管理费用-'
-    if (sourceCode.startsWith('2221')) return '应交'
+    if (code.startsWith('2211')) return '应付职工薪酬-'
+    if (/^(50|51|53|54|56|57|58|4301)/.test(code)) return '管理费用-'
+    if (code.startsWith('2221')) return '应交'
     return ''
   })()
+
+  const findInFamily = (familyCode: string, tokens: string[]): string | undefined => {
+    const scoped = allAccounts.filter(a => a.account_code.startsWith(familyCode))
+    if (scoped.length === 0) return undefined
+    for (const token of tokens) {
+      const exact = scoped.find(
+        a => (a.account_name || '') === token || (a.account_name || '').endsWith(`-${token}`),
+      )
+      if (exact) return exact.account_code
+      const partial = scoped.find(a => (a.account_name || '').includes(token))
+      if (partial) return partial.account_code
+    }
+    return undefined
+  }
 
   const findByNameToken = (token: string): string | undefined => {
     const hits = allAccounts.filter(a => (a.account_name || '').includes(token))
@@ -999,7 +1141,7 @@ export function suggestMappingTarget(
   }
 
   // 银行存款二级子户（如 1002001 招行、1002002 工行）：总账汇总映射至 1002，明细户由 detectedBankAccounts 建档
-  if (sourceCode.replace(/[.\-_]/g, '').startsWith('1002') && allAccounts.some(a => a.account_code === '1002')) {
+  if (code.replace(/[.\-_]/g, '').startsWith('1002') && allAccounts.some(a => a.account_code === '1002')) {
     return '1002'
   }
 
@@ -1012,8 +1154,6 @@ export function suggestMappingTarget(
     return undefined // 无方向线索，不猜
   }
 
-  if (/公积金/.test(name)) return findByNameToken('住房公积金')
-  if (/社保|社会保险/.test(name)) return findByNameToken('单位社保')
   if (/所得税/.test(name)) return findByNameToken('应交所得税')
   if (/城市维护建设税|城建税/.test(name)) return findByNameToken('城市维护建设税')
   if (/教育费附加/.test(name)) return findByNameToken('教育费附加')
@@ -1023,12 +1163,116 @@ export function suggestMappingTarget(
   // 「营业外收入-其他」这类杂项收入在标准科目表里没有对应叶子（5301001～5301004
   // 都是具名项），兜底到一级 5301；不兜底会作为未匹配损益行被静默丢掉。
   if (/营业外收入/.test(name) && /其他/.test(name)) return findByNameToken('营业外收入')
+
+  // ── 损益类高频二级科目按家族隔离匹配 ────────────────────────────────────
+  if (code.startsWith('5603') || /财务费用/.test(name)) {
+    if (/利息收入/.test(name)) return findInFamily('5603', ['利息收入'])
+    if (/利息费用|利息支出/.test(name)) return findInFamily('5603', ['利息费用'])
+    if (/利息/.test(name)) {
+      if (direction === 'credit') return findInFamily('5603', ['利息收入'])
+      if (direction === 'debit') return findInFamily('5603', ['利息费用'])
+      return undefined
+    }
+    if (/手续费|网银|短信|年费|工本费|账户管理|提现/.test(name)) {
+      return findInFamily('5603', ['手续费'])
+    }
+    if (/汇兑/.test(name)) return findInFamily('5603', ['汇兑损益'])
+    if (/折扣/.test(name)) return findInFamily('5603', ['现金折扣'])
+  }
+
+  if (code.startsWith('5601') || /销售费用/.test(name)) {
+    if (/工资|薪酬|薪资|奖金|提成|津贴/.test(name)) return findInFamily('5601', ['销售人员职工薪酬', '职工薪酬'])
+    if (/招待|餐饮|礼品/.test(name)) return findInFamily('5601', ['业务招待费'])
+    if (/修理|维修/.test(name)) return findInFamily('5601', ['商品维修费', '修理费'])
+    if (/办公|快递|邮电|通讯|网费|话费/.test(name)) return findInFamily('5601', ['办公费'])
+    if (/水电|物业/.test(name)) return findInFamily('5601', ['水电费'])
+    if (/差旅|交通|打车|机票|高铁|住宿|油费|停车/.test(name)) return findInFamily('5601', ['差旅费'])
+    if (/折旧/.test(name)) return findInFamily('5601', ['折旧费'])
+    if (/摊销/.test(name)) return findInFamily('5601', ['摊销费'])
+    if (/展览|展会/.test(name)) return findInFamily('5601', ['展览费'])
+    if (/运输|运费|物流/.test(name)) return findInFamily('5601', ['运输费'])
+    if (/装卸/.test(name)) return findInFamily('5601', ['装卸费'])
+    if (/包装/.test(name)) return findInFamily('5601', ['包装费'])
+    if (/保险/.test(name)) return findInFamily('5601', ['保险费'])
+    if (/宣传/.test(name)) return findInFamily('5601', ['业务宣传费'])
+    if (/广告|推广|投流|营销/.test(name)) return findInFamily('5601', ['广告费'])
+  }
+
+  if (code.startsWith('5602') || /管理费用/.test(name)) {
+    if (/工资|薪酬|薪资|奖金|津贴|补贴|绩效|提成/.test(name)) {
+      return findInFamily('5602', ['管理人员职工薪酬', '职工薪酬'])
+    }
+    if (/社保|社会保险|五险|养老|医疗|工伤|失业|生育/.test(name)) {
+      return findInFamily('5602', ['单位社保'])
+    }
+    if (/公积金/.test(name)) return findInFamily('5602', ['住房公积金'])
+    if (/福利|团建|体检|餐补/.test(name)) return findInFamily('5602', ['职工福利费', '福利费'])
+    if (/招待|餐饮|礼品|应酬/.test(name)) return findInFamily('5602', ['业务招待费'])
+    if (/修理|维修|维护/.test(name)) return findInFamily('5602', ['修理费'])
+    if (/技术服务|信息技术|信息系统|软件|云服务|服务器|域名|saas/i.test(name)) {
+      return findInFamily('5602', ['信息技术服务费'])
+    }
+    if (/平台提现手续费|提现手续费|支付手续费|通道手续费|银行手续费|手续费/.test(name)) {
+      return findInFamily('5603', ['手续费']) ?? findInFamily('5602', ['管理费用-其他', '其他'])
+    }
+    if (/办公|文具|耗材|打印|快递|邮电|邮寄|通讯|电话|宽带|网费|话费/.test(name)) {
+      return findInFamily('5602', ['办公费'])
+    }
+    if (/水电|物业|电费|水费|取暖|燃气/.test(name)) return findInFamily('5602', ['水电费'])
+    if (/差旅|交通|市内交通|打车|出行|机票|火车|高铁|住宿|油费|燃油|过路|停车|车辆/.test(name)) {
+      return findInFamily('5602', ['差旅费'])
+    }
+    if (/折旧/.test(name)) return findInFamily('5602', ['折旧费'])
+    if (/长期待摊/.test(name)) return findInFamily('5602', ['长期待摊费用摊销'])
+    if (/摊销/.test(name)) return findInFamily('5602', ['摊销费'])
+    if (/开办/.test(name)) return findInFamily('5602', ['开办费'])
+    if (/研发|研究/.test(name)) return findInFamily('5602', ['研究费用'])
+    if (/租赁|房租|租金|场地|工位/.test(name)) return findInFamily('5602', ['租赁费'])
+    if (/咨询|代理|顾问|审计|法律|律师|鉴证|服务费|外包|会务|会议|培训|招聘|年费|会费/.test(name)) {
+      return findInFamily('5602', ['咨询费'])
+    }
+    if (/其他|杂费|杂项/.test(name)) return findInFamily('5602', ['管理费用-其他', '其他'])
+  }
+
+  if (code.startsWith('5401') || /主营业务成本/.test(name)) {
+    if (/人力|工资|薪酬|人工/.test(name)) return findInFamily('5401', ['主营业务成本-人力', '人力'])
+    if (/生产|外包|代理|材料|商品|采购|服务|项目|官费/.test(name)) {
+      return findInFamily('5401', ['主营业务成本-生产', '生产'])
+    }
+  }
+
+  if (code.startsWith('5711') || /营业外支出/.test(name)) {
+    if (/滞纳金/.test(name)) return findInFamily('5711', ['税收滞纳金'])
+    if (/罚款|违约金/.test(name)) return findInFamily('5711', ['罚款支出'])
+    if (/捐赠/.test(name)) return findInFamily('5711', ['捐赠支出'])
+    if (/赞助/.test(name)) return findInFamily('5711', ['赞助支出'])
+    if (/坏账/.test(name)) return findInFamily('5711', ['坏账损失'])
+    if (/其他/.test(name)) return findInFamily('5711', ['营业外支出'])
+  }
+
+  if (code.startsWith('1221') || /其他应收款/.test(name)) {
+    if (/社保|社会保险|五险/.test(name)) return findInFamily('1221', ['代扣代缴社保', '社保'])
+    if (/公积金/.test(name)) return findInFamily('1221', ['住房公积金', '待收款项', '员工往来'])
+    if (/股东|法人|老板|实控/.test(name)) return findInFamily('1221', ['股东'])
+    if (/员工|职员|备用金|报销/.test(name)) return findInFamily('1221', ['员工往来'])
+    const suffix = partnerFromAccountName(name, { isSubAccount: code.length > 4 }) || name
+    if (/^[\u4e00-\u9fa5]{2,4}$/.test(suffix) && !/^(其他|通用|待收|待付|往来|款项)$/.test(suffix)) {
+      return findInFamily('1221', ['员工往来', '待收款项'])
+    }
+    if (suffix && !PARENT_PARTNER_ACCOUNT_NAMES.has(suffix)) {
+      return findInFamily('1221', ['待收款项', '员工往来'])
+    }
+  }
+
+  // 非损益前缀（如 2211 应付职工薪酬或编码不明的行）延续兜底匹配
+  if (/公积金/.test(name)) return findByNameToken('住房公积金')
+  if (/社保|社会保险/.test(name)) return findByNameToken('单位社保')
   if (/福利/.test(name)) return findByNameToken('福利费')
   if (/技术服务/.test(name)) return findByNameToken('信息技术服务费')
   if (/工资|薪酬/.test(name)) return findByNameToken('工资')
   if (/利息收入/.test(name)) return findByNameToken('利息收入')
   if (/利息费用|利息支出/.test(name)) return findByNameToken('利息费用')
-  if (/利息/.test(name) && sourceCode.startsWith('5603')) {
+  if (/利息/.test(name) && code.startsWith('5603')) {
     if (direction === 'credit') return findByNameToken('利息收入')
     if (direction === 'debit') return findByNameToken('利息费用')
   }

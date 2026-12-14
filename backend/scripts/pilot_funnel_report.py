@@ -34,14 +34,21 @@ import argparse
 import asyncio
 import csv
 import io
+import re
 import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from statistics import median
 from typing import Any
 
-BACKEND_DIR = Path(__file__).resolve().parent.parent
+_SCRIPT_PATH = Path(__file__)
+BACKEND_DIR = (
+    Path.cwd()
+    if _SCRIPT_PATH.name == "<stdin>"
+    else _SCRIPT_PATH.resolve().parent.parent
+)
 sys.path.insert(0, str(BACKEND_DIR))
 
 try:
@@ -60,12 +67,16 @@ from db.models import (  # noqa: E402
     Company,
     Invoice,
     JournalEntry,
+    JournalLine,
     LegacyEntryProjection,
     LlmUsage,
     PeriodCloseRun,
     SourceTransaction,
 )
 from db.session import session_scope  # noqa: E402
+from services.audit_signals_service import (  # noqa: E402
+    detect_audit_signals as _detect_audit_signals_core,
+)
 from services.setup_readiness_service import compute_readiness  # noqa: E402
 
 # 就绪度步骤的中文短名（长标题留给界面，报告里要能一列放下）
@@ -126,6 +137,42 @@ def _norm_phone(value: Any) -> str:
     return digits
 
 
+def _mask_phone(value: Any) -> str:
+    """脱敏显示手机号，保留首尾识别位。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    digits = _norm_phone(raw)
+    if len(digits) == 11:
+        return f"{digits[:3]}****{digits[-4:]}"
+    if len(raw) <= 4:
+        return "****"
+    return f"{raw[:2]}****{raw[-2:]}"
+
+
+def load_exclude_phones(
+    inline: str | None = None,
+    file_path: Path | None = None,
+) -> set[str]:
+    """从命令行串或本地文本文件读取需排除的内部/熟人手机号集合。"""
+    phones: set[str] = set()
+    if inline:
+        for token in re.split(r"[\s,;，；]+", inline.strip()):
+            norm = _norm_phone(token)
+            if norm:
+                phones.add(norm)
+    if file_path and file_path.exists():
+        for raw_line in file_path.read_text(encoding="utf-8-sig").splitlines():
+            clean = raw_line.split("#", 1)[0].strip()
+            if not clean:
+                continue
+            for token in re.split(r"[\s,;，；]+", clean):
+                norm = _norm_phone(token)
+                if norm:
+                    phones.add(norm)
+    return phones
+
+
 def load_attribution(path: Path) -> dict[str, dict[str, str]]:
     """报名渠道表：phone,channel,cohort,batch（其余列忽略）。"""
     mapping: dict[str, dict[str, str]] = {}
@@ -171,6 +218,7 @@ async def collect_report(
     company_id: str | None = None,
     include_demo: bool = False,
     attribution: dict[str, dict[str, str]] | None = None,
+    exclude_phones: set[str] | None = None,
 ) -> dict[str, Any]:
     """生成漏斗报告数据（纯读，调用方负责 session 生命周期）。
 
@@ -178,12 +226,25 @@ async def collect_report(
     传 ``2026-11-01`` 即只看该日之后创建的账套。
     """
     attribution = attribution or {}
-    stmt = select(Company).order_by(Company.created_at)
+    norm_excludes = {_norm_phone(p) for p in (exclude_phones or set()) if _norm_phone(p)}
+
+    all_users = list((await session.execute(select(AuthUser))).scalars().all())
+    users: dict[str, AuthUser] = {user.user_id: user for user in all_users}
+
+    all_companies = list(
+        (await session.execute(select(Company).order_by(Company.created_at))).scalars().all()
+    )
+    all_non_demo_owners = {
+        company.owner_user_id
+        for company in all_companies
+        if not (company.payload or {}).get("isDemo")
+    }
+
+    companies = all_companies
     if since:
-        stmt = stmt.where(Company.created_at >= since)
+        companies = [c for c in companies if str(c.created_at or "") >= since]
     if company_id:
-        stmt = stmt.where(Company.company_id == company_id)
-    companies = list((await session.execute(stmt)).scalars().all())
+        companies = [c for c in companies if c.company_id == company_id]
     if not include_demo:
         companies = [
             company
@@ -191,25 +252,28 @@ async def collect_report(
             if not (company.payload or {}).get("isDemo")
         ]
 
-    company_ids = [company.company_id for company in companies]
-    owner_ids = {company.owner_user_id for company in companies}
+    excluded_households = 0
+    if norm_excludes:
+        kept: list[Company] = []
+        for company in companies:
+            owner = users.get(company.owner_user_id)
+            owner_phone = _norm_phone(owner.phone if owner else "")
+            if owner_phone and owner_phone in norm_excludes:
+                excluded_households += 1
+                continue
+            kept.append(company)
+        companies = kept
 
-    users: dict[str, AuthUser] = {}
-    if owner_ids:
-        users = {
-            user.user_id: user
-            for user in (
-                await session.execute(
-                    select(AuthUser).where(AuthUser.user_id.in_(owner_ids))
-                )
-            ).scalars()
-        }
+    company_ids = [company.company_id for company in companies]
 
     first_source: dict[str, Any] = {}
     first_wechat: dict[str, Any] = {}
     first_invoice: dict[str, Any] = {}
     first_posted: dict[str, Any] = {}
     posted_counts: dict[str, int] = {}
+    draft_counts: dict[str, int] = {}
+    tx_counts: dict[str, int] = {}
+    invoice_counts: dict[str, int] = {}
     first_closed: dict[str, Any] = {}
     closed_counts: dict[str, int] = {}
     llm_stats: dict[str, tuple[int, int]] = {}
@@ -217,18 +281,20 @@ async def collect_report(
     runs_by_company: dict[str, list[PeriodCloseRun]] = {}
 
     if company_ids:
-        first_source = dict(
-            (
-                await session.execute(
-                    select(
-                        SourceTransaction.company_id,
-                        func.min(SourceTransaction.created_at),
-                    )
-                    .where(SourceTransaction.company_id.in_(company_ids))
-                    .group_by(SourceTransaction.company_id)
+        source_rows = (
+            await session.execute(
+                select(
+                    SourceTransaction.company_id,
+                    func.min(SourceTransaction.created_at),
+                    func.count(SourceTransaction.id),
                 )
-            ).all()
-        )
+                .where(SourceTransaction.company_id.in_(company_ids))
+                .group_by(SourceTransaction.company_id)
+            )
+        ).all()
+        for cid, min_at, count in source_rows:
+            first_source[cid] = min_at
+            tx_counts[cid] = int(count or 0)
         first_wechat = dict(
             (
                 await session.execute(
@@ -249,15 +315,20 @@ async def collect_report(
                 )
             ).all()
         )
-        first_invoice = dict(
-            (
-                await session.execute(
-                    select(Invoice.company_id, func.min(Invoice.created_at))
-                    .where(Invoice.company_id.in_(company_ids))
-                    .group_by(Invoice.company_id)
+        invoice_rows = (
+            await session.execute(
+                select(
+                    Invoice.company_id,
+                    func.min(Invoice.created_at),
+                    func.count(Invoice.id),
                 )
-            ).all()
-        )
+                .where(Invoice.company_id.in_(company_ids))
+                .group_by(Invoice.company_id)
+            )
+        ).all()
+        for cid, min_at, count in invoice_rows:
+            first_invoice[cid] = min_at
+            invoice_counts[cid] = int(count or 0)
         posted_rows = (
             await session.execute(
                 select(
@@ -277,6 +348,18 @@ async def collect_report(
         for cid, posted_at, count in posted_rows:
             first_posted[cid] = posted_at
             posted_counts[cid] = int(count or 0)
+        draft_counts = dict(
+            (
+                await session.execute(
+                    select(JournalEntry.company_id, func.count(JournalEntry.id))
+                    .where(
+                        JournalEntry.company_id.in_(company_ids),
+                        JournalEntry.status == "draft",
+                    )
+                    .group_by(JournalEntry.company_id)
+                )
+            ).all()
+        )
         closed_rows = (
             await session.execute(
                 select(
@@ -391,11 +474,21 @@ async def collect_report(
             blocked_display = "、".join(parts)
 
         calls, tokens = llm_stats.get(company.company_id, (0, 0))
+        company_name = str(
+            payload.get("companyName") or payload.get("name") or ""
+        ).strip()
+        taxpayer_type = str(
+            payload.get("taxpayerType") or payload.get("taxpayer_type") or ""
+        ).strip()
         rows.append(
             {
                 "company_id": company.company_id,
+                "company_name": company_name,
+                "taxpayer_type": taxpayer_type,
                 "phone": (user.phone if user else "") or "",
-                "nickname": ((user.nickname if user else "") or str(payload.get("name") or "")),
+                "nickname": (
+                    (user.nickname if user else "") or company_name
+                ),
                 "channel": attr.get("channel", ""),
                 "cohort": attr.get("cohort", ""),
                 "batch": attr.get("batch", ""),
@@ -417,7 +510,10 @@ async def collect_report(
                 "ai_calls": calls,
                 "ai_tokens": tokens,
                 "agent_actions": int(agent_counts.get(company.company_id, 0) or 0),
+                "tx_count": int(tx_counts.get(company.company_id, 0) or 0),
+                "invoice_count": int(invoice_counts.get(company.company_id, 0) or 0),
                 "posted_entries": int(posted_counts.get(company.company_id, 0) or 0),
+                "draft_entries": int(draft_counts.get(company.company_id, 0) or 0),
                 "closed_periods": int(closed_counts.get(company.company_id, 0) or 0),
                 # 内部计算用，不输出
                 "_first_import": first_import,
@@ -427,6 +523,27 @@ async def collect_report(
                 "_last_login": _parse_dt(last_login_at),
             }
         )
+
+    orphan_users: list[dict[str, str]] = []
+    if not company_id:
+        for user in sorted(
+            all_users, key=lambda u: str(u.created_at or ""), reverse=True
+        ):
+            if user.user_id in all_non_demo_owners:
+                continue
+            if norm_excludes and _norm_phone(user.phone) in norm_excludes:
+                continue
+            if since and str(user.created_at or "") < since:
+                continue
+            orphan_users.append(
+                {
+                    "user_id": user.user_id,
+                    "phone": user.phone or "",
+                    "nickname": user.nickname or "",
+                    "signup_at": _fmt_date(user.created_at),
+                    "last_login_at": _fmt_date(user.last_login_at),
+                }
+            )
 
     now = datetime.now(timezone.utc)
     active_7d = sum(
@@ -441,6 +558,7 @@ async def collect_report(
         "since": since or "",
         "company_filter": company_id or "",
         "include_demo": include_demo,
+        "excluded_households": excluded_households,
         "households": total,
         "imported": sum(1 for row in rows if row["_first_import"]),
         "posted": sum(1 for row in rows if row["_first_posted"]),
@@ -467,6 +585,7 @@ async def collect_report(
             for name, count in blocked_counter.most_common()
         ],
         "rows": rows,
+        "orphan_users": orphan_users,
     }
     return summary
 
@@ -485,7 +604,7 @@ def _md_cell(value: Any) -> str:
     return text.replace("|", "\\|")
 
 
-def render_markdown(report: dict[str, Any]) -> str:
+def render_markdown(report: dict[str, Any], *, mask_phone: bool = False) -> str:
     summary = report
     rows = summary["rows"]
     total = summary["households"]
@@ -495,7 +614,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"生成时间：{summary['generated_at']}")
     scope = f"公司创建于 {summary['since']} 之后" if summary["since"] else "全部账套"
     demo = "含演示账套" if summary["include_demo"] else "不含演示账套"
-    lines.append(f"统计范围：{scope}，{demo}；共 {total} 户。")
+    excluded = int(summary.get("excluded_households") or 0)
+    excl_note = f"，已排除内部/熟人测试 {excluded} 户" if excluded else ""
+    lines.append(f"统计范围：{scope}，{demo}{excl_note}；共 {total} 户。")
     lines.append("")
     lines.append("> 含手机号与真实经营数据：只存本机 / `tmp/`，不要提交、不要外发。")
     lines.append("")
@@ -559,31 +680,39 @@ def render_markdown(report: dict[str, Any]) -> str:
     headers = [
         "手机号",
         "昵称",
+        "公司名",
         "渠道/批次",
         "注册",
         "最近登录",
         "就绪度",
         "未完成",
+        "流水/票",
+        "过账/草稿",
         "首次导入",
         "首张过账",
         "首次月结",
         "月结阻断",
         "AI调用",
+        "Token",
     ]
     lines.append("| " + " | ".join(headers) + " |")
     lines.append("|" + "|".join([" --- "] * len(headers)) + "|")
     for row in rows:
+        phone_val = _mask_phone(row["phone"]) if mask_phone else row["phone"]
         lines.append(
             "| "
             + " | ".join(
                 [
-                    _md_cell(row["phone"]),
+                    _md_cell(phone_val),
                     _md_cell(row["nickname"]),
+                    _md_cell(row.get("company_name", "")),
                     _md_cell(_channel_display(row)),
                     _md_cell(row["signup_at"]),
                     _md_cell(row["last_login_at"]),
                     _md_cell(row["readiness"]),
                     _md_cell(row["readiness_pending"]),
+                    _md_cell(f"{row.get('tx_count', 0)}/{row.get('invoice_count', 0)}"),
+                    _md_cell(f"{row.get('posted_entries', 0)}/{row.get('draft_entries', 0)}"),
                     _md_cell(row["first_import_at"]),
                     _md_cell(row["first_posted_at"]),
                     _md_cell(row["first_closed_at"]),
@@ -593,16 +722,42 @@ def render_markdown(report: dict[str, Any]) -> str:
                         else (f"{row['close_blocked']} 次" if row["close_blocked"] else "")
                     ),
                     _md_cell(row["ai_calls"]),
+                    _md_cell(row["ai_tokens"]),
                 ]
             )
             + " |"
         )
+    lines.append("")
+    orphan_users = summary.get("orphan_users") or []
+    lines.append(f"## 已注册未建账套用户（{len(orphan_users)}）")
+    lines.append("")
+    if orphan_users:
+        lines.append("| 注册 | 最近登录 | 手机号 | 昵称 |")
+        lines.append("| --- | --- | --- | --- |")
+        for u in orphan_users:
+            phone_val = _mask_phone(u["phone"]) if mask_phone else u["phone"]
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _md_cell(u["signup_at"]),
+                        _md_cell(u["last_login_at"]),
+                        _md_cell(phone_val),
+                        _md_cell(u["nickname"]),
+                    ]
+                )
+                + " |"
+            )
+    else:
+        lines.append("无。")
     lines.append("")
     return "\n".join(lines)
 
 
 CSV_COLUMNS = [
     ("company_id", "company_id"),
+    ("company_name", "company_name"),
+    ("taxpayer_type", "taxpayer_type"),
     ("phone", "phone"),
     ("nickname", "nickname"),
     ("channel", "channel"),
@@ -622,21 +777,371 @@ CSV_COLUMNS = [
     ("ai_calls", "ai_calls"),
     ("ai_tokens", "ai_tokens"),
     ("agent_actions", "agent_actions"),
+    ("tx_count", "tx_count"),
+    ("invoice_count", "invoice_count"),
     ("posted_entries", "posted_entries"),
+    ("draft_entries", "draft_entries"),
     ("closed_periods", "closed_periods"),
 ]
 
 
-def render_csv(report: dict[str, Any]) -> str:
+def render_csv(report: dict[str, Any], *, mask_phone: bool = False) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow([header for _, header in CSV_COLUMNS])
     for row in report["rows"]:
-        writer.writerow([row.get(key, "") for key, _ in CSV_COLUMNS])
+        values = []
+        for key, _ in CSV_COLUMNS:
+            val = row.get(key, "")
+            if key == "phone" and mask_phone:
+                val = _mask_phone(val)
+            values.append(val)
+        writer.writerow(values)
     return buffer.getvalue()
 
 
+def _fmt_entry_sample(
+    entry: JournalEntry,
+    lines: list[JournalLine],
+) -> dict[str, Any]:
+    ordered = sorted(lines, key=lambda ln: ln.line_no)
+    line_parts = [
+        f"{'Dr' if ln.direction == 'debit' else 'Cr'} "
+        f"{ln.account_code} {ln.account_name} {float(ln.amount):.2f}"
+        for ln in ordered
+    ]
+    return {
+        "entry_id": entry.id,
+        "occurred_on": str(entry.occurred_on or ""),
+        "entry_type": entry.entry_type,
+        "status": entry.status,
+        "summary": str(entry.summary or ""),
+        "lines_text": "; ".join(line_parts),
+    }
+
+
+_LEVEL_ZH = {"high": "高", "medium": "中", "low": "低"}
+
+
+def detect_audit_signals(
+    *,
+    taxpayer_type: str,
+    entries: list[JournalEntry],
+    lines_by_entry: dict[str, list[JournalLine]],
+    source_transactions: list[SourceTransaction],
+) -> list[dict[str, str]]:
+    """委派至共享只读探针，并将风险级别映射为中文展示。"""
+    raw = _detect_audit_signals_core(
+        taxpayer_type=taxpayer_type,
+        entries=entries,
+        lines_by_entry=lines_by_entry,
+        source_transactions=source_transactions,
+    )
+    return [
+        {
+            **item,
+            "level": _LEVEL_ZH.get(item.get("level", ""), item.get("level", "")),
+        }
+        for item in raw
+    ]
+
+
+async def collect_inspect(session, query: str) -> list[dict[str, Any]]:
+    """按 company_id 精确或公司名模糊匹配，只读输出单户深度体检结构。"""
+    needle = query.strip()
+    if not needle:
+        return []
+
+    companies = list(
+        (await session.execute(select(Company).order_by(Company.created_at.desc()))).scalars().all()
+    )
+    non_demo = [c for c in companies if not (c.payload or {}).get("isDemo")]
+    exact = [c for c in non_demo if c.company_id == needle]
+    if exact:
+        matched = exact
+    else:
+        lowered = needle.lower()
+        matched = [
+            c
+            for c in non_demo
+            if lowered in str((c.payload or {}).get("companyName") or (c.payload or {}).get("name") or "").lower()
+        ]
+    if not matched:
+        return []
+
+    owner_ids = {c.owner_user_id for c in matched}
+    users = {
+        u.user_id: u
+        for u in (
+            await session.execute(select(AuthUser).where(AuthUser.user_id.in_(owner_ids)))
+        ).scalars()
+    }
+
+    results: list[dict[str, Any]] = []
+    for company in matched:
+        cid = company.company_id
+        payload = company.payload or {}
+        owner = users.get(company.owner_user_id)
+        company_name = str(payload.get("companyName") or payload.get("name") or "").strip()
+        taxpayer_type = str(
+            payload.get("taxpayerType") or payload.get("taxpayer_type") or ""
+        ).strip()
+
+        readiness_items: list[tuple[str, str]] = []
+        try:
+            readiness = await compute_readiness(
+                session, cid, user_id=company.owner_user_id, view="boss"
+            )
+            for st in readiness.get("items") or []:
+                key = st.get("key") or st.get("id") or ""
+                readiness_items.append(
+                    (READINESS_SHORT.get(key, key), str(st.get("status") or ""))
+                )
+        except Exception as exc:
+            readiness_items.append(("读取失败", type(exc).__name__))
+
+        periods = list(
+            (
+                await session.execute(
+                    select(AccountingPeriod).where(AccountingPeriod.company_id == cid)
+                )
+            ).scalars().all()
+        )
+        period_list = [
+            (str(ap.period_start)[:7], ap.status)
+            for ap in sorted(periods, key=lambda x: str(x.period_start))
+        ]
+
+        entries = list(
+            (await session.execute(select(JournalEntry).where(JournalEntry.company_id == cid)))
+            .scalars()
+            .all()
+        )
+        entry_ids = [e.id for e in entries]
+        lines_by_entry: dict[str, list[JournalLine]] = {}
+        if entry_ids:
+            all_lines = (
+                await session.execute(
+                    select(JournalLine).where(JournalLine.journal_entry_id.in_(entry_ids))
+                )
+            ).scalars().all()
+            for ln in all_lines:
+                lines_by_entry.setdefault(ln.journal_entry_id, []).append(ln)
+
+        status_counter = Counter(
+            (e.status, e.entry_type, "from_tx" if e.source_transaction_id else "no_tx")
+            for e in entries
+        )
+        drafts = [e for e in entries if e.status == "draft"]
+        draft_by_month = sorted(
+            Counter(str(e.occurred_on or e.period_start or "")[:7] for e in drafts).items()
+        )
+
+        acct_pairs: Counter[tuple[str, str]] = Counter()
+        unbalanced = 0
+        zero_lines = 0
+        for e in drafts:
+            lns = lines_by_entry.get(e.id, [])
+            if not lns:
+                zero_lines += 1
+            dr_sum = sum((ln.amount for ln in lns if ln.direction == "debit"), Decimal("0"))
+            cr_sum = sum((ln.amount for ln in lns if ln.direction == "credit"), Decimal("0"))
+            if abs(dr_sum - cr_sum) > Decimal("0.01"):
+                unbalanced += 1
+            dr_labels = sorted(
+                {f"{ln.account_code} {ln.account_name}" for ln in lns if ln.direction == "debit"}
+            )
+            cr_labels = sorted(
+                {f"{ln.account_code} {ln.account_name}" for ln in lns if ln.direction == "credit"}
+            )
+            acct_pairs[(" + ".join(dr_labels), " + ".join(cr_labels))] += 1
+
+        posted = sorted(
+            [e for e in entries if e.status == "posted"],
+            key=lambda x: str(x.occurred_on or ""),
+        )
+        drafts_sorted = sorted(drafts, key=lambda x: str(x.occurred_on or ""))
+
+        invoices = list(
+            (await session.execute(select(Invoice).where(Invoice.company_id == cid))).scalars().all()
+        )
+        inv_breakdown = Counter(
+            (
+                inv.direction,
+                inv.invoice_status,
+                inv.verify_status,
+                "has_entry" if inv.entry_id else "no_entry",
+            )
+            for inv in invoices
+        )
+
+        source_txs = list(
+            (
+                await session.execute(
+                    select(SourceTransaction).where(SourceTransaction.company_id == cid)
+                )
+            ).scalars().all()
+        )
+        linked_tx_ids = {
+            e.source_transaction_id for e in entries if e.source_transaction_id
+        }
+        tx_breakdown = Counter(
+            (
+                tx.source_type,
+                tx.status,
+                "linked" if tx.id in linked_tx_ids else "unlinked",
+            )
+            for tx in source_txs
+        )
+
+        signals = detect_audit_signals(
+            taxpayer_type=taxpayer_type,
+            entries=entries,
+            lines_by_entry=lines_by_entry,
+            source_transactions=source_txs,
+        )
+
+        results.append(
+            {
+                "company_id": cid,
+                "company_name": company_name,
+                "phone": (owner.phone if owner else "") or "",
+                "nickname": (owner.nickname if owner else "") or "",
+                "last_login_at": _fmt_date(owner.last_login_at if owner else None),
+                "created_at": str(company.created_at or "")[:19],
+                "taxpayer_type": taxpayer_type,
+                "industry": str(payload.get("industry") or ""),
+                "onboarding_type": str(payload.get("onboardingType") or ""),
+                "start_date": str(payload.get("startDate") or ""),
+                "vat_filing_cycle": str(payload.get("vatFilingCycle") or ""),
+                "readiness": readiness_items,
+                "periods": period_list,
+                "entries_total": len(entries),
+                "entries_by_status": status_counter.most_common(),
+                "draft_count": len(drafts),
+                "draft_by_month": draft_by_month,
+                "draft_unbalanced": unbalanced,
+                "draft_zero_lines": zero_lines,
+                "draft_account_pairs": acct_pairs.most_common(20),
+                "posted_count": len(posted),
+                "posted_samples": [
+                    _fmt_entry_sample(e, lines_by_entry.get(e.id, [])) for e in posted[:15]
+                ],
+                "draft_samples": [
+                    _fmt_entry_sample(e, lines_by_entry.get(e.id, []))
+                    for e in drafts_sorted[:15]
+                ],
+                "invoices_total": len(invoices),
+                "invoices_breakdown": inv_breakdown.most_common(),
+                "source_tx_total": len(source_txs),
+                "source_tx_breakdown": tx_breakdown.most_common(),
+                "signals": signals,
+            }
+        )
+    return results
+
+
+def render_inspect_markdown(
+    items: list[dict[str, Any]],
+    *,
+    mask_phone: bool = False,
+) -> str:
+    if not items:
+        return "# 单户深度体检（只读）\n\n未匹配到任何非演示账套。\n"
+
+    lines: list[str] = ["# 单户深度体检报告（只读）", ""]
+    for item in items:
+        phone_val = _mask_phone(item["phone"]) if mask_phone else item["phone"]
+        lines.append(f"## {item['company_name'] or item['company_id']}（`{item['company_id']}`）")
+        lines.append("")
+        lines.append(
+            f"- **账号**：{phone_val or DASH} | 昵称：{item['nickname'] or DASH} | 最近登录：{item['last_login_at']}"
+        )
+        lines.append(
+            f"- **档案**：{item['taxpayer_type'] or DASH} | 行业：{item['industry'] or DASH} | "
+            f"建账模式：{item['onboarding_type'] or DASH} | startDate：{item['start_date'] or DASH} | "
+            f"报税周期：{item['vat_filing_cycle'] or DASH}"
+        )
+        readiness_str = "、".join(f"{k}:{v}" for k, v in item["readiness"]) or DASH
+        lines.append(f"- **就绪度**：{readiness_str}")
+        periods_str = ", ".join(f"{p}({st})" for p, st in item["periods"]) or DASH
+        lines.append(f"- **期间状态**：{periods_str}")
+        lines.append("")
+
+        lines.append("### 高级会计师风险探针")
+        lines.append("")
+        if item["signals"]:
+            for sig in item["signals"]:
+                lines.append(
+                    f"- **[{sig['level']}] {sig['title']}**（`{sig['code']}`）：{sig['detail']}"
+                )
+        else:
+            lines.append("- 暂未命中预设高危探针。")
+        lines.append("")
+
+        lines.append(
+            f"### 凭证分布（共 {item['entries_total']} 张：过账 {item['posted_count']}，草稿 {item['draft_count']}，不平衡 {item['draft_unbalanced']}，空分录 {item['draft_zero_lines']}）"
+        )
+        lines.append("")
+        for (status, etype, src), cnt in item["entries_by_status"]:
+            lines.append(f"- `status={status}` / `type={etype}` / `{src}`：**{cnt}**")
+        if item["draft_by_month"]:
+            month_str = ", ".join(f"{m}:{cnt}" for m, cnt in item["draft_by_month"])
+            lines.append(f"- 草稿按月：{month_str}")
+        lines.append("")
+
+        if item["draft_account_pairs"]:
+            lines.append("#### 草稿借贷科目分布 Top")
+            lines.append("")
+            lines.append("| 张数 | 借方科目 | 贷方科目 |")
+            lines.append("| ---: | --- | --- |")
+            for (drp, crp), cnt in item["draft_account_pairs"]:
+                lines.append(f"| {cnt} | {_md_cell(drp)} | {_md_cell(crp)} |")
+            lines.append("")
+
+        if item["posted_samples"]:
+            lines.append(f"#### 已过账样本（前 {len(item['posted_samples'])}/{item['posted_count']}）")
+            lines.append("")
+            for s in item["posted_samples"]:
+                lines.append(
+                    f"- `[{s['occurred_on']}]` ({s['entry_type']}) {s['summary']} | {s['lines_text']}"
+                )
+            lines.append("")
+
+        if item["draft_samples"]:
+            lines.append(f"#### 草稿样本（前 {len(item['draft_samples'])}/{item['draft_count']}）")
+            lines.append("")
+            for s in item["draft_samples"]:
+                lines.append(
+                    f"- `[{s['occurred_on']}]` ({s['entry_type']}) {s['summary']} | {s['lines_text']}"
+                )
+            lines.append("")
+
+        lines.append(
+            f"### 发票与流水现状（发票 {item['invoices_total']} 张，源流水 {item['source_tx_total']} 条）"
+        )
+        lines.append("")
+        for (direction, inv_st, verify_st, has_e), cnt in item["invoices_breakdown"]:
+            lines.append(
+                f"- 发票 `dir={direction}` `status={inv_st}` `verify={verify_st}` `{has_e}`：**{cnt}**"
+            )
+        for (src_type, tx_st, linked), cnt in item["source_tx_breakdown"]:
+            lines.append(f"- 流水 `src={src_type}` `status={tx_st}` `{linked}`：**{cnt}**")
+        lines.append("")
+    return "\n".join(lines)
+
+
 async def _run(args: argparse.Namespace) -> None:
+    exclude_phones = load_exclude_phones(
+        inline=args.exclude_phones,
+        file_path=Path(args.exclude_phones_file) if args.exclude_phones_file else None,
+    )
+    if args.inspect:
+        async with session_scope() as session:
+            items = await collect_inspect(session, args.inspect)
+        sys.stdout.write(render_inspect_markdown(items, mask_phone=args.mask_phone))
+        return
+
     attribution = (
         load_attribution(Path(args.attribution)) if args.attribution else {}
     )
@@ -647,11 +1152,12 @@ async def _run(args: argparse.Namespace) -> None:
             company_id=args.company,
             include_demo=args.include_demo,
             attribution=attribution,
+            exclude_phones=exclude_phones,
         )
     if args.format == "csv":
-        sys.stdout.write(render_csv(report))
+        sys.stdout.write(render_csv(report, mask_phone=args.mask_phone))
     else:
-        sys.stdout.write(render_markdown(report))
+        sys.stdout.write(render_markdown(report, mask_phone=args.mask_phone))
 
 
 def main() -> None:
@@ -677,6 +1183,23 @@ def main() -> None:
         "--include-demo",
         action="store_true",
         help="包含演示账套（默认排除 payload.isDemo）",
+    )
+    parser.add_argument(
+        "--exclude-phones",
+        help="逗号分隔的内部/熟人测试手机号列表，将从统计与未建账套列表中排除",
+    )
+    parser.add_argument(
+        "--exclude-phones-file",
+        help="每行一个内部测试手机号的本地文本文件路径（支持 # 注释）",
+    )
+    parser.add_argument(
+        "--mask-phone",
+        action="store_true",
+        help="输出时对手机号做中间四位脱敏",
+    )
+    parser.add_argument(
+        "--inspect",
+        help="单户深度体检模式：传入 company_id 或公司名子串",
     )
     args = parser.parse_args()
     asyncio.run(_run(args))

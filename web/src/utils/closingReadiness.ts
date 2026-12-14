@@ -3,6 +3,8 @@
  * Licensed under the SoloBooks License v2.0.
  */
 
+import { isFallbackInvoiceCategory } from './closingWizard'
+
 export type CloseCheckStatus = 'complete' | 'blocked' | 'needs_review' | 'not_required' | 'incomplete'
 
 export interface PeriodCloseCheck {
@@ -49,6 +51,28 @@ export interface PeriodCloseChecks {
   findings?: ClosingFinding[]
   findingsTotal?: number
   nextFindingCursor?: number | null
+  firmManaged?: boolean
+  firmInfo?: {
+    id: string
+    name: string
+    assignedAccountantName?: string | null
+  } | null
+  firmReview?: {
+    status: 'none' | 'submitted' | 'returned' | 'approved' | string
+    submittedBy?: string | null
+    submittedAt?: string | null
+    reviewedBy?: string | null
+    reviewedAt?: string | null
+    reviewNote?: string | null
+  }
+  actorRole?: string
+  closingPermissions?: {
+    canDirectClose: boolean
+    canSubmitForReview: boolean
+    canReturnReview: boolean
+    canReopen: boolean
+    bossWriteLocked: boolean
+  }
 }
 
 /**
@@ -630,5 +654,178 @@ export function hasClosingNoticeActions(notice: Pick<ClosingNotice, 'code'>): bo
     || notice.code === 'PRE_BOOK_START_ACTIVITY'
     || notice.code === 'CROSS_PERIOD_PENDING'
     || notice.code === 'SALARY_PAYABLE_OUTSTANDING'
+}
+
+export interface PreCloseVoucherLineLike {
+  code: string
+  name?: string
+  side: 'debit' | 'credit'
+  amount: number
+}
+
+export interface PreCloseReviewEntryInput {
+  id: string
+  category?: string | null
+  title?: string | null
+  voucherStatus?: string | null
+  aiConfidence?: number | null
+  voucherLines: PreCloseVoucherLineLike[]
+}
+
+export interface PreCloseMetricsEstimate {
+  estimatedIncome: number
+  estimatedExpense: number
+  estimatedProfit: number
+  interestIncome: number
+  pnlCount: number
+  balanceOnlyCount: number
+  allBalanced: boolean
+}
+
+const PNL_INCOME_PREFIXES = ['5001', '5051', '5301']
+const PNL_EXPENSE_PREFIXES = ['5401', '5402', '5403', '5601', '5602', '5711', '5801']
+
+/**
+ * 封存前基于本月有效凭证分录推算「预计本月收入 / 成本费用 / 账面净利」。
+ * 与 summarizeClosedIncomeStatement 保持完全同口径：
+ * - 利息收入冲减财务费用（5603 贷方净额）归入收入侧；
+ * - 纯资产负债往来/垫付报销（无 5xxx 损益行）计入 balanceOnlyCount，不误算进损益；
+ * - 全部采用整数分累加避免 float 误差。
+ */
+export function estimatePreCloseMetrics(
+  entries: PreCloseReviewEntryInput[],
+): PreCloseMetricsEstimate {
+  let revenueCents = 0
+  let investmentCents = 0
+  let financeExpenseCents = 0
+  let costExpenseCents = 0
+  let pnlCount = 0
+  let balanceOnlyCount = 0
+  let allBalanced = true
+
+  for (const entry of entries) {
+    const lines = Array.isArray(entry.voucherLines) ? entry.voucherLines : []
+    let entryDebitCents = 0
+    let entryCreditCents = 0
+    let touchesPnl = false
+
+    for (const line of lines) {
+      const code = String(line.code || '').trim()
+      const cents = Math.round((Number(line.amount) || 0) * 100)
+      if (line.side === 'debit') {
+        entryDebitCents += cents
+      } else {
+        entryCreditCents += cents
+      }
+
+      if (PNL_INCOME_PREFIXES.some(prefix => code.startsWith(prefix))) {
+        revenueCents += line.side === 'credit' ? cents : -cents
+        touchesPnl = true
+      } else if (code.startsWith('5111')) {
+        investmentCents += line.side === 'credit' ? cents : -cents
+        touchesPnl = true
+      } else if (code.startsWith('5603')) {
+        financeExpenseCents += line.side === 'debit' ? cents : -cents
+        touchesPnl = true
+      } else if (PNL_EXPENSE_PREFIXES.some(prefix => code.startsWith(prefix))) {
+        costExpenseCents += line.side === 'debit' ? cents : -cents
+        touchesPnl = true
+      }
+    }
+
+    if (lines.length > 0 && Math.abs(entryDebitCents - entryCreditCents) > 1) {
+      allBalanced = false
+    }
+    if (touchesPnl) {
+      pnlCount += 1
+    } else {
+      balanceOnlyCount += 1
+    }
+  }
+
+  const interestIncomeCents = financeExpenseCents < 0 ? -financeExpenseCents : 0
+  const incomeCents = revenueCents + Math.max(investmentCents, 0) + interestIncomeCents
+  const expenseCents = costExpenseCents + Math.max(financeExpenseCents, 0) + (investmentCents < 0 ? -investmentCents : 0)
+  const profitCents = incomeCents - expenseCents
+
+  return {
+    estimatedIncome: roundMoney2(incomeCents / 100),
+    estimatedExpense: roundMoney2(expenseCents / 100),
+    estimatedProfit: roundMoney2(profitCents / 100),
+    interestIncome: roundMoney2(interestIncomeCents / 100),
+    pnlCount,
+    balanceOnlyCount,
+    allBalanced,
+  }
+}
+
+export type PreCloseAttentionEntry<T> = T & { attentionReason: string }
+
+export interface PreCloseReviewGroups<T> {
+  attentionItems: PreCloseAttentionEntry<T>[]
+  verifiedItems: T[]
+  shouldCollapseVerifiedByDefault: boolean
+}
+
+const STANDARD_PAYROLL_WELFARE_KEYWORDS = ['社保', '公积金', '工会']
+
+function resolveAttentionReason(entry: PreCloseReviewEntryInput): string | null {
+  const category = String(entry.category || '').trim()
+  const title = String(entry.title || '').trim()
+  const lines = Array.isArray(entry.voucherLines) ? entry.voucherLines : []
+
+  if (isFallbackInvoiceCategory(category) || category.includes('待确认')) {
+    return '待确认业务用途'
+  }
+  if (
+    entry.voucherStatus === 'pending_review'
+    || (typeof entry.aiConfidence === 'number' && entry.aiConfidence > 0 && entry.aiConfidence < 0.8)
+  ) {
+    return 'AI 建议您复核'
+  }
+  if (
+    lines.some(line => String(line.code || '').startsWith('5602006'))
+    || category.includes('招待')
+    || title.includes('招待')
+  ) {
+    return '涉及招待费扣除限额'
+  }
+  const hasIntercourseLine = lines.some((line) => {
+    const code = String(line.code || '')
+    return code.startsWith('1221') || code.startsWith('2241')
+  })
+  const isPayrollWelfare = STANDARD_PAYROLL_WELFARE_KEYWORDS.some(
+    kw => category.includes(kw) || title.includes(kw),
+  )
+  if (hasIntercourseLine && !isPayrollWelfare) {
+    return '涉及公私/垫资往来'
+  }
+  return null
+}
+
+/**
+ * 把待封存清单分成「建议重点确认」与「系统已按规则核验」两组，
+ * 避免老板对着几十条常规手续费/工资分录逐条发怵。
+ */
+export function classifyPreCloseReviewEntries<T extends PreCloseReviewEntryInput>(
+  entries: T[],
+): PreCloseReviewGroups<T> {
+  const attentionItems: PreCloseAttentionEntry<T>[] = []
+  const verifiedItems: T[] = []
+
+  for (const entry of entries) {
+    const reason = resolveAttentionReason(entry)
+    if (reason) {
+      attentionItems.push({ ...entry, attentionReason: reason })
+    } else {
+      verifiedItems.push(entry)
+    }
+  }
+
+  return {
+    attentionItems,
+    verifiedItems,
+    shouldCollapseVerifiedByDefault: entries.length > 6 && attentionItems.length > 0 && verifiedItems.length > 0,
+  }
 }
 

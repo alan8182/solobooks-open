@@ -21,6 +21,10 @@ import {
   type VoucherLine,
 } from '@/utils/accounting'
 import { formatAccountPreviewLabel } from '@/utils/closingWizard'
+import {
+  classifyPreCloseReviewEntries,
+  estimatePreCloseMetrics,
+} from '@/utils/closingReadiness'
 import type { useEntryStore } from '@/stores/entry'
 
 export function useBatchPost(options: {
@@ -40,6 +44,7 @@ export function useBatchPost(options: {
   const voucherPostingLoading = ref(false)
   const batchPostingLoading = ref(false)
   const batchPostConfirmVisible = ref(false)
+  const showVerifiedEntries = ref(false)
   const batchPostWalkthrough = ref(false)
   const batchPostWalkthroughTotal = ref(0)
   const walkthroughIndex = ref(0)
@@ -70,13 +75,23 @@ export function useBatchPost(options: {
           : rawAmount < 0
             ? direction !== 'expense'
             : amountSignForDirection(direction, category) === '-' || direction === 'expense'
+        const effectiveLines = lines.length > 0
+          ? lines
+          : generateVoucherLines({
+              type: (direction === 'income' || direction === 'expense' || direction === 'owner_transfer'
+                ? direction
+                : isOutflow ? 'expense' : 'income'),
+              amount: rawAmount,
+              category,
+              payer: e.payer || 'company_account',
+            })
 
         const date = String(e.occurDate || '').slice(0, 10)
         const shortDate = date.length >= 10 ? date.slice(5, 10) : date
         const rawTitle = String(e.title || '').trim()
         const displayTitle = rawTitle.replace(/-\d{4}-\d{2}-\d{2}$/, '').trim() || rawTitle
 
-        const counterLine = lines.find(
+        const counterLine = effectiveLines.find(
           (l) => l.code !== '1002' && !l.code.startsWith('1012') && !l.code.startsWith('2221'),
         )
         const targetAcct = counterLine
@@ -88,6 +103,9 @@ export function useBatchPost(options: {
         const subtitle = displayTitle === category
           ? accountPreview || category
           : [category, accountPreview].filter(Boolean).join(' · ')
+        const aiConfidence = typeof e.aiConfidence === 'number'
+          ? e.aiConfidence
+          : (typeof e.ai_confidence === 'number' ? e.ai_confidence : null)
 
         return {
           id: e.id,
@@ -103,9 +121,14 @@ export function useBatchPost(options: {
           shortDate,
           voucherStatus,
           isDraft: voucherStatus !== 'posted',
+          aiConfidence,
+          voucherLines: effectiveLines,
         }
       }),
   )
+
+  const preCloseMetrics = computed(() => estimatePreCloseMetrics(batchPostEntries.value))
+  const preCloseReviewGroups = computed(() => classifyPreCloseReviewEntries(batchPostEntries.value))
 
   async function openVoucherModal(entryId: string, fromWalkthrough = false) {
     if (!entryId) return
@@ -181,6 +204,7 @@ export function useBatchPost(options: {
   }
 
   function openBatchPostConfirm() {
+    showVerifiedEntries.value = !preCloseReviewGroups.value.shouldCollapseVerifiedByDefault
     batchPostConfirmVisible.value = true
   }
 
@@ -206,7 +230,7 @@ export function useBatchPost(options: {
       batchPostWalkthrough.value = false
       showVoucherModal.value = false
       batchPostConfirmVisible.value = true
-      message.success('本月账目已逐笔核对完成，可确认无误并锁账')
+      message.success('本月账目已逐笔核对完成，可确认封存本月账册')
     }
   }
 
@@ -245,12 +269,15 @@ export function useBatchPost(options: {
     voucherPostingLoading,
     batchPostingLoading,
     batchPostConfirmVisible,
+    showVerifiedEntries,
     batchPostWalkthrough,
     batchPostWalkthroughTotal,
     walkthroughIndex,
     currentVoucherEntry,
     currentVoucherPostingOptions,
     batchPostEntries,
+    preCloseMetrics,
+    preCloseReviewGroups,
     openVoucherModal,
     handleModalPostEntry,
     handleBatchPostMonth,

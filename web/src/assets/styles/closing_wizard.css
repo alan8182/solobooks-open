@@ -1509,3 +1509,146 @@
   display: flex;
   gap: 8px;
 }
+
+/* ── 第 1 步「本月还有单据未上传」确认弹窗（Portal 挂载于 body） ── */
+.import-gap-dialog.n-dialog {
+  border-radius: var(--solo-radius-lg);
+  padding: 22px 24px 20px;
+  border: 1px solid var(--solo-border-light);
+  box-shadow: var(--solo-shadow-lg);
+}
+
+.import-gap-dialog .n-dialog__title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+
+.import-gap-dialog-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: var(--solo-radius);
+  background: var(--solo-warning-bg);
+  color: var(--solo-warning);
+  font-size: 17px;
+}
+
+.import-gap-dialog .n-dialog__content {
+  margin-top: 12px;
+  margin-bottom: 0;
+}
+
+.import-gap-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.import-gap-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--solo-text-secondary);
+}
+
+.import-gap-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+  border-radius: var(--solo-radius);
+  overflow: hidden;
+}
+
+.import-gap-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+
+.import-gap-row + .import-gap-row {
+  border-top: 1px solid var(--solo-border-light);
+}
+
+.import-gap-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 16px;
+}
+
+.import-gap-row.is-uploaded .import-gap-row-icon {
+  color: var(--solo-income);
+}
+
+.import-gap-row.is-missing .import-gap-row-icon {
+  color: var(--solo-warning);
+}
+
+.import-gap-row-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.import-gap-row-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+
+.import-gap-row-hint {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+}
+
+.import-gap-row-badge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--solo-radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.import-gap-row-badge.is-uploaded {
+  background: var(--solo-income-bg);
+  color: var(--solo-income);
+}
+
+.import-gap-row-badge.is-missing {
+  background: var(--solo-warning-bg);
+  color: var(--solo-warning);
+}
+
+.import-gap-row-badge.is-optional {
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border);
+  color: var(--solo-text-muted);
+}
+
+.import-gap-footnote {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--solo-text-muted);
+}
+
+.import-gap-dialog .n-dialog__action {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--solo-border-light);
+  gap: 10px;
+}

@@ -9,12 +9,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
-  NButton, NCard, NEmpty, NModal, NSelect, NSwitch, NTag, useMessage,
+  NAlert, NButton, NCard, NEmpty, NModal, NRadioButton, NRadioGroup, NSelect, NSwitch, NTag, useMessage,
 } from 'naive-ui'
 import {
-  createAuditShare, getAuditShare, listAuditShares, previewAuditShare,
+  createAuditShare, fetchAuditShareEntitlement, getAuditShare, listAuditShares, previewAuditShare,
   revokeAuditShare, updateShareAnnotationStatus,
-  type OwnerShareOverview, type SharePreview,
+  type AuditShareEntitlement, type OwnerShareOverview, type SharePreview,
 } from '@/api/auditShare'
 import { getCurrentMonth } from '@/utils/format'
 import { SoloMonthPicker } from '@/components/ui'
@@ -24,10 +24,18 @@ const message = useMessage()
 const origin = window.location.origin
 
 const shares = ref<OwnerShareOverview[]>([])
+const entitlement = ref<AuditShareEntitlement | null>(null)
 const loading = ref(false)
+const canCreateShare = computed(() => entitlement.value?.allowed !== false)
 
 // 生成弹窗
+const now = new Date()
+const currentYear = now.getFullYear()
+const currentQuarter = Math.floor(now.getMonth() / 3) + 1
 const createVisible = ref(false)
+const createScope = ref<'quarter' | 'month'>('quarter')
+const createYear = ref<number>(currentYear)
+const createQuarter = ref<number>(currentQuarter)
 const createMonth = ref<string>(getCurrentMonth())
 const createAnonymized = ref(true)
 const createExpiry = ref(30)
@@ -36,6 +44,17 @@ const preview = ref<SharePreview | null>(null)
 const previewing = ref(false)
 const createdShare = ref<OwnerShareOverview | null>(null)
 
+const yearOptions = [currentYear - 1, currentYear, currentYear + 1].map((y) => ({
+  label: `${y} 年`,
+  value: y,
+}))
+const quarterOptions = [
+  { label: 'Q1（1-3 月）', value: 1 },
+  { label: 'Q2（4-6 月）', value: 2 },
+  { label: 'Q3（7-9 月）', value: 3 },
+  { label: 'Q4（10-12 月）', value: 4 },
+]
+
 const expiryOptions = [
   { label: '30 天有效（推荐）', value: 30 },
   { label: '7 天有效', value: 7 },
@@ -43,7 +62,11 @@ const expiryOptions = [
   { label: '永久有效（不推荐）', value: 0 },
 ]
 
-const monthText = computed(() => createMonth.value || getCurrentMonth())
+const periodText = computed(() =>
+  createScope.value === 'quarter'
+    ? `${createYear.value}-Q${createQuarter.value}`
+    : (createMonth.value || getCurrentMonth()),
+)
 
 // 批注收件箱
 const inboxShare = ref<OwnerShareOverview | null>(null)
@@ -60,12 +83,22 @@ const stateTag: Record<string, { type: 'success' | 'error' | 'warning'; label: s
 async function load() {
   loading.value = true
   try {
-    shares.value = await listAuditShares()
+    const [shareList, ent] = await Promise.all([
+      listAuditShares(),
+      fetchAuditShareEntitlement().catch(() => null),
+    ])
+    shares.value = shareList
+    entitlement.value = ent
   } catch {
     message.error('协审链接列表加载失败')
   } finally {
     loading.value = false
   }
+}
+
+function goUpgrade() {
+  createVisible.value = false
+  router.push('/mine/plan?plan=pro')
 }
 
 function openCreate() {
@@ -77,7 +110,7 @@ function openCreate() {
 async function runPreview() {
   previewing.value = true
   try {
-    preview.value = await previewAuditShare({ month: monthText.value, anonymized: createAnonymized.value })
+    preview.value = await previewAuditShare({ month: periodText.value, anonymized: createAnonymized.value })
   } catch {
     message.error('生成预览失败，请稍后重试')
   } finally {
@@ -90,7 +123,7 @@ async function submitCreate() {
   creating.value = true
   try {
     createdShare.value = await createAuditShare({
-      month: monthText.value,
+      month: periodText.value,
       anonymized: createAnonymized.value,
       expiresInDays: createExpiry.value,
     })
@@ -165,13 +198,38 @@ onMounted(load)
   <div class="audit-share-page">
     <div class="page-header">
       <div>
-        <h1>专家协审（Audit Share）</h1>
+        <div class="page-title-row">
+          <h1>专家协审（Audit Share）</h1>
+          <NTag
+            v-if="entitlement?.allowed && entitlement.reason === 'whitelist'"
+            size="small"
+            type="success"
+            :bordered="false"
+          >
+            种子白名单已开通
+          </NTag>
+        </div>
         <p class="muted">
-          生成免注册只读链接，会计师打开即可查看当月账套体检报告并批注；批注意见回流到这里处理。
+          生成免注册只读链接，支持按季度或月度打包脱敏快照与风险探针，会计师打开即可复核并批注。
         </p>
       </div>
-      <NButton type="primary" @click="openCreate">生成协审链接</NButton>
+      <NButton type="primary" @click="openCreate">
+        {{ canCreateShare ? '生成协审链接' : '预览风险探针' }}
+      </NButton>
     </div>
+
+    <NAlert
+      v-if="entitlement && !entitlement.allowed"
+      type="info"
+      :bordered="false"
+      title="外部协审链接仅对「人机双签版（Pro）」及受邀种子用户开放"
+      class="mb-4"
+    >
+      <div class="entitlement-banner">
+        <span>你仍可点击右上角「预览风险探针」查看本账套存在哪些风险信号；升级后可生成免注册只读链接交给合作会计师深度复核与批注。</span>
+        <NButton size="small" type="primary" @click="goUpgrade">升级人机双签版</NButton>
+      </div>
+    </NAlert>
 
     <NCard :bordered="false" class="mb-4">
       <div v-if="loading" class="muted">加载中…</div>
@@ -180,6 +238,9 @@ onMounted(load)
         <div v-for="share in shares" :key="share.id" class="share-row">
           <div class="share-row-main">
             <span class="share-month">{{ share.month }}</span>
+            <NTag size="tiny" :bordered="false" type="info">
+              {{ (share.scope === 'quarter' || share.month.includes('-Q')) ? '季审' : '月审' }}
+            </NTag>
             <NTag size="small" :bordered="false" :type="stateTag[share.state]?.type || 'default'">
               {{ stateTag[share.state]?.label || share.state }}
             </NTag>
@@ -199,9 +260,31 @@ onMounted(load)
     </NCard>
 
     <!-- 生成弹窗 -->
-    <NModal v-model:show="createVisible" preset="card" title="生成协审链接" style="max-width: 560px">
+    <NModal v-model:show="createVisible" preset="card" :title="canCreateShare ? '生成协审链接' : '风险探针预览 & 解锁协审'" style="max-width: 560px">
       <template v-if="!createdShare">
+        <NAlert
+          v-if="entitlement && !entitlement.allowed"
+          type="info"
+          :bordered="false"
+          class="mb-4"
+        >
+          外部协审链接仅对「人机双签版（Pro）」及受邀种子用户开放；可先免费预览风险探针摘要。
+        </NAlert>
         <div class="form-row">
+          <span class="form-label">审账维度</span>
+          <NRadioGroup v-model:value="createScope" size="small">
+            <NRadioButton value="quarter">季度审核（推荐）</NRadioButton>
+            <NRadioButton value="month">月度体检</NRadioButton>
+          </NRadioGroup>
+        </div>
+        <div v-if="createScope === 'quarter'" class="form-row">
+          <span class="form-label">体检季度</span>
+          <div class="form-control">
+            <NSelect v-model:value="createYear" :options="yearOptions" style="width: 110px" />
+            <NSelect v-model:value="createQuarter" :options="quarterOptions" style="width: 140px" />
+          </div>
+        </div>
+        <div v-else class="form-row">
           <span class="form-label">体检月份</span>
           <SoloMonthPicker v-model:value="createMonth" clearable :is-date-disabled="(ts: number) => ts > Date.now()" style="width: 160px" />
         </div>
@@ -221,9 +304,20 @@ onMounted(load)
           <div v-if="preview" class="preview-body">
             <div class="preview-stats">
               五项检查 {{ preview.checkCount }} 项（阻塞 {{ preview.blockingCount }}）·
+              风险探针 {{ preview.signalCount ?? 0 }} 条（历史待清理 {{ preview.historicalSignalCount ?? 0 }}）·
+              待过账草稿 {{ preview.draftCount ?? 0 }} 张 ·
               异常 {{ preview.anomalyCount }} 条 · 收入 {{ preview.incomeSummary.revenue }} /
               费用 {{ preview.incomeSummary.expense }} / 利润 {{ preview.incomeSummary.profit }}
             </div>
+            <ul v-if="preview.sampleSignals?.length" class="preview-list">
+              <li v-for="(sig, i) in preview.sampleSignals" :key="`sig-${i}`">
+                <NTag size="tiny" :bordered="false" :type="sig.level === 'high' ? 'error' : 'warning'">{{ sig.level }}</NTag>
+                {{ sig.title }}
+              </li>
+            </ul>
+            <p v-if="preview.entitlement && !preview.entitlement.allowed" class="muted preview-hook-tip">
+              升级「人机双签版」并转发给会计师后，可查看完整明细、处理建议并接收会计师批注。
+            </p>
             <ul class="preview-list">
               <li v-for="(row, i) in preview.sampleAnomalies" :key="i">
                 <NTag size="tiny" :bordered="false" :type="row.level === 'high' ? 'error' : 'warning'">{{ row.level }}</NTag>
@@ -233,7 +327,8 @@ onMounted(load)
           </div>
         </div>
         <div class="create-actions">
-          <NButton type="primary" :loading="creating" @click="submitCreate">生成链接</NButton>
+          <NButton v-if="canCreateShare" type="primary" :loading="creating" @click="submitCreate">生成链接</NButton>
+          <NButton v-else type="primary" @click="goUpgrade">升级人机双签版解锁协审链接</NButton>
         </div>
       </template>
       <template v-else>
@@ -285,7 +380,10 @@ onMounted(load)
 <style scoped>
 .audit-share-page { max-width: var(--page-width); margin: 0 auto; padding: 20px 16px 48px; }
 .page-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
+.page-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .page-header h1 { font-size: 20px; margin: 0 0 6px; }
+.entitlement-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.preview-hook-tip { margin: 8px 0 6px; }
 .share-row { border: 1px solid var(--border-2, #eee); border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; }
 .share-row-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .share-month { font-weight: 600; }

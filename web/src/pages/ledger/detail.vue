@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NCard, NButton, NTag, NSpace, NInput, NInputNumber, NSelect, NDatePicker, NSwitch, useMessage, NModal, NForm, NFormItem, NDivider, NTooltip } from 'naive-ui'
+import { NAlert, NCard, NButton, NTag, NSpace, NInput, NInputNumber, NSelect, NDatePicker, NSwitch, useMessage, NModal, NForm, NFormItem, NDivider, NTooltip } from 'naive-ui'
 import { useEntryStore } from '@/stores/entry'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
@@ -21,6 +21,7 @@ import type { RdExpenseTypeOption, RdProject } from '@/api/types'
 import { getLedgerAccounts, type LedgerAccountOption } from '@/api/ledger'
 import { assignEntryAuxiliary, getAuxiliaryOptions, type AuxiliaryItem } from '@/api/auxiliary'
 import { formatAuxiliaryLineText } from '@/utils/auxiliary'
+import { INVOICE_REVERSAL_RELEASE_NOTICE, manualReversalReleasesInvoice } from '@/utils/voucherList'
 import {
   adjustEntryVoucherLines,
   approveEntry,
@@ -286,6 +287,9 @@ interface VoucherDraftLine {
   direction: 'debit' | 'credit'
   accountCode: string
   amount: number
+  partnerId: string | null
+  partnerName: string
+  otherAuxiliary: Record<string, unknown>
 }
 
 const editingVoucher = ref(false)
@@ -327,6 +331,34 @@ const accountOptions = computed(() =>
     .map(item => ({ label: `${item.code} ${item.name}`, value: item.code, name: item.name }))
 )
 
+const accountInfoMap = computed(() => {
+  const map = new Map<string, LedgerAccountOption>()
+  for (const item of ledgerAccounts.value) map.set(item.code, item)
+  return map
+})
+
+function accountSupportsPartner(code: string): boolean {
+  if (!code) return false
+  const info = accountInfoMap.value.get(code)
+  return Boolean(info?.auxiliaryKinds?.includes('partner'))
+}
+
+function partnerOptionsForLine(line: VoucherDraftLine) {
+  const base = auxPartnerOptions.value
+  if (line.partnerId && !base.some(opt => opt.value === line.partnerId)) {
+    return [{ label: line.partnerName || line.partnerId, value: line.partnerId }, ...base]
+  }
+  return base
+}
+
+function handleDraftAccountChange(line: VoucherDraftLine, code: string) {
+  line.accountCode = code
+  if (!accountSupportsPartner(code)) {
+    line.partnerId = null
+    line.partnerName = ''
+  }
+}
+
 /** 分为单位的整数还原成金额文本（避免裸浮点参与展示比较）。 */
 function centsText(cents: number): string {
   return formatMoney(Number((cents / 100).toFixed(2)))
@@ -365,12 +397,22 @@ async function ensureLedgerAccounts() {
 
 async function startAdjustVoucher() {
   if (!canAdjustVoucher.value) return
-  await ensureLedgerAccounts()
-  voucherDraft.value = voucherLines.value.map(line => ({
-    direction: line.side,
-    accountCode: line.code,
-    amount: line.amount,
-  }))
+  await Promise.all([ensureLedgerAccounts(), ensureAuxCatalog()])
+  voucherDraft.value = voucherLines.value.map((line) => {
+    const rawAux = (line.auxiliary && typeof line.auxiliary === 'object') ? { ...line.auxiliary } : {}
+    const partnerId = rawAux.partner_id ? String(rawAux.partner_id) : null
+    const partnerName = rawAux.partner_name ? String(rawAux.partner_name) : ''
+    delete rawAux.partner_id
+    delete rawAux.partner_name
+    return {
+      direction: line.side,
+      accountCode: line.code,
+      amount: line.amount,
+      partnerId,
+      partnerName,
+      otherAuxiliary: rawAux,
+    }
+  })
   adjustReason.value = ''
   editingVoucher.value = true
 }
@@ -382,7 +424,14 @@ function cancelAdjustVoucher() {
 }
 
 function addDraftLine(direction: 'debit' | 'credit') {
-  voucherDraft.value.push({ direction, accountCode: '', amount: 0 })
+  voucherDraft.value.push({
+    direction,
+    accountCode: '',
+    amount: 0,
+    partnerId: null,
+    partnerName: '',
+    otherAuxiliary: {},
+  })
 }
 
 function removeDraftLine(index: number) {
@@ -405,11 +454,21 @@ async function saveVoucherAdjustment() {
   }
   adjusting.value = true
   try {
-    const lines: VoucherLineAdjustment[] = voucherDraft.value.map(line => ({
-      direction: line.direction,
-      accountCode: line.accountCode,
-      amount: line.amount,
-    }))
+    const lines: VoucherLineAdjustment[] = voucherDraft.value.map((line) => {
+      const aux: Record<string, string | null> = {}
+      for (const [k, v] of Object.entries(line.otherAuxiliary || {})) {
+        if (v != null && String(v).trim() !== '') aux[k] = String(v)
+      }
+      if (accountSupportsPartner(line.accountCode) && line.partnerId) {
+        aux.partner_id = line.partnerId
+      }
+      return {
+        direction: line.direction,
+        accountCode: line.accountCode,
+        amount: line.amount,
+        auxiliary: aux,
+      }
+    })
     const result = await adjustEntryVoucherLines(entry.value.id, {
       lines,
       reason: adjustReason.value.trim(),
@@ -695,13 +754,18 @@ async function confirmReverse() {
     return
   }
   reversing.value = true
+  const releasesInvoice = reverseReleasesInvoice.value
   try {
     const reversalDate = reverseForm.value.reversalDate
       ? new Date(reverseForm.value.reversalDate).toISOString().slice(0, 10)
       : undefined
     await reverseEntry(entry.value.id, reverseForm.value.reason.trim(), reversalDate)
     showReverseConfirm.value = false
-    message.success('已生成冲销凭证，该笔不再计入余额')
+    message.success(
+      releasesInvoice
+        ? '已生成冲销凭证，该笔不再计入余额；发票已解除入账绑定，可在「发票台账」重新入账'
+        : '已生成冲销凭证，该笔不再计入余额',
+    )
     await entryStore.fetchEntries()
     entry.value = entryStore.activeEntries.find((e) => e.id === entry.value?.id) || entry.value
   } catch (err) {
@@ -740,6 +804,8 @@ const reversalDateHint = computed(() => {
   }
   return `原凭证期间为 ${entryMonth}：留空则系统按口径落入正确期间（原期间可写则记原期间，否则记当期）。`
 })
+
+const reverseReleasesInvoice = computed(() => manualReversalReleasesInvoice(entry.value))
 
 function openReverseConfirm() {
   if (!entry.value) return
@@ -1097,12 +1163,23 @@ async function deleteEntry() {
             <tr v-for="(line, index) in voucherDraft" :key="index">
               <td>
                 <NSelect
-                  v-model:value="line.accountCode"
+                  :value="line.accountCode"
                   :options="accountOptions"
                   size="small"
                   filterable
                   placeholder="搜索科目编码或名称"
                   :loading="loadingAccounts"
+                  @update:value="(val) => handleDraftAccountChange(line, val)"
+                />
+                <NSelect
+                  v-if="accountSupportsPartner(line.accountCode)"
+                  v-model:value="line.partnerId"
+                  :options="partnerOptionsForLine(line)"
+                  size="small"
+                  filterable
+                  clearable
+                  placeholder="往来单位（选填）"
+                  style="margin-top: 6px;"
                 />
               </td>
               <td>
@@ -1357,6 +1434,15 @@ async function deleteEntry() {
         已过账凭证不能直接删除。冲销会生成一笔方向相反的红字凭证抵消本笔影响，
         两张凭证均保留留档（符合会计规范）。
       </p>
+      <NAlert
+        v-if="reverseReleasesInvoice"
+        type="warning"
+        :bordered="false"
+        style="margin-bottom: 12px;"
+      >
+        <template #header>这张凭证关联发票</template>
+        {{ INVOICE_REVERSAL_RELEASE_NOTICE }}
+      </NAlert>
       <NForm>
         <NFormItem label="冲销原因（必填）">
           <NInput

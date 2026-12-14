@@ -31,6 +31,7 @@ CONTAINER_CODES = frozenset({"1221", "2211", "2221"})
 PARTNER_ACCOUNT_PREFIXES = ("1122", "1123", "2202", "2203", "1221", "2241", "3001")
 DEPARTMENT_PROJECT_ACCOUNT_PREFIXES = ("5001", "5051", "5401", "5402", "5601", "5602", "5603", "4301")
 EMPLOYEE_ACCOUNT_PREFIXES = ("1221", "2211", "2241", "5001", "5051", "5401", "5402", "5601", "5602", "5603", "4301")
+BANK_ACCOUNT_PREFIXES = ("1002",)
 
 # ── 数量金额式核算（P1 WP-D）─────────────────────────────────────────────────
 # 数量标志是 chart_accounts.quantity_enabled（用户可开可关），这里只定义
@@ -62,6 +63,8 @@ def auxiliary_kinds_for_account(code: str) -> frozenset[str]:
         kinds.update({"department", "project"})
     if any(value.startswith(prefix) for prefix in EMPLOYEE_ACCOUNT_PREFIXES):
         kinds.add("employee")
+    if any(value.startswith(prefix) for prefix in BANK_ACCOUNT_PREFIXES):
+        kinds.add("bank_account")
     return frozenset(kinds)
 
 

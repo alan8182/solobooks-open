@@ -568,6 +568,7 @@ async def record_confirm(
                     "department_id": req.department_id or req.departmentId,
                     "project_id": req.project_id or req.projectId,
                     "employee_id": req.employee_id or req.employeeId,
+                    "bank_account_id": req.bank_account_id or req.bankAccountId,
                 },
             ),
             req.quantity,
@@ -608,6 +609,7 @@ class EntryAuxiliaryRequest(BaseModel):
     department_id: Optional[str] = None
     project_id: Optional[str] = None
     employee_id: Optional[str] = None
+    bank_account_id: Optional[str] = None
 
 
 @router.put("/entries/{entry_id}/auxiliary")
@@ -625,6 +627,7 @@ async def assign_entry_auxiliary_route(
         "department_id": req.department_id,
         "project_id": req.project_id,
         "employee_id": req.employee_id,
+        "bank_account_id": req.bank_account_id,
     }
     auxiliary = {
         key: value
@@ -710,6 +713,7 @@ async def preview_entry_voucher(
         category=req.category,
         account_code=req.accountCode,
         account_name=req.accountName,
+        offset_account_code=req.offsetAccountCode,
         rd_detail={
             "rdProjectId": req.rdProjectId,
             "rdExpenseType": req.rdExpenseType,
@@ -749,7 +753,7 @@ async def adjust_entry_voucher_lines(
     updated = await adjust_voucher_lines(
         session,
         entry_id,
-        lines=[line.model_dump() for line in req.lines] if req.lines else None,
+        lines=[line.model_dump(exclude_unset=True) for line in req.lines] if req.lines else None,
         reason=req.reason or "",
         reset_to_system=bool(req.resetToSystem),
         company_id=ctx.company_id,

@@ -17,7 +17,11 @@ from db.session import get_db_session
 from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import StrictRequestModel
 from services.accounting_core_service import get_idempotent_response, save_idempotent_response
-from services.invoice_prior_payment_service import find_prior_payment_candidates, link_prior_payment
+from services.invoice_prior_payment_service import (
+    find_prepaid_offset_candidates,
+    find_prior_payment_candidates,
+    link_prior_payment,
+)
 
 router = APIRouter(prefix="/api/invoices/prior-payment", tags=["invoice-prior-payment"], dependencies=[Depends(require_auth)])
 
@@ -39,10 +43,15 @@ async def get_prior_payment_candidates(
 ):
     """批量检测发票挂账凭证可挂接的前期付款凭证（只读，不写库）。"""
     out: dict[str, list] = {}
+    prepaid_out: dict[str, list] = {}
     for entry_id in req.entryIds[:50]:
-        result = await find_prior_payment_candidates(session, company_id=ctx.company_id, invoice_entry_id=str(entry_id))
-        out[str(entry_id)] = result["candidates"]
-    return {"candidates": out}
+        eid = str(entry_id)
+        result = await find_prior_payment_candidates(session, company_id=ctx.company_id, invoice_entry_id=eid)
+        out[eid] = result["candidates"]
+        prepaid_out[eid] = await find_prepaid_offset_candidates(
+            session, company_id=ctx.company_id, invoice_entry_id=eid
+        )
+    return {"candidates": out, "prepaidOffsets": prepaid_out}
 
 
 @router.post("/link")

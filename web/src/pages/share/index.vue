@@ -16,9 +16,11 @@ import {
   fetchShareAnnotations,
   fetchShareView,
   type AnomalyItem,
+  type AuditSignalItem,
   type ShareAnnotation,
   type ShareCheckItem,
   type ShareView,
+  type TrialBalanceRow,
 } from '@/api/auditShare'
 
 const route = useRoute()
@@ -36,6 +38,7 @@ const nicknameEditing = ref(false)
 const overallOpinion = ref('')
 const submittingOverall = ref(false)
 const commentingAnomalyId = ref<string | null>(null)
+const commentingSignalCode = ref<string | null>(null)
 const commentDraft = ref('')
 
 const LEVEL_ORDER: Record<string, number> = { high: 0, medium: 1, low: 2 }
@@ -43,6 +46,26 @@ const LEVEL_LABEL: Record<string, string> = { high: '高', medium: '中', low: '
 const TYPE_LABEL: Record<string, string> = {
   receipt: '补票据', tax: '开票/税务', risk: '风险', task: '待处理', filing: '申报', bank: '流水',
 }
+
+const isQuarterScope = computed(() =>
+  view.value?.share.scope === 'quarter'
+  || view.value?.snapshot.scope === 'quarter'
+  || String(view.value?.share.month || '').includes('-Q'),
+)
+const periodDisplayLabel = computed(() => {
+  const label = view.value?.share.periodLabel || view.value?.snapshot.periodLabel || view.value?.share.month || ''
+  return label ? `${label} ${isQuarterScope.value ? '季度复核' : '月度体检'}` : '账套体检'
+})
+
+const auditSignals = computed<AuditSignalItem[]>(() => {
+  const list = [...(view.value?.snapshot.auditSignals || [])]
+  list.sort((a, b) => (LEVEL_ORDER[a.level] ?? 9) - (LEVEL_ORDER[b.level] ?? 9))
+  return list
+})
+const historicalSignals = computed(() => auditSignals.value.filter(s => s.category === 'historical'))
+const currentSignals = computed(() => auditSignals.value.filter(s => s.category !== 'historical'))
+const draftSummary = computed(() => view.value?.snapshot.draftSummary)
+const monthlyBreakdown = computed(() => view.value?.snapshot.incomeSummary?.monthlyBreakdown || [])
 
 const sortedAnomalies = computed<AnomalyItem[]>(() => {
   const list = [...(view.value?.snapshot.anomalies || [])]
@@ -53,6 +76,20 @@ const sortedAnomalies = computed<AnomalyItem[]>(() => {
 const checkRows = computed<ShareCheckItem[]>(() => view.value?.snapshot.checks?.checks || [])
 const income = computed(() => view.value?.snapshot.incomeSummary)
 const unmatched = computed(() => view.value?.snapshot.unmatched)
+const trialBalanceRows = computed<TrialBalanceRow[]>(() => {
+  const topRows = view.value?.snapshot.trialBalance
+  if (topRows?.length) return topRows
+  return view.value?.snapshot.checks?.snapshot?.accounts || []
+})
+const trialBalancePeriod = computed(
+  () => view.value?.snapshot.checks?.snapshot?.period || view.value?.snapshot.checks?.period || '',
+)
+const periodDebit = computed(
+  () => view.value?.snapshot.checks?.snapshot?.debit || view.value?.snapshot.checks?.debit || '0.00',
+)
+const periodCredit = computed(
+  () => view.value?.snapshot.checks?.snapshot?.credit || view.value?.snapshot.checks?.credit || '0.00',
+)
 
 async function load() {
   loading.value = true
@@ -133,6 +170,27 @@ async function submitAnomalyComment(anomaly: AnomalyItem) {
   }
 }
 
+async function submitSignalComment(sig: AuditSignalItem) {
+  try {
+    const created = await submitAnnotation('report_section', sig.code, commentDraft.value)
+    if (created) {
+      commentDraft.value = ''
+      commentingSignalCode.value = null
+    }
+  } catch (error: unknown) {
+    message.error((error as { response?: { data?: { detail?: string } } })?.response?.data?.detail || '提交失败')
+  }
+}
+
+function insertQuarterTemplate() {
+  if (overallOpinion.value.trim()) return
+  overallOpinion.value = [
+    '一、账实与合规总体结论：',
+    '二、历史遗留挂账与当期风险化解建议：',
+    '三、下季度经营现金流与税负关注点：',
+  ].join('\n\n')
+}
+
 function saveNickname() {
   if (authorName.value.trim()) {
     nicknameEditing.value = false
@@ -163,12 +221,13 @@ onMounted(load)
     <header class="share-header">
       <div class="share-title">
         <h1>{{ view?.share.companyName || '账套体检' }}</h1>
-        <span class="share-month">{{ view?.share.month }} 月度体检</span>
+        <NTag v-if="view?.share.taxpayerType" size="small" :bordered="false">{{ view.share.taxpayerType }}</NTag>
+        <span class="share-month">{{ periodDisplayLabel }}</span>
         <NTag v-if="view?.share.anonymized" size="small" type="info" :bordered="false">已脱敏</NTag>
       </div>
       <div class="share-meta">
         <span>快照生成于 {{ view?.share.generatedAt?.slice(0, 10) || '—' }}</span>
-        <NButton size="tiny" quaternary @click="printPage">打印</NButton>
+        <NButton size="tiny" quaternary @click="printPage">打印 / 导出 PDF</NButton>
       </div>
     </header>
 
@@ -203,13 +262,109 @@ onMounted(load)
         </div>
         <div class="summary-row" v-if="income">
           <div class="summary-item"><span class="label">收入</span><span class="value">{{ income.revenue }}</span></div>
-          <div class="summary-item"><span class="label">费用</span><span class="value">{{ income.expense }}</span></div>
+          <div class="summary-item"><span class="label">成本费用</span><span class="value">{{ income.expense }}</span></div>
           <div class="summary-item"><span class="label">利润</span><span class="value">{{ income.profit }}</span></div>
+          <div v-if="draftSummary" class="summary-item">
+            <span class="label">待过账草稿</span>
+            <span class="value">{{ draftSummary.total }} 张</span>
+          </div>
           <div class="summary-item">
             <span class="label">暂估未冲回</span>
             <span class="value">{{ view.snapshot.accruals?.estimateCount ?? '—' }} 笔</span>
           </div>
         </div>
+        <div v-if="monthlyBreakdown.length" class="monthly-breakdown">
+          <table class="mini-table report-table">
+            <thead>
+              <tr><th>月份</th><th class="num">收入</th><th class="num">成本费用</th><th class="num">利润</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="m in monthlyBreakdown" :key="m.month">
+                <td>{{ m.month }}</td><td class="num">{{ m.revenue }}</td><td class="num">{{ m.expense }}</td><td class="num">{{ m.profit }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 专项诊断：高级会计师风险探针与历史待清理清单 -->
+      <section class="share-section" aria-labelledby="sec-signals">
+        <h2 id="sec-signals">专项诊断 · 高级会计师风险探针（{{ auditSignals.length }}）</h2>
+        <p v-if="!auditSignals.length" class="muted">暂未命中预设历史挂账或当期合规探针。</p>
+        <template v-else>
+          <div v-if="historicalSignals.length" class="signal-group">
+            <h3 class="signal-group-title">历史遗留待清理（不擅改期初，建议分季稳妥化解）</h3>
+            <div v-for="sig in historicalSignals" :key="sig.code" class="anomaly-row" :data-level="sig.level">
+              <div class="anomaly-main">
+                <NTag :type="sig.level === 'high' ? 'error' : 'warning'" size="small" :bordered="false">
+                  {{ LEVEL_LABEL[sig.level] || sig.level }}
+                </NTag>
+                <NTag size="tiny" :bordered="false">历史待清理</NTag>
+                <span class="anomaly-title">{{ sig.title }}</span>
+              </div>
+              <div class="anomaly-desc">{{ sig.detail }}</div>
+              <div v-if="sig.suggestedAction" class="signal-action">建议：{{ sig.suggestedAction }}</div>
+              <div class="anomaly-actions">
+                <NButton size="tiny" quaternary type="primary"
+                         @click="commentingSignalCode = commentingSignalCode === sig.code ? null : sig.code">
+                  批注
+                </NButton>
+              </div>
+              <div v-if="commentingSignalCode === sig.code" class="comment-box">
+                <NInput v-model:value="commentDraft" type="textarea" :rows="2" maxlength="500" show-count
+                        placeholder="对此项历史挂账或风险的化解建议" />
+                <NButton size="small" type="primary" :loading="submittingOverall" @click="submitSignalComment(sig)">
+                  提交批注
+                </NButton>
+              </div>
+            </div>
+          </div>
+          <div v-if="currentSignals.length" class="signal-group">
+            <h3 class="signal-group-title">当期经营与税务合规提醒</h3>
+            <div v-for="sig in currentSignals" :key="sig.code" class="anomaly-row" :data-level="sig.level">
+              <div class="anomaly-main">
+                <NTag :type="sig.level === 'high' ? 'error' : 'warning'" size="small" :bordered="false">
+                  {{ LEVEL_LABEL[sig.level] || sig.level }}
+                </NTag>
+                <NTag size="tiny" :bordered="false" type="info">当期合规</NTag>
+                <span class="anomaly-title">{{ sig.title }}</span>
+              </div>
+              <div class="anomaly-desc">{{ sig.detail }}</div>
+              <div v-if="sig.suggestedAction" class="signal-action">建议：{{ sig.suggestedAction }}</div>
+              <div class="anomaly-actions">
+                <NButton size="tiny" quaternary type="primary"
+                         @click="commentingSignalCode = commentingSignalCode === sig.code ? null : sig.code">
+                  批注
+                </NButton>
+              </div>
+              <div v-if="commentingSignalCode === sig.code" class="comment-box">
+                <NInput v-model:value="commentDraft" type="textarea" :rows="2" maxlength="500" show-count
+                        placeholder="对此项当期合规提醒的建议" />
+                <NButton size="small" type="primary" :loading="submittingOverall" @click="submitSignalComment(sig)">
+                  提交批注
+                </NButton>
+              </div>
+            </div>
+          </div>
+        </template>
+        <details v-if="draftSummary && draftSummary.total > 0" class="recon-details">
+          <summary>
+            待过账草稿科目分布（共 {{ draftSummary.total }} 张，不平 {{ draftSummary.unbalanced }} 张）
+          </summary>
+          <p v-if="draftSummary.byMonth?.length" class="muted" style="margin: 8px 0;">
+            按月分布：{{ draftSummary.byMonth.map(m => `${m.month}: ${m.count}张`).join(' · ') }}
+          </p>
+          <table v-if="draftSummary.topAccountPairs?.length" class="mini-table report-table">
+            <thead>
+              <tr><th class="num">张数</th><th>借方科目</th><th>贷方科目</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(pair, idx) in draftSummary.topAccountPairs" :key="idx">
+                <td class="num">{{ pair.count }}</td><td>{{ pair.debit }}</td><td>{{ pair.credit }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </details>
       </section>
 
       <!-- ② 异常清单（可批注） -->
@@ -287,14 +442,15 @@ onMounted(load)
 
       <!-- ④ 试算平衡表 -->
       <section class="share-section" aria-labelledby="sec-balance">
-        <h2 id="sec-balance">四、科目余额表（截至本月）</h2>
-        <div class="balance-scroll">
+        <h2 id="sec-balance">四、科目余额表（截至 {{ trialBalancePeriod || '本月' }}）</h2>
+        <p v-if="!trialBalanceRows.length" class="muted">截至本期暂无已过账科目余额。</p>
+        <div v-else class="balance-scroll">
           <table class="mini-table report-table">
             <thead>
               <tr><th>科目</th><th>科目名称</th><th class="num">借方累计</th><th class="num">贷方累计</th><th class="num">余额</th></tr>
             </thead>
             <tbody>
-              <tr v-for="row in view.snapshot.trialBalance" :key="row.accountCode">
+              <tr v-for="row in trialBalanceRows" :key="row.accountCode">
                 <td>{{ row.accountCode }}</td><td>{{ row.accountName }}</td>
                 <td class="num">{{ row.debit }}</td><td class="num">{{ row.credit }}</td><td class="num">{{ row.balance }}</td>
               </tr>
@@ -302,13 +458,18 @@ onMounted(load)
           </table>
         </div>
         <p class="muted balance-total">
-          当月发生额：借 {{ view.snapshot.checks?.debit || '0.00' }} / 贷 {{ view.snapshot.checks?.credit || '0.00' }}
+          {{ trialBalancePeriod ? `${trialBalancePeriod} 发生额` : '当月发生额' }}：借 {{ periodDebit }} / 贷 {{ periodCredit }}
         </p>
       </section>
 
       <!-- ⑤ 总体意见 -->
-      <section class="share-section" aria-labelledby="sec-opinion">
-        <h2 id="sec-opinion">五、总体意见</h2>
+      <section class="share-section share-opinion-input" aria-labelledby="sec-opinion">
+        <div class="opinion-head">
+          <h2 id="sec-opinion">五、总体意见</h2>
+          <NButton v-if="!overallOpinion.trim()" size="tiny" quaternary type="primary" @click="insertQuarterTemplate">
+            插入季度复核报告模板
+          </NButton>
+        </div>
         <div v-if="!authorName || nicknameEditing" class="nickname-row">
           <NInput v-model:value="authorName" size="small" maxlength="64" placeholder="您的署名（如：注册会计师·陈）" style="max-width: 280px" />
           <NButton size="small" @click="saveNickname">保存署名</NButton>
@@ -398,8 +559,15 @@ onMounted(load)
 .comment-body { margin: 6px 0 0; font-size: 14px; white-space: pre-wrap; }
 .share-footer { text-align: center; font-size: 12px; margin-top: 32px; }
 .muted { color: var(--text-3, #888); font-size: 13px; }
+.monthly-breakdown { margin-top: 12px; border: 1px solid var(--solo-border-light); border-radius: 8px; overflow: hidden; }
+.signal-group { margin-top: 12px; }
+.signal-group-title { font-size: 13px; font-weight: 600; color: var(--solo-text-secondary); margin: 0 0 8px; }
+.signal-action { font-size: 12px; color: var(--solo-text-secondary); background: var(--solo-bg-soft); border-radius: 6px; padding: 6px 10px; margin: 4px 0 6px; }
+.opinion-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.opinion-head h2 { margin: 0; }
 
 @media print {
-  .share-meta, .anomaly-actions, .comment-box, .opinion-actions, .nickname-row { display: none !important; }
+  .share-meta, .anomaly-actions, .comment-box, .opinion-actions, .nickname-row, .share-opinion-input { display: none !important; }
+  .check-card, .anomaly-row, .summary-item, .comment-list li { break-inside: avoid; }
 }
 </style>

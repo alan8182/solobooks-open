@@ -44,7 +44,7 @@ DYNAMIC_CYCLE_TAX_KINDS = frozenset({"vat", "business_income_iit_prepay"})
 
 # 只有「税费种认定表」里出现才物化的税种：税局没认定就不该有这条待办，
 # 无认定表的历史公司仍走 TAX_KINDS 默认清单，行为不变。
-REGISTRATION_ONLY_KINDS = frozenset({"culture_fee", "disability_fund", "other"})
+REGISTRATION_ONLY_KINDS = frozenset({"culture_fee", "water_fund", "disability_fund", "other"})
 
 # 认定表不体现的法定申报义务：工商年报全主体必报；财务报表对公司制企业（cit_applicable）
 # 必报，个体户/个独未同步认定表时暂物化，已同步认定表时仅在认定表显式包含 fin_statements 时物化
@@ -62,6 +62,7 @@ RETURN_GROUP_ORDER = (
     "social_insurance",
     "stamp_duty",
     "culture_fee",
+    "water_fund",
     "disability_fund",
     "fin_statements",
     "annual_report",
@@ -127,6 +128,11 @@ TAX_KINDS: Dict[str, Dict[str, str]] = {
         "name": "文化事业建设费",
         "freq": "quarter",
         "guide": "电子税务局 → 税费申报及缴纳 → 文化事业建设费申报。仅就广告服务、娱乐服务销售额计征（费率 3%），无应税销售额可零申报。",
+    },
+    "water_fund": {
+        "name": "水利建设基金",
+        "freq": "quarter",
+        "guide": "电子税务局 → 税费申报及缴纳 → 地方水利建设基金申报。部分省份对销售收入按规定比例计征，享受小微免征政策的按期零申报。",
     },
     "disability_fund": {
         "name": "残疾人就业保障金",
@@ -298,6 +304,48 @@ def _period_end(cycle: str, period: str) -> Optional[date]:
     return None
 
 
+def _period_end_of(period: str) -> Optional[date]:
+    """按期间文本推断属期最后一天：2026-Q3 / 2026-09 / 2026。"""
+    text = (period or "").strip().upper()
+    if len(text) == 4 and text.isdigit():
+        return _period_end("year", text)
+    if "-Q" in text:
+        return _period_end("quarter", text)
+    if len(text) == 7 and text[4] == "-" and text[5:].isdigit():
+        return _period_end("month", text)
+    return None
+
+
+def period_before_book_start(
+    period: str,
+    due: date,
+    onboard: Optional[date],
+    *,
+    explicit_start: Optional[date] = None,
+) -> bool:
+    """该征期是否属于账套启用前的期间。
+
+    两个口径取并集：
+    - 截止日早于启用日：启用前就已经过期，不可能在本账套补办；
+    - 属期结束日早于显式启用日：属期整体在启用前（如 10/1 启用时的 2026-Q3），
+      即使截止日因节假日顺延落在启用之后，也不该占用本账套的申报待办。
+
+    第二条只在主体档案显式填写 startDate 时生效。仅靠 created_at 兜底的老账套
+    可能仍有建档前属期的真实申报义务（例如 7/8 建档、Q2 截止 7/15），继续按
+    截止日判断，避免误杀。
+
+    年度属期（如 2026）按 12/31 算，避免误伤工商年报、汇算清缴等跨年事项。
+    """
+    if onboard is None:
+        return False
+    if due < onboard:
+        return True
+    if explicit_start is None:
+        return False
+    period_end = _period_end_of(period)
+    return period_end is not None and period_end < explicit_start
+
+
 def _add_months(d: date, months: int) -> date:
     total = d.year * 12 + (d.month - 1) + months
     year, month = divmod(total, 12)
@@ -360,33 +408,48 @@ def compute_due_date_for_rule(
     return None
 
 
-async def _company_onboard_date(company_id: str) -> Optional[date]:
-    """征期物化起点，优先取记账起点（主体档案 startDate）。
+async def _company_start_info(company_id: str) -> tuple[Optional[date], Optional[date]]:
+    """返回 (征期物化起点, 显式账套启用日期)。
 
-    公司可能成立已久、近期才在系统建账套：用系统建档日（created_at）会把真实
-    存在的历史申报义务误判成「建档前」而跳过，导致该期申报事项无征期记录、无法标记办结。
+    物化起点优先取记账起点（主体档案 startDate），缺失时回退系统建档日
+    （created_at）。第二个值只在 startDate 显式填写时存在——用于区分
+    「用户声明的账套起点」与「只是开始用系统的日期」：
+    created_at 兜底的公司可能仍有建档前属期的真实申报义务，不能按属期结束日
+    一刀切；显式 startDate 才是账套的记账边界。
     """
     from db.models import Company
 
     async with session_scope() as session:
         row = await session.get(Company, company_id)
     if not row:
-        return None
+        return None, None
     raw = str((row.payload or {}).get("startDate") or "").strip()
     if raw:
         try:
-            return date.fromisoformat(raw[:10])
+            start = date.fromisoformat(raw[:10])
+            return start, start
         except ValueError:
             pass
     try:
-        return date.fromisoformat(str(row.created_at)[:10])
+        return date.fromisoformat(str(row.created_at)[:10]), None
     except ValueError:
-        return None
+        return None, None
+
+
+async def _company_onboard_date(company_id: str) -> Optional[date]:
+    """征期物化起点，优先取记账起点（主体档案 startDate）。"""
+    onboard, _ = await _company_start_info(company_id)
+    return onboard
 
 
 async def company_onboard_date(company_id: str) -> Optional[date]:
     """对外暴露建档日：差异对比要与征期物化用同一条截止口径。"""
     return await _company_onboard_date(company_id)
+
+
+async def company_start_info(company_id: str) -> tuple[Optional[date], Optional[date]]:
+    """对外暴露 (物化起点, 显式启用日期)，供差异对比复用同一口径。"""
+    return await _company_start_info(company_id)
 
 
 async def _waive_inapplicable_income_tax(company_id: str) -> int:
@@ -700,11 +763,13 @@ async def refresh_deadlines(company_id: str, year: Optional[int] = None) -> Dict
 
     期望表来自 `expected_schedule`：有税费种认定表就完全按认定表铺期间，
     没有则回落到内置清单（老公司行为不变）。
-    公司建档日之前已截止的期间不物化为待办；历史上已物化为 pending 的存量自动豁免
-    （waived），避免首次打开页面即出现「逾期 176 天」的假噪音。
+    公司建档日之前已截止的期间不物化为待办；属期整体在启账前、仅是截止日
+    因节假日顺延到启用后的期间（如 10/1 启用时的 2026-Q3）同样不物化；
+    历史上已物化为 pending 的存量自动豁免（waived），避免首次打开页面即出现
+    「逾期 176 天」的假噪音。
     """
     year = year or date.today().year
-    onboard_date = await _company_onboard_date(company_id)
+    onboard_date, explicit_start = await _company_start_info(company_id)
     entity_type = await company_entity_service.get_company_entity_type(company_id)
     cit_applicable = company_entity_service.pays_corporate_income_tax(entity_type)
     if cit_applicable:
@@ -725,10 +790,18 @@ async def refresh_deadlines(company_id: str, year: Optional[int] = None) -> Dict
             )
         ).scalars().all()
         existing = {(row.tax_kind, row.period): row for row in rows}
+        pre_book_keys = {
+            key
+            for key, due in items.items()
+            if period_before_book_start(
+                key[1], due, onboard_date, explicit_start=explicit_start
+            )
+        }
         for (tax_kind, period), due in items.items():
             row = existing.get((tax_kind, period))
-            if onboard_date and due < onboard_date:
-                # 建档前已截止的期间：不再新建；此前误物化的 pending 存量自动豁免
+            if (tax_kind, period) in pre_book_keys:
+                # 启用前已截止、或属期整体在启用前的期间：不再新建；
+                # 此前误物化的 pending 存量自动豁免
                 if row is not None and row.status == "pending":
                     row.status = "waived"
                     row.filed_evidence = {
@@ -754,10 +827,16 @@ async def refresh_deadlines(company_id: str, year: Optional[int] = None) -> Dict
                 )
             )
             created += 1
-        # 工资表没读到不等于没人交社保：此时不动社保行，否则一次读取失败会把待办全部豁免
-        reconcilable = existing if schedule["socialSignalOk"] else {
-            key: row for key, row in existing.items() if key[0] != "social_insurance"
+        # 启用前期间不参与周期校准：否则历史上因周期切换豁免的 Q3 会被
+        # _reconcile_rows 先恢复成 pending，白跑一次 refresh 才再次豁免。
+        reconcilable = {
+            key: row for key, row in existing.items() if key not in pre_book_keys
         }
+        # 工资表没读到不等于没人交社保：此时不动社保行，否则一次读取失败会把待办全部豁免
+        if not schedule["socialSignalOk"]:
+            reconcilable = {
+                key: row for key, row in reconcilable.items() if key[0] != "social_insurance"
+            }
         auto_waived += _reconcile_rows(reconcilable, items, schedule["source"])
 
     return {
@@ -782,6 +861,7 @@ async def obligations_for_month(company_id: str, month: str) -> Dict[str, Any]:
     结账向导要回答的是"我这个月结完，接下来该报什么"，而不是"这个月有什么税"。
     因此按**申报期间**归集：季报税种显示覆盖该月的季度，月报税种显示该月。
     期间来源是 `expected_schedule`——认定表里没有的税种不会出现在这里。
+    账套启用前已结束的属期不算本期义务（与征期物化同一口径）。
     """
     try:
         year, month_no = int(month[:4]), int(month[5:7])
@@ -791,6 +871,7 @@ async def obligations_for_month(company_id: str, month: str) -> Dict[str, Any]:
     quarter_period = f"{year}-Q{quarter}"
 
     schedule = await expected_schedule(company_id, year)
+    onboard, explicit_start = await company_start_info(company_id)
     async with session_scope() as session:
         rows = (
             await session.execute(
@@ -805,6 +886,8 @@ async def obligations_for_month(company_id: str, month: str) -> Dict[str, Any]:
     records: list[Dict[str, Any]] = []
     for (tax_kind, period), due in schedule["items"].items():
         if not _covers_month(period, year, month_no):
+            continue
+        if period_before_book_start(period, due, onboard, explicit_start=explicit_start):
             continue
         meta = TAX_KINDS.get(tax_kind)
         if not meta:

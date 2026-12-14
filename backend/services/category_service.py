@@ -30,13 +30,14 @@ _DIRECTION_MAP = {
     "股东垫付报销": "owner_transfer", "员工垫付报销": "owner_transfer",
     "其他应收款": "owner_transfer", "其他应付款": "owner_transfer", "往来款": "owner_transfer",
     "老板投入": "owner_transfer", "老板垫付": "owner_transfer", "老板取现": "owner_transfer",
-    "微信支付结算": "owner_transfer", "支付宝结算": "owner_transfer", "平台提现结算": "owner_transfer",
+    "微信支付结算": "owner_transfer", "支付宝结算": "owner_transfer",
+    "其他平台结算": "owner_transfer", "平台提现结算": "owner_transfer",
 
     # ── 支出类（不在以上两组的全部默认为支出）──
 }
 
 # 可在多个方向下使用的科目（校验时不强制方向）
-_ANY_DIRECTION_CATEGORIES = {"股东垫付", "员工垫付", "微信支付结算", "支付宝结算", "平台提现结算"}
+_ANY_DIRECTION_CATEGORIES = {"股东垫付", "员工垫付", "微信支付结算", "支付宝结算", "其他平台结算", "平台提现结算"}
 
 _DEFAULT_SORT = {
     "income": 0, "owner_transfer": 100, "expense": 200,

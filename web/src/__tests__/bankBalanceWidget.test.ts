@@ -41,21 +41,46 @@ async function mountWidget() {
 }
 
 describe('BankBalanceWidget business widget', () => {
-  it('renders bank balance from the latest statement and shows reconciled status', async () => {
+  it('renders single-account bank balance and reconciled status cleanly', async () => {
     vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
-      if (url === '/api/bank/statements') {
+      if (url === '/api/bank/cash-accounts-summary') {
         return {
-          items: [
-            { id: 's1', transaction_date: '2026-11-01', balance: 50000, amount: 10000 },
-            { id: 's2', transaction_date: '2026-11-05', balance: 128450.5, amount: 78450.5 },
+          month: '2026-11',
+          totalBookBalance: 128450.5,
+          bankTotalBookBalance: 128450.5,
+          bankTotalActualBalance: 128450.5,
+          unassignedBankBookBalance: 0,
+          inTransitBalance: 0,
+          otherClearingBalance: 0,
+          unmatchedBankCount: 0,
+          allBankReconciled: true,
+          hasBankStatements: true,
+          latestBankDate: '2026-11-05',
+          isMultiBankAccount: false,
+          alipayConfigured: false,
+          wechatConfigured: false,
+          accounts: [
+            {
+              id: 'ba-1',
+              kind: 'bank',
+              accountCode: '1002',
+              name: '招行基本户',
+              subLabel: '基本户',
+              bankName: '招商银行',
+              accountNoLast4: '5719',
+              accountType: 'basic',
+              isDefault: true,
+              isActive: true,
+              hasStatements: true,
+              bookBalance: 128450.5,
+              actualBalance: 128450.5,
+              difference: 0,
+              reconciled: true,
+              flowBalanced: true,
+              unmatchedCount: 0,
+              pendingReviewCount: 0,
+            },
           ],
-        }
-      }
-      if (url === '/api/bank/difference') {
-        return {
-          bank_only_count: 0,
-          book_only_count: 0,
-          balance_reconciliation: { fully_reconciled: true, bank_closing_balance: 128450.5 },
         }
       }
       return {}
@@ -68,26 +93,127 @@ describe('BankBalanceWidget business widget', () => {
     expect(wrapper.text()).toContain('128,450.50')
     expect(wrapper.text()).toContain('账银已对齐')
 
-    // 点击卡片直达 /bank
     await wrapper.trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/bank')
   })
 
-  it('shows warning status when there are unmatched statements', async () => {
+  it('sums multi-bank accounts and shows Enterprise Alipay breakdown without picking only latest statement', async () => {
     vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
-      if (url === '/api/bank/statements') {
+      if (url === '/api/bank/cash-accounts-summary') {
         return {
-          items: [
-            { id: 's1', transaction_date: '2026-11-01', balance: 90000, amount: 20000 },
+          month: '2026-11',
+          totalBookBalance: 165000,
+          bankTotalBookBalance: 150000,
+          bankTotalActualBalance: 150000,
+          unassignedBankBookBalance: 0,
+          inTransitBalance: 0,
+          otherClearingBalance: 0,
+          unmatchedBankCount: 0,
+          allBankReconciled: true,
+          hasBankStatements: true,
+          latestBankDate: '2026-11-28',
+          isMultiBankAccount: true,
+          alipayConfigured: true,
+          wechatConfigured: false,
+          accounts: [
+            {
+              id: 'ba-1',
+              kind: 'bank',
+              accountCode: '1002',
+              name: '招行基本户',
+              isActive: true,
+              hasStatements: true,
+              bookBalance: 100000,
+              actualBalance: 100000,
+              difference: 0,
+              reconciled: true,
+              flowBalanced: true,
+              unmatchedCount: 0,
+              pendingReviewCount: 0,
+            },
+            {
+              id: 'ba-2',
+              kind: 'bank',
+              accountCode: '1002',
+              name: '工行一般户',
+              isActive: true,
+              hasStatements: true,
+              bookBalance: 50000,
+              actualBalance: 50000,
+              difference: 0,
+              reconciled: true,
+              flowBalanced: true,
+              unmatchedCount: 0,
+              pendingReviewCount: 0,
+            },
+            {
+              id: 'platform:alipay',
+              kind: 'alipay',
+              accountCode: '1012002',
+              name: '企业支付宝',
+              isActive: true,
+              hasStatements: true,
+              bookBalance: 15000,
+              actualBalance: 15000,
+              difference: 0,
+              reconciled: true,
+              flowBalanced: true,
+              unmatchedCount: 0,
+              pendingReviewCount: 0,
+            },
           ],
         }
       }
-      if (url === '/api/bank/difference') {
+      return {}
+    })
+
+    const { wrapper } = await mountWidget()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('资金账户余额')
+    expect(wrapper.text()).toContain('165,000.00')
+    expect(wrapper.text()).toContain('招行基本户')
+    expect(wrapper.text()).toContain('工行一般户')
+    expect(wrapper.text()).toContain('企业支付宝')
+    expect(wrapper.text()).toContain('各户已平')
+  })
+
+  it('shows warning status when there are unmatched statements', async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/api/bank/cash-accounts-summary') {
         return {
-          bank_only_count: 2,
-          book_only_count: 1,
-          balance_reconciliation: { fully_reconciled: false, bank_closing_balance: 90000 },
+          month: '2026-11',
+          totalBookBalance: 90000,
+          bankTotalBookBalance: 90000,
+          bankTotalActualBalance: 90000,
+          unassignedBankBookBalance: 0,
+          inTransitBalance: 0,
+          otherClearingBalance: 0,
+          unmatchedBankCount: 3,
+          allBankReconciled: false,
+          hasBankStatements: true,
+          latestBankDate: '2026-11-01',
+          isMultiBankAccount: false,
+          alipayConfigured: false,
+          wechatConfigured: false,
+          accounts: [
+            {
+              id: 'ba-1',
+              kind: 'bank',
+              accountCode: '1002',
+              name: '默认对公账户',
+              isActive: true,
+              hasStatements: true,
+              bookBalance: 90000,
+              actualBalance: 90000,
+              difference: 0,
+              reconciled: false,
+              flowBalanced: true,
+              unmatchedCount: 3,
+              pendingReviewCount: 0,
+            },
+          ],
         }
       }
       return {}

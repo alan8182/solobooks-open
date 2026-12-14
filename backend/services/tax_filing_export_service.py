@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Literal
 from zoneinfo import ZoneInfo
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from services.account_mapper import get_voucher_hint
 from services.account_service import get_user_profile
 from services.opening_balance_service import (
@@ -34,7 +36,13 @@ EXPORT_DIR = BACKEND_DIR / "data" / "tax_exports"
 # 贷方性质科目：累计折旧/摊销 + 损益收入类（《小企业会计准则》5xxx 收入段）
 CREDIT_NATURE_CODES = {"1602", "1702", "5001", "5051", "5111", "5301"}
 CREDIT_NATURE_PREFIXES = tuple(CREDIT_NATURE_CODES)
-CASH_ACCOUNT_CODES = {"1001", "1002", "1012001", "1012002", "1012003", "1012"}
+CASH_ACCOUNT_CODES = {"1001", "1002", "1012001", "1012002", "1012003", "1012099", "1012"}
+CASH_ACCOUNT_PREFIXES = ("1001", "1002", "1012")
+
+
+def is_cash_account_code(code: Any) -> bool:
+    """所有库存现金(1001*)、银行存款(1002*)、其他货币资金(1012*)一律归入货币资金。"""
+    return str(code or "").startswith(CASH_ACCOUNT_PREFIXES)
 
 
 @dataclass
@@ -454,12 +462,12 @@ def _cash_map(entries: list[dict[str, Any]], start: date, end: date, opening_cas
         voucher = _voucher_for_entry(entry)
         cash_debit = sum(
             (money(line.get("amount") or ZERO) for line in voucher.get("debit", [])
-             if str(line.get("accountCode") or "") in CASH_ACCOUNT_CODES),
+             if is_cash_account_code(line.get("accountCode"))),
             ZERO,
         )
         cash_credit = sum(
             (money(line.get("amount") or ZERO) for line in voucher.get("credit", [])
-             if str(line.get("accountCode") or "") in CASH_ACCOUNT_CODES),
+             if is_cash_account_code(line.get("accountCode"))),
             ZERO,
         )
         net_cash = _d2(cash_debit - cash_credit)
@@ -470,7 +478,7 @@ def _cash_map(entries: list[dict[str, Any]], start: date, end: date, opening_cas
             str(line.get("accountCode") or "")
             for side in ("debit", "credit")
             for line in voucher.get(side, [])
-            if str(line.get("accountCode") or "") not in CASH_ACCOUNT_CODES
+            if not is_cash_account_code(line.get("accountCode"))
         }
         category = str(entry.get("category") or "")
         if any(code.startswith(("5001", "5051")) for code in counterpart_codes):
@@ -545,7 +553,7 @@ def _build_balance_rows(current: Dict[str, Decimal], opening: Dict[str, Decimal]
         if include_profit:
             retained = _d2(retained + _net_profit(profit_ytd))
         out = {
-            "cash": _sum_codes(src, CASH_ACCOUNT_CODES),
+            "cash": _sum_prefix(src, *CASH_ACCOUNT_PREFIXES),
             "short_investment": _sum_codes(src, ["1101"]),
             "notes_receivable": _sum_codes(src, ["1121"]),
             "accounts_receivable": _sum_codes(src, ["1122"]),
@@ -622,30 +630,42 @@ async def build_statement_data(
     period_type: PeriodType,
     *,
     include_drafts: bool = False,
+    session: AsyncSession | None = None,
 ) -> StatementData:
     period_range = parse_period(period, period_type)
     profile = await get_user_profile(user_id)
     company = (profile or {}).get("current_company") or {}
-    async with session_scope() as session:
-        await ensure_tenant(session, company_id, user_id)
+
+    async def _load(s: AsyncSession):
+        await ensure_tenant(s, company_id, user_id)
         entries = await journal_entries_for_reports(
-            session, company_id, include_drafts=include_drafts,
+            s, company_id, include_drafts=include_drafts,
         )
         opening_items = await get_opening_balances(
             company_id,
             period_range.start.year,
-            session=session,
+            session=s,
         )
         year_start_items, year_start_known = await get_year_start_balances(
             company_id,
             period_range.start.year,
-            session=session,
+            session=s,
         )
         opening_partner_items = await get_opening_partner_balances(
             company_id,
             period_range.start.year,
-            session=session,
+            session=s,
         )
+        return entries, opening_items, year_start_items, year_start_known, opening_partner_items
+
+    # 调用方已在事务里时复用同一 session：SQLite 下另开连接读会与写事务
+    # 互相锁死（database is locked），且报表与调用方也应在同一快照里。
+    if session is not None:
+        entries, opening_items, year_start_items, year_start_known, opening_partner_items = await _load(session)
+    else:
+        async with session_scope() as own_session:
+            entries, opening_items, year_start_items, year_start_known, opening_partner_items = await _load(own_session)
+
     return build_statement_data_from_entries(
         entries,
         opening_items,
@@ -723,8 +743,8 @@ def build_statement_data_from_entries(
     balance_period_opening, _ = _build_balance_rows(period_opening, opening, profit_before_period)
     # 现金流量表的起算现金只能是账套里的期初金额（建账时点），不能跟着报表年初列走：
     # 账套之前没有分录，用建账期初 + 建账后流水才与期末货币资金对得上。
-    opening_cash = _sum_codes(opening, CASH_ACCOUNT_CODES)
-    period_opening_cash = _sum_codes(period_opening, CASH_ACCOUNT_CODES)
+    opening_cash = _sum_prefix(opening, *CASH_ACCOUNT_PREFIXES)
+    period_opening_cash = _sum_prefix(period_opening, *CASH_ACCOUNT_PREFIXES)
     data = StatementData(
         company_name=str(company.get("name") or ""),
         tax_id=str(company.get("taxId") or ""),

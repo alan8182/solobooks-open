@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -56,11 +57,20 @@ class IndustryTemplateConfig(BaseModel):
     )
     modules: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    cost_keywords: list[str] = Field(default_factory=list, alias="costKeywords")
+    classification_prompt: str = Field(
+        default="", max_length=2000, alias="classificationPrompt"
+    )
 
-    @field_validator("modules", "notes")
+    @field_validator("modules", "notes", "cost_keywords")
     @classmethod
     def normalize_text_list(cls, values: list[str]) -> list[str]:
         return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+
+    @field_validator("classification_prompt", mode="before")
+    @classmethod
+    def strip_classification_prompt(cls, value: Any) -> str:
+        return str(value or "").strip()
 
 
 class IndustryTemplateValues(BaseModel):
@@ -92,12 +102,49 @@ def _load_seed_items() -> list[dict[str, Any]]:
     return items if isinstance(items, list) else []
 
 
+@lru_cache(maxsize=1)
+def _seed_config_by_code() -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for item in _load_seed_items():
+        code = str(item.get("code") or "").strip()
+        if code:
+            result[code] = _normalize_config(item.get("config"))
+    return result
+
+
 def _normalize_config(config: Any) -> dict[str, Any]:
     parsed = IndustryTemplateConfig.model_validate(config or {})
     return parsed.model_dump(by_alias=True)
 
 
+def _with_system_seed_defaults(
+    code: str,
+    config: dict[str, Any],
+    *,
+    is_system: bool,
+    version: int,
+) -> dict[str, Any]:
+    """系统模板在管理员未改动前（version=1）回落展示种子里的成本关键词与口诀，零写库副作用。"""
+    if not is_system or int(version or 1) != 1:
+        return config
+    seed = _seed_config_by_code().get(code)
+    if not seed:
+        return config
+    merged = dict(config)
+    if not merged.get("costKeywords") and seed.get("costKeywords"):
+        merged["costKeywords"] = list(seed["costKeywords"])
+    if not merged.get("classificationPrompt") and seed.get("classificationPrompt"):
+        merged["classificationPrompt"] = str(seed["classificationPrompt"])
+    return merged
+
+
 def serialize_template(template: IndustryTemplate) -> dict[str, Any]:
+    config = _with_system_seed_defaults(
+        template.code,
+        _normalize_config(template.config),
+        is_system=bool(template.is_system),
+        version=int(template.version or 1),
+    )
     return {
         "id": template.id,
         "code": template.code,
@@ -110,7 +157,7 @@ def serialize_template(template: IndustryTemplate) -> dict[str, Any]:
         "enabled": bool(template.enabled),
         "sortOrder": int(template.sort_order or 0),
         "version": int(template.version or 1),
-        "config": _normalize_config(template.config),
+        "config": config,
         "isSystem": bool(template.is_system),
         "createdBy": template.created_by or "",
         "createdAt": template.created_at.isoformat() if template.created_at else None,
@@ -379,3 +426,78 @@ def account_presets(template: IndustryTemplate | None) -> Iterable[dict[str, Any
         return ()
     config = _normalize_config(template.config)
     return tuple(config.get("accountPresets") or ())
+
+
+async def get_company_classification_guide(company_id: str) -> dict[str, Any]:
+    """读取公司所属行业与成本归类口诀（纯只读，异常安全降级为空配置）。"""
+    empty: dict[str, Any] = {
+        "industryName": "",
+        "industryCode": "",
+        "costKeywords": [],
+        "classificationPrompt": "",
+    }
+    if not str(company_id or "").strip():
+        return empty
+
+    industry_name = ""
+    industry_code = ""
+    template: IndustryTemplate | None = None
+    try:
+        async with session_scope() as session:
+            company = await session.get(Company, company_id)
+            if company is None:
+                return empty
+            payload = company.payload or {}
+            industry_code = str(
+                payload.get("industryCode") or payload.get("industryTemplateCode") or ""
+            ).strip()
+            industry_name = str(payload.get("industry") or "").strip()
+            template = await find_template(
+                session,
+                code=industry_code,
+                name=industry_name if not industry_code else "",
+                require_enabled=False,
+            )
+    except Exception:
+        template = None
+
+    if template is not None:
+        resolved = _with_system_seed_defaults(
+            template.code,
+            _normalize_config(template.config),
+            is_system=bool(template.is_system),
+            version=int(template.version or 1),
+        )
+        return {
+            "industryName": template.name or industry_name,
+            "industryCode": template.code or industry_code,
+            "costKeywords": list(resolved.get("costKeywords") or ()),
+            "classificationPrompt": str(resolved.get("classificationPrompt") or ""),
+        }
+
+    if industry_code or industry_name:
+        seed_items = _load_seed_items()
+        seed_match = next(
+            (
+                item
+                for item in seed_items
+                if (industry_code and item.get("code") == industry_code)
+                or (not industry_code and industry_name and item.get("name") == industry_name)
+            ),
+            None,
+        )
+        if seed_match:
+            resolved = _normalize_config(seed_match.get("config"))
+            return {
+                "industryName": str(seed_match.get("name") or industry_name),
+                "industryCode": str(seed_match.get("code") or industry_code),
+                "costKeywords": list(resolved.get("costKeywords") or ()),
+                "classificationPrompt": str(resolved.get("classificationPrompt") or ""),
+            }
+
+    return {
+        "industryName": industry_name,
+        "industryCode": industry_code,
+        "costKeywords": [],
+        "classificationPrompt": "",
+    }

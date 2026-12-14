@@ -9,7 +9,6 @@ import { defineComponent, h, nextTick } from 'vue'
 import { NMessageProvider, NSelect } from 'naive-ui'
 import InvoiceImportDrawer from '@/pages/invoice/InvoiceImportDrawer.vue'
 import {
-  INVOICE_PAYER_OPTIONS,
   hasUnnamedEmployeePayer,
   initialInvoicePayer,
   invoiceCategoryPayload,
@@ -109,12 +108,6 @@ async function mountAtPreview(validRows: Array<Record<string, unknown>> = [TENCE
   return { wrapper, drawer }
 }
 
-function payerSelect(drawer: any) {
-  return drawer.findAllComponents(NSelect).find(
-    (select: any) => select.props('options') === INVOICE_PAYER_OPTIONS,
-  )
-}
-
 async function clickImport(wrapper: any) {
   const button = wrapper.findAll('button').find((item: any) => item.text().includes('确认导入'))
   expect(button).toBeTruthy()
@@ -146,57 +139,103 @@ describe('invoice import payer helpers', () => {
   })
 })
 
-describe('InvoiceImportDrawer 付款方确认', () => {
+describe('InvoiceImportDrawer 预览精简与导航', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('shows a payer column defaulting to company account and imports boss advance', async () => {
-    const { wrapper, drawer } = await mountAtPreview()
+  it('hides category and payer columns, formats date, and tucks invoice number under counterparty', async () => {
+    const { wrapper } = await mountAtPreview([
+      {
+        invoice_number: '26332000008563139806',
+        invoice_date: '2026-10-06 22:52:23',
+        seller_name: '深圳市得同保险代理有限公司',
+        item_name: '*经纪代理服务*保险代理服务',
+        total_amount: 8794.3,
+        amount: 8296.51,
+        direction: 'expense',
+        suggestedCategory: '',
+        suggestedCategoryReason: '',
+      },
+    ])
 
-    expect(wrapper.text()).toContain('付款方')
-    const select = payerSelect(drawer)
-    expect(select).toBeTruthy()
-    expect(select!.props('value')).toBe('company_account')
+    const headers = wrapper.findAll('th').map((th) => th.text())
+    expect(headers).toEqual(['开票日期', '对方单位', '价税合计', '方向', '操作'])
+    expect(wrapper.text()).not.toContain('付款方')
+    expect(wrapper.text()).not.toContain('未匹配到品名规则')
+    expect(wrapper.findAll('input')).toHaveLength(0)
 
-    select!.vm.$emit('update:value', 'boss_personal')
-    await flush()
-    expect((drawer.vm as any).classifiedRows[0]._payer.kind).toBe('boss_personal')
+    expect(wrapper.text()).toContain('2026-10-06')
+    expect(wrapper.text()).not.toContain('22:52:23')
+    expect(wrapper.text()).toContain('深圳市得同保险代理有限公司')
+    expect(wrapper.text()).toContain('*经纪代理服务*保险代理服务')
+    expect(wrapper.text()).toContain('票号 …139806')
+    expect(wrapper.find('[title="26332000008563139806"]').exists()).toBe(true)
 
     await clickImport(wrapper)
-
     expect(invoiceApi.importInvoices).toHaveBeenCalledTimes(1)
-    const [rows] = vi.mocked(invoiceApi.importInvoices).mock.calls[0]
-    expect(rows[0].payer).toBe('boss_personal')
+    const [rows, classify] = vi.mocked(invoiceApi.importInvoices).mock.calls[0]
+    expect('category' in rows[0]).toBe(false)
+    expect(classify).toBe(true)
   })
 
-  it('imports employee advance with the chosen employee name', async () => {
-    const { wrapper, drawer } = await mountAtPreview()
+  it('drops prior category suggestion when direction changes in preview', async () => {
+    const { wrapper, drawer } = await mountAtPreview([
+      {
+        ...TENCENT_ROW,
+        category: '',
+        suggestedCategory: '信息技术服务费',
+        suggestedCategoryReason: '按品名建议',
+        direction: 'expense',
+      },
+    ])
 
-    payerSelect(drawer)!.vm.$emit('update:value', 'employee_personal')
-    await flush()
-
-    const employeeSelect = drawer
-      .findAllComponents(NSelect)
-      .find((select: any) => select.props('placeholder') === '选择垫付员工')
-    expect(employeeSelect).toBeTruthy()
-    employeeSelect!.vm.$emit('update:value', '张三')
+    const directionSelect = drawer.findAllComponents(NSelect).find((select: any) =>
+      Array.isArray(select.props('options')) &&
+      select.props('options').some((opt: any) => opt.value === 'income'),
+    )
+    expect(directionSelect).toBeTruthy()
+    directionSelect!.vm.$emit('update:value', 'income')
     await flush()
 
     await clickImport(wrapper)
-
     const [rows] = vi.mocked(invoiceApi.importInvoices).mock.calls[0]
-    expect(rows[0].payer).toBe('employee_personal:张三')
+    expect(rows[0].direction).toBe('income')
+    expect('category' in rows[0]).toBe(false)
   })
 
-  it('blocks import when employee advance has no person selected', async () => {
-    const { wrapper, drawer } = await mountAtPreview()
-
-    payerSelect(drawer)!.vm.$emit('update:value', 'employee_personal')
+  it('returns to upload from openWithRows preview and to mapping from excel preview', async () => {
+    const excel = await mountAtPreview()
+    const backFromExcel = excel.wrapper.findAll('button').find((btn) => btn.text().includes('返回上一步'))
+    expect(backFromExcel).toBeTruthy()
+    await backFromExcel!.trigger('click')
     await flush()
-    await clickImport(wrapper)
+    expect(excel.wrapper.text()).toContain('确认数据列映射')
 
-    expect(invoiceApi.importInvoices).not.toHaveBeenCalled()
+    vi.mocked(invoiceApi.parseInvoiceRows).mockResolvedValue({
+      valid: [TENCENT_ROW],
+      errors: [],
+      total: 1,
+      valid_count: 1,
+    })
+    const xmlWrapper = mount(withProvider(), {
+      global: {
+        stubs: {
+          SoloDrawer: { template: '<div class="solo-drawer-stub"><slot /></div>' },
+          FileDropzone: { template: '<div class="file-dropzone-stub" />' },
+        },
+      },
+    })
+    await flush()
+    const drawer = xmlWrapper.findComponent(InvoiceImportDrawer)
+    await (drawer.vm as any).openWithRows([TENCENT_ROW])
+    await flush()
+
+    const backFromXml = xmlWrapper.findAll('button').find((btn) => btn.text().includes('返回上一步'))
+    expect(backFromXml).toBeTruthy()
+    await backFromXml!.trigger('click')
+    await flush()
+    expect(xmlWrapper.text()).toContain('导入说明')
   })
 })
 

@@ -1,6 +1,7 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -23,6 +24,7 @@ import {
   createCompanyInvitation,
   fetchCompanyInvitations,
   fetchCompanyMembers,
+  leaveCompany,
   removeCompanyMember,
   revokeCompanyInvitation,
   updateCompanyMember,
@@ -38,6 +40,7 @@ import {
 } from '@/utils/permissions'
 
 const message = useMessage()
+const router = useRouter()
 const authStore = useAuthStore()
 
 const loading = ref(false)
@@ -45,6 +48,9 @@ const members = ref<CompanyMemberItem[]>([])
 const invitations = ref<CompanyInvitationItem[]>([])
 const postingPolicy = ref<PostingPolicy>('owner_self_post')
 const policySaving = ref(false)
+const busyUserId = ref<string | null>(null)
+const busyInviteId = ref<string | null>(null)
+const leaving = ref(false)
 
 const companyId = computed(() => authStore.currentCompanyId || '')
 const companyName = computed(() => authStore.currentCompany?.name || '当前企业')
@@ -184,48 +190,75 @@ async function copyInviteUrl() {
 }
 
 async function handleRevokeInvite(inv: CompanyInvitationItem) {
-  if (!companyId.value) return
+  if (!companyId.value || busyInviteId.value) return
+  busyInviteId.value = inv.id
   try {
     await revokeCompanyInvitation(companyId.value, inv.id)
     message.success('已撤销该邀请')
     await loadData()
   } catch (err) {
     message.error(apiErrorMessage(err, '撤销失败'))
+  } finally {
+    busyInviteId.value = null
   }
 }
 
 // ── 成员角色与状态管理 ──
 async function handleChangeRole(member: CompanyMemberItem, role: Exclude<CompanyRole, 'owner'>) {
-  if (!companyId.value || member.role === role) return
+  if (!companyId.value || member.role === role || busyUserId.value) return
+  busyUserId.value = member.userId
   try {
     await updateCompanyMember(companyId.value, member.userId, { role })
     message.success(`已调整为「${ROLE_LABELS[role]}」`)
     await loadData()
   } catch (err) {
     message.error(apiErrorMessage(err, '调整角色失败'))
+  } finally {
+    busyUserId.value = null
   }
 }
 
 async function handleToggleStatus(member: CompanyMemberItem) {
-  if (!companyId.value) return
+  if (!companyId.value || busyUserId.value) return
   const nextStatus = member.status === 'active' ? 'disabled' : 'active'
+  busyUserId.value = member.userId
   try {
     await updateCompanyMember(companyId.value, member.userId, { status: nextStatus })
     message.success(nextStatus === 'disabled' ? '已停用该成员访问权限' : '已恢复该成员访问权限')
     await loadData()
   } catch (err) {
     message.error(apiErrorMessage(err, '更新成员状态失败'))
+  } finally {
+    busyUserId.value = null
   }
 }
 
 async function handleRemoveMember(member: CompanyMemberItem) {
-  if (!companyId.value) return
+  if (!companyId.value || busyUserId.value) return
+  busyUserId.value = member.userId
   try {
     await removeCompanyMember(companyId.value, member.userId)
-    message.success('已移出该成员')
+    message.success('已取消该成员授权')
     await loadData()
   } catch (err) {
-    message.error(apiErrorMessage(err, '移出失败'))
+    message.error(apiErrorMessage(err, '取消授权失败'))
+  } finally {
+    busyUserId.value = null
+  }
+}
+
+async function handleLeaveCompany() {
+  if (!companyId.value || isOwner.value || leaving.value) return
+  leaving.value = true
+  try {
+    await leaveCompany(companyId.value)
+    await authStore.fetchProfile()
+    message.success('已退出该企业')
+    await router.push('/mine/companies')
+  } catch (err) {
+    message.error(apiErrorMessage(err, '退出企业失败'))
+  } finally {
+    leaving.value = false
   }
 }
 </script>
@@ -244,6 +277,17 @@ async function handleRemoveMember(member: CompanyMemberItem) {
           <template #icon><i class="ri-user-add-line" /></template>
           邀请成员
         </NButton>
+        <NPopconfirm
+          v-else-if="companyId"
+          positive-text="确认退出"
+          negative-text="取消"
+          @positive-click="handleLeaveCompany"
+        >
+          <template #trigger>
+            <NButton secondary type="error" :loading="leaving">退出该企业</NButton>
+          </template>
+          确定退出当前企业协作吗？退出后将立即失去该企业账套访问权，如需再次加入需由企业所有者重新邀请。
+        </NPopconfirm>
       </NSpace>
     </div>
 
@@ -298,16 +342,35 @@ async function handleRemoveMember(member: CompanyMemberItem) {
                 style="width: 112px"
                 :value="m.role === 'owner' ? 'accountant' : m.role"
                 :options="inviteRoleShortOptions"
+                :disabled="busyUserId === m.userId"
                 @update:value="(val) => handleChangeRole(m, val)"
               />
-              <NButton size="small" secondary @click="handleToggleStatus(m)">
+              <NButton
+                size="small"
+                secondary
+                :disabled="busyUserId === m.userId"
+                :loading="busyUserId === m.userId"
+                @click="handleToggleStatus(m)"
+              >
                 {{ m.status === 'active' ? '停用' : '启用' }}
               </NButton>
-              <NPopconfirm @positive-click="handleRemoveMember(m)">
+              <NPopconfirm
+                positive-text="确认取消授权"
+                negative-text="取消"
+                @positive-click="handleRemoveMember(m)"
+              >
                 <template #trigger>
-                  <NButton size="small" quaternary type="error">移出</NButton>
+                  <NButton
+                    size="small"
+                    quaternary
+                    type="error"
+                    :disabled="busyUserId === m.userId"
+                    :loading="busyUserId === m.userId"
+                  >
+                    取消授权
+                  </NButton>
                 </template>
-                确定移出该成员吗？移出后立即失去企业账套访问权，历史操作审计记录仍会保留。
+                确定取消该成员的授权吗？取消后将立即失去本企业账套访问权并从成员列表移除，其在本企业下的 MCP 令牌也会同步失效；历史操作审计记录仍会保留，如需再次协作需重新邀请。
               </NPopconfirm>
             </div>
           </div>
@@ -339,15 +402,25 @@ async function handleRemoveMember(member: CompanyMemberItem) {
                 <span v-if="inv.expiresAt">有效期至：{{ inv.expiresAt.slice(0, 10) }}</span>
               </div>
             </div>
-            <NButton
+            <NPopconfirm
               v-if="inv.status === 'pending'"
-              size="small"
-              secondary
-              type="warning"
-              @click="handleRevokeInvite(inv)"
+              positive-text="确认撤销"
+              negative-text="取消"
+              @positive-click="handleRevokeInvite(inv)"
             >
-              撤销邀请
-            </NButton>
+              <template #trigger>
+                <NButton
+                  size="small"
+                  secondary
+                  type="warning"
+                  :disabled="busyInviteId === inv.id"
+                  :loading="busyInviteId === inv.id"
+                >
+                  撤销邀请
+                </NButton>
+              </template>
+              确定撤销该邀请链接吗？撤销后受邀人将无法再通过此链接加入。
+            </NPopconfirm>
           </div>
         </div>
       </NCard>

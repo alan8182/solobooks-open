@@ -119,6 +119,7 @@ export interface UserProfile {
   current_company_id: string
   current_role?: CompanyRole | null
   current_posting_policy?: PostingPolicy
+  refreshed_access_token?: string | null
   /** 从其他代账转入且尚未完成期初建账时为 true，后端据此拦截业务数据导入与记账 */
   opening_balance_required?: boolean
   opening_balance_reason?: string | null
@@ -360,6 +361,8 @@ export interface Entry {
   accountCode?: string
   accountName?: string
   billingStatus?: string
+  /** 开票/单据结论（与银行对账 billingStatus=reconciled 解耦） */
+  invoiceTrackingStatus?: string
   invoiceType?: string
   invoiceNumber?: string
   merchant?: string
@@ -414,10 +417,12 @@ export interface EntryUpdateRequest {
   direction?: string
   category?: string
   billingStatus?: string
+  invoiceTrackingStatus?: string
   paymentStatus?: 'paid' | 'unpaid' | null
   accountCode?: string
   accountName?: string
   payer?: string
+  offsetAccountCode?: string
   invoiceType?: string
   invoiceNumber?: string
   buyerTaxId?: string
@@ -441,6 +446,10 @@ export interface EntryUpdateRequest {
   confirmRegenerateVoucher?: boolean
   /** 已过账凭证一键改付款去向时，由后端自动红冲原凭证并按新去向重记过账 */
   autoReverseRepost?: boolean
+  /** 原期间已关账时，用户确认按未来适用法补记到下一个开放期间 */
+  allowBackfill?: boolean
+  /** 跨期补记原因（allowBackfill 为 true 时必填） */
+  backfillReason?: string
 }
 
 export interface VoucherPreviewRequest {
@@ -449,6 +458,7 @@ export interface VoucherPreviewRequest {
   category?: string
   accountCode?: string
   accountName?: string
+  offsetAccountCode?: string
   /** 研发归集明细：分类为「研发支出-费用化支出」时必须一并传入，预览才不会被后端拒绝。 */
   rdProjectId?: string
   rdExpenseType?: RdExpenseType

@@ -2425,6 +2425,19 @@ class TestBankReconciliation:
                                  "credit": [{"accountCode": credit, "amount": value}]},
             })
 
+    async def _insert_huilaimi_order(self, company_id, order_no, amount=5, fee=0.05, occur_date="2026-07-14"):
+        for suffix, direction, value, debit, credit in [
+            ("income", "income", amount, "1012099", "5001"),
+            ("fee", "expense", fee, "5603002", "1012099"),
+        ]:
+            await self._insert_entry(company_id, {
+                "id": f"{order_no}-{suffix}", "source": "huilaimi_bill", "platform_order_no": order_no,
+                "title": suffix, "category": "主营业务收入" if direction == "income" else "银行及金融手续费",
+                "direction": direction, "amount": value, "occurDate": occur_date,
+                "voucherLines": {"debit": [{"accountCode": debit, "amount": value}],
+                                 "credit": [{"accountCode": credit, "amount": value}]},
+            })
+
     @pytest.mark.asyncio
     async def test_bank_new_entry_attaches_statement_counterparty_to_3001(self, temp_bank_db):
         """银行流水确认生成实收资本时，必须把「(对方: 何静谷)」挂成股东辅助核算。
@@ -2519,6 +2532,58 @@ class TestBankReconciliation:
         assert set(suggestions[0]["matchedEntryIds"]) == {"ali-order-income", "ali-order-fee"}
         assert (await self._statement_row("ali-suggest"))["matched_entry_id"] is None
         assert "billingStatus" not in await self._entry_payload("ali-order-income")
+
+    @pytest.mark.asyncio
+    async def test_huilaimi_settlement_suggests_group_without_llm_or_writes(self, temp_bank_db, monkeypatch):
+        """汇来米/合利宝结算到账要认出 1012099 原收入/手续费并合并核销，不能当新收入。"""
+        from services.bank_service import ai_suggest_matches, import_statements_json
+        from services import llm
+
+        company_id = "c-hui-group-suggestion"
+        await self._insert_huilaimi_order(company_id, "hui-order")
+        await import_statements_json(company_id, [{
+            "transaction_date": "2026-07-15",
+            "description": "小额普通 | 附言: 汇来米结算款 (对方: 广州合利宝支付科技有限公司)",
+            "amount": 4.95,
+        }], "hui-suggest")
+
+        def unexpected_llm(*args, **kwargs):
+            raise AssertionError("汇来米结算流水不得被当成新收入分类")
+        monkeypatch.setattr(llm, "safe_chat_text_json", unexpected_llm)
+        suggestions = await ai_suggest_matches(company_id)
+        assert len(suggestions) == 1
+        assert suggestions[0]["type"] == "match"
+        assert suggestions[0]["rule"] == "huilaimi_detail_match"
+        assert set(suggestions[0]["matchedEntryIds"]) == {"hui-order-income", "hui-order-fee"}
+        assert (await self._statement_row("hui-suggest"))["matched_entry_id"] is None
+        assert "billingStatus" not in await self._entry_payload("hui-order-income")
+
+    @pytest.mark.asyncio
+    async def test_huilaimi_settlement_rejects_duplicate_new_entry(self, temp_bank_db):
+        """汇来米账单已入账后，把到账流水再记成主营业务收入必须被拦下。"""
+        from fastapi import HTTPException
+        from deps.auth import AuthContext
+        from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+        from services.bank_service import import_statements_json
+
+        company_id = "c-hui-duplicate-guard"
+        await self._insert_huilaimi_order(company_id, "hui-original")
+        await import_statements_json(company_id, [{
+            "transaction_date": "2026-07-15",
+            "description": "汇来米结算款 (对方: 广州合利宝支付科技有限公司)",
+            "amount": 4.95,
+        }], "hui-guard")
+        stmt = await self._statement_row("hui-guard")
+        ctx = AuthContext(user_id="u-bank-test", company_id=company_id)
+        with pytest.raises(HTTPException) as exc:
+            await confirm_suggestion(ConfirmSuggestionRequest(
+                statement_id=stmt["id"], type="new",
+                new_entry={"title": "银行入账", "amount": 4.95, "direction": "income",
+                           "category": "主营业务收入", "occurDate": "2026-07-15"},
+            ), ctx)
+        assert exc.value.status_code == 409
+        assert exc.value.detail["code"] == "EXISTING_WECHAT_ENTRIES"
+        assert set(exc.value.detail["candidateEntryGroups"][0]) == {"hui-original-income", "hui-original-fee"}
 
     @pytest.mark.asyncio
     async def test_alipay_settlement_rejects_duplicate_new_entry(self, temp_bank_db):

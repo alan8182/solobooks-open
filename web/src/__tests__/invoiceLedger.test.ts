@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { defineComponent, h } from 'vue'
@@ -12,6 +12,7 @@ import { NDialogProvider, NMessageProvider } from 'naive-ui'
 import InvoiceLedger from '@/pages/invoice/ledger.vue'
 import InvoiceImportDrawer from '@/pages/invoice/InvoiceImportDrawer.vue'
 import router from '@/router'
+import { discardInvoice, getInvoices, rebookInvoice } from '@/api/invoices'
 
 vi.mock('@/api/invoices', () => ({
   getInvoices: vi.fn().mockResolvedValue({
@@ -52,6 +53,12 @@ vi.mock('@/api/invoices', () => ({
     scanned: 10,
     created: 1,
   }),
+  rebookInvoice: vi.fn().mockResolvedValue({
+    entryId: 'entry-rebooked',
+    voucherStatus: 'draft',
+    voucherRef: '记-202612-000001',
+  }),
+  discardInvoice: vi.fn().mockResolvedValue({ discarded: true }),
   getParkedAttachmentCount: vi.fn().mockResolvedValue({ count: 0 }),
 }))
 
@@ -102,7 +109,10 @@ describe('InvoiceLedger and Import Merger', () => {
       },
     })
 
+    expect(wrapper.text()).toContain('发票管理')
     expect(wrapper.text()).toContain('发票台账')
+    expect(wrapper.text()).toContain('销项 · 待开票')
+    expect(wrapper.text()).toContain('进项 · 待收票')
     expect(wrapper.text()).toContain('销项价税合计')
     expect(wrapper.text()).toContain('导入发票')
   })
@@ -123,5 +133,79 @@ describe('InvoiceLedger and Import Merger', () => {
 
     expect(wrapper.text()).toContain('Upload Here')
     expect(wrapper.text()).toContain('导入说明')
+  })
+
+  it('offers rebook/discard on red-flushed invoices and calls the matching API', async () => {
+    setActivePinia(createPinia())
+    const localRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/invoices', component: InvoiceLedger },
+        { path: '/vouchers/:id', component: { template: '<div>Voucher Detail</div>' } },
+      ],
+    })
+    localRouter.push('/invoices')
+    await localRouter.isReady()
+
+    const rebookRow = {
+      id: 'inv-rebook',
+      entryId: null,
+      rebookAvailable: true,
+      invoiceNumber: 'INV-REBOOK-1',
+      invoiceDate: '2026-12-01',
+      buyerName: '',
+      sellerName: '测试销售方',
+      itemName: '办公用品',
+      amountExclTax: '100.00',
+      taxAmount: '13.00',
+      amountInclTax: '113.00',
+      voucherRef: '',
+      voucherStatus: '',
+      direction: 'expense',
+    }
+    vi.mocked(getInvoices).mockImplementation(async (params: any) => {
+      if (params?.posting === 'rebook') {
+        return { items: [], total: 1, page: 1, pageSize: 1 } as any
+      }
+      return { items: [rebookRow], total: 1, page: 1, pageSize: 20 } as any
+    })
+
+    const wrapper = mount(withProvider(InvoiceLedger), {
+      global: {
+        plugins: [localRouter],
+        stubs: {
+          InvoiceImportDrawer: true,
+          InvoiceAttachmentDrawer: true,
+          SoloSkeleton: true,
+          SoloFieldHelp: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('有 1 张红冲退回的发票待重新入账')
+    expect(wrapper.text()).toContain('待重新入账')
+
+    const rebookButton = wrapper.findAll('button').find(b => b.text().trim() === '重新入账')
+    expect(rebookButton, '重新入账按钮应存在').toBeTruthy()
+    await rebookButton!.trigger('click')
+    await flushPromises()
+    expect(rebookInvoice).toHaveBeenCalledWith('inv-rebook')
+
+    const discardButton = wrapper.findAll('button').find(b => b.text().trim() === '不再入账')
+    expect(discardButton, '不再入账按钮应存在').toBeTruthy()
+    await discardButton!.trigger('click')
+    await flushPromises()
+    expect(document.body.textContent).toContain('电子原件会退回「未匹配暂存」')
+
+    const dialogConfirm = Array.from(document.querySelectorAll('button'))
+      .filter(b => b.textContent?.trim() === '不再入账')
+      .pop()
+    expect(dialogConfirm, '确认弹窗按钮应存在').toBeTruthy()
+    dialogConfirm!.click()
+    await flushPromises()
+    expect(discardInvoice).toHaveBeenCalledWith('inv-rebook')
+
+    wrapper.unmount()
   })
 })

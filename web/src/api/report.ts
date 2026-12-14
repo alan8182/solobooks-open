@@ -116,8 +116,65 @@ export function getComparison(
   return apiClient.post('/api/report/comparison', { base_month, compare_mode })
 }
 
-export function getAIDiagnosis(month: string): Promise<any> {
-  return apiClient.post('/api/report/ai-diagnosis', { month })
+export interface CfoDiagnosisMetric {
+  label: string
+  value: string
+  trend: 'up' | 'down' | 'stable' | 'warning'
+  comment: string
+}
+
+export interface CfoDiagnosisSection {
+  summary: string
+  highlights: string[]
+}
+
+export interface CfoActionItem {
+  priority: 'P0' | 'P1' | 'P2'
+  title: string
+  detail: string
+  impact: string
+  route: string
+  routeLabel: string
+}
+
+export interface CfoDiagnosisReport {
+  month: string
+  healthRating: 'healthy' | 'attention' | 'warning'
+  healthLabel: string
+  headline: string
+  executiveSummary: string
+  diagnosis: string
+  keyMetrics: CfoDiagnosisMetric[]
+  profitAnalysis?: CfoDiagnosisSection
+  cashFlowInsight?: CfoDiagnosisSection
+  workingCapitalAndAdvances?: CfoDiagnosisSection
+  taxAndCompliance?: CfoDiagnosisSection
+  actionPlan?: CfoActionItem[]
+  urgentActions: string[]
+  disclaimer: string
+  facts?: Record<string, any>
+  dataFingerprint?: string
+  generatedAt: string
+  cached?: boolean
+  isStale?: boolean
+  source?: string
+}
+
+export function getCachedAIDiagnosis(
+  month: string,
+): Promise<{ exists: boolean; report: CfoDiagnosisReport | null }> {
+  return apiClient.get('/api/report/ai-diagnosis', { params: { month } })
+}
+
+export function getAIDiagnosis(
+  month: string,
+  forceRefresh = false,
+): Promise<CfoDiagnosisReport> {
+  return apiClient.post('/api/report/ai-diagnosis', { month, forceRefresh })
+}
+
+export function downloadCfoReportPdf(month: string): Promise<Blob> {
+  return apiClient.post('/api/report/cfo-pdf', { month }, { responseType: 'blob' })
 }
 
 export function getCashForecast(

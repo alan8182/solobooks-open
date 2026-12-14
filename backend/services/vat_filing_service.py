@@ -10,6 +10,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal
 
 from core.money import ZERO, money
+from services.invoice_tracking import effective_invoice_status
 from services.tax_filing_export_service import parse_period
 # 政策常量与 vat_service 单一来源（政策续期只改一处）
 from services.vat_service import (  # noqa: F401
@@ -173,15 +174,16 @@ def build_small_scale_vat_assist(
         bucket = _sales_bucket(entry)
         if not entry.get("vatSalesCategory"):
             inferred_category_count += 1
-        invoice_type = str(entry.get("invoiceType") or "").strip()
+        invoice_type = str(entry.get("invoiceType") or entry.get("invoice_type") or "").strip()
         is_special = _is_special_invoice(invoice_type)
         if not is_special:
             exempt_booked_vat += entry_booked_vat
         invoice_number = str(entry.get("invoiceNumber") or "").strip()
-        billing_status = str(entry.get("billingStatus") or "").strip()
-        # billingStatus 是老板在待办「开票状态确认」里给出的结论（未开票收入/已开票）：
-        # 已有结论的销售不再计入「缺少发票类型或号码」拦截，否则待办处理完、
-        # 申报页仍反复拦截，两处口径脱节（2026-10-25 真实账套反馈）。
+        billing_status = effective_invoice_status(entry)
+        # invoiceTrackingStatus / billingStatus 是老板在待办「开票状态确认」里给出的结论
+        # （未开票收入/已开票）：已有结论的销售不再计入「缺少发票类型或号码」拦截，
+        # 否则待办处理完、申报页仍反复拦截，两处口径脱节（2026-10-25 真实账套反馈）。
+        # 银行对账 reconciled 不是开票结论，仍按缺少发票处理。
         if billing_status not in {"no_invoice", "issued", "has_invoice"} and (
             not invoice_type or not invoice_number
         ):

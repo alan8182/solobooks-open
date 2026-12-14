@@ -6,8 +6,11 @@
 import { describe, expect, it } from 'vitest'
 import {
   canDeleteInvoiceLedgerRow,
+  canDiscardInvoiceLedgerRow,
+  canRebookInvoiceLedgerRow,
   hasInvoiceColumns,
   invoiceFileRejection,
+  isInvoiceAwaitingRebook,
   looksLikeInvoiceColumns,
   looksLikeStatementColumns,
 } from '@/utils/invoiceImport'
@@ -64,5 +67,21 @@ describe('canDeleteInvoiceLedgerRow 发票台账可删状态判断', () => {
   it('缺少 voucherStatus 时按 voucherRef 兜底区分待过账与已过账', () => {
     expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherRef: '' })).toBe(true)
     expect(canDeleteInvoiceLedgerRow({ entryId: 'e1', voucherRef: '记-002' })).toBe(false)
+  })
+})
+
+describe('红冲退回待重新入账', () => {
+  it('解除绑定且带重记快照的发票才显示重新入账/不再入账', () => {
+    const released = { entryId: null, rebookAvailable: true }
+    expect(isInvoiceAwaitingRebook(released)).toBe(true)
+    expect(canRebookInvoiceLedgerRow(released)).toBe(true)
+    expect(canDiscardInvoiceLedgerRow(released)).toBe(true)
+  })
+
+  it('仍关联有效凭证或没有快照的发票不能重新入账', () => {
+    expect(canRebookInvoiceLedgerRow({ entryId: 'e1', rebookAvailable: true })).toBe(false)
+    expect(canRebookInvoiceLedgerRow({ entryId: null, rebookAvailable: false })).toBe(false)
+    expect(canRebookInvoiceLedgerRow({ entryId: null })).toBe(false)
+    expect(canDiscardInvoiceLedgerRow({ entryId: 'e1', rebookAvailable: true })).toBe(false)
   })
 })

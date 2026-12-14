@@ -353,6 +353,8 @@ async def _prepare_invoice_and_reimbursement_statement(
     stmt_desc: str = "汇兑 | 附言: 报销微信开放平台认证费用 (对方: 杨云飞)",
     amount: str = "300.00",
     post_entry: bool = False,
+    invoice_date: str = "2026-06-02",
+    stmt_date: str = "2026-06-26",
 ) -> str:
     """准备当月进项发票（默认 company_account）与同金额公户付款流水，返回流水 id。"""
     from sqlalchemy import select
@@ -379,7 +381,7 @@ async def _prepare_invoice_and_reimbursement_statement(
                 "merchant": "深圳市腾讯计算机系统有限公司",
                 "category": "信息技术服务费",
                 "payer": "company_account",
-                "occurDate": "2026-06-02",
+                "occurDate": invoice_date,
                 "billingStatus": "has_invoice",
                 "voucherLines": {
                     "debit": [{"accountCode": "5602015", "accountName": "管理费用-信息技术服务费", "amount": amount}],
@@ -400,7 +402,7 @@ async def _prepare_invoice_and_reimbursement_statement(
             company_id=company_id,
             user_id="owner-1",
             rows=[{
-                "transaction_date": "2026-06-26",
+                "transaction_date": stmt_date,
                 "description": stmt_desc,
                 "amount": f"-{amount}",
                 "balance": "99281.90",
@@ -592,6 +594,87 @@ async def test_confirm_match_with_reimbursement_payer_rejects_posted_entry():
                 idempotency_key=None,
             )
     assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_confirm_match_allows_invoice_dated_after_statement_within_same_period():
+    """同一记账期间内先付款、次日收票（流水 11-09 / 发票 11-10）必须允许配对。
+
+    回归 2026-12 生产：跨期护栏按自然日比较，把同月「先付款后收票」误判为
+    跨期，结账向导「关联疑似流水」必弹 CROSS_PERIOD_MATCH。月度银行余额与
+    损益按记账期间核对，同月内日期先后不影响，只有跨月才应拒绝。
+    """
+    from fastapi import Request
+
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+
+    company_id = "c-inv-same-period-after"
+    entry_id = "inv-same-period-200"
+    stmt_id = await _prepare_invoice_and_reimbursement_statement(
+        company_id,
+        entry_id=entry_id,
+        amount="200.00",
+        invoice_date="2026-11-10",
+        stmt_date="2026-11-09",
+    )
+    ctx = AuthContext(user_id="owner-1", company_id=company_id)
+
+    async with session_scope() as session:
+        res = await confirm_suggestion(
+            ConfirmSuggestionRequest(
+                statement_id=stmt_id,
+                type="match",
+                matched_entry_id=entry_id,
+                matched_entry_ids=[entry_id],
+            ),
+            ctx=ctx,
+            request=Request({"type": "http", "headers": []}),
+            session=session,
+            idempotency_key=None,
+        )
+
+    assert res["status"] == "matched"
+    assert entry_id in res["entryIds"]
+
+
+@pytest.mark.asyncio
+async def test_confirm_match_rejects_invoice_in_later_period_than_statement():
+    """跨月先付款后收票仍拒绝：11-30 流水不得配 12-02 发票凭证。"""
+    from fastapi import Request
+
+    from core.errors import AccountingError
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+
+    company_id = "c-inv-later-period-after"
+    entry_id = "inv-later-period-200"
+    stmt_id = await _prepare_invoice_and_reimbursement_statement(
+        company_id,
+        entry_id=entry_id,
+        amount="200.00",
+        invoice_date="2026-12-02",
+        stmt_date="2026-11-30",
+    )
+    ctx = AuthContext(user_id="owner-1", company_id=company_id)
+
+    with pytest.raises(AccountingError) as exc:
+        async with session_scope() as session:
+            await confirm_suggestion(
+                ConfirmSuggestionRequest(
+                    statement_id=stmt_id,
+                    type="match",
+                    matched_entry_id=entry_id,
+                    matched_entry_ids=[entry_id],
+                ),
+                ctx=ctx,
+                request=Request({"type": "http", "headers": []}),
+                session=session,
+                idempotency_key=None,
+            )
+    assert exc.value.code == "CROSS_PERIOD_MATCH"
 
 
 @pytest.mark.asyncio

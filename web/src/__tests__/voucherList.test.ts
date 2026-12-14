@@ -6,11 +6,17 @@
 import { describe, expect, it } from 'vitest'
 import type { Entry } from '@/api/types'
 import {
+  canReverseVoucher,
   collectAccountOptions,
+  effectiveInvoiceStatus,
   filterAndSortVouchers,
+  hasVoucherDocument,
+  isAdjustmentVoucher,
+  manualReversalReleasesInvoice,
   paginateVouchers,
   resolveEntryVoucherLines,
   summarizeVouchers,
+  voucherDocumentStatusLabel,
   type ResolvedVoucherLines,
   type VoucherFilterState,
 } from '@/utils/voucherList'
@@ -48,6 +54,23 @@ const DEFAULT_FILTERS: VoucherFilterState = {
   keyword: '',
   sortBy: 'date_desc',
 }
+
+describe('manualReversalReleasesInvoice', () => {
+  it('flags invoice-import vouchers and legacy entries carrying an invoice number', () => {
+    expect(manualReversalReleasesInvoice(makeEntry({ sourceType: 'invoice_import' }))).toBe(true)
+    expect(manualReversalReleasesInvoice(makeEntry({ invoiceNumber: 'INV-2026-001' }))).toBe(true)
+  })
+
+  it('does not flag plain manual vouchers or reversal vouchers', () => {
+    expect(manualReversalReleasesInvoice(makeEntry({ sourceType: 'manual' }))).toBe(false)
+    expect(manualReversalReleasesInvoice(makeEntry({
+      entryType: 'reversal',
+      sourceType: 'invoice_import',
+      invoiceNumber: 'INV-2026-001',
+    }))).toBe(false)
+    expect(manualReversalReleasesInvoice(null)).toBe(false)
+  })
+})
 
 describe('voucherList utilities', () => {
   it('prefers authoritative voucherLines (debit before credit) and falls back cleanly when missing', () => {
@@ -234,5 +257,87 @@ describe('voucherList utilities', () => {
     expect(paginateVouchers(items, 1, 2)).toEqual({ pageItems: ['v1', 'v2'], safePage: 1, total: 5 })
     expect(paginateVouchers(items, 3, 2)).toEqual({ pageItems: ['v5'], safePage: 3, total: 5 })
     expect(paginateVouchers(items, 9, 2)).toEqual({ pageItems: ['v5'], safePage: 3, total: 5 })
+  })
+
+  it('labels internal adjustment/reclassification vouchers and excludes them from pendingDocCount', () => {
+    const entries: Entry[] = [
+      makeEntry({
+        id: 'adj-reclass',
+        sourceType: 'reclassification',
+        category: '科目重分类',
+        billingStatus: undefined,
+        voucherStatus: 'posted',
+        voucherRef: 'VOU-202612-000001',
+      }),
+      makeEntry({
+        id: 'adj-agent',
+        sourceType: 'agent_manual_adjustment',
+        category: '科目调账',
+        billingStatus: undefined,
+        voucherStatus: 'posted',
+        voucherRef: 'VOU-202612-000002',
+      }),
+    ]
+    expect(isAdjustmentVoucher(entries[0]!)).toBe(true)
+    expect(isAdjustmentVoucher(entries[1]!)).toBe(true)
+    expect(voucherDocumentStatusLabel(entries[0]!)).toBe('内部调账')
+    expect(voucherDocumentStatusLabel(entries[1]!)).toBe('内部调账')
+
+    const map = buildLinesMap(entries)
+    const summary = summarizeVouchers(entries, map)
+    expect(summary.pendingDocCount).toBe(0)
+    expect(
+      filterAndSortVouchers(entries, map, { ...DEFAULT_FILTERS, billingStatus: 'pending' }),
+    ).toEqual([])
+  })
+
+  it('prefers invoiceTrackingStatus over reconciled billingStatus', () => {
+    const bankIncome = makeEntry({
+      id: 'bank-income',
+      direction: 'income',
+      billingStatus: 'reconciled',
+      invoiceTrackingStatus: 'no_invoice',
+      voucherStatus: 'posted',
+      voucherRef: 'VOU-202612-000010',
+    })
+    const legacyBankExpense = makeEntry({
+      id: 'legacy-bank-expense',
+      direction: 'expense',
+      billingStatus: 'reconciled',
+      voucherStatus: 'posted',
+      voucherRef: 'VOU-202612-000011',
+    })
+
+    expect(effectiveInvoiceStatus(bankIncome)).toBe('no_invoice')
+    expect(hasVoucherDocument(bankIncome)).toBe(false)
+    expect(voucherDocumentStatusLabel(bankIncome)).toBe('未开票收入')
+
+    // 历史凭证没有新字段时保留旧语义：已对账不再显示为待补单据
+    expect(effectiveInvoiceStatus(legacyBankExpense)).toBe('')
+    expect(hasVoucherDocument(legacyBankExpense)).toBe(true)
+
+    const map = buildLinesMap([bankIncome, legacyBankExpense])
+    expect(
+      filterAndSortVouchers([bankIncome, legacyBankExpense], map, {
+        ...DEFAULT_FILTERS,
+        billingStatus: 'no_invoice',
+      }).map((entry) => entry.id),
+    ).toEqual(['bank-income'])
+  })
+
+  it('allows red-reversal only for posted non-system, non-reversal vouchers', () => {
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted' }))).toBe(true)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted', sourceType: 'reclassification' }))).toBe(true)
+
+    expect(canReverseVoucher(null)).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'draft' }))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'pending_review' }))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'reversed' }))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted', entryType: 'reversal' }))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted', isReversal: true } as Partial<Entry>))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted', reversalOf: 'e-orig' } as Partial<Entry>))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted', entryType: 'opening' }))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted', entryType: 'closing' }))).toBe(false)
+    expect(canReverseVoucher(makeEntry({ voucherStatus: 'posted', isClosingTransfer: true }))).toBe(false)
   })
 })

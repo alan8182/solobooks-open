@@ -19,14 +19,14 @@ from services.accounting_core_service import (
     WRITE_ROLES, _advisory_lock, assert_bank_reconciliable, create_entry, delete_draft, get_journal,
     record_audit, require_role, reverse_journal, serialize_journal, sync_bank_reconciliation,
 )
-from services.platform_bill_common import WECHAT_CLEARING_CODE
+from services.platform_bill_registry import is_platform_bill_source
 
 logger = logging.getLogger(__name__)
 from services.bank_service import (
-    PLATFORM_CLEARING_INFO,
     _account_effect_from_voucher, _entry_bank_effect_from_payload,
     build_group_reconciliation_check,
     platform_clearing_codes_for_payloads,
+    platform_clearing_info,
 )
 
 MAX_MATCH_ENTRIES = 500
@@ -35,8 +35,8 @@ _INVOICE_PENDING_MARK = "invoicePaymentSettled"
 
 
 def _pending_payment_kind(payload: dict) -> str:
-    """发票待付款(expense, 贷2241)/待收款(income, 借1122)识别；非发票或已转资金科目返回空。"""
-    if str(payload.get("source") or "") != "invoice_import":
+    """发票/其他凭证待付款(expense, 贷2241)/待收款(income, 借1122)识别；已转资金科目返回空。"""
+    if str(payload.get("source") or "") not in {"invoice_import", "receipt_import"}:
         return ""
     voucher = payload.get("voucherLines") or {}
     if any(str(line.get("accountCode")) == "2241" for line in (voucher.get("credit") or [])):
@@ -69,20 +69,32 @@ def _assert_full_settlement(payload: dict, statement: dict, kind: str) -> None:
         )
 
 
-def _swap_pending_payment_lines(payload: dict, kind: str, statement_id: str) -> dict:
+def _swap_pending_payment_lines(
+    payload: dict,
+    kind: str,
+    statement_id: str,
+    bank_account_id: str | None = None,
+) -> dict:
     """发票凭证的待付款/待收科目替换为银行存款，并打上转销标记（供取消关联回滚）。"""
     voucher = json.loads(json.dumps(payload.get("voucherLines") or {}))
+    ba_id = str(bank_account_id or "").strip()
     if kind == "expense":
         for line in voucher.get("credit") or []:
             if str(line.get("accountCode")) == "2241":
                 line["accountCode"] = "1002"
                 line["accountName"] = "银行存款"
+                if ba_id:
+                    line["auxiliary"] = {**(line.get("auxiliary") or {}), "bank_account_id": ba_id}
     else:
         for line in voucher.get("debit") or []:
             if str(line.get("accountCode")) == "1122":
                 line["accountCode"] = "1002"
                 line["accountName"] = "银行存款"
+                if ba_id:
+                    line["auxiliary"] = {**(line.get("auxiliary") or {}), "bank_account_id": ba_id}
     rebuilt = {**payload, "voucherLines": voucher, _INVOICE_PENDING_MARK: statement_id}
+    if ba_id:
+        rebuilt["bankAccountId"] = ba_id
     rebuilt.pop("billingStatus", None)
     return rebuilt
 
@@ -103,11 +115,18 @@ async def _settle_pending_payment_invoice(
     if not skip_single_amount_check:
         _assert_full_settlement(payload, statement, kind)
     amount_text = str(payload.get("amount") or "0")
+    ba_id = str(statement.get("bank_account_id") or "").strip()
     if entry.status in {"draft", "pending_review"}:
-        rebuilt = _swap_pending_payment_lines(payload, kind, str(statement["id"]))
+        rebuilt = _swap_pending_payment_lines(
+            payload, kind, str(statement["id"]), bank_account_id=ba_id or None
+        )
         await update_draft(
             session, entry.id,
-            {"voucherLines": rebuilt["voucherLines"], _INVOICE_PENDING_MARK: str(statement["id"])},
+            {
+                "voucherLines": rebuilt["voucherLines"],
+                _INVOICE_PENDING_MARK: str(statement["id"]),
+                **({"bankAccountId": ba_id} if ba_id else {}),
+            },
             company_id=company_id, user_id=user_id, request_id=request_id,
         )
         return ""
@@ -125,6 +144,7 @@ async def _settle_pending_payment_invoice(
         "paymentDate": str(statement["transaction_date"])[:10],
         "linkedStatementId": str(statement["id"]), "linkedInvoiceId": entry.id,
         "voucherAuthority": "system", "billingStatus": "reconciled",
+        **({"bankAccountId": ba_id} if ba_id else {}),
         **(backfill_fields or {}),
         "voucherLines": {
             "debit": [{"accountCode": "2241" if direction_out else "1002", "amount": money_text(amount_abs)}],
@@ -207,11 +227,16 @@ async def _rollback_reimbursement_voucher(
             prev_status = prev_state.get("billingStatus")
             prev_payment_date = prev_state.get("paymentDate")
         else:
-            prev_status = (
-                "has_invoice"
-                if (orig_payload.get("source") == "invoice_import" or orig_payload.get("invoiceNumber"))
-                else None
-            )
+            if orig_payload.get("source") == "receipt_import":
+                prev_status = (
+                    "no_invoice"
+                    if str(orig_payload.get("documentKind") or "") == "informal_receipt"
+                    else "has_receipt"
+                )
+            elif orig_payload.get("source") == "invoice_import" or orig_payload.get("invoiceNumber"):
+                prev_status = "has_invoice"
+            else:
+                prev_status = None
             prev_payment_date = None
         for field, prev_val in (("billingStatus", prev_status), ("paymentDate", prev_payment_date)):
             if prev_val is None:
@@ -363,9 +388,13 @@ async def confirm_statement_match(
                         if str(line.get("accountCode")) == "1002":
                             line["accountCode"] = pending_code
                             line["accountName"] = pending_name
+                            aux = dict(line.get("auxiliary") or {})
+                            aux.pop("bank_account_id", None)
+                            aux.pop("bank_account_name", None)
+                            line["auxiliary"] = aux
                     await _update_draft(
                         session, row["entry_id"],
-                        {"voucherLines": voucher, _INVOICE_PENDING_MARK: None},
+                        {"voucherLines": voucher, _INVOICE_PENDING_MARK: None, "bankAccountId": None},
                         company_id=company_id, user_id=user_id, request_id=request_id,
                     )
                 elif invoice_entry and invoice_entry.status == "posted":
@@ -457,6 +486,8 @@ async def confirm_statement_match(
             # 核销凭证。建议层护栏（_entry_not_after_statement / isArchiveOnly 过滤）
             # 只是"不再推荐"，权威层必须拒绝——否则旧建议/旧前端仍能造出
             # 5 月流水配 6 月底稿这种关不了账的配对（2026-10-31 实测踩坑）。
+            # 期间口径取记账期间（payload.period，回填后可能与业务日期不同月）；
+            # 同月内先付款、后开票（如 11-09 付款 / 11-10 发票）不跨期，放行。
             from services.bank_service import _entry_not_after_statement
 
             if payload.get("isArchiveOnly"):
@@ -465,10 +496,13 @@ async def confirm_statement_match(
                     "仅归档底稿凭证不参与银行核销，请在付款当期确认收支入账",
                     409,
                 )
-            if not _entry_not_after_statement(payload.get("occurDate"), str(statement["transaction_date"])):
+            if not _entry_not_after_statement(
+                payload.get("period") or payload.get("occurDate"),
+                str(statement["transaction_date"]),
+            ):
                 raise AccountingError(
                     "CROSS_PERIOD_MATCH",
-                    "凭证日期晚于流水日期（先付款后收票），请在付款当期确认收支入账，不能跨期配对",
+                    "凭证记账期间晚于流水月份（先付款后收票跨月），请在付款当期确认收支入账，不能跨期配对",
                     409,
                 )
         payer = str(payload.get("payer") or "")
@@ -538,23 +572,23 @@ async def confirm_statement_match(
     if not check["amountMatches"] or not check["directionMatches"]:
         raise AccountingError("AMOUNT_MISMATCH", "所选账目净额与银行流水金额或方向不一致")
     bank_net = money(sum((_entry_bank_effect_from_payload(p) for p in payloads), ZERO))
+    from services.platform_statement.profile_store import load_company_profile_map
+
+    extra_profiles = await load_company_profile_map(company_id)
     clearing_codes = platform_clearing_codes_for_payloads(payloads)
     platform_sources = {
-        str(p.get("source") or "") for p in payloads
-    } & {"wechat_bill", "alipay_bill"}
+        src
+        for p in payloads
+        for src in (str(p.get("source") or "").strip(),)
+        if src and is_platform_bill_source(src, extra_profiles=extra_profiles)
+    }
     if len(clearing_codes) > 1 or len(platform_sources) > 1:
         raise AccountingError(
             "SETTLEMENT_PLATFORM_MIXED",
             "所选账目混用了多个平台待结算科目，请按平台分开对账",
             409,
         )
-    clearing_info = PLATFORM_CLEARING_INFO.get(next(iter(clearing_codes), ""))
-    if clearing_info is None:
-        platform = next(iter(platform_sources), "wechat_bill").removesuffix("_bill")
-        clearing_info = next(
-            (info for info in PLATFORM_CLEARING_INFO.values() if info["platform"] == platform),
-            PLATFORM_CLEARING_INFO[WECHAT_CLEARING_CODE],
-        )
+    clearing_info = platform_clearing_info(dict(statement), payloads, extra_profiles=extra_profiles)
     clearing_code = clearing_info["clearingCode"]
     clearing_net = money(sum((_account_effect_from_voucher(p.get("voucherLines") or {}, clearing_code) for p in payloads), ZERO))
     created = False
@@ -565,6 +599,7 @@ async def confirm_statement_match(
             if await session.get(JournalEntry, settlement_id) is not None:
                 settlement_id = f"{settlement_prefix}-{uuid4().hex[:6]}"
             value = money_text(abs(amount))
+            stmt_ba_id = str(statement.get("bank_account_id") or "").strip()
             settlement = await create_entry(session, {
                 "id": settlement_id,
                 "source": clearing_info["reconciliationType"],
@@ -576,6 +611,7 @@ async def confirm_statement_match(
                 "reconciliationType": clearing_info["reconciliationType"], "linkedStatementId": statement_id,
                 "originalEntryIds": requested, "settlementNetAmount": money_text(amount),
                 "voucherAuthority": "system", "billingStatus": "reconciled",
+                **({"bankAccountId": stmt_ba_id} if stmt_ba_id else {}),
                 **backfill_fields,
                 "voucherLines": {
                     "debit": [{"accountCode": "1002" if amount > ZERO else clearing_code, "amount": value}],

@@ -368,4 +368,28 @@ describe('parseBalanceFile 公开工具健壮性（真实导出格式回归）',
     expect(byCode['160101'].credit_balance).toBe(3000)
     expect(byCode['1601']).toBeUndefined()
   })
+
+  it('提取已结转损益科目的本年累计发生额并保留增值税二级安全科目名', async () => {
+    const rows = [
+      ['科目编码', '科目名称', '期初余额', '', '本年累计发生额', '', '期末余额', '', ''],
+      ['', '', '借方', '贷方', '借方', '贷方', '借方', '贷方', ''],
+      ['1002', '银行存款', '1000', '', '5000', '2000', '4000', '', ''],
+      ['222100105', '应交增值税-销项税额', '922.31', '', '', '', '922.31', '', ''],
+      ['2221026', '应交税费-应交增值税（小规模纳税人专用）', '', '2225.19', '', '', '', '2225.19', ''],
+      ['5001', '主营业务收入-某客户公司', '', '', '83705.14', '83705.14', '', '', ''],
+      ['5602', '管理费用', '', '', '5000.00', '5000.00', '', '', ''],
+      ['5602002', '管理费用-业务招待费', '', '', '5000.00', '5000.00', '', '', ''],
+    ]
+    const { rows: parsed, preview } = await parseBalanceFileWithPreview(makeFile(rows))
+    expect(preview.hasYtdColumns).toBe(true)
+    const byCode = Object.fromEntries(parsed.map(r => [r.account_code, r]))
+
+    expect(byCode['222100105']?.account_name).toContain('销项税额')
+    expect(byCode['2221026']?.account_name).toContain('小规模纳税人专用')
+    expect(byCode['5001']?.account_name).toBe('主营业务收入')
+    expect(byCode['5001']?.ytd_credit).toBe(83705.14)
+    expect(byCode['5602002']?.account_name).toBe('管理费用-业务招待费')
+    expect(byCode['5602002']?.ytd_debit).toBe(5000)
+    expect(byCode['5602']).toBeUndefined()
+  })
 })

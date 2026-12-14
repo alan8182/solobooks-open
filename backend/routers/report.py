@@ -7,7 +7,8 @@ import logging
 from typing import Literal, Optional
 from datetime import date, datetime
 from decimal import Decimal
-from fastapi import APIRouter, Depends, HTTPException
+from urllib.parse import quote
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,7 +37,7 @@ from services.ocr import HEALTH_SCORE_V3_PROMPT
 from services.attachment_storage_service import attachment_counts_by_entries
 from services.diagnosis_prompts import CFO_DIAGNOSIS_PROMPT
 from services.tax_rules import compute_vat, lookup_tax, sanitize_risk_tags
-from services.platform_bill_common import SETTLEMENT_SOURCES
+from services.platform_bill_common import is_platform_settlement_source
 from db.session import get_db_session
 from services.accounting_core_service import (
     VAT_REVENUE_ACCOUNT_CODES,
@@ -400,7 +401,7 @@ def _add_statement_details(values: dict[str, Decimal], bucket: str, amount: Deci
 
 def _income_statement_entry_values(entry: dict) -> dict[str, Decimal]:
     values = _empty_income_statement_values()
-    if entry.get("source") in SETTLEMENT_SOURCES or entry.get("isClosingTransfer"):
+    if is_platform_settlement_source(entry.get("source")) or entry.get("isClosingTransfer"):
         return values
     # 冲销期初凭证的冲销凭证与期初同进同出，一并排除（期初重设后不排除会把
     # 启用前损益反向冲一遍）
@@ -1033,6 +1034,8 @@ _NO_INVOICE_BANK_KEYWORDS = (
     "打款验证",
     "微信支付结算",
     "支付宝结算",
+    "其他平台结算",
+    "汇来米结算",
     "微信支付提现",
     "支付宝提现",
     "内部转账",
@@ -1062,10 +1065,12 @@ def _classify_archive_compliance(
     amt: Decimal,
 ) -> tuple[str, str, str]:
     """判定单条凭证的归档合规状态与明确说明，返回 (compliance, compliance_status, reason)。"""
+    from services.invoice_tracking import effective_document_status
+
     entry_id = str(entry.get("id") or "")
     category = str(entry.get("category") or "")
     title = str(entry.get("title") or "")
-    billing = str(entry.get("billingStatus") or "no_document")
+    doc_status = effective_document_status(entry) or str(entry.get("billingStatus") or "no_document")
     invoice_no = str(entry.get("invoiceNumber") or "").strip()
     direction = str(entry.get("direction") or "")
     combined = f"{category} {title}"
@@ -1080,7 +1085,7 @@ def _classify_archive_compliance(
         return "合规", "compliant", detail
     if attachment_count > 0:
         return "合规", "compliant", f"已附 {attachment_count} 份原件"
-    if billing in ("has_invoice", "has_receipt"):
+    if doc_status in ("has_invoice", "issued", "has_receipt"):
         return "合规", "compliant", "已有发票/收据"
 
     # 3. 银行原生业务 / 内部资金划转 / 还款往来 / 社保税款工资（凭银行流水或回单归档，不要求发票）
@@ -1104,6 +1109,8 @@ async def archive_checklist(
     session: AsyncSession = Depends(get_db_session),
 ):
     """单据归档清单：检查凭证单据的完备度与合规度，辅助档案装订与汇算清缴排查。"""
+    from services.invoice_tracking import effective_document_status
+
     items = []
     compliant = 0
     missing = 0
@@ -1117,7 +1124,7 @@ async def archive_checklist(
         ctx.company_id, [str(e.get("id")) for e in entries if e.get("id")]
     )
     for e in entries:
-        billing = e.get("billingStatus", "no_document")
+        billing = effective_document_status(e) or e.get("billingStatus", "no_document")
         amt = Decimal(str(e.get("amount") or 0))
         total_amount += abs(amt)
 
@@ -1664,6 +1671,20 @@ async def comparison(
 
 class AIDiagnosisRequest(BaseModel):
     month: str
+    forceRefresh: bool = False
+
+
+@router.get("/report/ai-diagnosis")
+async def get_cached_ai_diagnosis(
+    month: str = Query(..., description="账期 YYYY-MM"),
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """只读获取已缓存的月度 CFO 经营诊断（绝不触发 LLM 消耗，附带账务指纹过期检测）。"""
+    from services.cfo_report_service import get_cached_cfo_report
+
+    cached = await get_cached_cfo_report(session, ctx.user_id, ctx.company_id, month)
+    return {"exists": cached is not None, "report": cached}
 
 
 @router.post("/report/ai-diagnosis")
@@ -1672,130 +1693,66 @@ async def ai_diagnosis(
     ctx: AuthContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """AI 财务经理经营诊断"""
-    from pydantic import BaseModel as BM
-    entries = await _authoritative_entries(session, ctx)
-    period_entries = [e for e in entries if (e.get("occurDate") or "").startswith(req.month)]
+    """AI 财务官月度深度经营诊断（5 维权威事实包 + 结构化 JSON + 指纹缓存）。"""
+    from services.cfo_report_service import generate_cfo_report
 
-    income = sum(e.get("amount", 0) for e in period_entries if e.get("direction") == "income")
-    expense = sum(e.get("amount", 0) for e in period_entries if e.get("direction") == "expense")
-    net_profit = income - expense
+    return await generate_cfo_report(
+        session,
+        ctx.user_id,
+        ctx.company_id,
+        req.month,
+        force_refresh=req.forceRefresh,
+    )
 
-    # Category breakdown
-    category_breakdown = {}
-    for e in period_entries:
-        cat = e.get("category", "其他")
-        direction = e.get("direction", "expense")
-        key = f"{direction}:{cat}"
-        category_breakdown[key] = round(category_breakdown.get(key, 0) + e.get("amount", 0), 2)
 
-    # Invoice compliance
-    expense_entries = [e for e in period_entries if e.get("direction") == "expense"]
-    with_invoice = sum(1 for e in expense_entries if e.get("billingStatus") in ("has_invoice", "has_receipt"))
-    compliance_rate = round(with_invoice / len(expense_entries) * 100) if expense_entries else 0
+class CfoPdfRequest(BaseModel):
+    month: str
 
-    # Risk tags
-    risk_entries = [
-        {"title": e.get("title", ""), "category": e.get("category", ""), "amount": e.get("amount", 0)}
-        for e in period_entries
-        if sanitize_risk_tags(e.get("riskTags", []))
-    ]
 
-    # Boss personal payments
-    boss_pay_count = sum(1 for e in period_entries if e.get("payer") == "boss_personal")
-    boss_pay_amount = sum(e.get("amount", 0) for e in period_entries if e.get("payer") == "boss_personal")
+@router.post("/report/cfo-pdf")
+async def export_cfo_report_pdf(
+    req: CfoPdfRequest,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """导出独立《月度 CFO 经营简报 PDF》（优先使用已缓存报告，无缓存时用确定性事实简报，不消耗 LLM）。"""
+    from services.cfo_report_pdf_service import render_cfo_report_pdf
+    from services.cfo_report_service import (
+        _attach_meta,
+        _build_fallback_report,
+        build_cfo_facts,
+        get_cached_cfo_report,
+    )
 
-    # 所得税测算（按主体类型）：非公司主体带经营所得累计口径，公司主体带小微企税
-    tax_context = ""
-    try:
-        entity_type = await company_entity_service.get_company_entity_type(ctx.company_id)
-        if company_entity_service.pays_corporate_income_tax(entity_type):
-            tax_context = "企业所得税按小型微利企业优惠测算（实际税负 5%，年度汇算为准）。"
-        else:
-            from services import business_income_iit_service
-            iit = await business_income_iit_service.build_prepayment_assist(
-                ctx.user_id, ctx.company_id, req.month
-            )
-            if iit.get("applicable"):
-                tax_context = (
-                    f"经营所得个人所得税（{iit.get('filingCycle')}报）：年初至今累计收入 ¥{iit.get('revenue'):,.2f}，"
-                    f"累计应纳税所得额 ¥{iit.get('taxableIncome'):,.2f}，累计应纳税额 ¥{iit.get('tax'):,.2f}"
-                    + ("（已按个体户减半优惠测算）。" if iit.get("halvingApplied") else "。")
-                )
-    except Exception:  # noqa: BLE001 —— 税负上下文失败不拖垮诊断
-        tax_context = ""
-
-    # 注入现金流预测与利现差额归因上下文
-    forecast_context = ""
-    try:
-        fc = await calculate_cash_forecast(ctx.company_id, as_of="", horizon_days=60, scenario="neutral")
-        if fc.get("isDeficitProjected"):
-            forecast_context = f"未来60天预计将于 {fc.get('deficitDate')} 触及安全储备警戒线（最低现金额 ¥{money_text(fc.get('minBalance', 0))}）。"
-        else:
-            forecast_context = f"未来60天资金流稳健，预计最低现金额 ¥{money_text(fc.get('minBalance', 0))}，Runway 约 {fc.get('runwayMonths') or '充裕'} 个月。"
-    except Exception:
-        forecast_context = ""
-
-    attribution_context = ""
-    try:
-        att = await get_business_attribution(ctx.company_id, req.month, compare_mode="mom")
-        attribution_context = str(att.get("plainSummary") or "")
-    except Exception:
-        attribution_context = ""
-
-    context = f"""请为这家小微企业生成本月经营诊断：
-
-【{req.month} 月度经营数据】
-- 总收入：¥{income:,.2f}
-- 总支出：¥{expense:,.2f}
-- 净利润：¥{net_profit:,.2f}（利润率 {round(net_profit / income * 100, 1) if income > 0 else 0}%）
-- 记录笔数：{len(period_entries)} 笔
-- 发票合规率：{compliance_rate}%（{with_invoice}/{len(expense_entries)} 笔支出有票据）
-
-【分类金额明细】
-{category_breakdown}
-
-【未来现金流状况】
-{forecast_context or '暂无'}
-
-【利润与现金差额归因】
-{attribution_context or '暂无'}
-
-【风险项目】
-{risk_entries if risk_entries else '无'}
-
-【股东个人垫付】
-{f'共 {boss_pay_count} 笔，合计 ¥{boss_pay_amount:,.2f}' if boss_pay_count > 0 else '无'}
-
-【所得税测算】
-{tax_context or '暂无'}"""
-
-    try:
-        # retry_on_parse=True：LLM 偶发带 Markdown 前缀导致 JSON 解析失败时，
-        # 追加约束重试一次，避免用户直接看到"暂时无法生成"兜底文案
-        result = await asyncio.to_thread(
-            chat_text_json, CFO_DIAGNOSIS_PROMPT, context, max_tokens=2048, retry_on_parse=True,
-            scene="report", user_id=ctx.user_id, company_id=ctx.company_id,
+    report = await get_cached_cfo_report(session, ctx.user_id, ctx.company_id, req.month)
+    if report is None:
+        facts, fp = await build_cfo_facts(session, ctx.user_id, ctx.company_id, req.month)
+        report = _attach_meta(
+            _build_fallback_report(facts),
+            month=req.month,
+            facts=facts,
+            data_fingerprint=fp,
+            generated_at=_now_iso(),
+            cached=False,
+            is_stale=False,
+            source="deterministic_fallback",
         )
-        return {
-            "diagnosis": result.get("diagnosis", "数据不足，暂无法生成诊断报告。"),
-            "keyMetrics": result.get("keyMetrics", []),
-            "urgentActions": result.get("urgentActions", []),
-            "disclaimer": result.get("disclaimer", "以上分析仅供经营参考，具体决策以专业财税人员意见为准"),
-            "generatedAt": _now_iso(),
-        }
-    except AccountingError:
-        raise  # 配额超限保持 402
-    except Exception:
-        # 静默兜底可以，但不能无日志——否则"暂时无法生成"永远查不出原因
-        logger.exception("AI 财务官诊断生成失败 month=%s", req.month)
-        return {
-            "diagnosis": "暂时无法生成 AI 诊断，请稍后再试。",
-            "keyMetrics": [],
-            "urgentActions": [],
-            "disclaimer": "以上分析仅供经营参考，具体决策以专业财税人员意见为准",
-            "generatedAt": _now_iso(),
-        }
+    company_name = str((report.get("facts") or {}).get("companyName") or "")
+    pdf_bytes = await asyncio.to_thread(
+        render_cfo_report_pdf,
+        report,
+        company_name=company_name,
+        month=req.month,
+    )
+    filename = f"CFO经营简报_{req.month}.pdf"
+    encoded = quote(filename)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"cfo_report_{req.month}.pdf\"; filename*=UTF-8''{encoded}",
+        },
+    )
 
 
 @router.post("/report/cash-forecast", response_model=CashForecastResponse)

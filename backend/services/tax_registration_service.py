@@ -36,6 +36,7 @@ GROUP_LABELS: Dict[str, str] = {
     "iit_withholding": "个人所得税扣缴申报表",
     "stamp_duty": "财产和行为税纳税申报表",
     "culture_fee": "文化事业建设费申报表",
+    "water_fund": "水利建设基金申报表",
     "disability_fund": "残疾人就业保障金申报表",
     "fin_statements": "财务报表报送",
     "annual_report": "工商年报（市监局）",
@@ -61,6 +62,7 @@ DEADLINE_RULE_LABELS = {
 _GROUP_KEYWORDS: Sequence[tuple[str, tuple[str, ...]]] = (
     ("disability_fund", ("残疾人就业保障金", "残保金")),
     ("culture_fee", ("文化事业建设费",)),
+    ("water_fund", ("地方水利建设基金", "水利建设基金", "水利基金")),
     ("vat", ("城市维护建设税", "教育费附加", "地方教育附加", "增值税")),
     ("cit", ("企业所得税",)),
     ("business_income_iit_prepay", ("经营所得",)),
@@ -469,22 +471,44 @@ async def import_registrations(
     return summary
 
 
-def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
+def build_template(
+    entity_type: str = "ltd",
+    *,
+    vat_cycle: str = "quarter",
+    urban_tax_rate: float | Decimal = 0.07,
+    include_culture_fee: bool = False,
+    include_water_fund: bool = False,
+    include_disability_fund: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
     """按主体类型带出默认认定行（小规模纳税人口径）。
 
     默认带出的只是**产品默认值**，正式申报以税局认定表为准——页面上必须标明。
-    文化事业建设费不默认带：只有广告/娱乐服务收入才核定，硬塞给用户会变成噪音。
+    支持通过 3 个关键参数适配地区城建税档位（7%/5%/1%）、增值税月/季报以及文化/水利/残保金差异；
+    文化事业建设费与水利建设基金默认不带，按需勾选后再生成。
     个体工商户默认仅带出增值税及附加、经营所得个税、印花税（买卖合同）；
     工资薪金个税仅公司制企业默认带出，营业账簿印花税与残保金不在个体户默认模板中带出。
     """
     from services import company_entity_service
 
     normalized_type = company_entity_service.normalize_entity_type(entity_type)
+    cycle_label = "月" if vat_cycle == "month" else "季"
+    try:
+        urban_rate_val = float(urban_tax_rate)
+    except (TypeError, ValueError):
+        urban_rate_val = 0.07
+    if urban_rate_val not in (0.07, 0.05, 0.01):
+        urban_rate_val = 0.07
+    urban_category_map = {
+        0.07: "市区（增值税附征）",
+        0.05: "县城、镇（增值税附征）",
+        0.01: "不在市区、县城或镇（增值税附征）",
+    }
+
     rows: List[Dict[str, Any]] = [
         {
             "levyItem": "增值税",
             "levyCategory": "商业(3%)",
-            "filingCycle": "季",
+            "filingCycle": cycle_label,
             "deadlineText": "期满之日起15日内",
             "levyRate": 0.03,
             "taxRate": 0.03,
@@ -493,17 +517,17 @@ def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
         },
         {
             "levyItem": "城市维护建设税",
-            "levyCategory": "市区（增值税附征）",
-            "filingCycle": "季",
+            "levyCategory": urban_category_map[urban_rate_val],
+            "filingCycle": cycle_label,
             "deadlineText": "期满之日起15日内",
-            "taxRate": 0.07,
+            "taxRate": urban_rate_val,
             "mainFlag": "增值税附税",
             "collectionMethod": "自行申报",
         },
         {
             "levyItem": "教育费附加",
             "levyCategory": "增值税教育费附加",
-            "filingCycle": "季",
+            "filingCycle": cycle_label,
             "deadlineText": "期满之日起15日内",
             "taxRate": 0.03,
             "mainFlag": "增值税附税",
@@ -512,7 +536,7 @@ def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
         {
             "levyItem": "地方教育附加",
             "levyCategory": "增值税地方教育附加",
-            "filingCycle": "季",
+            "filingCycle": cycle_label,
             "deadlineText": "期满之日起15日内",
             "taxRate": 0.02,
             "mainFlag": "增值税附税",
@@ -546,7 +570,7 @@ def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
             {
                 "levyItem": "个人所得税",
                 "levyCategory": "经营所得",
-                "filingCycle": "季",
+                "filingCycle": cycle_label,
                 "deadlineText": "期满之日起15日内",
                 "mainFlag": "主税",
                 "collectionMethod": "自行申报",
@@ -563,28 +587,57 @@ def build_template(entity_type: str = "ltd") -> List[Dict[str, Any]]:
             "collectionMethod": "自行申报",
         }
     )
+    if include_culture_fee:
+        rows.append(
+            {
+                "levyItem": "文化事业建设费",
+                "levyCategory": "广告服务/娱乐服务",
+                "filingCycle": cycle_label,
+                "deadlineText": "期满之日起15日内",
+                "taxRate": 0.03,
+                "mainFlag": "主税",
+                "collectionMethod": "自行申报",
+            }
+        )
+    if include_water_fund:
+        rows.append(
+            {
+                "levyItem": "水利建设基金",
+                "levyCategory": "地方水利建设基金",
+                "filingCycle": cycle_label,
+                "deadlineText": "期满之日起15日内",
+                "mainFlag": "主税",
+                "collectionMethod": "自行申报",
+            }
+        )
     if normalized_type != company_entity_service.ENTITY_INDIVIDUAL_BUSINESS:
-        rows.extend(
-            [
-                {
-                    "levyItem": "印花税",
-                    "levyCategory": "营业账簿",
-                    "filingCycle": "年",
-                    "deadlineText": "期满之日起15日内",
-                    "taxRate": 0.00025,
-                    "mainFlag": "主税",
-                    "collectionMethod": "自行申报",
-                },
-                {
-                    "levyItem": "残疾人就业保障金",
-                    "levyCategory": "残疾人就业保障金",
-                    "levySubItem": "按比例",
-                    "filingCycle": "年",
-                    "deadlineText": "次年9月30号",
-                    "mainFlag": "主税",
-                    "collectionMethod": "自行申报",
-                },
-            ]
+        rows.append(
+            {
+                "levyItem": "印花税",
+                "levyCategory": "营业账簿",
+                "filingCycle": "年",
+                "deadlineText": "期满之日起15日内",
+                "taxRate": 0.00025,
+                "mainFlag": "主税",
+                "collectionMethod": "自行申报",
+            }
+        )
+    disability_flag = (
+        normalized_type != company_entity_service.ENTITY_INDIVIDUAL_BUSINESS
+        if include_disability_fund is None
+        else bool(include_disability_fund)
+    )
+    if disability_flag:
+        rows.append(
+            {
+                "levyItem": "残疾人就业保障金",
+                "levyCategory": "残疾人就业保障金",
+                "levySubItem": "按比例",
+                "filingCycle": "年",
+                "deadlineText": "次年9月30号",
+                "mainFlag": "主税",
+                "collectionMethod": "自行申报",
+            }
         )
     return [normalize_row({**row}) for row in rows]
 
@@ -682,11 +735,15 @@ async def diff_against_deadlines(company_id: str, year: int) -> Dict[str, Any]:
     schedule = await filing_deadline_service.expected_schedule(company_id, year)
     deadlines = await filing_deadline_service.list_deadlines(company_id)
     year_rows = {(row["taxKind"], row["period"]): row for row in deadlines if row["period"].startswith(str(year))}
-    # 建档前已截止的期间 refresh 不会物化，差异对比必须同步过滤，否则
-    # 年中建档的公司会永远显示「将新增 N 条」，点「应用到征期」却清不掉。
-    onboard = await filing_deadline_service.company_onboard_date(company_id)
+    # 启用前已截止或属期整体在启用前的期间 refresh 不会物化，差异对比必须同步过滤，
+    # 否则年中建档的公司会永远显示「将新增 N 条」，点「应用到征期」却清不掉。
+    onboard, explicit_start = await filing_deadline_service.company_start_info(company_id)
     expected = {
-        key: due for key, due in schedule["items"].items() if not (onboard and due < onboard)
+        key: due
+        for key, due in schedule["items"].items()
+        if not filing_deadline_service.period_before_book_start(
+            key[1], due, onboard, explicit_start=explicit_start
+        )
     }
 
     will_create = [key for key in expected if key not in year_rows]

@@ -485,3 +485,114 @@ def test_ai_quota_billed_to_company_owner_and_invited_exempt_company_limit(clien
     with pytest.raises(quota_service.QuotaExceededError) as exc_info:
         quota_service.ensure_within_quota("u-q-acc", company_id=cid)
     assert exc_info.value.context["isCompanyOwner"] is False
+
+
+def test_remove_member_deletes_row_revokes_mcp_token_and_refreshes_stale_jwt(client):
+    from services import mcp_token_service
+
+    cid = "c-rev-1"
+    self_cid = "c-rev-self"
+    _seed_user("u-rev-owner", "13900006001", "周老板", cid)
+    _seed_company(cid, "u-rev-owner", "星图财税")
+    _seed_user("u-rev-acc", "13900006002", "陈会计", cid)
+    _seed_company(self_cid, "u-rev-acc", "陈会计个人账套")
+    _exec(
+        "INSERT OR REPLACE INTO company_members (company_id, user_id, role, status) "
+        "VALUES (?, 'u-rev-acc', 'accountant', 'active')",
+        (cid,),
+    )
+    raw_pat, pat_row = asyncio.run(
+        mcp_token_service.issue_token(user_id="u-rev-acc", company_id=cid, name="acc-pat")
+    )
+
+    owner_hdr = _headers("u-rev-owner", cid)
+    acc_hdr = _headers("u-rev-acc", cid)
+
+    # 非所有者不能取消他人授权，所有者不能取消自己授权
+    assert client.delete(f"/api/auth/companies/{cid}/members/u-rev-owner", headers=acc_hdr).status_code == 403
+    assert client.delete(f"/api/auth/companies/{cid}/members/u-rev-owner", headers=owner_hdr).status_code == 403
+
+    # 取消授权：删除成员行、清 current_company_id、吊销 MCP PAT、写入审计事件
+    r_del = client.delete(f"/api/auth/companies/{cid}/members/u-rev-acc", headers=owner_hdr)
+    assert r_del.status_code == 200
+    assert r_del.json()["removed"] is True
+    assert r_del.json()["status"] == "removed"
+
+    # 重复删除应返回 404，成员列表不再包含该成员
+    assert client.delete(f"/api/auth/companies/{cid}/members/u-rev-acc", headers=owner_hdr).status_code == 404
+    members_after = client.get(f"/api/auth/companies/{cid}/members", headers=owner_hdr).json()["members"]
+    assert all(m["userId"] != "u-rev-acc" for m in members_after)
+    assert _query_one(
+        "SELECT 1 FROM company_members WHERE company_id = ? AND user_id = 'u-rev-acc'",
+        (cid,),
+    ) is None
+
+    # 旧 JWT 与 MCP PAT 立即失效，即使后续重新加入该企业，旧 PAT 仍不可用
+    assert client.get("/api/agent/actions", headers=acc_hdr).status_code == 403
+    revoked_row = _query_one("SELECT revoked_at FROM mcp_tokens WHERE id = ?", (pat_row.id,))
+    assert revoked_row is not None and revoked_row[0] is not None
+    assert asyncio.run(mcp_token_service.validate_token(raw_pat)) is None
+
+    # 审计事件落库
+    audit_row = _query_one(
+        "SELECT action, entity_id FROM audit_events WHERE company_id = ? AND action = 'remove_company_member'",
+        (cid,),
+    )
+    assert audit_row == ("remove_company_member", "u-rev-acc")
+
+    # /api/auth/me 自动签发回退至有效账套的 refreshed_access_token，防止前端死循环 403
+    me_resp = client.get("/api/auth/me", headers=acc_hdr)
+    assert me_resp.status_code == 200
+    me_data = me_resp.json()
+    assert [c["company_id"] for c in me_data["companies"]] == [self_cid]
+    refreshed_token = me_data["refreshed_access_token"]
+    assert refreshed_token
+    assert client.get("/api/agent/actions", headers={"Authorization": f"Bearer {refreshed_token}"}).status_code == 200
+
+
+def test_invited_member_can_leave_company_and_owner_cannot(client):
+    from services import mcp_token_service
+
+    cid = "c-leave-1"
+    self_cid = "c-leave-self"
+    _seed_user("u-lv-owner", "13900007001", "林老板", cid)
+    _seed_company(cid, "u-lv-owner", "海风贸易")
+    _seed_user("u-lv-prep", "13900007002", "王出纳", self_cid)
+    _seed_company(self_cid, "u-lv-prep", "个人账套")
+    _exec(
+        "INSERT OR REPLACE INTO company_members (company_id, user_id, role, status) "
+        "VALUES (?, 'u-lv-prep', 'preparer', 'active')",
+        (cid,),
+    )
+    raw_pat, pat_row = asyncio.run(
+        mcp_token_service.issue_token(user_id="u-lv-prep", company_id=cid, name="prep-pat")
+    )
+
+    # 所有者不能主动退出自己的企业
+    r_owner_leave = client.post(
+        f"/api/auth/companies/{cid}/leave",
+        headers=_headers("u-lv-owner", cid),
+    )
+    assert r_owner_leave.status_code == 403
+
+    # 受邀成员即使当前上下文在个人账套，也可以主动退出受邀企业
+    prep_self_hdr = _headers("u-lv-prep", self_cid)
+    r_leave = client.post(f"/api/auth/companies/{cid}/leave", headers=prep_self_hdr)
+    assert r_leave.status_code == 200
+    assert r_leave.json() == {"companyId": cid, "userId": "u-lv-prep", "left": True}
+
+    assert _query_one(
+        "SELECT 1 FROM company_members WHERE company_id = ? AND user_id = 'u-lv-prep'",
+        (cid,),
+    ) is None
+    revoked_row = _query_one("SELECT revoked_at FROM mcp_tokens WHERE id = ?", (pat_row.id,))
+    assert revoked_row is not None and revoked_row[0] is not None
+    assert asyncio.run(mcp_token_service.validate_token(raw_pat)) is None
+    assert _query_one(
+        "SELECT action, entity_id FROM audit_events WHERE company_id = ? AND action = 'leave_company'",
+        (cid,),
+    ) == ("leave_company", "u-lv-prep")
+
+    me_data = client.get("/api/auth/me", headers=prep_self_hdr).json()
+    assert [c["company_id"] for c in me_data["companies"]] == [self_cid]
+    assert me_data["refreshed_access_token"] is None

@@ -100,6 +100,7 @@ from routers.search import router as search_router
 from routers.invoice import router as invoice_router
 from routers.invoices import router as invoices_router
 from routers.invoice_attachments import router as invoice_attachments_router
+from routers.receipt_import import router as receipt_import_router
 from routers.invoice_prior_payment import router as invoice_prior_payment_router
 from routers.voucher_book import router as voucher_book_router
 from routers.voucher_attachments import router as voucher_attachments_router
@@ -114,6 +115,8 @@ from routers.annual_bonus import router as annual_bonus_router
 from routers.tax_report import router as tax_report_router
 from routers.wechat_bill import router as wechat_bill_router
 from routers.platform_bill import router as platform_bill_router
+from routers.receivable_invoice import router as receivable_invoice_router
+from routers.purchase_invoice import router as purchase_invoice_router
 from routers.accounting import router as accounting_router
 from routers.rd import router as rd_router
 from routers.aggregation import router as aggregation_router
@@ -132,6 +135,7 @@ from routers.notifications import router as notifications_router
 from routers.billing import owner_router as billing_owner_router
 from routers.billing import public_router as billing_public_router
 from routers.billing import public_wechat_router as billing_wechat_public_router
+from routers.firm import router as firm_router
 
 app.include_router(record_router)
 app.include_router(copilot_router)
@@ -152,6 +156,7 @@ app.include_router(search_router)
 app.include_router(invoice_router)
 app.include_router(invoices_router)
 app.include_router(invoice_attachments_router)
+app.include_router(receipt_import_router)
 app.include_router(invoice_prior_payment_router)
 app.include_router(voucher_book_router)
 app.include_router(voucher_attachments_router)
@@ -166,6 +171,8 @@ app.include_router(annual_bonus_router)
 app.include_router(tax_report_router)
 app.include_router(wechat_bill_router)
 app.include_router(platform_bill_router)
+app.include_router(receivable_invoice_router)
+app.include_router(purchase_invoice_router)
 app.include_router(accounting_router)
 app.include_router(rd_router)
 app.include_router(aggregation_router)
@@ -187,6 +194,7 @@ app.include_router(notifications_router)
 app.include_router(billing_owner_router)
 app.include_router(billing_public_router)
 app.include_router(billing_wechat_public_router)
+app.include_router(firm_router)
 
 
 @app.middleware("http")

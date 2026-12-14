@@ -202,4 +202,50 @@ describe('3分钟轻量财税健康体检', () => {
       hasAdvanceClue: false,
     })
   })
+
+  it('高分但存在重点隐患时显示琥珀态总体可控标签，隐藏AI降级文案并保留单一主转化入口', async () => {
+    vi.mocked(submitHealthScan).mockResolvedValueOnce({
+      ...sampleReport,
+      totalScore: 92,
+      healthLevel: 'HEALTHY',
+      levelLabel: '账务较健康',
+      oneSentenceVerdict: '检出 1 项重点隐患：业务招待费超出营收 5‰ 参考线。',
+      taxBureauView: { ruleId: 'TAX-PAIN-V2', riskLevel: 'high', details: '重点命中业务招待费税前扣除限额。', checkChain: 'R-11' },
+      bankFunderView: { ruleId: 'BANK-PAIN-V2', creditLevel: 'high', details: '报表整体结构完整。', checkChain: '' },
+      flags: [
+        {
+          code: 'R-11',
+          name: '业务招待费税前扣除限额',
+          painTitle: '业务招待费超营收 5‰ 参考线',
+          severity: 'HIGH',
+          deduction: 12,
+          amount: '¥1,911.42',
+          desc: '超出部分汇算清缴需作纳税调增。',
+          fix: '复核餐饮与差旅归类。',
+          legalBasis: '《企业所得税法实施条例》',
+          ctaLabel: '复核费用归类',
+          ctaRoute: '/mine/legacy-import',
+        },
+      ],
+      meta: { mode: 'balance', ruleCount: 1, ephemeral: true, baselineVersion: 'PAIN-V2', analysisSource: 'deterministic-fallback', source: 'backend' },
+    } as never)
+
+    const wrapper = page()
+    await wrapper.findAll('.mode-tab-btn')[1].trigger('click')
+    const input = wrapper.find('input[type=file]')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['x'], 'balance.csv')] })
+    await input.trigger('change')
+    await flushPromises()
+    await wrapper.find('.scan-cta-btn').trigger('click')
+    await flushPromises()
+
+    const paper = wrapper.find('.audit-workpaper')
+    const text = paper.text()
+    expect(text).toContain('总体可控 · 含重点隐患')
+    expect(text).not.toContain('AI 降级')
+    expect(text).toContain('规则引擎核验')
+    expect(text).toContain('重点核查与整改事项（1）')
+    expect(wrapper.find('.verdict-hero.tone-warning').exists()).toBe(true)
+    expect(wrapper.findAll('.workpaper-cta-band .primary-convert-btn')).toHaveLength(1)
+  })
 })

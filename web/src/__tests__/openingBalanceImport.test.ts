@@ -11,6 +11,7 @@ import {
   parseOpeningWorkbook,
   sheetToRows,
   suggestMappingTarget,
+  checkYtdProfitConsistency,
   isProfitLossCode,
   detectStatementPeriod,
   expectedOpeningPeriod,
@@ -1298,5 +1299,200 @@ describe('同族末级精确同名匹配（3位子码 vs 2位子码）', () => {
     const previewInterest = result.previewRows?.find(r => r.original_code === '560302')
     expect(previewInterest?.target_code).toBe('5603005')
     expect(result.warnings.some(w => w.includes('5603005'))).toBe(true)
+  })
+
+  it('suggests exact family-isolated targets for common 5602/5603 P&L sub-accounts without leaking 560201 工资 into 221101', () => {
+    const accounts = [
+      { account_code: '221101', account_name: '应付职工薪酬-工资' },
+      { account_code: '5602001', account_name: '管理人员职工薪酬' },
+      { account_code: '5602004', account_name: '办公费' },
+      { account_code: '5602006', account_name: '差旅费' },
+      { account_code: '5602011', account_name: '咨询费' },
+      { account_code: '5602015', account_name: '管理费用-信息技术服务费' },
+      { account_code: '5602016', account_name: '管理费用-单位社保' },
+      { account_code: '5603001', account_name: '利息费用' },
+      { account_code: '5603002', account_name: '手续费' },
+      { account_code: '5603005', account_name: '财务费用-利息收入' },
+    ]
+    expect(suggestMappingTarget('560201', '工资', accounts)).toBe('5602001')
+    expect(suggestMappingTarget('560205', '交通费', accounts)).toBe('5602006')
+    expect(suggestMappingTarget('560215', '社保', accounts)).toBe('5602016')
+    expect(suggestMappingTarget('560217', '服务费', accounts)).toBe('5602011')
+    expect(suggestMappingTarget('560221', '技术服务费', accounts)).toBe('5602015')
+    expect(suggestMappingTarget('560222', '快递费', accounts)).toBe('5602004')
+    expect(suggestMappingTarget('560223', '平台提现手续费', accounts)).toBe('5603002')
+    expect(suggestMappingTarget('560302', '利息', accounts, 'credit')).toBe('5603005')
+  })
+
+  it('verifies checkYtdProfitConsistency across closed, unclosed, mismatch, and double-count cases', () => {
+    // 1. 海口中旗红缺失 8 项：损益净利 +73708.77 vs 3103 借方 15472.88 -> 差额 89181.65 不一致
+    const mismatch = checkYtdProfitConsistency(
+      [{ account_code: '3103', debit_balance: 15472.88, credit_balance: 0 }],
+      [
+        { account_code: '5001', debit_balance: 198342.09, credit_balance: 198342.09 },
+        { account_code: '5301002', debit_balance: 1917.67, credit_balance: 1917.67 },
+        { account_code: '5401', debit_balance: 125625.8, credit_balance: 125625.8 },
+        { account_code: '5403', debit_balance: 2.29, credit_balance: 2.29 },
+        { account_code: '5602004', debit_balance: 640, credit_balance: 640 },
+        { account_code: '5602006', debit_balance: 93.9, credit_balance: 93.9 },
+        { account_code: '5603002', debit_balance: 189, credit_balance: 189 },
+      ],
+    )
+    expect(mismatch.hasYtd).toBe(true)
+    expect(mismatch.consistent).toBe(false)
+    expect(mismatch.ytdGrossNetProfit).toBe(73708.77)
+    expect(mismatch.effective3103Net).toBe(-15472.88)
+    expect(mismatch.diff).toBe(89181.65)
+
+    // 2. 月结对称 + 含 5603005 备抵一致
+    const closedOk = checkYtdProfitConsistency(
+      [{ account_code: '3103', debit_balance: 15472.88, credit_balance: 0 }],
+      [
+        { account_code: '5001', debit_balance: 198342.09, credit_balance: 198342.09 },
+        { account_code: '5301002', debit_balance: 1917.67, credit_balance: 1917.67 },
+        { account_code: '5401', debit_balance: 125625.8, credit_balance: 125625.8 },
+        { account_code: '5403', debit_balance: 2.29, credit_balance: 2.29 },
+        { account_code: '5602004', debit_balance: 891, credit_balance: 891 },
+        { account_code: '5602006', debit_balance: 135.92, credit_balance: 135.92 },
+        { account_code: '5603002', debit_balance: 321.41, credit_balance: 321.41 },
+        { account_code: '5602001', debit_balance: 51428.35, credit_balance: 51428.35 },
+        { account_code: '5602016', debit_balance: 10235.79, credit_balance: 10235.79 },
+        { account_code: '5602011', debit_balance: 4611.38, credit_balance: 4611.38 },
+        { account_code: '5602015', debit_balance: 22500, credit_balance: 22500 },
+        { account_code: '5603005', debit_balance: 19.3, credit_balance: 19.3 },
+      ],
+    )
+    expect(closedOk.consistent).toBe(true)
+    expect(closedOk.ytdGrossNetProfit).toBe(-15472.88)
+    expect(closedOk.diff).toBe(0)
+
+    // 3. 单边未结转型（期初无 3103，差额由 YTD 凭证补入 3103）一致
+    const unclosedOk = checkYtdProfitConsistency(
+      [],
+      [
+        { account_code: '5001', debit_balance: 0, credit_balance: 500000 },
+        { account_code: '5602999', debit_balance: 200000, credit_balance: 0 },
+      ],
+    )
+    expect(unclosedOk.consistent).toBe(true)
+    expect(unclosedOk.effective3103Net).toBe(300000)
+
+    // 4. 未结转型又重复填了 3103（双计）应检出不平
+    const doubleCounted = checkYtdProfitConsistency(
+      [{ account_code: '3103', debit_balance: 0, credit_balance: 300000 }],
+      [
+        { account_code: '5001', debit_balance: 0, credit_balance: 500000 },
+        { account_code: '5602999', debit_balance: 200000, credit_balance: 0 },
+      ],
+    )
+    expect(doubleCounted.consistent).toBe(false)
+    expect(doubleCounted.diff).toBe(-300000)
+  })
+
+  it('extracts partner names from hyphenless sub-accounts (preventing offsetting) and warns on platform wallets in 1122', () => {
+    const accounts = [
+      { account_code: '1012002', account_name: '支付宝待结算' },
+      { account_code: '1122', account_name: '应收账款' },
+      { account_code: '1123', account_name: '预付账款' },
+      { account_code: '2203', account_name: '预收账款' },
+      { account_code: '3001', account_name: '实收资本' },
+    ]
+    expect(partnerFromAccountName('海南宏翔金属处理材料有限公司', { isSubAccount: true })).toBe(
+      '海南宏翔金属处理材料有限公司',
+    )
+    expect(partnerFromAccountName('平台手续费', { isSubAccount: true })).toBe('')
+    expect(partnerFromAccountName('支付宝平台手续费', { isSubAccount: true })).toBe('')
+    expect(partnerFromAccountName('应收账款', { isSubAccount: true })).toBe('')
+    // 默认调用（非子级行）保持严格只切带分隔符的后缀
+    expect(partnerFromAccountName('海南宏翔金属处理材料有限公司')).toBe('')
+
+    const rows = [
+      { '科目编码': '1122', '科目名称': '应收账款', '期末余额借方': '3024.74', '期末余额贷方': '0' },
+      { '科目编码': '112201', '科目名称': '海南宏翔金属处理材料有限公司', '期末余额借方': '-5900.00', '期末余额贷方': '0' },
+      { '科目编码': '112233', '科目名称': '盛孚龙科技（海南）有限公司', '期末余额借方': '5200.00', '期末余额贷方': '0' },
+      { '科目编码': '112218', '科目名称': '支付宝账户', '期末余额借方': '3724.74', '期末余额贷方': '0' },
+      { '科目编码': '1123', '科目名称': '预付账款', '期末余额借方': '35.51', '期末余额贷方': '0' },
+      { '科目编码': '112301', '科目名称': '平台手续费', '期末余额借方': '15.34', '期末余额贷方': '0' },
+      { '科目编码': '112302', '科目名称': '支付宝平台手续费', '期末余额借方': '20.17', '期末余额贷方': '0' },
+      { '科目编码': '2203', '科目名称': '预收账款', '期末余额借方': '0', '期末余额贷方': '2000.00' },
+      { '科目编码': '220304', '科目名称': '湖北赛欧企业咨询有限公司', '期末余额借方': '0', '期末余额贷方': '-1200.00' },
+      { '科目编码': '220309', '科目名称': '船王投资（海口）有限公司', '期末余额借方': '0', '期末余额贷方': '3200.00' },
+      { '科目编码': '3001', '科目名称': '实收资本', '期末余额借方': '0', '期末余额贷方': '1060.25' },
+    ]
+
+    const result = parseOpeningRows(rows, accounts)
+    expect(result.isBalanced).toBe(true)
+
+    const hongxiang = result.items.find(i => i.account_code === '1122' && i.partner_name === '海南宏翔金属处理材料有限公司')
+    const shengfulong = result.items.find(i => i.account_code === '1122' && i.partner_name === '盛孚龙科技（海南）有限公司')
+    const alipay = result.items.find(i => i.account_code === '1122' && i.partner_name === '支付宝账户')
+    const saiou = result.items.find(i => i.account_code === '2203' && i.partner_name === '湖北赛欧企业咨询有限公司')
+    const chuanwang = result.items.find(i => i.account_code === '2203' && i.partner_name === '船王投资（海口）有限公司')
+    const prepaid = result.items.find(i => i.account_code === '1123' && !i.partner_name)
+
+    expect(hongxiang).toMatchObject({ debit_balance: 0, credit_balance: 5900 })
+    expect(shengfulong).toMatchObject({ debit_balance: 5200, credit_balance: 0 })
+    expect(alipay).toMatchObject({ debit_balance: 3724.74, credit_balance: 0 })
+    expect(saiou).toMatchObject({ debit_balance: 1200, credit_balance: 0 })
+    expect(chuanwang).toMatchObject({ debit_balance: 0, credit_balance: 3200 })
+    expect(prepaid).toMatchObject({ debit_balance: 35.51, credit_balance: 0 })
+    // 平台手续费不应被误拆为客商
+    expect(result.items.some(i => i.partner_name?.includes('手续费'))).toBe(false)
+    // 支付宝账户不静默改入 1012，但应给出调账提醒
+    expect(result.items.some(i => i.account_code === '1012002' && i.debit_balance > 0)).toBe(false)
+    expect(result.warnings.some(w => w.includes('支付宝账户') && w.includes('1012'))).toBe(true)
+  })
+
+  it('blocks 122101/122102 sequential personal sub-accounts from colliding with 社保/股东 while allowing explicit mapping', () => {
+    const accounts = [
+      { account_code: '122101', account_name: '其他应收款-代扣代缴社保' },
+      { account_code: '122102', account_name: '其他应收款-股东' },
+      { account_code: '122103', account_name: '其他应收款-员工往来' },
+      { account_code: '122199', account_name: '其他应收款-待收款项' },
+      { account_code: '3001', account_name: '实收资本' },
+    ]
+
+    expect(suggestMappingTarget('122102', '吴华', accounts)).toBe('122103')
+    expect(suggestMappingTarget('122101', '张皓', accounts)).toBe('122103')
+    expect(suggestMappingTarget('122105', '海口某科技有限公司', accounts)).toBe('122199')
+
+    const rows = [
+      { '科目编码': '122101', '科目名称': '张皓', '期末余额借方': '100.00', '期末余额贷方': '0' },
+      { '科目编码': '122102', '科目名称': '吴华', '期末余额借方': '-2833.38', '期末余额贷方': '0' },
+      { '科目编码': '122103', '科目名称': '员工借款', '期末余额借方': '500.00', '期末余额贷方': '0' },
+      { '科目编码': '3001', '科目名称': '实收资本', '期末余额借方': '0', '期末余额贷方': '500.00' },
+    ]
+
+    const blocked = parseOpeningRows(rows, accounts)
+    const unmatchedCodes = (blocked.unmatchedRows || []).map(r => r.originalCode)
+    expect(unmatchedCodes).toContain('122101')
+    expect(unmatchedCodes).toContain('122102')
+    // 语义吻合的行（122103 员工借款）不受影响，正常匹配（且不误建名为「员工借款」的假客商）
+    expect(blocked.items.find(i => i.account_code === '122103' && !i.partner_name)?.debit_balance).toBe(500)
+    // 吴华绝不能自动落进 122102 股东
+    expect(blocked.items.some(i => i.account_code === '122102' && i.credit_balance > 0)).toBe(false)
+
+    // 用户在映射面板确认后，显式映射可放行并保留个人客商名
+    const resolved = parseOpeningRows(rows, accounts, { '122101': '122103', '122102': '122103' })
+    expect(resolved.unmatchedCount).toBe(0)
+    expect(resolved.items.find(i => i.account_code === '122103' && i.partner_name === '吴华')).toMatchObject({
+      debit_balance: 0,
+      credit_balance: 2833.38,
+    })
+    expect(resolved.items.find(i => i.account_code === '122103' && i.partner_name === '张皓')).toMatchObject({
+      debit_balance: 100,
+      credit_balance: 0,
+    })
+
+    // 语义吻合的 122102 股东借款 仍正常自动落 122102
+    const shareholder = parseOpeningRows(
+      [
+        { '科目编码': '122102', '科目名称': '股东借款', '期末余额借方': '1000.00', '期末余额贷方': '0' },
+        { '科目编码': '3001', '科目名称': '实收资本', '期末余额借方': '0', '期末余额贷方': '1000.00' },
+      ],
+      accounts,
+    )
+    expect(shareholder.unmatchedCount).toBe(0)
+    expect(shareholder.items.find(i => i.account_code === '122102')?.debit_balance).toBe(1000)
   })
 })

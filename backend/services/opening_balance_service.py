@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Iterable
 
@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AccountingError, ENTRY_POSTED_IMMUTABLE
 from core.money import ZERO, MoneyError, money, money_text
-from db.models import ChartAccount, Company, CompanyProfile, JournalEntry, JournalLine
+from db.models import AccountingPeriod, ChartAccount, Company, CompanyProfile, JournalEntry, JournalLine
 from db.session import session_scope
 from services.account_classification import is_profit_loss_code
 from services.accounting_core_service import (
@@ -22,6 +22,7 @@ from services.accounting_core_service import (
     book_start_month,
     consume_step_up_token,
     create_entry,
+    get_opening_cutoff_date,
     record_audit,
     require_role,
     reverse_journal,
@@ -59,6 +60,51 @@ async def _company_inception_month(session: AsyncSession, company_id: str) -> da
         except ValueError:
             pass
     return await book_start_month(session, company_id)
+
+
+async def _sync_book_start_date(
+    session: AsyncSession,
+    company_id: str,
+    opening_month: date,
+    *,
+    user_id: str,
+    request_id: str,
+) -> dict[str, str | None] | None:
+    """把主体档案的启用日期收敛到本次期初的建账月。
+
+    「启用日期」和「建账月」原本是两份互不校验的真相：期初页只写
+    ``taxOpening.startPeriod``，工资/发票/银行却只看 ``payload.startDate``。
+    两边不一致时，期初生效前的月份会同时被当成「应结账期间」和「已被期初
+    覆盖的期间」，结账必然出现账簿与报表对不上的假差异。
+
+    调用点已确认建账月之前没有任何有效业务分录，因此这次收敛不会把已有分录
+    甩到启用日期之前；同步动作记入审计，可追溯到哪次期初保存改写了启用日期。
+    """
+    company = await session.get(Company, company_id)
+    if company is None:
+        return None
+    payload = dict(company.payload or {})
+    target = opening_month.isoformat()
+    current = str(payload.get("startDate") or "").strip()[:10]
+    if current == target:
+        return None
+    payload["startDate"] = target
+    company.payload = payload
+    company.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    await session.flush()
+    await record_audit(
+        session,
+        company_id=company_id,
+        user_id=user_id,
+        action="sync_book_start_date",
+        entity_type="company",
+        entity_id=company_id,
+        request_id=request_id,
+        before={"startDate": current or None},
+        after={"startDate": target},
+        reason="期初建账月与启用日期收敛为同一日期",
+    )
+    return {"before": current or None, "after": target}
 
 
 def _is_expense_revenue(code: Any) -> bool:
@@ -221,6 +267,37 @@ async def _find_ytd_entry(session: AsyncSession, company_id: str, fiscal_year: i
     return max(ytds, key=lambda e: _entry_generation(e.id, company_id, fiscal_year)) if ytds else None
 
 
+# 期初截止日的唯一实现在 accounting_core_service：记账入口、结账入口和期初导入
+# 必须按同一个日期判断「这段期间是否已被期初覆盖」。
+def _next_month_start(month_start: date) -> date:
+    if month_start.month == 12:
+        return date(month_start.year + 1, 1, 1)
+    return date(month_start.year, month_start.month + 1, 1)
+
+
+async def resolve_prior_backfill_date(
+    session: AsyncSession, company_id: str, opening_date: date
+) -> date:
+    """计算期初前漏记发票补记入账的当前开放期日期（绝不倒签进期初之前或已关账期间）。"""
+    closed_months = set(
+        (
+            await session.execute(
+                select(AccountingPeriod.period_start).where(
+                    AccountingPeriod.company_id == company_id,
+                    AccountingPeriod.status.in_(("closed", "closing")),
+                )
+            )
+        ).scalars().all()
+    )
+    opening_month = date(opening_date.year, opening_date.month, 1)
+    cursor = opening_month
+    for _ in range(24):
+        if cursor not in closed_months:
+            return opening_date if cursor == opening_month else cursor
+        cursor = _next_month_start(cursor)
+    return opening_date
+
+
 async def _next_opening_generation(session: AsyncSession, company_id: str, fiscal_year: int) -> int:
     """下一代期初凭证代数：已有凭证的最大代数 + 1（含已冲销的，避免撞 id）。"""
     prefix = _opening_id_prefix(company_id, fiscal_year)
@@ -376,6 +453,7 @@ async def get_opening_balances(
             )
     entry = await _find_entry(session, company_id, fiscal_year)
     line_map: dict[str, tuple[Decimal, Decimal, str]] = {}
+    bank_aux_map: dict[str, set[tuple[str, str]]] = {}
     derived_items: list[dict[str, Any]] = []
     accounts: list[ChartAccount] = []
     if entry is not None:
@@ -390,8 +468,13 @@ async def get_opening_balances(
                 debit += money(line.amount)
             else:
                 credit += money(line.amount)
-            partner_name = (line.auxiliary or {}).get("partner_name") or partner
+            aux = line.auxiliary or {}
+            partner_name = aux.get("partner_name") or partner
             line_map[line.account_code] = (debit, credit, partner_name)
+            ba_id = str(aux.get("bank_account_id") or "").strip()
+            ba_name = str(aux.get("bank_account_name") or "").strip()
+            if ba_id:
+                bank_aux_map.setdefault(line.account_code, set()).add((ba_id, ba_name))
         # 读侧兜底：凭证引用了非末级/停用科目（如容器化前的 2211）时，
         # 不能把这些行从期初余额里静默丢掉。
         accounts = await _load_accounts_allowing_referenced(session, company_id, line_map.keys())
@@ -404,8 +487,9 @@ async def get_opening_balances(
     if derived_items and not entry:
         return derived_items
 
-    return [
-        {
+    result_items: list[dict[str, Any]] = []
+    for account in accounts:
+        row_data: dict[str, Any] = {
             "id": entry.id if entry else "",
             "company_id": company_id,
             "account_code": account.code,
@@ -418,8 +502,13 @@ async def get_opening_balances(
             "voucherRef": entry.voucher_no if entry else None,
             "derived": False,
         }
-        for account in accounts
-    ]
+        ba_pairs = bank_aux_map.get(account.code) or set()
+        if len(ba_pairs) == 1:
+            ba_id, ba_name = next(iter(ba_pairs))
+            row_data["bank_account_id"] = ba_id
+            row_data["bank_account_name"] = ba_name
+        result_items.append(row_data)
+    return result_items
 
 
 async def get_opening_partner_balances(
@@ -636,6 +725,8 @@ async def get_opening_details(
         # 只认 posted：冲销后原凭证是墓碑，页面必须解锁让用户重新导入
         "is_locked": bool(entry and entry.status == "posted"),
         "voucher_no": entry.voucher_no if entry else None,
+        # 期初健康基线快照：老账套无此字段时返回 None
+        "health_baseline": (entry.metadata_json or {}).get("healthBaseline") if entry else None,
     }
 
 
@@ -767,6 +858,192 @@ def _parse_opening_amount(
     return val
 
 
+async def _resolve_opening_bank_accounts(
+    session: AsyncSession,
+    company_id: str,
+    items: list[dict[str, Any]],
+    *,
+    synced_bank_accounts: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """期初 1002 银行存款按对公银行账户辅助核算拆分/绑定。
+
+    - 若调用方已明确带 bank_account_id / bank_account_name，逐行校验并回填权威名称；
+    - 若传入单行未拆分的 1002 期初余额，且存在 >=2 个活跃银行账户其期初余额之和与 1002 净额一致，
+      自动拆分为多条带 bank_account_id 的 1002 分录行；
+    - 若仅有 1 个活跃银行账户，自动挂到该默认账户。
+    """
+    from db.models import BankAccount
+
+    rows = (
+        await session.execute(
+            select(BankAccount)
+            .where(BankAccount.company_id == company_id, BankAccount.is_active.is_(True))
+            .order_by(BankAccount.is_default.desc(), BankAccount.created_at.asc(), BankAccount.id.asc())
+        )
+    ).scalars().all()
+    if not rows and not synced_bank_accounts:
+        return items
+
+    by_id = {str(r.id): r for r in rows}
+    by_name = {str(r.name or "").strip(): r for r in rows}
+
+    # 检查是否已有明确分卡的 1002 行
+    items_1002 = [it for it in items if str(it.get("account_code") or "").strip() == "1002"]
+    if not items_1002:
+        return items
+
+    has_explicit_ba = any(
+        str(it.get("bank_account_id") or "").strip() or str(it.get("bank_account_name") or "").strip()
+        for it in items_1002
+    )
+
+    out: list[dict[str, Any]] = []
+    if has_explicit_ba:
+        for it in items:
+            if str(it.get("account_code") or "").strip() != "1002":
+                out.append(it)
+                continue
+            ba_id = str(it.get("bank_account_id") or "").strip()
+            ba_name = str(it.get("bank_account_name") or "").strip()
+            matched = by_id.get(ba_id) if ba_id else by_name.get(ba_name)
+            if matched is not None:
+                out.append({
+                    **it,
+                    "bank_account_id": str(matched.id),
+                    "bank_account_name": str(matched.name),
+                })
+            else:
+                out.append(it)
+        return out
+
+    # 单行未拆分：尝试按活跃银行账户的 opening_balance 拆分
+    if len(items_1002) == 1:
+        single = items_1002[0]
+        d_val = _parse_opening_amount(
+            single.get("debit_balance"), section="balance", code="1002", name="银行存款", side="debit"
+        )
+        c_val = _parse_opening_amount(
+            single.get("credit_balance"), section="balance", code="1002", name="银行存款", side="credit"
+        )
+        net_1002 = d_val - c_val
+        active_list = [
+            {
+                "id": str(r.id),
+                "name": str(r.name),
+                "opening_balance": money(r.opening_balance),
+            }
+            for r in rows
+        ]
+        if synced_bank_accounts:
+            # synced_bank_accounts 含最新 openingBalance
+            active_list = [
+                {
+                    "id": str(a["id"]),
+                    "name": str(a["name"]),
+                    "opening_balance": money(a.get("openingBalance") or 0),
+                }
+                for a in synced_bank_accounts
+                if a.get("isActive", True)
+            ]
+        if len(active_list) >= 2 and net_1002 != ZERO:
+            sum_opening = sum((a["opening_balance"] for a in active_list), ZERO)
+            if abs(sum_opening - net_1002) <= Decimal("0.01"):
+                split_rows = []
+                for acct in active_list:
+                    bal = acct["opening_balance"]
+                    if bal == ZERO:
+                        continue
+                    split_rows.append({
+                        **single,
+                        "debit_balance": money_text(bal) if bal > ZERO else "0.00",
+                        "credit_balance": money_text(abs(bal)) if bal < ZERO else "0.00",
+                        "bank_account_id": acct["id"],
+                        "bank_account_name": acct["name"],
+                    })
+                if split_rows:
+                    replaced = False
+                    for it in items:
+                        if str(it.get("account_code") or "").strip() == "1002" and not replaced:
+                            out.extend(split_rows)
+                            replaced = True
+                        else:
+                            out.append(it)
+                    return out
+        if len(active_list) == 1:
+            only = active_list[0]
+            for it in items:
+                if str(it.get("account_code") or "").strip() == "1002":
+                    out.append({
+                        **it,
+                        "bank_account_id": only["id"],
+                        "bank_account_name": only["name"],
+                    })
+                else:
+                    out.append(it)
+            return out
+
+    return items
+
+
+_YTD_REVENUE_PREFIXES = ("5001", "5051", "5111", "5301")
+_YTD_CONTRA_EXPENSE_PREFIXES = ("5603005",)
+
+
+def _ytd_profit_consistency(
+    items: list[dict[str, Any]],
+    ytd_items: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """核对「损益本年累计净利润」与「期初本年利润 3103」是否同源一致。
+
+    与 `tax_filing_export_service._profit_items_gross` 保持完全同口径：
+    - 收入类（5001/5051/5111/5301）取贷方累计，备抵费用（5603005 利息收入）冲减费用，其余损益取借方累计；
+    - 月结型老账 YTD 借贷对称（ytd_unclosed_plug == 0），利润已结转至期初 3103；
+    - 未结转型老账期初无 3103（或仅为部分），YTD 凭证的借贷差额会自动补入 3103。
+    两者合力（effective_3103_net）必须等于损益累计净利润。
+    """
+    has_ytd = False
+    sum_ytd_debit = ZERO
+    sum_ytd_credit = ZERO
+    ytd_gross_net_profit = ZERO
+    for yi in ytd_items or []:
+        acode = str(yi.get("account_code") or "").strip()
+        if not acode or acode in ("3103", "3104006"):
+            continue
+        d = money(yi.get("debit_balance") or ZERO)
+        c = money(yi.get("credit_balance") or ZERO)
+        if d == ZERO and c == ZERO:
+            continue
+        has_ytd = True
+        sum_ytd_debit += d
+        sum_ytd_credit += c
+        if acode.startswith(_YTD_REVENUE_PREFIXES) or acode.startswith(_YTD_CONTRA_EXPENSE_PREFIXES):
+            ytd_gross_net_profit += c
+        else:
+            ytd_gross_net_profit -= d
+
+    opening_3103_net = sum(
+        (
+            money(it.get("credit_balance") or ZERO) - money(it.get("debit_balance") or ZERO)
+            for it in items
+            if str(it.get("account_code") or "").strip() == "3103"
+        ),
+        ZERO,
+    )
+    ytd_unclosed_plug = sum_ytd_credit - sum_ytd_debit
+    effective_3103_net = opening_3103_net + ytd_unclosed_plug
+    diff = ytd_gross_net_profit - effective_3103_net
+    consistent = (not has_ytd) or abs(diff) <= Decimal("0.01")
+    return {
+        "has_ytd": has_ytd,
+        "ytd_gross_net_profit": ytd_gross_net_profit,
+        "opening_3103_net": opening_3103_net,
+        "ytd_unclosed_plug": ytd_unclosed_plug,
+        "effective_3103_net": effective_3103_net,
+        "diff": diff,
+        "consistent": consistent,
+    }
+
+
 async def save_opening_balances(
     company_id: str,
     fiscal_year: int,
@@ -783,6 +1060,8 @@ async def save_opening_balances(
     fixed_assets: list[dict[str, Any]] | None = None,
     trial_balance_items: list[dict[str, Any]] | None = None,
     trial_balance_columns: dict[str, str] | None = None,
+    bank_accounts: list[dict[str, Any]] | None = None,
+    cached_ai_review: dict[str, Any] | None = None,
     session: AsyncSession | None = None,
 ) -> dict[str, Any]:
     if session is None:
@@ -802,6 +1081,8 @@ async def save_opening_balances(
                 fixed_assets=fixed_assets,
                 trial_balance_items=trial_balance_items,
                 trial_balance_columns=trial_balance_columns,
+                bank_accounts=bank_accounts,
+                cached_ai_review=cached_ai_review,
                 session=owned_session,
             )
     await require_role(session, company_id, user_id, POSTING_ROLES)
@@ -873,6 +1154,18 @@ async def save_opening_balances(
                 },
             )
 
+    # 启用日期与建账月收敛为同一个日期：调用点已确认建账月之前没有有效业务，
+    # 此时用户在选择器里选的建账月就是账套真正的记账起点。
+    book_start_sync = None
+    if start_period:
+        book_start_sync = await _sync_book_start_date(
+            session,
+            company_id,
+            occur_date,
+            user_id=user_id,
+            request_id=request_id,
+        )
+
     # 写侧前置校验：期初凭证不可变，容器/停用/不存在科目必须当场拦下，
     # 并给出可操作的换科目提示（详见 _validate_opening_account）
     account_map = {
@@ -890,6 +1183,9 @@ async def save_opening_balances(
     # 行，按名字取或建往来单位档案，再落 id。否则期初的往来余额在按 partner_id
     # 分组的账龄里会全部塌进「未指定往来单位」，老板看不出欠谁钱。
     items = await _resolve_opening_partners(session, company_id, items)
+    items = await _resolve_opening_bank_accounts(
+        session, company_id, items, synced_bank_accounts=bank_accounts
+    )
 
     debit_lines: list[dict[str, Any]] = []
     credit_lines: list[dict[str, Any]] = []
@@ -939,6 +1235,14 @@ async def save_opening_balances(
                 "partner_name": partner,
                 "type": "partner",
                 **({"partner_id": partner_id} if partner_id else {}),
+            }
+        ba_id = str(item.get("bank_account_id") or "").strip()
+        if ba_id and code.startswith("1002"):
+            ba_name = str(item.get("bank_account_name") or "").strip()
+            base["auxiliary"] = {
+                **dict(base.get("auxiliary") or {}),
+                "bank_account_id": ba_id,
+                **({"bank_account_name": ba_name} if ba_name else {}),
             }
 
         if debit > ZERO:
@@ -1041,6 +1345,60 @@ async def save_opening_balances(
                 ytd_credits.append({"accountCode": acode, "accountName": aname, "amount": c})
                 sum_ytd_credit += c
 
+    if pmonth > 1 and trial_balance_items:
+        unmapped_ytd = [
+            row
+            for row in trial_balance_items
+            if str(row.get("status") or "").strip() == "unmatched"
+            and _is_expense_revenue(str(row.get("original_code") or "").strip())
+            and (
+                money(row.get("ytd_debit") or ZERO) != ZERO
+                or money(row.get("ytd_credit") or ZERO) != ZERO
+            )
+        ]
+        if unmapped_ytd:
+            sample = "、".join(
+                f"{str(r.get('original_code') or '').strip()} {str(r.get('original_name') or '').strip()}".strip()
+                for r in unmapped_ytd[:3]
+            )
+            suffix = " 等" if len(unmapped_ytd) > 3 else ""
+            raise AccountingError(
+                "OPENING_UNMAPPED_YTD_ROWS",
+                f"还有 {len(unmapped_ytd)} 项 {_month_range_text(ytd_start_month, pmonth - 1)}损益科目未完成映射"
+                f"（{sample}{suffix}），直接过账会导致利润表漏记发生额；请先完成映射并重新计算",
+                422,
+                {
+                    "count": len(unmapped_ytd),
+                    "rows": [
+                        {
+                            "originalCode": str(r.get("original_code") or "").strip(),
+                            "originalName": str(r.get("original_name") or "").strip(),
+                            "ytdDebit": money_text(money(r.get("ytd_debit") or ZERO)),
+                            "ytdCredit": money_text(money(r.get("ytd_credit") or ZERO)),
+                        }
+                        for r in unmapped_ytd[:_RESCUE_LINE_LIMIT]
+                    ],
+                },
+            )
+
+    if pmonth > 1 and ytd_items:
+        ytd_check = _ytd_profit_consistency(items, ytd_items)
+        if ytd_check["has_ytd"] and not ytd_check["consistent"]:
+            raise AccountingError(
+                "OPENING_YTD_PROFIT_MISMATCH",
+                f"{pyear} 年 {_month_range_text(ytd_start_month, pmonth - 1)}损益累计净利润"
+                f"（¥{money_text(ytd_check['ytd_gross_net_profit'])}）与期初本年利润 3103"
+                f"（¥{money_text(ytd_check['effective_3103_net'])}）不一致，相差 ¥{money_text(abs(ytd_check['diff']))}；"
+                "请检查是否有未映射的损益二级科目或本年利润录入错误",
+                422,
+                {
+                    "ytdNetProfit": money_text(ytd_check["ytd_gross_net_profit"]),
+                    "opening3103Net": money_text(ytd_check["opening_3103_net"]),
+                    "effective3103Net": money_text(ytd_check["effective_3103_net"]),
+                    "difference": money_text(abs(ytd_check["diff"])),
+                },
+            )
+
     # 导入原表快照：只读核对用，不参与分录；缺列（None）必须保持 None，
     # 不能落成 "0.00" 让界面把「原表没有这列」误读成零余额。
     def _snapshot_amount(value: Any) -> str | None:
@@ -1069,6 +1427,27 @@ async def save_opening_balances(
     title_desc = f"{pyear} 年 {pmonth} 月期初余额" if pmonth > 1 else f"{fiscal_year} 年期初余额"
     # 换代：冲销过的旧代留作审计历史，重导必须用新 id（同 id 无法二次创建）
     generation = await _next_opening_generation(session, company_id, fiscal_year)
+
+    # 期初健康基线快照（纯确定性、非阻断：异常绝不影响期初凭证落库）
+    health_baseline: dict[str, Any] | None = None
+    try:
+        from services.opening_health_baseline_service import build_opening_health_baseline
+
+        company_row = await session.get(Company, company_id)
+        health_baseline = build_opening_health_baseline(
+            items=items,
+            ytd_items=ytd_items if pmonth > 1 else None,
+            company_payload=(company_row.payload or {}) if company_row else {},
+            start_period=period_str,
+            fiscal_year=fiscal_year,
+            generation=generation,
+            account_map=account_map,
+            use_ai=False,
+            cached_ai_review=cached_ai_review,
+        )
+    except Exception:
+        health_baseline = None
+
     entry = await create_entry(
         session,
         {
@@ -1089,6 +1468,7 @@ async def save_opening_balances(
             **({"yearStartKnown": True} if year_start_known else {}),
             **({"trialBalanceRows": trial_balance_payload} if trial_balance_payload else {}),
             **({"trialBalanceColumns": trial_balance_columns} if trial_balance_columns else {}),
+            **({"healthBaseline": health_baseline} if health_baseline else {}),
         },
         company_id=company_id,
         user_id=user_id,
@@ -1279,6 +1659,9 @@ async def save_opening_balances(
             )
 
     res = await serialize_journal(session, entry)
+    if book_start_sync:
+        # 让保存响应显式带出启用日期的改写（前端可提示），避免成为静默变更
+        res["bookStartSync"] = book_start_sync
     if ytd_entry:
         res["ytdEntry"] = await serialize_journal(session, ytd_entry)
     return res
@@ -1574,3 +1957,56 @@ async def save_tax_opening_memory(
         reason=f"更新 {fiscal_year} 年度企业所得税期初抵扣基数",
     )
     return tax_dict
+
+
+async def preview_opening_health_baseline(
+    company_id: str,
+    fiscal_year: int,
+    items: list[dict[str, Any]],
+    *,
+    start_period: str | None = None,
+    ytd_items: list[dict[str, Any]] | None = None,
+    use_ai: bool = False,
+    session: AsyncSession | None = None,
+) -> dict[str, Any]:
+    """锁账前实时预览期初健康基线（确定性 < 10ms；可选 use_ai=True 异步叠加 AI 语义深度复核）。"""
+    if session is None:
+        async with session_scope() as owned_session:
+            return await preview_opening_health_baseline(
+                company_id,
+                fiscal_year,
+                items,
+                start_period=start_period,
+                ytd_items=ytd_items,
+                use_ai=use_ai,
+                session=owned_session,
+            )
+
+    from services.opening_health_baseline_service import build_opening_health_baseline
+
+    period_str = (start_period or f"{fiscal_year}-01").strip()
+    try:
+        pmonth = int(period_str.split("-")[1])
+    except Exception:
+        pmonth = 1
+
+    company_row = await session.get(Company, company_id)
+    account_map = {
+        row.code: row
+        for row in (
+            await session.execute(
+                select(ChartAccount).where(ChartAccount.company_id == company_id)
+            )
+        ).scalars().all()
+    }
+    return build_opening_health_baseline(
+        items=items,
+        ytd_items=ytd_items if pmonth > 1 else None,
+        company_payload=(company_row.payload or {}) if company_row else {},
+        start_period=period_str,
+        fiscal_year=fiscal_year,
+        generation=1,
+        account_map=account_map,
+        use_ai=use_ai,
+    )
+

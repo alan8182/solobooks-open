@@ -11,6 +11,14 @@ import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { usePayeeEmployees } from '@/composables/usePayeeEmployees'
 import { guideStartDate } from '@/composables/startDateGuide'
+import BookStartMonthField from '@/components/business/BookStartMonthField.vue'
+import {
+  assessBookStartMonth,
+  currentMonthString,
+  formatStartMonth,
+  monthFirstDay,
+  monthOf,
+} from '@/utils/companyOnboarding'
 import { accountForCategory, getAccountMappingItems, loadAccountMapping } from '@/utils/accounting'
 import { categoryPlainHint, formatAccountPreviewLabel } from '@/utils/closingWizard'
 import {
@@ -28,6 +36,11 @@ import {
   splitPayer,
   type PayerKind,
 } from '@/utils/fundsChannel'
+import {
+  formatManualLineAux,
+  summarizeManualLines,
+  type ManualVoucherLineView,
+} from '@/utils/manualVoucher'
 
 interface VoucherRow extends VoucherRowLike {}
 
@@ -78,9 +91,11 @@ watch(
 
 const payload = computed(() => props.action.payload || {})
 const isCompanySetup = computed(() => props.action.actionType === 'propose_company_setup')
+const isManualVoucher = computed(() => props.action.actionType === 'propose_manual_voucher')
 const isBatch = computed(
   () =>
     !isCompanySetup.value &&
+    !isManualVoucher.value &&
     Array.isArray(payload.value.items) &&
     payload.value.items.length > 0,
 )
@@ -102,13 +117,24 @@ const statusText = computed(() =>
 
 // ── 主体建账信息确认卡 ──────────────────────────────────────────
 const rawEntityType = String(payload.value.type || '有限责任公司')
+const rawStartDate = String(payload.value.startDate || '').trim()
+const normalizedStartMonth = monthOf(rawStartDate)
+const normalizedStartDate = normalizedStartMonth
+  ? monthFirstDay(normalizedStartMonth)
+  : `${currentMonthString()}-01`
+const legacyStartDateNotice =
+  rawStartDate && rawStartDate !== normalizedStartDate
+    ? `原建议日期为 ${rawStartDate}，已按 ${formatStartMonth(normalizedStartDate)} 起账；确认后保存为 ${normalizedStartDate}。`
+    : ''
 const companyForm = reactive({
-  onboardingType: String(payload.value.onboardingType || 'new'),
+  onboardingType: (payload.value.onboardingType === 'migration' ? 'migration' : 'new') as
+    | 'new'
+    | 'migration',
   name: String(payload.value.name || ''),
   taxId: String(payload.value.taxId || ''),
   type: rawEntityType,
   taxpayerType: String(payload.value.taxpayerType || '小规模纳税人'),
-  startDate: String(payload.value.startDate || ''),
+  startDate: normalizedStartDate,
   incorporationDate: String(payload.value.incorporationDate || ''),
   industry: String(payload.value.industry || ''),
   vatFilingCycle: String(payload.value.vatFilingCycle || 'quarter'),
@@ -116,8 +142,8 @@ const companyForm = reactive({
 })
 
 const ONBOARDING_OPTIONS = [
-  { label: '新成立公司 · 从零开始记账', value: 'new' },
-  { label: '已记账公司 · 从其他代账/软件转入', value: 'migration' },
+  { label: '从零开始记账 · 没有旧账', value: 'new' },
+  { label: '接续旧账 · 从代账/软件迁入', value: 'migration' },
 ]
 const ENTITY_TYPE_OPTIONS = [
   { label: '有限责任公司', value: '有限责任公司' },
@@ -212,8 +238,25 @@ if (!isBatch.value) {
 }
 
 const isIncome = computed(() => String(payload.value.direction) === 'income')
+const manualVoucherLines = computed<ManualVoucherLineView[]>(() => {
+  if (!isManualVoucher.value || !Array.isArray(payload.value.lines)) return []
+  return (payload.value.lines as Array<Record<string, unknown>>).map((line) => ({
+    direction: line.direction === 'credit' ? 'credit' : 'debit',
+    accountCode: String(line.accountCode || ''),
+    accountName: line.accountName ? String(line.accountName) : undefined,
+    amount: (line.amount as string | number) ?? 0,
+    auxiliary:
+      line.auxiliary && typeof line.auxiliary === 'object'
+        ? (line.auxiliary as Record<string, string | null | undefined>)
+        : undefined,
+  }))
+})
+const manualVoucherSummary = computed(() => summarizeManualLines(manualVoucherLines.value))
 const cardBadges = computed(() => {
   const badges: Array<{ text: string; type: 'info' | 'warning' | 'default' | 'success' }> = []
+  if (isManualVoucher.value) {
+    badges.push({ text: '调账凭证', type: 'info' })
+  }
   if (closingBinding.value) {
     badges.push({
       text: `结账快照 · ${closingBinding.value.month}`,
@@ -286,7 +329,7 @@ function toggleAuxFields() {
   if (showAuxFields.value) void ensureAuxCatalog()
 }
 
-if (showAuxFields.value && local.status === 'pending' && !isBatch.value && !isMatch.value && !isAccrual.value && !isCompanySetup.value) {
+if (showAuxFields.value && local.status === 'pending' && !isBatch.value && !isMatch.value && !isAccrual.value && !isCompanySetup.value && !isManualVoucher.value) {
   void ensureAuxCatalog()
 }
 
@@ -399,6 +442,12 @@ function goToClosingWizard() {
   void router.push({ path: '/closing-wizard', query })
 }
 
+function goToVoucherDetail(entryId: unknown) {
+  const id = String(entryId || '').trim()
+  if (!id || !router?.push) return
+  void router.push(`/vouchers/${id}`)
+}
+
 async function doApprove(opts: Parameters<typeof approveAgentAction>[1] = {}) {
   busy.approving = true
   try {
@@ -445,9 +494,13 @@ async function approveSingle() {
       message.warning('统一社会信用代码格式不正确（15/17/18/20 位字母数字）')
       return
     }
-    if (companyForm.incorporationDate.trim() && companyForm.startDate.trim()
-      && companyForm.incorporationDate.trim() > companyForm.startDate.trim()) {
-      message.warning('公司成立日期不能晚于账套启用日期')
+    const startIssue = assessBookStartMonth({
+      startDate: companyForm.startDate,
+      incorporationDate: companyForm.incorporationDate,
+      onboardingType: companyForm.onboardingType,
+    })
+    if (startIssue?.level === 'block') {
+      message.warning(startIssue.message)
       return
     }
     if (companyForm.type !== '有限责任公司' && !companyForm.auditCollectionConfirmed) {
@@ -462,7 +515,7 @@ async function approveSingle() {
           taxId: rawTaxId,
           type: companyForm.type,
           taxpayerType: companyForm.taxpayerType,
-          startDate: companyForm.startDate.trim(),
+          startDate: companyForm.startDate,
           incorporationDate: companyForm.incorporationDate.trim(),
           industry: companyForm.industry.trim(),
           vatFilingCycle: companyForm.vatFilingCycle,
@@ -472,6 +525,11 @@ async function approveSingle() {
     })
   }
   if (isMatch.value || isAccrual.value) return doApprove()
+  if (isManualVoucher.value) {
+    if (!(await guardBackfill({}, [String(payload.value.occurDate || '')]))) return
+    await doApprove({})
+    return
+  }
   if (payer.kind === 'employee_personal' && !payer.employeeName.trim()) {
     message.warning('请选择垫付的员工，或改为老板垫付')
     return
@@ -629,6 +687,7 @@ function summarizeAssetClosureResult(result: unknown): string {
 
 const approveText = computed(() => {
   if (isCompanySetup.value) return payload.value.isFromDemo ? '确认创建正式账套' : '确认保存建账信息'
+  if (isManualVoucher.value) return '确认入账'
   if (isMatch.value) return '确认对账'
   if (isAssetClosure.value) return '确认处理'
   if (isAccrual.value) return '确认计提'
@@ -650,6 +709,8 @@ const approveText = computed(() => {
               ? '银行流水对账建议'
               : isAccrual
                 ? `${accrualKindText}（${accrualData.month}）`
+                : isManualVoucher
+                  ? action.title || '科目调账凭证'
                   : isBatch
                     ? formatBatchCardTitle((payload.items as VoucherRow[]).length, isBankStatementBatch)
                     : action.title || '记账草稿'
@@ -687,18 +748,26 @@ const approveText = computed(() => {
             size="tiny"
           />
           <span v-else class="field-value">
-            {{ companyForm.onboardingType === 'migration' ? '从其他代账/软件转入' : '新成立公司从零记账' }}
+            {{ companyForm.onboardingType === 'migration' ? '接续旧账' : '从零开始记账' }}
           </span>
         </div>
         <div class="field">
-          <span class="field-label">启用日期</span>
-          <NInput
+          <span class="field-label">开始记账月份</span>
+          <BookStartMonthField
             v-if="local.status === 'pending'"
-            v-model:value="companyForm.startDate"
-            size="tiny"
-            placeholder="YYYY-MM-DD"
+            v-model:start-date="companyForm.startDate"
+            :onboarding-type="companyForm.onboardingType"
+            :incorporation-date="companyForm.incorporationDate"
+            compact
+            size="small"
           />
-          <span v-else class="field-value">{{ companyForm.startDate || '—' }}</span>
+          <span v-else class="field-value">{{ formatStartMonth(companyForm.startDate) || '—' }}</span>
+          <div
+            v-if="legacyStartDateNotice && local.status === 'pending' && companyForm.startDate === normalizedStartDate"
+            class="field-beta-hint"
+          >
+            {{ legacyStartDateNotice }}
+          </div>
         </div>
         <div class="field">
           <span class="field-label">公司成立日期（选填）</span>
@@ -910,6 +979,62 @@ const approveText = computed(() => {
       </div>
     </template>
 
+    <!-- 手工调账 / 科目重分类分录卡 -->
+    <template v-else-if="isManualVoucher">
+      <div class="card-fields">
+        <div class="field">
+          <span class="field-label">记账日期</span>
+          <span class="field-value">{{ payload.occurDate || '—' }}</span>
+        </div>
+        <div class="field">
+          <span class="field-label">凭证金额</span>
+          <span class="field-value amount">¥ {{ amountText(payload.amount) }}</span>
+        </div>
+        <div class="field">
+          <span class="field-label">调账原因</span>
+          <span class="field-value" :title="String(payload.reason || '')">{{ payload.reason || '—' }}</span>
+        </div>
+      </div>
+
+      <div class="manual-lines">
+        <div
+          v-for="(line, idx) in manualVoucherLines"
+          :key="`${line.direction}-${line.accountCode}-${idx}`"
+          class="manual-line-row"
+        >
+          <span class="manual-dir-tag" :class="line.direction === 'debit' ? 'is-debit' : 'is-credit'">
+            {{ line.direction === 'debit' ? '借' : '贷' }}
+          </span>
+          <div class="manual-acct-col">
+            <span class="manual-acct-name">
+              {{ line.accountCode }} {{ line.accountName || '' }}
+            </span>
+            <span
+              v-for="auxLabel in formatManualLineAux(line.auxiliary)"
+              :key="auxLabel"
+              class="manual-aux-chip"
+            >
+              {{ auxLabel }}
+            </span>
+          </div>
+          <span class="manual-line-amount">¥ {{ amountText(line.amount) }}</span>
+        </div>
+        <div class="manual-balance-bar">
+          <span>
+            借方合计 ¥ {{ amountText(manualVoucherSummary.debitCents / 100) }} ·
+            贷方合计 ¥ {{ amountText(manualVoucherSummary.creditCents / 100) }}
+          </span>
+          <span :class="manualVoucherSummary.isBalanced ? 'balance-ok' : 'balance-warn'">
+            {{ manualVoucherSummary.isBalanced ? '借贷平衡' : '借贷未平衡' }}
+          </span>
+        </div>
+      </div>
+
+      <p v-if="local.status === 'pending'" class="manual-hint">
+        如需修改日期或分录，请先放弃后告知 AI 调整，或在「记账凭证 → 科目重分类」录入。
+      </p>
+    </template>
+
     <!-- 批量清单 -->
     <div v-else-if="isBatch" class="batch-list">
       <div v-for="(r, i) in rows" :key="i" class="batch-row">
@@ -1061,7 +1186,24 @@ const approveText = computed(() => {
       {{ action.evidence.note }}
     </div>
 
-    <div class="card-result" v-if="local.status === 'approved' && !isBatch && !isMatch && !isAccrual && !isCompanySetup && local.result">
+    <div class="card-result" v-if="local.status === 'approved' && isManualVoucher && local.result">
+      <template v-if="(local.result as Record<string, unknown>).voucherStatus === 'pending_review'">
+        已生成待复核调账凭证（等待复核过账）
+      </template>
+      <template v-else>
+        已记入账簿，凭证号 {{ (local.result as Record<string, unknown>).voucherRef || '—' }}
+      </template>
+      <button
+        v-if="router && (local.result as Record<string, unknown>).entryId"
+        type="button"
+        class="field-beta-link"
+        style="margin-left: 8px;"
+        @click="goToVoucherDetail((local.result as Record<string, unknown>).entryId)"
+      >
+        查看凭证
+      </button>
+    </div>
+    <div class="card-result" v-else-if="local.status === 'approved' && !isBatch && !isMatch && !isAccrual && !isCompanySetup && local.result">
       已记入账簿，凭证号 {{ (local.result as Record<string, unknown>).voucherRef || '—' }}
       <span v-if="payer.kind === 'receivable'" class="muted" style="margin-left: 6px;">
         （已挂入应收账款，后续导入银行流水时直接对账核销）
@@ -1484,5 +1626,85 @@ const approveText = computed(() => {
 }
 .field-beta-link:hover {
   text-decoration: underline;
+}
+.manual-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius);
+  background: var(--solo-bg-page);
+}
+.manual-line-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.manual-dir-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--solo-radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+}
+.manual-dir-tag.is-debit {
+  background: var(--solo-bg-blue-soft);
+  color: var(--solo-primary);
+}
+.manual-dir-tag.is-credit {
+  background: var(--solo-income-bg);
+  color: var(--solo-income);
+}
+.manual-acct-col {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  flex: 1;
+  min-width: 0;
+}
+.manual-acct-name {
+  font-size: 12.5px;
+  color: var(--solo-text-primary);
+}
+.manual-aux-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: var(--solo-radius-sm);
+  border: 1px solid var(--solo-border);
+  background: var(--solo-bg-card);
+  color: var(--solo-text-secondary);
+}
+.manual-line-amount {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--solo-text-primary);
+}
+.manual-balance-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px dashed var(--solo-border);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--solo-text-muted);
+}
+.balance-ok {
+  color: var(--solo-income);
+  font-weight: 600;
+}
+.balance-warn {
+  color: var(--solo-expense);
+  font-weight: 600;
+}
+.manual-hint {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
 }
 </style>

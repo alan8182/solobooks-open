@@ -14,7 +14,7 @@ import { ref, type Ref } from 'vue'
 import { useDialog, useMessage } from 'naive-ui'
 import apiClient from '@/api/client'
 import { createLedgerPdfArchive } from '@/api/backup'
-import { getAIDiagnosis, getIncomeStatement } from '@/api/report'
+import { downloadCfoReportPdf, getAIDiagnosis, getCachedAIDiagnosis, getIncomeStatement, type CfoDiagnosisReport } from '@/api/report'
 import { getTodos } from '@/api/todo'
 import { syncTodoBadgeIfActive } from '@/stores/todoBadge'
 import { buildClosingTodoSummary, type ClosingTodoSummary } from '@/utils/closingTodos'
@@ -22,6 +22,7 @@ import { getClosingReadiness, canBatchPostDrafts, summarizeClosedIncomeStatement
 import { reportErrorToast } from '@/utils/errorPresenter'
 import { saveBlobFile } from '@/utils/download'
 import { offerRescue } from '@/composables/useRescue'
+import { refreshClosingStatus } from '@/composables/useClosingStatus'
 import type { useEntryStore } from '@/stores/entry'
 
 export function useClosingFlow(options: {
@@ -34,11 +35,13 @@ export function useClosingFlow(options: {
   loadReconciliationHealth: () => Promise<void>
   /** getter：规避 setup 声明顺序（对账域 computed 声明晚于本模块实例化） */
   hasBlockingReconciliationRisk: () => boolean
+  pendingEntryCount?: () => number
   entryStore: ReturnType<typeof useEntryStore>
 }) {
   const {
     month, currentStep, periodCloseChecks, hasBlockingPayroll, isZeroRecordMonth,
-    confirmZeroActivity, loadReconciliationHealth, hasBlockingReconciliationRisk, entryStore,
+    confirmZeroActivity, loadReconciliationHealth, hasBlockingReconciliationRisk,
+    pendingEntryCount, entryStore,
   } = options
   const message = useMessage()
   const dialog = useDialog()
@@ -50,8 +53,9 @@ export function useClosingFlow(options: {
   const monthlyExpense = ref(0)
   const netProfit = ref(0)
   const monthlyInterestIncome = ref(0)
-  const cfoDiagnosis = ref<any>(null)
+  const cfoDiagnosis = ref<CfoDiagnosisReport | null>(null)
   const diagnosisLoading = ref(false)
+  const cfoPdfLoading = ref(false)
   // 本次结账自动生成的期末损益结转凭证号（完成页持久展示，不只靠瞬时 toast）
   const closingVoucherRefs = ref<string[]>([])
   // 本次结账减免的增值税及免税凭证号
@@ -130,15 +134,41 @@ export function useClosingFlow(options: {
     }
   }
 
-  async function generateDiagnosis() {
-    if (diagnosisLoading.value) return
+  // 已结账月静默拉取已缓存的 CFO 诊断（只读查库，绝不消耗 LLM 额度）
+  async function fetchCachedDiagnosis() {
+    try {
+      const res = await getCachedAIDiagnosis(month.value)
+      cfoDiagnosis.value = res?.exists && res.report ? res.report : null
+    } catch {
+      cfoDiagnosis.value = null
+    }
+  }
+
+  async function generateDiagnosis(forceRefresh = false): Promise<boolean> {
+    if (diagnosisLoading.value) return false
     diagnosisLoading.value = true
     try {
-      cfoDiagnosis.value = await getAIDiagnosis(month.value)
-    } catch {
-      message.error('AI 诊断生成失败，请稍后重试')
+      cfoDiagnosis.value = await getAIDiagnosis(month.value, forceRefresh)
+      return true
+    } catch (err) {
+      reportErrorToast(message, err, 'AI 诊断生成失败，请稍后重试')
+      return false
     } finally {
       diagnosisLoading.value = false
+    }
+  }
+
+  async function downloadCfoPdf() {
+    if (cfoPdfLoading.value) return
+    cfoPdfLoading.value = true
+    try {
+      const blob = await downloadCfoReportPdf(month.value)
+      saveBlobFile(blob, `CFO经营简报_${month.value}.pdf`)
+      message.success('月度 CFO 经营简报 PDF 已导出')
+    } catch (err) {
+      reportErrorToast(message, err, '导出 CFO 简报 PDF 失败')
+    } finally {
+      cfoPdfLoading.value = false
     }
   }
 
@@ -147,6 +177,12 @@ export function useClosingFlow(options: {
     if (hasBlockingPayroll.value) {
       currentStep.value = 2
       message.warning('本月在职员工工资尚未完成计提，请先计提后再结账（发放可延至次月）。')
+      return
+    }
+    const pendingCount = pendingEntryCount?.() ?? 0
+    if (pendingCount > 0) {
+      currentStep.value = 2
+      message.warning(`还有 ${pendingCount} 笔单据待确认款项去向，请先确认后再结账。`)
       return
     }
     if (isZeroRecordMonth.value && !confirmZeroActivity.value) {
@@ -198,6 +234,8 @@ export function useClosingFlow(options: {
         expectedSnapshotHash: checks.snapshotHash,
       })
       closed.value = result.status === 'closed' || result.periodStatus === 'closed'
+      // 结账成功立即刷新共享徽标：侧栏已挂载时不能再等下一次页面刷新
+      void refreshClosingStatus()
       periodCloseChecks.value = result
       currentStep.value = 3
       await entryStore.fetchEntries()
@@ -217,7 +255,23 @@ export function useClosingFlow(options: {
       const detail = err?.response?.data?.detail
       if (detail?.code === 'CLOSE_CHECK_FAILED' && detail.context?.checks) {
         periodCloseChecks.value = { ...periodCloseChecks.value, checks: detail.context.checks, canClose: false }
-        message.error('本月核验仍有阻断项；本次自动过账已一并回滚，请按检查结果处理后重试。')
+        const reasons = Array.from(new Set(
+          (Array.isArray(detail.context.checks) ? detail.context.checks : [])
+            .filter((chk: any) => chk?.status === 'blocking' || chk?.uiStatus === 'blocked')
+            .map((chk: any) => {
+              const name = String(chk?.name || chk?.code || '').trim()
+              const issues = Array.isArray(chk?.issues) ? chk.issues : []
+              const firstIssue = issues.find((i: any) => i?.level === 'error')?.message
+                || issues[0]?.message
+                || issues[0]?.reason
+                || chk?.message
+              return [name, String(firstIssue || '').trim()].filter(Boolean).join('：')
+            })
+            .filter(Boolean),
+        )).slice(0, 2)
+        message.error(reasons.length
+          ? `本月核验仍有阻断项（${reasons.join('；')}）；本次自动过账已一并回滚，请按检查结果处理后重试。`
+          : '本月核验仍有阻断项；本次自动过账已一并回滚，请按检查结果处理后重试。')
       } else if (detail?.code === 'CLOSING_SNAPSHOT_STALE') {
         try {
           periodCloseChecks.value = await apiClient.get(`/api/periods/${month.value}/close-checks`)
@@ -277,13 +331,16 @@ export function useClosingFlow(options: {
     monthlyInterestIncome,
     cfoDiagnosis,
     diagnosisLoading,
+    cfoPdfLoading,
     closingVoucherRefs,
     vatExemptAmount,
     vatExemptVoucherRefs,
     closingTodos,
     fetchClosedMetrics,
     fetchClosingTodos,
+    fetchCachedDiagnosis,
     generateDiagnosis,
+    downloadCfoPdf,
     runClosing,
     downloadReport,
   }

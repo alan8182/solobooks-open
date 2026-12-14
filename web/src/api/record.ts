@@ -82,13 +82,28 @@ export interface PriorPaymentCandidate {
   confidence: 'counterparty' | 'text' | 'amount_only'
 }
 
+/** 预存扣款可冲减的往来/预付借方挂账候选（含误挂在 2203/2202/122199 的期初或前期余额）。 */
+export interface PrepaidOffsetCandidate {
+  accountCode: string
+  accountName: string
+  partnerId: string
+  partnerName: string
+  availableBalance: string
+  coversFullAmount: boolean
+  exactAmountMatch: boolean
+  isMisclassified: boolean
+}
+
 /**
  * 批量检测发票挂账凭证可挂接的前期付款凭证（只读）。
  * 返回按 entryId 分组的候选列表；非发票凭证返回空数组。
  */
 export function fetchPriorPaymentCandidates(
   entryIds: string[],
-): Promise<{ candidates: Record<string, PriorPaymentCandidate[]> }> {
+): Promise<{
+  candidates: Record<string, PriorPaymentCandidate[]>
+  prepaidOffsets?: Record<string, PrepaidOffsetCandidate[]>
+}> {
   return apiClient.post('/api/invoices/prior-payment/candidates', { entryIds }, { timeout: 30000 })
 }
 

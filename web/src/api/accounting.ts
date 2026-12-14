@@ -75,6 +75,7 @@ export interface VoucherLineAdjustment {
   direction: 'debit' | 'credit'
   accountCode: string
   amount: number | string
+  auxiliary?: Record<string, string | null>
 }
 
 /**
@@ -88,6 +89,27 @@ export function adjustEntryVoucherLines(
   payload: { lines?: VoucherLineAdjustment[]; reason?: string; resetToSystem?: boolean },
 ): Promise<{ entry: Entry }> {
   return apiClient.patch(`/api/record/entries/${entryId}/voucher-lines`, payload, { headers: headers() })
+}
+
+export interface ReclassificationCreatePayload {
+  fromAccountCode: string
+  toAccountCode: string
+  amount: number | string
+  occurDate: string
+  fromDirection?: 'debit' | 'credit'
+  fromPartnerId?: string | null
+  toPartnerId?: string | null
+  fromBankAccountId?: string | null
+  toBankAccountId?: string | null
+  reason?: string
+  postNow?: boolean
+}
+
+/** 生成科目重分类调整凭证（支持往来客商等辅助核算）。 */
+export function createReclassification(
+  payload: ReclassificationCreatePayload,
+): Promise<{ entry: Entry }> {
+  return apiClient.post('/api/reclassifications', payload, { headers: headers() })
 }
 
 export interface AvailablePeriodItem {
@@ -204,6 +226,28 @@ export function reopenPeriod(
   return apiClient.post(
     `/api/periods/${month}/reopen`,
     { reason, stepUpToken },
+    { headers: headers() },
+  )
+}
+
+export function submitPeriodForReview(
+  month: string,
+  note = '',
+): Promise<Record<string, unknown>> {
+  return apiClient.post(
+    `/api/periods/${month}/submit-review`,
+    { note },
+    { headers: headers() },
+  )
+}
+
+export function returnPeriodReview(
+  month: string,
+  note: string,
+): Promise<Record<string, unknown>> {
+  return apiClient.post(
+    `/api/periods/${month}/return-review`,
+    { note },
     { headers: headers() },
   )
 }

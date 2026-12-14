@@ -120,7 +120,7 @@ export const NAV_ITEMS: NavItem[] = [
 
   // 账务处理（原始单据 → 流水 → 凭证 → 账簿）
   { path: '/vouchers', label: '记账凭证', icon: 'ri-file-list-3-line', group: '账务', workspace: ['accounting'] },
-  { path: '/invoices', label: '发票台账', icon: 'ri-receipt-line', group: '账务', workspace: ['accounting'] },
+  { path: '/invoices', label: '发票管理', icon: 'ri-receipt-line', group: '账务', workspace: ['accounting'] },
   { path: '/bank', label: '银行流水', bossLabel: '资金流水', bossGroup: '每天', icon: 'ri-bank-line', group: '账务' },
   {
     label: '账簿与归档',

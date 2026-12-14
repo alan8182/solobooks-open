@@ -58,9 +58,43 @@ export interface UnmatchedReport {
   }
 }
 
+export interface AuditSignalItem {
+  code: string
+  level: 'high' | 'medium' | 'low' | string
+  category: 'historical' | 'current' | string
+  title: string
+  detail: string
+  suggestedAction?: string
+}
+
+export interface DraftSummary {
+  total: number
+  unbalanced: number
+  byMonth: Array<{ month: string; count: number }>
+  topAccountPairs: Array<{ debit: string; credit: string; count: number }>
+}
+
+export interface MonthlyIncomeRow {
+  month: string
+  revenue: string
+  expense: string
+  profit: string
+}
+
+export interface ShareCompanyProfile {
+  taxpayerType?: string
+  industry?: string
+  onboardingType?: string
+  startDate?: string
+}
+
 export interface ShareSnapshot {
   generatedAt: string
   month: string
+  scope?: 'month' | 'quarter' | string
+  periodLabel?: string
+  months?: string[]
+  companyProfile?: ShareCompanyProfile
   disclaimer: string
   checks: {
     period?: string
@@ -68,18 +102,34 @@ export interface ShareSnapshot {
     credit?: string
     checks: ShareCheckItem[]
     accounts?: TrialBalanceRow[]
+    snapshot?: {
+      period?: string
+      debit?: string
+      credit?: string
+      accounts?: TrialBalanceRow[]
+    }
   }
   trialBalance: TrialBalanceRow[]
   anomalies: AnomalyItem[]
+  auditSignals?: AuditSignalItem[]
+  draftSummary?: DraftSummary
   unmatched: UnmatchedReport
   accruals: { estimateCount?: number | null }
-  incomeSummary: { revenue: string; expense: string; profit: string }
+  incomeSummary: {
+    revenue: string
+    expense: string
+    profit: string
+    monthlyBreakdown?: MonthlyIncomeRow[]
+  }
 }
 
 export interface ShareView {
   share: {
     shareId: string
     month: string
+    scope?: 'month' | 'quarter' | string
+    periodLabel?: string
+    taxpayerType?: string
     anonymized: boolean
     companyName: string
     expiresAt: string | null
@@ -104,6 +154,7 @@ export interface ShareAnnotation {
 export interface OwnerShareOverview {
   id: string
   month: string
+  scope?: 'month' | 'quarter' | string
   anonymized: boolean
   state: 'active' | 'revoked' | 'expired' | string
   expiresAt: string | null
@@ -116,24 +167,47 @@ export interface OwnerShareOverview {
   token?: string
   stats?: {
     month: string
+    scope?: 'month' | 'quarter' | string
+    periodLabel?: string
     checkCount: number
     blockingCount: number
     anomalyCount: number
+    signalCount?: number
+    highSignalCount?: number
+    historicalSignalCount?: number
+    draftCount?: number
     trialBalanceRows: number
     incomeSummary: { revenue: string; expense: string; profit: string }
   }
   annotations?: ShareAnnotation[]
 }
 
+export interface AuditShareEntitlement {
+  allowed: boolean
+  reason: 'open_source' | 'admin' | 'plan' | 'whitelist' | 'upgrade_required' | string
+  effectivePlan: string
+  requiredPlan: string
+  whitelisted: boolean
+  message: string
+}
+
 export interface SharePreview {
   month: string
+  scope?: 'month' | 'quarter' | string
+  periodLabel?: string
   checkCount: number
   blockingCount: number
   anomalyCount: number
+  signalCount?: number
+  highSignalCount?: number
+  historicalSignalCount?: number
+  draftCount?: number
   trialBalanceRows: number
   incomeSummary: { revenue: string; expense: string; profit: string }
   anonymized: boolean
   sampleAnomalies: AnomalyItem[]
+  sampleSignals?: AuditSignalItem[]
+  entitlement?: AuditShareEntitlement
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +233,10 @@ export async function createShareAnnotation(
 // ---------------------------------------------------------------------------
 // 老板侧（require_auth）
 // ---------------------------------------------------------------------------
+
+export async function fetchAuditShareEntitlement(): Promise<AuditShareEntitlement> {
+  return apiClient.get('/api/audit-shares/entitlement')
+}
 
 export async function createAuditShare(payload: {
   month: string

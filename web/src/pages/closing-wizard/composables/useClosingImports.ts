@@ -14,8 +14,9 @@ import { computed, ref, type Ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import * as XLSX from 'xlsx'
 import apiClient from '@/api/client'
+import { listAuxiliary, createAuxiliary } from '@/api/auxiliary'
 import { fetchBankAccounts, type BankAccountItem } from '@/api/bankAccounts'
-import { importInvoices } from '@/api/invoice'
+import { importInvoices, type PreOpeningSummary } from '@/api/invoice'
 import {
   confirmPlatformBillReview,
   fetchPlatformBillRecords,
@@ -33,16 +34,38 @@ import {
   buildBankRows,
   detectBankColumnMapping,
   detectOwnBankAccountFromRows,
+  extractBankDateSkips,
+  filterNonDateSkippedBankRows,
+  formatBankDateSkipHints,
   matchBankAccountOption,
   parseBankWorkbookData,
+  type BankImportDateSkipSummary,
 } from '@/utils/bankImport'
 import { readFileAsArrayBuffer } from '@/utils/workbookFile'
-import { invoiceFileRejection } from '@/utils/invoiceImport'
+import {
+  formatPreOpeningSummaryText,
+  invoiceFileRejection,
+  mergePreOpeningSummaries,
+  preOpeningCutoffLabel,
+} from '@/utils/invoiceImport'
 import {
   buildReviewChoiceFromSuggestion,
   emptyBillWarning,
+  ensurePlatformBillMetas,
   parseReviewOptionValue,
+  platformBillLabel,
+  platformBillMetas,
+  registerPlatformBillMeta,
+  supportedPlatformsText,
 } from '@/utils/platformBill'
+import {
+  normalizeBillPartnerName,
+  resolveBillPartnerByName,
+  setRowPartner,
+  supportsBillPartner,
+  toBillPartnerOptions,
+  type PlatformBillPartnerOption,
+} from '@/utils/platformBillPartner'
 import { summarizeWechatImportFailures, type WechatImportFailureGroup } from '@/utils/wechatImport'
 import { accountingErrorText } from '@/utils/errors'
 import { useBackfillConfirm, isBackfillCancelled } from '@/composables/backfillConfirm'
@@ -68,8 +91,14 @@ export function useClosingImports(options: {
   const message = useMessage()
   const backfillConfirm = useBackfillConfirm()
 
-  // 平台账单（微信 / 支付宝）
+  // 平台账单（微信 / 支付宝 / 通用收单平台）
   const platformBillPlatform = ref<PlatformBillPlatform | ''>('')
+  const lastFailedPlatformBillFile = ref<File | null>(null)
+  const platformBillSupportsPartner = ref(false)
+  const supportedPlatformsHint = computed(() =>
+    platformBillMetas.value.map((item) => item.label).join(' / '),
+  )
+  void ensurePlatformBillMetas()
   const wechatBillRows = ref<any[]>([])
 
   // 多对公银行账户支持（仅活跃账户 >= 2 时在 Step 1 展示选卡下拉）
@@ -103,6 +132,11 @@ export function useClosingImports(options: {
   const wechatBillImported = ref(false)
   const wechatBillImporting = ref(false)
   const wechatImportMode = ref<'summary' | 'detail'>('summary')
+  // 汇来米逐笔明细的客户归属（可选）：只为工作台按客户统计「谁还没开票」，
+  // 不选时导入行为与旧版完全一致。
+  const billPartnerOptions = ref<PlatformBillPartnerOption[]>([])
+  const billPartnerOptionsLoading = ref(false)
+  const billPartnerOptionsLoaded = ref(false)
   const wechatBillParseError = ref<string>('')
   const wechatBillParseWarnings = ref<string[]>([])
   const wechatBillParseErrors = ref<{ row: number; reason: string }[]>([])
@@ -115,7 +149,13 @@ export function useClosingImports(options: {
   const wechatBillRecords = ref<any[]>([])
   const wechatBillRecordsSummary = ref<Record<string, any>>({})
   // 银行上传结果
-  const bankUploadResult = ref<{ imported: number; errors: number; skipped: number; rows: any[] } | null>(null)
+  const bankUploadResult = ref<{
+    imported: number
+    errors: number
+    skipped: number
+    rows: any[]
+    dateSkips: BankImportDateSkipSummary
+  } | null>(null)
 
   function safeFloat(val: any): number {
     if (val === null || val === undefined || val === '') return 0
@@ -171,6 +211,7 @@ export function useClosingImports(options: {
     wechatBillParseWarnings.value = []
     wechatBillParseErrors.value = []
     wechatBillStagedReviewPreview.value = []
+    lastFailedPlatformBillFile.value = null
     loading.value = true
     try {
       const res = await parsePlatformBill(file)
@@ -195,22 +236,39 @@ export function useClosingImports(options: {
         }
         return
       }
+      if (res.platformLabel) {
+        registerPlatformBillMeta({
+          key: res.platform,
+          label: res.platformLabel,
+          supportsPartnerDetail: res.supportsPartnerDetail,
+        })
+      }
       platformBillPlatform.value = res.platform
+      platformBillSupportsPartner.value = supportsBillPartner(
+        res.platform,
+        'detail',
+        res.supportsPartnerDetail,
+      )
       wechatBillRows.value = res.valid
       wechatBillSummary.value = res.summary || {}
       wechatBillImported.value = false
       wechatBillFailures.value = []
       wechatBillParseWarnings.value = parsedWarnings
       wechatBillParseErrors.value = parsedErrors
-      const label = res.platform === 'alipay' ? '支付宝' : '微信'
+      if (platformBillSupportsPartner.value) void loadBillPartnerOptions()
+      const label = res.platformLabel || platformBillLabel(res.platform)
       const hints: string[] = []
       if (reviewList.length > 0) hints.push(`${reviewList.length} 条待确认资金动账`)
       if (parsedErrors.length > 0) hints.push(`${parsedErrors.length} 条异常记录`)
       const extraHint = hints.length > 0 ? `（另有 ${hints.join('、')}，导入后在第二步处理）` : ''
       message.success(`已解析 ${res.valid.length} 条${label}交易记录，请确认后点击导入${extraHint}`)
     } catch (e) {
-      const errText = accountingErrorText(e, '平台账单文件解析失败，请确认为微信支付或支付宝商家后台导出的 CSV 格式')
+      const errText = accountingErrorText(
+        e,
+        `平台账单文件解析失败，请确认为 ${supportedPlatformsText('、')} 商家后台导出的账单文件（CSV / Excel）`,
+      )
       wechatBillParseError.value = errText
+      lastFailedPlatformBillFile.value = file
       message.error('账单文件无法导入，详见下方提示', { duration: 4000 })
     } finally {
       loading.value = false
@@ -355,6 +413,63 @@ export function useClosingImports(options: {
     wechatBillRows.value.splice(index, 1)
   }
 
+  async function loadBillPartnerOptions() {
+    if (billPartnerOptionsLoaded.value || billPartnerOptionsLoading.value) return
+    billPartnerOptionsLoading.value = true
+    try {
+      const res = await listAuxiliary('partner', { includeInactive: false, pageSize: 200 })
+      billPartnerOptions.value = toBillPartnerOptions(res.items || [])
+      billPartnerOptionsLoaded.value = true
+    } catch {
+      // 客户档案读取失败不影响账单导入；用户可稍后重新上传触发重试
+    } finally {
+      billPartnerOptionsLoading.value = false
+    }
+  }
+
+  /** 手输客户名：先复用档案，找不到再新建客户（重名停用/纯供应商会明确报错）。 */
+  async function resolveTypedBillPartner(raw: string): Promise<{ option: PlatformBillPartnerOption; created: boolean } | null> {
+    const name = normalizeBillPartnerName(raw)
+    if (!name) return null
+    const resolved = await resolveBillPartnerByName(name, {
+      options: billPartnerOptions.value,
+      search: async (keyword) => {
+        const res = await listAuxiliary('partner', { keyword, includeInactive: true, pageSize: 50 })
+        return res.items || []
+      },
+      create: async (customerName) => createAuxiliary('partner', { name: customerName, type: 'customer' }),
+    })
+    if (!billPartnerOptions.value.some((item) => item.value === resolved.option.value)) {
+      billPartnerOptions.value = [...billPartnerOptions.value, resolved.option]
+        .sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN'))
+    }
+    return resolved
+  }
+
+  async function applyRowBillPartner(row: any, value: string | null) {
+    const raw = String(value || '')
+    if (!raw) {
+      setRowPartner(row, billPartnerOptions.value, '')
+      return
+    }
+    const existing = billPartnerOptions.value.find((item) => item.value === raw)
+    if (existing) {
+      setRowPartner(row, billPartnerOptions.value, existing.value)
+      return
+    }
+    try {
+      const resolved = await resolveTypedBillPartner(raw)
+      if (!resolved) {
+        setRowPartner(row, billPartnerOptions.value, '')
+        return
+      }
+      setRowPartner(row, billPartnerOptions.value, resolved.option.value)
+      if (resolved.created) message.success(`已新建客户「${resolved.option.label}」`)
+    } catch (e) {
+      message.error(accountingErrorText(e, '客户创建失败'))
+    }
+  }
+
   // Confirm import of previewed wechat bill rows (and stage any fund review items for Step 2)
   async function confirmWechatBillImport() {
     const hasSalesRows = wechatBillRows.value.length > 0
@@ -375,7 +490,7 @@ export function useClosingImports(options: {
       wechatBillStagedReviewPreview.value.find((r) => r.occurred_on)?.occurred_on?.slice(0, 7) || ''
 
     const platform = platformBillPlatform.value || 'wechat'
-    const platformLabel = platform === 'alipay' ? '支付宝' : '微信'
+    const platformLabel = platformBillLabel(platform)
     loading.value = true
     wechatBillImporting.value = true
     try {
@@ -450,6 +565,10 @@ export function useClosingImports(options: {
     ok: boolean
     imported: number
     ignored: number
+    skippedPreOpening: number
+    cutoffDate: string
+    cutoffKind: string
+    preOpeningSummary: PreOpeningSummary | null
     offsets: any[]
   }> {
     try {
@@ -459,7 +578,16 @@ export function useClosingImports(options: {
       const json = XLSX.utils.sheet_to_json(sheet, { defval: '' })
       if (json.length === 0) {
         message.warning(`${file.name}：Excel 文件为空`)
-        return { ok: false, imported: 0, ignored: 0, offsets: [] }
+        return {
+          ok: false,
+          imported: 0,
+          ignored: 0,
+          skippedPreOpening: 0,
+          cutoffDate: '',
+          cutoffKind: '',
+          preOpeningSummary: null,
+          offsets: [],
+        }
       }
 
       const columns = Object.keys(json[0] as any)
@@ -468,7 +596,16 @@ export function useClosingImports(options: {
       const rejection = invoiceFileRejection(columns)
       if (rejection) {
         message.error(`${file.name}：${rejection}`)
-        return { ok: false, imported: 0, ignored: 0, offsets: [] }
+        return {
+          ok: false,
+          imported: 0,
+          ignored: 0,
+          skippedPreOpening: 0,
+          cutoffDate: '',
+          cutoffKind: '',
+          preOpeningSummary: null,
+          offsets: [],
+        }
       }
       const isTaxBureauFormat = columns.includes('数电发票号码') || columns.includes('销方名称') || columns.includes('购买方名称')
 
@@ -554,7 +691,16 @@ export function useClosingImports(options: {
       if (parseRes.valid.length === 0) {
         const reason = Array.isArray(parseRes.errors) ? parseRes.errors[0]?.reason : ''
         message.error(`${file.name}：${reason || '未在文件中解析到有效发票行'}`)
-        return { ok: false, imported: 0, ignored: 0, offsets: [] }
+        return {
+          ok: false,
+          imported: 0,
+          ignored: 0,
+          skippedPreOpening: 0,
+          cutoffDate: '',
+          cutoffKind: '',
+          preOpeningSummary: null as PreOpeningSummary | null,
+          offsets: [],
+        }
       }
 
       const rows = parseRes.valid.map((r: any) => {
@@ -570,15 +716,32 @@ export function useClosingImports(options: {
       })
 
       const importRes: any = await importInvoices(rows, true)
+      const resolvedCutoffKind = String(
+        importRes.cutoff_kind ||
+          (importRes.opening_date ? 'opening_date' : importRes.book_start_date ? 'start_date' : ''),
+      )
       return {
         ok: true,
         imported: Number(importRes.imported) || 0,
         ignored: Number(importRes.ignored_duplicates) || 0,
+        skippedPreOpening: Number(importRes.skipped_pre_opening) || 0,
+        cutoffDate: String(importRes.cutoff_date || importRes.opening_date || importRes.book_start_date || ''),
+        cutoffKind: resolvedCutoffKind,
+        preOpeningSummary: (importRes.pre_opening_summary || null) as PreOpeningSummary | null,
         offsets: Array.isArray(importRes.offsets) ? importRes.offsets : [],
       }
     } catch (err) {
       message.error(accountingErrorText(err, `${file.name} 导入解析失败`))
-      return { ok: false, imported: 0, ignored: 0, offsets: [] }
+      return {
+        ok: false,
+        imported: 0,
+        ignored: 0,
+        skippedPreOpening: 0,
+        cutoffDate: '',
+        cutoffKind: '',
+        preOpeningSummary: null as PreOpeningSummary | null,
+        offsets: [],
+      }
     }
   }
 
@@ -590,6 +753,10 @@ export function useClosingImports(options: {
       let okCount = 0
       let totalImported = 0
       let totalIgnored = 0
+      let totalSkippedPreOpening = 0
+      let cutoffDateHint = ''
+      let cutoffKindHint = ''
+      const skippedSummaries: Array<PreOpeningSummary | null> = []
       const allOffsets: any[] = []
 
       for (const file of files) {
@@ -598,21 +765,39 @@ export function useClosingImports(options: {
         okCount++
         totalImported += res.imported
         totalIgnored += res.ignored
+        totalSkippedPreOpening += res.skippedPreOpening
+        if (!cutoffDateHint && res.cutoffDate) cutoffDateHint = res.cutoffDate
+        if (!cutoffKindHint && res.cutoffKind) cutoffKindHint = res.cutoffKind
+        if (res.preOpeningSummary) skippedSummaries.push(res.preOpeningSummary)
         if (res.offsets.length > 0) allOffsets.push(...res.offsets)
       }
 
       if (okCount > 0) {
-        let msg =
-          files.length === 1
-            ? `成功导入 ${totalImported} 张新发票！请在对账步骤查看候选建议并手动确认。`
-            : `已处理 ${okCount}/${files.length} 个文件，共导入 ${totalImported} 张新发票！请在对账步骤查看候选建议并手动确认。`
-        if (totalIgnored > 0) {
-          msg += `（系统已自动过滤 ${totalIgnored} 张已存在的发票记录）`
+        const cutoffLabel = preOpeningCutoffLabel(cutoffKindHint)
+        const cutoffText = cutoffDateHint ? `（${cutoffDateHint}）` : ''
+        const mergedSummary = mergePreOpeningSummaries(skippedSummaries)
+        const summaryText = formatPreOpeningSummaryText(mergedSummary)
+        const summarySuffix = summaryText ? `（${summaryText}）` : ''
+        if (totalImported === 0 && totalSkippedPreOpening > 0) {
+          message.info(
+            `已自动跳过 ${totalSkippedPreOpening} 张早于${cutoffLabel}${cutoffText}的历史发票${summarySuffix}，避免重复记账；若确有原账漏记或需前移启用日期，请在「发票台账 → 导入」中处理。`,
+          )
+        } else {
+          let msg =
+            files.length === 1
+              ? `成功导入 ${totalImported} 张新发票！请在对账步骤查看候选建议并手动确认。`
+              : `已处理 ${okCount}/${files.length} 个文件，共导入 ${totalImported} 张新发票！请在对账步骤查看候选建议并手动确认。`
+          if (totalIgnored > 0) {
+            msg += `（系统已自动过滤 ${totalIgnored} 张已存在的发票记录）`
+          }
+          if (totalSkippedPreOpening > 0) {
+            msg += `；已自动跳过 ${totalSkippedPreOpening} 张早于${cutoffLabel}${cutoffText}的历史发票${summarySuffix}，避免重复记账`
+          }
+          if (allOffsets.length > 0) {
+            msg += `；已自动冲抵 ${allOffsets.length} 笔历史往来暂付款（${allOffsets.map((o: any) => `¥${o.amount}`).join('、')}），凭证往来侧已直接对冲`
+          }
+          message.success(msg)
         }
-        if (allOffsets.length > 0) {
-          msg += `；已自动冲抵 ${allOffsets.length} 笔历史往来暂付款（${allOffsets.map((o: any) => `¥${o.amount}`).join('、')}），凭证往来侧已直接对冲`
-        }
-        message.success(msg)
         await reloadAll()
       }
     } finally {
@@ -665,15 +850,23 @@ export function useClosingImports(options: {
         bank_account_id: targetAccountId,
       })
 
+      const dateSkips = extractBankDateSkips(importRes)
       bankUploadResult.value = {
         imported: importRes.imported,
         errors: importRes.errors,
         skipped: skippedInvalidDate,
-        rows: importable,
+        rows: filterNonDateSkippedBankRows(importable, dateSkips),
+        dateSkips,
       }
 
       const acctHint = isMultiBankAccount.value && targetAccountName ? `（已归入「${targetAccountName}」）` : ''
-      message.success(`成功导入 ${importRes.imported} 条银行流水${acctHint}！请在对账步骤手动确认匹配或分类。`)
+      const skipHints = formatBankDateSkipHints(dateSkips)
+      if (Number(importRes.imported) === 0 && dateSkips.totalDateSkipped > 0) {
+        message.info(`已${skipHints.join('，')}，详情可点击查看明细。`)
+      } else {
+        const preHint = skipHints.length ? `；已${skipHints.join('，')}` : ''
+        message.success(`成功导入 ${importRes.imported} 条银行流水${acctHint}${preHint}！请在对账步骤手动确认匹配或分类。`)
+      }
       await reloadAll()
     } catch (err) {
       message.error(accountingErrorText(err, '银行流水文件解析导入失败'))
@@ -716,11 +909,18 @@ export function useClosingImports(options: {
   return {
     // 平台账单（微信 / 支付宝）
     platformBillPlatform,
+    platformBillSupportsPartner,
+    supportedPlatformsHint,
+    lastFailedPlatformBillFile,
     wechatBillRows,
     wechatBillSummary,
     wechatBillImported,
     wechatBillImporting,
     wechatImportMode,
+    billPartnerOptions,
+    billPartnerOptionsLoading,
+    loadBillPartnerOptions,
+    applyRowBillPartner,
     wechatBillParseError,
     wechatBillParseWarnings,
     wechatBillParseErrors,

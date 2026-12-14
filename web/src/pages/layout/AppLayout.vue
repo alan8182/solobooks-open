@@ -15,6 +15,7 @@ import { onKeyStroke, useMediaQuery, useStorage } from '@vueuse/core'
 import { NDrawer, NDrawerContent } from 'naive-ui'
 import { useAuthStore } from '@/stores/auth'
 import { useEntryStore } from '@/stores/entry'
+import { useFirmStore } from '@/stores/firm'
 import { shouldOpenL0Modal, useGuideStateStore } from '@/stores/guideState'
 import { useTabsStore } from '@/stores/tabs'
 import { resolveActiveTab } from '@/utils/tabPages'
@@ -23,12 +24,14 @@ import Sidebar from './Sidebar.vue'
 import Navbar from './Navbar.vue'
 import PageTabs from './PageTabs.vue'
 import QuotaLowBanner from './QuotaLowBanner.vue'
+import FirmClientBanner from './FirmClientBanner.vue'
 import WorkspaceViewNotice from './WorkspaceViewNotice.vue'
 import WorkspaceViewSwitch from '@/components/layout/WorkspaceViewSwitch.vue'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 
 const router = useRouter()
 const authStore = useAuthStore()
+const firmStore = useFirmStore()
 const entryStore = useEntryStore()
 const sidebarCollapsed = useStorage('solo:sidebar-collapsed', false)
 const mobileNavOpen = ref(false)
@@ -170,6 +173,8 @@ onMounted(async () => {
       return
     }
 
+    void firmStore.ensureLoaded()
+
     try {
       await entryStore.fetchEntries()
     } catch (error) {
@@ -195,6 +200,7 @@ onMounted(async () => {
       <Navbar class="no-print" @toggle-sidebar="toggleSidebar" @open-search="showSearch = true" />
       <PageTabs />
       <main class="content" data-page-scroll>
+        <FirmClientBanner />
         <WorkspaceViewNotice />
         <QuotaLowBanner />
         <!-- 标签保活：只有开着的标签在 include 里，关掉即释放内存 -->

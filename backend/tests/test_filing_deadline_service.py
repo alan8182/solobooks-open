@@ -17,7 +17,11 @@ async def _ensure_schema() -> None:
         await connection.run_sync(Base.metadata.create_all)
 
 
-async def _create_company(company_id: str, created_at: str) -> None:
+async def _create_company(
+    company_id: str,
+    created_at: str,
+    payload: dict | None = None,
+) -> None:
     from db.models import Company
     from db.session import session_scope
 
@@ -26,7 +30,7 @@ async def _create_company(company_id: str, created_at: str) -> None:
             Company(
                 company_id=company_id,
                 owner_user_id="u-1",
-                payload={},
+                payload=payload or {},
                 created_at=created_at,
                 updated_at=created_at,
             )
@@ -225,3 +229,129 @@ def test_tax_kind_guides_reflect_updated_wording():
     assert "无雇工的个体户如未认定此项可不申报" in svc.TAX_KINDS["iit_withholding"]["guide"]
     assert "每月必须申报" not in svc.TAX_KINDS["iit_withholding"]["guide"]
     assert "个体户/小微企业减半征收" in svc.TAX_KINDS["stamp_duty"]["guide"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_skips_period_ended_before_book_start_even_if_due_after():
+    """10/1 启用：Q3 属期 9/30 已结束，截止日虽顺延到 10/22，也不该生成假逾期待办。"""
+    await _ensure_schema()
+    await _create_company(
+        "c-filing-period-end",
+        created_at="2026-12-04T00:00:00+00:00",
+        payload={"type": "有限责任公司", "startDate": "2026-10-01"},
+    )
+
+    from services import filing_deadline_service as svc
+
+    await svc.refresh_deadlines("c-filing-period-end", year=2026)
+    by_key = {(r["taxKind"], r["period"]): r for r in await svc.list_deadlines("c-filing-period-end")}
+
+    assert ("vat", "2026-Q3") not in by_key
+    assert ("iit_withholding", "2026-09") not in by_key
+    # 启用后的属期与跨年事项仍要保留：不能把整年/整季一起误杀
+    assert by_key[("vat", "2026-Q4")]["status"] == "pending"
+    assert by_key[("annual_report", "2026")]["status"] == "pending"
+    assert by_key[("cit_annual", "2026-Q4")]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_existing_pre_book_period_stock_auto_waived_by_period_end():
+    """历史版本误物化的 Q3 pending 存量，按属期结束日自动豁免并留痕。"""
+    await _ensure_schema()
+    await _create_company(
+        "c-filing-period-end-stock",
+        created_at="2026-12-04T00:00:00+00:00",
+        payload={"type": "有限责任公司", "startDate": "2026-10-01"},
+    )
+
+    from datetime import date
+
+    from db.models import FilingDeadline, new_id
+    from db.session import session_scope
+
+    async with session_scope() as session:
+        session.add(
+            FilingDeadline(
+                id=new_id(), company_id="c-filing-period-end-stock", tax_kind="vat",
+                period="2026-Q3", due_date=date(2026, 10, 22), status="pending",
+            )
+        )
+
+    from services import filing_deadline_service as svc
+
+    result = await svc.refresh_deadlines("c-filing-period-end-stock", year=2026)
+    by_key = {(r["taxKind"], r["period"]): r for r in await svc.list_deadlines("c-filing-period-end-stock")}
+
+    assert result["autoWaived"] >= 1
+    assert by_key[("vat", "2026-Q3")]["status"] == "waived"
+    assert by_key[("vat", "2026-Q3")]["filedEvidence"]["reason"] == "pre_onboarding"
+
+
+@pytest.mark.asyncio
+async def test_pre_book_auto_waived_stock_not_restored_by_cycle_reconcile():
+    """启用前属期不参与周期校准：已自动豁免的 Q3 不能被 reconcile 恢复成 pending。"""
+    await _ensure_schema()
+    await _create_company(
+        "c-filing-period-end-reconcile",
+        created_at="2026-12-04T00:00:00+00:00",
+        payload={"type": "有限责任公司", "startDate": "2026-10-01"},
+    )
+
+    from datetime import date
+
+    from db.models import FilingDeadline, new_id
+    from db.session import session_scope
+
+    async with session_scope() as session:
+        session.add(
+            FilingDeadline(
+                id=new_id(), company_id="c-filing-period-end-reconcile", tax_kind="vat",
+                period="2026-Q3", due_date=date(2026, 10, 22), status="waived",
+                filed_evidence={"reason": "filing_cycle_changed", "auto": True},
+            )
+        )
+
+    from services import filing_deadline_service as svc
+
+    await svc.refresh_deadlines("c-filing-period-end-reconcile", year=2026)
+    by_key = {(r["taxKind"], r["period"]): r for r in await svc.list_deadlines("c-filing-period-end-reconcile")}
+
+    assert by_key[("vat", "2026-Q3")]["status"] == "waived"
+
+
+@pytest.mark.asyncio
+async def test_registration_diff_uses_same_pre_book_boundary():
+    """差异对比与征期物化同口径：10/1 启用时 2026-Q3 不应显示「将新增」。"""
+    await _ensure_schema()
+    await _create_company(
+        "c-filing-period-end-diff",
+        created_at="2026-12-04T00:00:00+00:00",
+        payload={"type": "有限责任公司", "startDate": "2026-10-01"},
+    )
+
+    from services import tax_registration_service as reg_svc
+
+    diff = await reg_svc.diff_against_deadlines("c-filing-period-end-diff", 2026)
+    changed = {(item["taxKind"], item["period"]) for item in diff["willCreate"] + diff["willWaive"]}
+
+    assert ("vat", "2026-Q3") not in changed
+    assert ("iit_withholding", "2026-09") not in changed
+
+
+@pytest.mark.asyncio
+async def test_obligations_skip_period_ended_before_book_start():
+    """结账向导的本期义务与征期同口径：启用前已结束的 Q3 不再算 9 月义务。"""
+    await _ensure_schema()
+    await _create_company(
+        "c-filing-period-end-obligations",
+        created_at="2026-12-04T00:00:00+00:00",
+        payload={"type": "有限责任公司", "startDate": "2026-10-01"},
+    )
+
+    from services import filing_deadline_service as svc
+
+    september = await svc.obligations_for_month("c-filing-period-end-obligations", "2026-09")
+    assert all(item["period"] != "2026-Q3" for item in september["obligations"])
+
+    october = await svc.obligations_for_month("c-filing-period-end-obligations", "2026-10")
+    assert any(item["period"] == "2026-Q4" for item in october["obligations"])

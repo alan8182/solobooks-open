@@ -19,6 +19,8 @@ export interface IndustryTemplateConfig {
   accountPresets: IndustryAccountPreset[]
   modules: string[]
   notes: string[]
+  costKeywords?: string[]
+  classificationPrompt?: string
 }
 
 export interface IndustryTemplateItem {

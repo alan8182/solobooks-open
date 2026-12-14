@@ -23,6 +23,7 @@ from decimal import Decimal
 from typing import Any
 
 from core.money import ZERO, money
+from services.invoice_tracking import effective_invoice_status
 
 ENTERTAINMENT_RATE = Decimal("0.6")
 ENTERTAINMENT_REVENUE_CAP = Decimal("0.005")  # 5‰
@@ -83,6 +84,13 @@ def _is_fine(entry: dict[str, Any]) -> bool:
 def _missing_document(entry: dict[str, Any]) -> bool:
     if entry.get("direction") != "expense":
         return False
+    if str(entry.get("documentKind") or "") == "informal_receipt":
+        return True
+    tracking = effective_invoice_status(entry)
+    if tracking:
+        # 开票/单据结论优先：reconciled 只表示银行对账，不能掩盖「不开票/无票」。
+        return tracking not in {"has_invoice", "has_receipt", "issued"}
+    # 历史凭证没有跟踪结论时，保留旧语义：已对账视为已有付款证据。
     billing = str(entry.get("billingStatus") or "")
     if billing in {"has_invoice", "has_receipt", "reconciled", "issued"}:
         return False
@@ -474,6 +482,7 @@ def evaluate_deductibility(
     required_billing: str | None,
     billing_status: str | None,
     has_invoice_number: bool,
+    document_kind: str | None = None,
 ) -> bool | None:
     """按扣除凭证规则判断单笔支出当前是否可税前扣除。
 
@@ -483,9 +492,15 @@ def evaluate_deductibility(
     无票支出在汇算口径仍会被 build_cit_adjustments 全额调增（_missing_document），
     这里三态只决定单据层标记，两套口径互不掩盖。
     """
+    kind = str(document_kind or "").strip()
+    if kind == "informal_receipt":
+        return False
     billing = str(billing_status or "")
     if required_billing == "invoice":
-        # 规则要求发票：收据/对账不构成合规扣除凭证，只能算待确认
+        # 财政非税票据 / 完税证明 / 境外合规账单属于法定税前扣除凭证（国家税务总局公告2018年第28号）
+        if kind in {"fiscal_receipt", "tax_payment_cert", "foreign_invoice"}:
+            return True
+        # 规则要求发票：普通收据/对账不构成合规扣除凭证，只能算待确认
         if billing in {"has_invoice", "issued"} or has_invoice_number:
             return True
         if billing in {"no_document", "no_invoice"}:

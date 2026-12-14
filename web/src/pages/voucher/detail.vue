@@ -2,10 +2,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NCard, NEmpty, NInput, NModal, NSelect, NTag, useMessage } from 'naive-ui'
+import { NAlert, NButton, NCard, NDatePicker, NEmpty, NForm, NFormItem, NInput, NModal, NSelect, NSpace, NTag, useMessage } from 'naive-ui'
 import { useEntryStore } from '@/stores/entry'
 import { useAuthStore } from '@/stores/auth'
 import { useTabsStore } from '@/stores/tabs'
+import { reverseEntry } from '@/api/accounting'
 import { getRdProjects } from '@/api/rd'
 import { getAttachmentCountsByEntries } from '@/api/voucherBook'
 import {
@@ -26,7 +27,14 @@ import VoucherSheet from '@/components/business/VoucherSheet.vue'
 import SignerNameBanner from '@/components/business/SignerNameBanner.vue'
 import { SoloErrorState } from '@/components/ui'
 import { SoloSkeleton } from '@/components/ui'
-import { errorSummary } from '@/utils/errorPresenter'
+import { errorSummary, reportErrorToast } from '@/utils/errorPresenter'
+import {
+  INVOICE_REVERSAL_RELEASE_NOTICE,
+  canReverseVoucher,
+  entryPeriodMonth,
+  isReversalVoucher,
+  manualReversalReleasesInvoice,
+} from '@/utils/voucherList'
 import { useTabGuard } from '@/composables/useTabGuard'
 
 const route = useRoute()
@@ -166,6 +174,90 @@ const companyName = computed(
 
 // ── 辅助核算（仅草稿可改：已过账凭证不可变） ──
 const isDraft = computed(() => ['draft', 'pending_review'].includes(String(entry.value?.voucherStatus || '')))
+const isReversed = computed(() => entry.value?.voucherStatus === 'reversed')
+const isReversal = computed(() => Boolean(entry.value && isReversalVoucher(entry.value)))
+const canReverse = computed(() => canReverseVoucher(entry.value))
+const reverseReleasesInvoice = computed(() => manualReversalReleasesInvoice(entry.value))
+const linkedReversalId = computed(() => {
+  if (!isReversed.value || !entry.value) return ''
+  const hit = entryStore.activeEntries.find(
+    (item) => String((item as unknown as Record<string, unknown>).reversalOf || '') === entry.value?.id,
+  )
+  return hit?.id || ''
+})
+const linkedOriginalId = computed(() =>
+  isReversal.value ? String((entry.value as unknown as Record<string, unknown>)?.reversalOf || '') : '',
+)
+
+// ── 红字冲销（已过账非系统冲销/期初/结转凭证） ──
+const showReverseModal = ref(false)
+const reversing = ref(false)
+const reverseForm = ref<{ reason: string; reversalDate: string | null }>({
+  reason: '',
+  reversalDate: null,
+})
+
+const reversalEntryMonth = computed(() => (entry.value ? entryPeriodMonth(entry.value) : ''))
+
+function currentMonthStr(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+}
+
+function reversalDateDisabled(ts: number): boolean {
+  const allow = new Set([reversalEntryMonth.value, currentMonthStr()].filter(Boolean))
+  const d = new Date(ts)
+  const month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+  return !allow.has(month)
+}
+
+const reversalDateHint = computed(() => {
+  const entryMonth = reversalEntryMonth.value
+  if (!entryMonth) return ''
+  if (entryMonth === currentMonthStr()) {
+    return `冲销凭证将记回原凭证期间（${entryMonth}），与原凭证红字相消。`
+  }
+  return `原凭证期间为 ${entryMonth}：留空则系统按口径落入正确期间（原期间未关账记原期间，已关账则记当期）。`
+})
+
+function openReverseModal() {
+  if (!entry.value || !canReverse.value) return
+  const occur = String(entry.value.occurDate || '').slice(0, 10)
+  reverseForm.value = {
+    reason: '',
+    reversalDate:
+      reversalEntryMonth.value === currentMonthStr() && /^\d{4}-\d{2}-\d{2}$/.test(occur)
+        ? occur
+        : null,
+  }
+  showReverseModal.value = true
+}
+
+async function confirmReverse() {
+  if (!entry.value || reversing.value) return
+  const reason = reverseForm.value.reason.trim()
+  if (!reason) {
+    message.warning('请填写冲销原因')
+    return
+  }
+  reversing.value = true
+  const releasesInvoice = reverseReleasesInvoice.value
+  try {
+    await reverseEntry(entry.value.id, reason, reverseForm.value.reversalDate || undefined)
+    showReverseModal.value = false
+    message.success(
+      releasesInvoice
+        ? '已生成红字冲销凭证；发票已解除入账绑定，可在「发票台账」重新入账'
+        : '已生成红字冲销凭证，原凭证已标记为已冲销',
+    )
+    await entryStore.fetchEntries()
+    entry.value = entryStore.activeEntries.find((item) => item.id === entry.value?.id) || entry.value
+  } catch (err) {
+    reportErrorToast(message, err, '冲销失败')
+  } finally {
+    reversing.value = false
+  }
+}
 const partners = ref<AuxiliaryItem[]>([])
 const departments = ref<AuxiliaryItem[]>([])
 const projects = ref<AuxiliaryItem[]>([])
@@ -364,6 +456,7 @@ async function resolveEntry(id: string) {
   }
   entry.value = found
   loading.value = false
+  showReverseModal.value = false
   voidingAttachmentId.value = ''
   voidAttachmentReason.value = ''
   revokeAttachmentPreview()
@@ -423,6 +516,17 @@ onBeforeUnmount(() => {
         </NButton>
       </div>
       <div class="toolbar-right">
+        <NTag v-if="isReversed" size="small" :bordered="false" round>已冲销</NTag>
+        <NButton v-if="isReversed && linkedReversalId" size="small" secondary @click="goToVoucher(linkedReversalId)">
+          查看红冲凭证
+        </NButton>
+        <template v-else-if="isReversal">
+          <NTag size="small" type="warning" :bordered="false" round>冲销凭证</NTag>
+          <NButton v-if="linkedOriginalId" size="small" secondary @click="goToVoucher(linkedOriginalId)">
+            查看原凭证
+          </NButton>
+        </template>
+        <NButton v-if="canReverse" type="warning" ghost @click="openReverseModal">红冲</NButton>
         <NButton v-if="isDraft" secondary @click="router.push('/vouchers/print?ids=' + entry.id)">打印预览</NButton>
         <NButton type="primary" @click="handlePrint">打印凭证</NButton>
       </div>
@@ -534,13 +638,64 @@ onBeforeUnmount(() => {
         <img v-if="previewModalUrl" :src="previewModalUrl" :alt="previewModalTitle" class="preview-modal-img" />
       </div>
     </NModal>
+
+    <NModal
+      v-model:show="showReverseModal"
+      title="红字冲销凭证"
+      preset="card"
+      style="width: 440px; max-width: 94vw;"
+      :mask-closable="!reversing"
+    >
+      <p class="reverse-modal-desc">
+        已过账凭证不可原地修改或删除。红冲会生成一张方向相反的红字冲销凭证抵消本笔影响，原凭证与红冲凭证均保留留档。
+      </p>
+      <NAlert
+        v-if="reverseReleasesInvoice"
+        type="warning"
+        :bordered="false"
+        style="margin-bottom: 12px;"
+      >
+        <template #header>这张凭证关联发票</template>
+        {{ INVOICE_REVERSAL_RELEASE_NOTICE }}
+      </NAlert>
+      <NForm>
+        <NFormItem label="冲销原因（必填）">
+          <NInput
+            v-model:value="reverseForm.reason"
+            type="textarea"
+            :rows="2"
+            placeholder="例如：记账期间或科目有误，红冲后重做"
+          />
+        </NFormItem>
+        <NFormItem label="冲销日期（选填）">
+          <NDatePicker
+            v-model:formatted-value="reverseForm.reversalDate"
+            type="date"
+            value-format="yyyy-MM-dd"
+            clearable
+            fast-month-select
+            :is-date-disabled="reversalDateDisabled"
+            style="width: 100%;"
+          />
+        </NFormItem>
+        <p v-if="reversalDateHint" class="reverse-date-hint">{{ reversalDateHint }}</p>
+      </NForm>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton :disabled="reversing" @click="showReverseModal = false">取消</NButton>
+          <NButton type="warning" :loading="reversing" @click="confirmReverse">确认红冲</NButton>
+        </NSpace>
+      </template>
+    </NModal>
   </div>
 </template>
 
 <style scoped>
 .voucher-detail-page { max-width: var(--page-width-narrow); margin: 0 auto; }
 .toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
-.toolbar-right { display: flex; gap: 8px; }
+.toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.reverse-modal-desc { margin: 0 0 12px; font-size: 13px; line-height: 1.6; color: var(--solo-text-secondary); }
+.reverse-date-hint { margin: -8px 0 4px; font-size: 12px; color: var(--solo-text-muted); }
 .toolbar-nav { display: flex; align-items: center; gap: 6px; }
 .nav-position {
   min-width: 76px;

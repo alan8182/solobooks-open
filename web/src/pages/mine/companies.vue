@@ -2,12 +2,16 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NAlert, NCard, NCheckbox, NButton, NModal, NForm, NFormItem, NInput, NSelect, NTag, NPopover, NTooltip, NDatePicker, useMessage, NSpace, NGrid, NGi } from 'naive-ui'
+import { NAlert, NCard, NCheckbox, NButton, NModal, NForm, NFormItem, NInput, NPopconfirm, NSelect, NTag, NPopover, NTooltip, NDatePicker, useMessage, NSpace, NGrid, NGi } from 'naive-ui'
 import { etaxRegionKey, etaxRegionSelectOptions } from '@/utils/etaxPortal'
 import { applyLicensePrefill } from '@/utils/companyLicense'
 import { canDeleteCompany, pickFallbackCompany } from '@/utils/companyDelete'
 import { useAuthStore } from '@/stores/auth'
 import { useCompanyStore } from '@/stores/company'
+import {
+  useCompanyCreateGuideStore,
+  type CreateCompanySuccessGuide,
+} from '@/stores/companyCreateGuide'
 import { useGuideStateStore } from '@/stores/guideState'
 import { useUsageStore } from '@/stores/usage'
 import {
@@ -17,17 +21,21 @@ import {
   requestStepUp,
 } from '@/api/auth'
 import { deleteDemoCompany } from '@/api/setup'
+import { leaveCompany } from '@/api/members'
 import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
 import { listTaxRegistrations, type TaxRegistrationRow } from '@/api/tax-registration'
 import { reportErrorToast, errorSummary } from '@/utils/errorPresenter'
 import { restrictedIndustryFor, filterIndustryGroups } from '@/utils/industryTax'
 import {
+  assessBookStartMonth,
   companyCreateLandingPath,
   createSuccessSwitchNotice,
-  deriveStartDateFromIncorporation,
+  formatStartMonth,
   inferEntityTypeFromCompanyName,
   parseCompanyCreateQuery,
 } from '@/utils/companyOnboarding'
+import { getCurrentMonth } from '@/utils/format'
+import BookStartMonthField from '@/components/business/BookStartMonthField.vue'
 import {
   getIndustryTemplates,
   type IndustryTemplateItem,
@@ -35,6 +43,12 @@ import {
 import type { CompanyInfo } from '@/api/types'
 import { SoloEmpty } from '@/components/ui'
 import { ROLE_LABELS, ROLE_TAG_TYPES, normalizeRole } from '@/utils/permissions'
+import {
+  bindCompanyToFirm,
+  getCurrentCompanyBinding,
+  unbindFirmClient,
+  type CompanyFirmBindingResponse,
+} from '@/api/firm'
 
 const message = useMessage()
 const route = useRoute()
@@ -58,10 +72,8 @@ function defaultCreateForm() {
   return {
     onboardingType: 'new' as 'new' | 'migration',
     name: '', type: '有限责任公司', taxpayerType: '小规模纳税人',
-    // formatted-value 的「无值」哨兵是 null，空字符串会被当作待解析日期导致弹窗崩溃
-    startDate: null as string | null,
-    // 启用日期是否仍跟随成立日期自动带入；用户手改后置 false
-    startDateAuto: true,
+    // 开始记账月份默认当月，统一存该月 1 日
+    startDate: `${getCurrentMonth()}-01` as string | null,
     incorporationDate: null as string | null,
     taxId: '',
     // 注册地：省份 / 省份|计划单列市。决定跳哪个省的电子税务局，建账时必填
@@ -118,8 +130,7 @@ async function runLicenseOcr(file: File) {
     createForm.value = prefilled.form
     // 执照已明确回填主体类型：锁定为已确认状态，避免后续微调公司名把执照类型改掉
     if (prefilled.filled.includes('主体类型')) createTypeTouched.value = true
-    // 成立日期被带入后，启用日期按既有规则跟随（仅「新成立公司」）
-    if (prefilled.filled.includes('公司成立日期')) syncStartDateFromIncorporation()
+    // 执照识别只回填成立日期，不再改动开始记账月份
     if (prefilled.filled.includes('注册地')) regionSelectSync.value++
     licenseResult.value = {
       tone: prefilled.notices.length ? 'warn' : 'success',
@@ -149,43 +160,13 @@ function onLicenseDrop(event: DragEvent) {
   if (file) void runLicenseOcr(file)
 }
 
-/** 新成立公司的启用日期默认等于成立日期；用户手改过就不再跟随。 */
-function syncStartDateFromIncorporation() {
-  const derived = deriveStartDateFromIncorporation(createForm.value)
-  if (!derived) return
-  createForm.value.startDate = derived.startDate
-  createForm.value.startDateAuto = derived.startDateAuto
-}
-
 function selectOnboardingType(type: 'new' | 'migration') {
   createForm.value.onboardingType = type
-  syncStartDateFromIncorporation()
 }
 
 function onIncorporationDateChange(value: string | null) {
   createForm.value.incorporationDate = value || null
-  syncStartDateFromIncorporation()
 }
-
-function onStartDateChange(value: string | null) {
-  const next = value || null
-  // 用户亲手改过：此后成立日期变化不再覆盖。重复选中仍是自动值的那天不算手改，
-  // 避免只是点开又收起就把联动断掉。
-  createForm.value.startDateAuto = createForm.value.startDateAuto
-    && !!next
-    && next === createForm.value.incorporationDate
-  createForm.value.startDate = next
-  // 清空时若已有成立日期，重新带回默认值，避免必填项莫名空着
-  if (!next) syncStartDateFromIncorporation()
-}
-
-/** 仅在启用日期确实来自成立日期时提示，用户手改后不再显示。 */
-const startDateAutoHint = computed(() =>
-  createForm.value.onboardingType === 'new'
-  && createForm.value.startDateAuto
-  && !!createForm.value.startDate
-  && createForm.value.startDate === createForm.value.incorporationDate,
-)
 
 function onCreateNameChange(value: string) {
   createForm.value.name = value
@@ -217,15 +198,9 @@ const entityTypeAutoHint = computed(() => {
 // 与页面右上角「新增主体」的既有行为区分开。
 const createFromOnboarding = ref(false)
 
-interface CreateSuccessState {
-  companyId: string
-  name: string
-  onboardingType: 'new' | 'migration'
-  switched: boolean
-  /** 创建前停留的账套名：切换失败时弹窗要明确说出「还停在哪个账套」 */
-  prevCompanyName: string | null
-}
+type CreateSuccessState = CreateCompanySuccessGuide
 const createSuccessState = ref<CreateSuccessState | null>(null)
+const companyCreateGuideStore = useCompanyCreateGuideStore()
 
 function handleNextAction(path: string) {
   // 切换失败时这些「下一步」页面都按当前账套工作；不先切过去就会重演数据落错账
@@ -240,6 +215,7 @@ function handleNextAction(path: string) {
 function closeSuccessModal() {
   showCreate.value = false
   createSuccessState.value = null
+  companyCreateGuideStore.clear()
 }
 
 // Edit dialog
@@ -398,7 +374,17 @@ const vatCycleSynced = ref(false)
 const iitCycleSynced = ref(false)
 
 onMounted(async () => {
+  // 建账成功会自动切换账套，PageTabs 推进 scopeEpoch 把本页重挂载；引导先托管在
+  // 页面外，重挂后的新实例在这里取回并重新打开，否则用户什么提示都看不到。
+  const heldGuide = companyCreateGuideStore.take()
+  if (heldGuide) {
+    createSuccessState.value = heldGuide
+    showCreate.value = true
+  }
   loadCompanies()
+  if (authStore.currentCompanyId) {
+    void loadCurrentFirmBinding(true)
+  }
   void usageStore.ensureLoaded().catch(() => {})
   await Promise.all([
     loadIndustryTemplates(),
@@ -435,6 +421,7 @@ watch(showCreate, (visible) => {
   createFromOnboarding.value = false
   createForm.value.onboardingType = 'new'
   createSuccessState.value = null
+  companyCreateGuideStore.clear()
 })
 
 /** 对话页建账卡片 / 首次引导的深链：直接打开「新增主体」并预设建账场景。 */
@@ -454,6 +441,23 @@ function loadCompanies() {
   if (authStore.user) {
     companies.value = authStore.user.companies || []
     companyStore.setCompanies(companies.value)
+  }
+}
+
+const leavingCompanyId = ref<string | null>(null)
+
+async function handleLeaveCompany(co: CompanyInfo) {
+  if (leavingCompanyId.value) return
+  leavingCompanyId.value = co.company_id
+  try {
+    await leaveCompany(co.company_id)
+    await authStore.fetchProfile()
+    loadCompanies()
+    message.success(`已退出「${co.name}」协作`)
+  } catch (err) {
+    reportErrorToast(message, err, '退出协作失败')
+  } finally {
+    leavingCompanyId.value = null
   }
 }
 
@@ -482,12 +486,13 @@ async function handleCreate() {
     message.warning('请输入纳税人识别号')
     return
   }
-  if (!createForm.value.startDate) {
-    message.warning('请填写启用日期（账套从此日开始记账）')
-    return
-  }
-  if (createForm.value.incorporationDate && createForm.value.incorporationDate > createForm.value.startDate) {
-    message.warning('公司成立日期不能晚于账套启用日期')
+  const startIssue = assessBookStartMonth({
+    startDate: createForm.value.startDate,
+    incorporationDate: createForm.value.incorporationDate,
+    onboardingType: createForm.value.onboardingType,
+  })
+  if (startIssue?.level === 'block') {
+    message.warning(startIssue.message)
     return
   }
   const rawTaxId = createForm.value.taxId.trim().toUpperCase()
@@ -533,6 +538,17 @@ async function submitCreate(rawTaxId: string) {
       taxCollectionMethod: createForm.value.type !== '有限责任公司' ? 'audit' : undefined,
     })
     let switched = false
+    // 自动切换账套会让 PageTabs 推进 scopeEpoch、把本页重挂载，页面内的成功面板会被
+    // 一起冲掉。先把引导托管到页面外，重挂后由 onMounted 取回并重新打开。
+    const successGuide: CreateSuccessState = {
+      companyId: company.company_id,
+      name: company.name,
+      onboardingType,
+      startDate,
+      switched: true,
+      prevCompanyName,
+    }
+    if (!fromOnboarding) companyCreateGuideStore.hold(successGuide)
     try {
       await authStore.switchCompanyContext(company.company_id)
       switched = true
@@ -550,13 +566,10 @@ async function submitCreate(rawTaxId: string) {
       createFromOnboarding.value = false
       await router.push(companyCreateLandingPath(onboardingType, startDate))
     } else {
-      createSuccessState.value = {
-        companyId: company.company_id,
-        name: company.name,
-        onboardingType,
-        switched,
-        prevCompanyName,
-      }
+      const finalGuide: CreateSuccessState = { ...successGuide, switched }
+      createSuccessState.value = finalGuide
+      // 切换失败不会重挂载，把托管态同步成真实结果，避免下次进页面读到「已切换」
+      if (!fromOnboarding && !switched) companyCreateGuideStore.hold(finalGuide)
       createForm.value = defaultCreateForm()
       createTypeTouched.value = false
     }
@@ -815,6 +828,88 @@ async function confirmDemoDelete() {
     deleting.value = false
   }
 }
+
+// ---- 财税机构托管（路径 B：老客户自助输入绑定码 / 查看或解绑） ----
+const showFirmBinding = ref(false)
+const firmBindingLoading = ref(false)
+const firmBindingSubmitting = ref(false)
+const firmBinding = ref<CompanyFirmBindingResponse | null>(null)
+const firmBindCode = ref('')
+
+const currentCompany = computed(
+  () => companies.value.find((co) => isCurrent(co.company_id)) || null,
+)
+const canManageFirmBinding = computed(() =>
+  Boolean(
+    currentCompany.value &&
+      !currentCompany.value.isDemo &&
+      currentCompany.value.is_owner !== false &&
+      normalizeRole(currentCompany.value.role) === 'owner',
+  ),
+)
+
+async function loadCurrentFirmBinding(silent = false) {
+  firmBindingLoading.value = true
+  try {
+    firmBinding.value = await getCurrentCompanyBinding()
+  } catch (err) {
+    firmBinding.value = null
+    if (!silent) reportErrorToast(message, err, '获取托管状态失败')
+  } finally {
+    firmBindingLoading.value = false
+  }
+}
+
+watch(
+  () => authStore.currentCompanyId,
+  (nextId) => {
+    if (nextId) void loadCurrentFirmBinding(true)
+    else firmBinding.value = null
+  },
+)
+
+function openFirmBinding() {
+  firmBindCode.value = ''
+  showFirmBinding.value = true
+  void loadCurrentFirmBinding()
+}
+
+async function handleBindFirm() {
+  const code = firmBindCode.value.trim().toUpperCase()
+  if (!code) {
+    message.warning('请输入财税机构提供的绑定码')
+    return
+  }
+  firmBindingSubmitting.value = true
+  try {
+    await bindCompanyToFirm({
+      bindCode: code,
+      companyId: authStore.currentCompanyId || undefined,
+    })
+    firmBindCode.value = ''
+    message.success('已绑定财税机构，月结时可提交审核关账')
+    await loadCurrentFirmBinding()
+  } catch (err) {
+    reportErrorToast(message, err, '绑定失败，请核对绑定码')
+  } finally {
+    firmBindingSubmitting.value = false
+  }
+}
+
+async function handleUnbindFirm() {
+  const companyId = authStore.currentCompanyId
+  if (!companyId) return
+  firmBindingSubmitting.value = true
+  try {
+    await unbindFirmClient(companyId, '老板自助解除托管')
+    message.success('已解除财税机构托管，恢复自主关账')
+    await loadCurrentFirmBinding()
+  } catch (err) {
+    reportErrorToast(message, err, '解除托管失败')
+  } finally {
+    firmBindingSubmitting.value = false
+  }
+}
 </script>
 
 <template>
@@ -830,6 +925,9 @@ async function confirmDemoDelete() {
         </p>
       </div>
       <NSpace>
+        <NButton v-if="canManageFirmBinding" secondary @click="openFirmBinding">
+          财税托管
+        </NButton>
         <NButton type="primary" :disabled="companyLimitReached" @click="showCreate = true">
           新增主体
         </NButton>
@@ -895,6 +993,27 @@ async function confirmDemoDelete() {
               </template>
               {{ deletePermission(co).allowed ? (co.isDemo ? '删除演示账套' : '删除主体') : deletePermission(co).reason }}
             </NTooltip>
+
+            <NPopconfirm
+              v-if="co.is_owner === false"
+              positive-text="确认退出"
+              negative-text="取消"
+              @positive-click="handleLeaveCompany(co)"
+            >
+              <template #trigger>
+                <NButton
+                  quaternary
+                  size="small"
+                  type="error"
+                  :loading="leavingCompanyId === co.company_id"
+                  aria-label="退出协作"
+                  @click.stop
+                >
+                  退出协作
+                </NButton>
+              </template>
+              确定退出「{{ co.name }}」协作吗？退出后将立即失去该账套访问权，如需再次加入需由企业所有者重新邀请。
+            </NPopconfirm>
           </div>
 
           <div class="card-main">
@@ -910,12 +1029,26 @@ async function confirmDemoDelete() {
                 <NTag size="small" type="info" :bordered="false">{{ co.taxpayerType || '小规模纳税人' }}</NTag>
                 <NTag v-if="co.isDemo" size="small" type="warning" :bordered="false">演示账套</NTag>
                 <NTag v-if="isCurrent(co.company_id)" size="small" type="success" :bordered="false">当前使用</NTag>
+                <NTag
+                  v-if="isCurrent(co.company_id) && firmBinding?.bound && firmBinding.firm"
+                  size="small"
+                  type="primary"
+                  :bordered="false"
+                >
+                  财税托管 · {{ firmBinding.firm.name }}
+                </NTag>
               </div>
             </div>
           </div>
           <div class="card-footer">
             <span class="date">启用日期：{{ co.startDate || '—' }}</span>
             <span v-if="co.incorporationDate" class="date">成立日期：{{ co.incorporationDate }}</span>
+            <span
+              v-if="isCurrent(co.company_id) && firmBinding?.bound && firmBinding.firm"
+              class="date"
+            >
+              服务机构：{{ firmBinding.firm.name }}（负责会计：{{ firmBinding.binding?.assignedAccountantName || '待分配' }}）
+            </span>
             <span v-if="co.isDemo" class="date">演示账套仅供体验，不可修改主体信息</span>
           </div>
         </div>
@@ -1073,6 +1206,10 @@ async function confirmDemoDelete() {
           </div>
         </div>
 
+        <p v-if="createSuccessState.startDate" class="create-success-start">
+          记账起始月：{{ formatStartMonth(createSuccessState.startDate) }}
+        </p>
+
         <div class="next-step-cards">
           <!-- 新成立公司：主推税费种认定，备选工作台记账 -->
           <template v-if="createSuccessState.onboardingType === 'new'">
@@ -1082,7 +1219,7 @@ async function confirmDemoDelete() {
                 <i class="ri-government-line step-icon" aria-hidden="true" />
                 <div class="step-text">
                   <strong>同步电子税务局税费种认定</strong>
-                  <span>对接税局认定表，自动生成精准的申报日历与税种清单（支持复制粘贴或截图识别）</span>
+                  <span>同为小规模，各地城建税率与文化/水利等地方基金不同；花 1 分钟同步税局认定表，避免漏报（含零申报逾期）或算错税率</span>
                 </div>
               </div>
               <NButton type="primary" size="small">立即前往同步</NButton>
@@ -1093,7 +1230,7 @@ async function confirmDemoDelete() {
                 <i class="ri-dashboard-line step-icon" aria-hidden="true" />
                 <div class="step-text">
                   <strong>先去工作台记账 / 上传流水</strong>
-                  <span>系统已按小规模纳税人标准税种自动兜底，可随时开始日常记账或对账</span>
+                  <span>日常记账不受影响，系统先按小微常规口径暂估，正式报税前再对照电子税局核准即可</span>
                 </div>
               </div>
               <NButton secondary size="small">进入工作台</NButton>
@@ -1119,7 +1256,7 @@ async function confirmDemoDelete() {
                 <i class="ri-government-line step-icon" aria-hidden="true" />
                 <div class="step-text">
                   <strong>同步税费种认定</strong>
-                  <span>核对税局认定的税种与申报周期</span>
+                  <span>对照税局核定的税种、税率与月/季周期，避免报税漏项或算错附加税</span>
                 </div>
               </div>
               <NButton secondary size="small">去税费种认定</NButton>
@@ -1129,7 +1266,7 @@ async function confirmDemoDelete() {
       </div>
 
       <template v-else>
-        <NForm>
+        <NForm class="create-form">
           <!-- 营业执照识别：只做预填。取消上传或识别失败都不影响手填，照片不落库 -->
           <div class="license-ocr">
             <button
@@ -1194,163 +1331,171 @@ async function confirmDemoDelete() {
               </ul>
             </div>
           </div>
-          <NGrid :cols="2" :x-gap="16">
+          <NGrid :cols="2" :x-gap="16" :y-gap="8">
             <NGi :span="2">
               <NFormItem label="第一步：选择建账情况">
                 <!-- 只有两个场景，直接平铺成卡片：少一次展开，也把两条路的差别写在同一屏 -->
-                <div class="onboarding-choice" role="radiogroup" aria-label="建账情况">
-                  <button
-                    type="button"
-                    role="radio"
-                    class="onboarding-option"
-                    :class="{ active: createForm.onboardingType === 'new' }"
-                    :aria-checked="createForm.onboardingType === 'new'"
-                    @click="selectOnboardingType('new')"
-                  >
-                    <i class="ri-seedling-line" aria-hidden="true" />
-                    <span class="onboarding-copy">
-                      <strong>新成立公司</strong>
-                      <span>从零开始记账，无历史期初余额</span>
-                    </span>
-                    <i class="ri-checkbox-circle-fill onboarding-check" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    class="onboarding-option"
-                    :class="{ active: createForm.onboardingType === 'migration' }"
-                    :aria-checked="createForm.onboardingType === 'migration'"
-                    @click="selectOnboardingType('migration')"
-                  >
-                    <i class="ri-exchange-box-line" aria-hidden="true" />
-                    <span class="onboarding-copy">
-                      <strong>已记账公司</strong>
-                      <span>从其他代账或财务软件转入，需导入期初余额</span>
-                    </span>
-                    <i class="ri-checkbox-circle-fill onboarding-check" aria-hidden="true" />
-                  </button>
+                <div class="onboarding-block">
+                  <div class="onboarding-choice" role="radiogroup" aria-label="建账情况">
+                    <button
+                      type="button"
+                      role="radio"
+                      class="onboarding-option"
+                      :class="{ active: createForm.onboardingType === 'new' }"
+                      :aria-checked="createForm.onboardingType === 'new'"
+                      @click="selectOnboardingType('new')"
+                    >
+                      <i class="ri-seedling-line" aria-hidden="true" />
+                      <span class="onboarding-copy">
+                        <strong>从零开始记账</strong>
+                        <span>公司以前没有账，或旧账不导入；期初为空</span>
+                      </span>
+                      <i class="ri-checkbox-circle-fill onboarding-check" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      class="onboarding-option"
+                      :class="{ active: createForm.onboardingType === 'migration' }"
+                      :aria-checked="createForm.onboardingType === 'migration'"
+                      @click="selectOnboardingType('migration')"
+                    >
+                      <i class="ri-exchange-box-line" aria-hidden="true" />
+                      <span class="onboarding-copy">
+                        <strong>接续旧账</strong>
+                        <span>已有代账或财务软件在做账；创建后导入上月末科目余额</span>
+                      </span>
+                      <i class="ri-checkbox-circle-fill onboarding-check" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div class="form-tip onboarding-scope-tip">
+                    <i class="ri-information-line" aria-hidden="true" />
+                    按“是否已有账”选择，与公司成立多久无关。
+                  </div>
                 </div>
               </NFormItem>
             </NGi>
-          <NGi>
-            <NFormItem label="公司名称" required>
-              <NInput
-                :value="createForm.name"
-                placeholder="请输入公司全称"
-                @update:value="onCreateNameChange"
-              />
-            </NFormItem>
-          </NGi>
-          <NGi>
-            <!-- 税号是申报作业包和报表报送的必填项，建账时即要求填写 -->
-            <NFormItem label="纳税人识别号" required>
-              <NInput
-                v-model:value="createForm.taxId"
-                maxlength="20"
-                placeholder="15/17/18/20 位字母数字"
-              >
-                <template #suffix>
-                  <NTooltip trigger="hover">
+
+            <NGi :span="2">
+              <div class="form-section-title">记账起点</div>
+            </NGi>
+
+            <NGi :span="1">
+              <NFormItem required>
+                <template #label>
+                  开始记账月份
+                  <NPopover trigger="click" :style="{ maxWidth: '360px' }">
                     <template #trigger>
-                      <NButton text tag="a" class="tax-search-btn" :href="bingSearchUrl(createForm.name)" target="_blank" :disabled="!createForm.name.trim()" tabindex="-1">
-                        <i class="ri-external-link-line" />
-                      </NButton>
+                      <i class="ri-question-line form-help-icon" />
                     </template>
-                    {{ createForm.name.trim() ? '去搜索并复制统一社会信用代码' : '先填写公司名称，再去搜索税号' }}
-                  </NTooltip>
+                    账套从这个月起记账。这个月之前的业务不会自动进账；有旧账请选「接续旧账」，或创建后用期初余额带入。公司成立早但以前没记过账，也选实际开始记账的月份，不要选成立月。
+                  </NPopover>
                 </template>
-              </NInput>
-            </NFormItem>
-          </NGi>
-          <NGi>
-            <NFormItem label="主体类型">
-              <div class="entity-type-stack">
-                <NSelect
-                  :value="createForm.type"
-                  :options="companyTypes"
-                  @update:value="onCreateTypeChange"
+                <BookStartMonthField
+                  v-model:start-date="createForm.startDate"
+                  :onboarding-type="createForm.onboardingType"
+                  :incorporation-date="createForm.incorporationDate"
+                  size="large"
                 />
-                <div v-if="entityTypeAutoHint" class="form-tip">
-                  <i class="ri-information-line" aria-hidden="true" />
-                  已根据公司名称自动匹配，可手动调整。
-                </div>
-                <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
-                  该主体不缴企业所得税，按经营所得缴纳个人所得税（5%–35%）；税务申报模块的企业所得税作业包不适用，仅支持<strong>查账征收</strong>。
-                </div>
-                <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
-                  <NCheckbox v-model:checked="createForm.auditCollectionConfirmed">
-                    已确认本主体为查账征收（非定期定额 / 核定征收）
-                  </NCheckbox>
-                  <div style="margin-top: 2px; opacity: 0.85">
-                    可在电子税务局 →「税费种认定」查看征收方式；核定征收暂不适用本系统。
+              </NFormItem>
+            </NGi>
+
+            <NGi :span="1">
+              <NFormItem>
+                <template #label>
+                  公司成立日期（选填）
+                  <NPopover trigger="click" :style="{ maxWidth: '360px' }">
+                    <template #trigger>
+                      <i class="ri-question-line form-help-icon" />
+                    </template>
+                    营业执照上的成立日期。成立早于开始记账月份的（如 3 月成立、6 月才建账），填了才能把成立至开始记账前一月的损益累计带入期初；不填则按开始记账月份处理。它不会改变开始记账月份。
+                  </NPopover>
+                </template>
+                <NDatePicker
+                  :formatted-value="createForm.incorporationDate"
+                  value-format="yyyy-MM-dd"
+                  type="date"
+                  fast-month-select
+                  clearable
+                  style="width: 100%"
+                  placeholder="选择公司成立日期（选填）"
+                  :is-date-disabled="(ts: number) => ts > Date.now()"
+                  @update:formatted-value="onIncorporationDateChange"
+                />
+              </NFormItem>
+            </NGi>
+
+            <NGi :span="2">
+              <div class="form-section-title">主体信息</div>
+            </NGi>
+
+            <NGi>
+              <NFormItem label="公司名称" required>
+                <NInput
+                  :value="createForm.name"
+                  placeholder="请输入公司全称"
+                  @update:value="onCreateNameChange"
+                />
+              </NFormItem>
+            </NGi>
+            <NGi>
+              <!-- 税号是申报作业包和报表报送的必填项，建账时即要求填写 -->
+              <NFormItem label="纳税人识别号" required>
+                <NInput
+                  v-model:value="createForm.taxId"
+                  maxlength="20"
+                  placeholder="15/17/18/20 位字母数字"
+                >
+                  <template #suffix>
+                    <NTooltip trigger="hover">
+                      <template #trigger>
+                        <NButton text tag="a" class="tax-search-btn" :href="bingSearchUrl(createForm.name)" target="_blank" :disabled="!createForm.name.trim()" tabindex="-1">
+                          <i class="ri-external-link-line" />
+                        </NButton>
+                      </template>
+                      {{ createForm.name.trim() ? '去搜索并复制统一社会信用代码' : '先填写公司名称，再去搜索税号' }}
+                    </NTooltip>
+                  </template>
+                </NInput>
+              </NFormItem>
+            </NGi>
+            <NGi>
+              <NFormItem label="主体类型">
+                <div class="entity-type-stack">
+                  <NSelect
+                    :value="createForm.type"
+                    :options="companyTypes"
+                    @update:value="onCreateTypeChange"
+                  />
+                  <div v-if="entityTypeAutoHint" class="form-tip">
+                    <i class="ri-information-line" aria-hidden="true" />
+                    已根据公司名称自动匹配，可手动调整。
+                  </div>
+                  <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
+                    该主体不缴企业所得税，按经营所得缴纳个人所得税（5%–35%）；税务申报模块的企业所得税作业包不适用，仅支持<strong>查账征收</strong>。
+                  </div>
+                  <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
+                    <NCheckbox v-model:checked="createForm.auditCollectionConfirmed">
+                      已确认本主体为查账征收（非定期定额 / 核定征收）
+                    </NCheckbox>
+                    <div style="margin-top: 2px; opacity: 0.85">
+                      可在电子税务局 →「税费种认定」查看征收方式；核定征收暂不适用本系统。
+                    </div>
                   </div>
                 </div>
-              </div>
-            </NFormItem>
-          </NGi>
-          <NGi>
-            <NFormItem label="注册地" required>
-              <NSelect
-                :key="`create-region-${regionSelectSync}`"
-                v-model:value="createForm.region"
-                :options="regionOptions"
-                filterable
-                placeholder="选择公司注册所在省市"
-              />
-            </NFormItem>
-          </NGi>
-          <NGi>
-            <NFormItem>
-              <template #label>
-                公司成立日期（选填）
-                <NPopover trigger="click" :style="{ maxWidth: '320px' }">
-                  <template #trigger>
-                    <i class="ri-question-line form-help-icon" />
-                  </template>
-                  营业执照上的成立日期。成立早于账套启用的（如 3 月成立、6 月才建账），填了才能把成立至启用前一月的损益累计带入期初；不填则按启用日期处理。
-                </NPopover>
-              </template>
-              <NDatePicker
-                :formatted-value="createForm.incorporationDate"
-                value-format="yyyy-MM-dd"
-                type="date"
-                fast-month-select
-                clearable
-                style="width: 100%"
-                placeholder="选择公司成立日期（选填）"
-                :is-date-disabled="(ts: number) => ts > Date.now()"
-                @update:formatted-value="onIncorporationDateChange"
-              />
-            </NFormItem>
-          </NGi>
-          <NGi>
-            <NFormItem required>
-              <template #label>
-                启用日期
-                <NPopover trigger="click" :style="{ maxWidth: '320px' }">
-                  <template #trigger>
-                    <i class="ri-question-line form-help-icon" />
-                  </template>
-                  账套从此日开始记账。从代账或手工账转来的，填接账后账套启用的起始日即可；更早的业务请在「我的 → 期初设置」中以期初余额带入。
-                </NPopover>
-              </template>
-              <NDatePicker
-                :formatted-value="createForm.startDate"
-                value-format="yyyy-MM-dd"
-                type="date"
-                fast-month-select
-                clearable
-                style="width: 100%"
-                placeholder="选择账套启用日期"
-                :is-date-disabled="(ts: number) => ts > Date.now()"
-                @update:formatted-value="onStartDateChange"
-              />
-              <div v-if="startDateAutoHint" class="form-tip">
-                <i class="ri-information-line" aria-hidden="true" />
-                已按公司成立日期带入；实际开始记账更晚，直接改这里即可。
-              </div>
-            </NFormItem>
-          </NGi>
+              </NFormItem>
+            </NGi>
+            <NGi>
+              <NFormItem label="注册地" required>
+                <NSelect
+                  :key="`create-region-${regionSelectSync}`"
+                  v-model:value="createForm.region"
+                  :options="regionOptions"
+                  filterable
+                  placeholder="选择公司注册所在省市"
+                />
+              </NFormItem>
+            </NGi>
           <NGi :span="2">
             <NFormItem>
               <template #label>
@@ -1696,6 +1841,78 @@ async function confirmDemoDelete() {
         </NSpace>
       </template>
     </NModal>
+
+    <!-- 财税机构托管弹窗（路径 B） -->
+    <NModal
+      v-model:show="showFirmBinding"
+      preset="card"
+      title="财税托管"
+      style="width: 500px; max-width: 92vw;"
+    >
+      <div v-if="firmBindingLoading" class="text-muted" style="padding: 12px 0;">
+        正在加载托管状态…
+      </div>
+      <template v-else-if="firmBinding?.bound && firmBinding.firm">
+        <NAlert type="success" :bordered="false" style="margin-bottom: 14px;">
+          当前主体「{{ currentCompany?.name }}」已托管至财税机构
+        </NAlert>
+        <NSpace vertical :size="8" style="font-size: 13.5px;">
+          <div><strong>合作机构：</strong>{{ firmBinding.firm.name }}</div>
+          <div>
+            <strong>负责会计：</strong>
+            {{ firmBinding.binding?.assignedAccountantName || '暂未分配（由机构管理员统筹）' }}
+          </div>
+          <div class="text-muted">
+            绑定后，您可继续日常记账；月底结账时提交给会计审核并由对方完成关账。解除托管后将立即恢复自主关账。
+          </div>
+        </NSpace>
+      </template>
+      <template v-else>
+        <p class="text-muted" style="margin: 0 0 14px; line-height: 1.6;">
+          如果您已与合作财税工作室签约，输入对方提供的机构绑定码，即可将当前主体「{{ currentCompany?.name }}」托管给财税机构进行月结审核关账。未绑定时可完全自主记账关账。
+        </p>
+        <NFormItem label="机构绑定码">
+          <NInput
+            v-model:value="firmBindCode"
+            placeholder="请输入财税机构提供的绑定码"
+            :disabled="firmBindingSubmitting"
+            @keyup.enter="handleBindFirm"
+          />
+        </NFormItem>
+        <p class="legal-consent-note">
+          确认绑定即授权该财税机构主管及指派会计读写本企业账套并执行月结复核，您可随时解除托管。详见
+          <a href="/agreement" target="_blank" rel="noreferrer">《服务协议》</a>
+          与
+          <a href="/privacy" target="_blank" rel="noreferrer">《隐私政策》</a>。
+        </p>
+      </template>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="showFirmBinding = false">关闭</NButton>
+          <NPopconfirm
+            v-if="firmBinding?.bound"
+            positive-text="确认解除"
+            negative-text="取消"
+            @positive-click="handleUnbindFirm"
+          >
+            <template #trigger>
+              <NButton type="error" secondary :loading="firmBindingSubmitting">
+                解除托管
+              </NButton>
+            </template>
+            确定解除与「{{ firmBinding?.firm?.name }}」的托管关系吗？解除后机构会计将无法再访问本账套，您将恢复自主关账。
+          </NPopconfirm>
+          <NButton
+            v-else-if="!firmBindingLoading"
+            type="primary"
+            :loading="firmBindingSubmitting"
+            @click="handleBindFirm"
+          >
+            确认绑定
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
   </div>
 </template>
 
@@ -1711,6 +1928,33 @@ async function confirmDemoDelete() {
   font-size: 12.5px;
   color: var(--solo-text-muted);
   margin-top: 4px;
+}
+/* NFormItem 总会预留一行反馈区；没有校验提示时这 24px 是纯空白。 */
+.create-form :deep(.n-form-item-feedback-wrapper:empty) {
+  display: none;
+}
+.onboarding-scope-tip {
+  margin-top: 8px;
+}
+/* NFormItem 的 blank 是 row flex：卡片与说明必须同包一层，说明才会落在卡片下方 */
+.onboarding-block {
+  width: 100%;
+}
+.form-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--solo-text-secondary);
+}
+.form-section-title::before {
+  content: '';
+  width: 3px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--solo-primary);
 }
 .form-help-icon {
   cursor: pointer;
@@ -2168,6 +2412,12 @@ async function confirmDemoDelete() {
   line-height: 1.5;
 }
 
+.create-success-start {
+  margin: 10px 2px 0;
+  font-size: 13px;
+  color: var(--solo-text-secondary);
+}
+
 .next-step-cards {
   display: flex;
   flex-direction: column;
@@ -2273,5 +2523,18 @@ async function confirmDemoDelete() {
   font-size: 12.5px;
   color: var(--solo-expense);
   line-height: 1.5;
+}
+.legal-consent-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--solo-text-muted);
+}
+.legal-consent-note a {
+  color: var(--solo-primary);
+  text-decoration: none;
+}
+.legal-consent-note a:hover {
+  text-decoration: underline;
 }
 </style>

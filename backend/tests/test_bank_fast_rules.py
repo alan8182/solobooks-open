@@ -5,6 +5,7 @@
 from decimal import Decimal
 import pytest
 from services.bank_service import (
+    _ensure_classification_direction,
     _needs_business_purpose_confirmation,
     guard_statement_classification,
     identify_explicit_it_service_rule,
@@ -794,12 +795,21 @@ async def test_ai_suggest_survives_missing_category_rules_table(monkeypatch):
 
 
 def test_entry_not_after_statement_period_guard():
-    """跨期护栏：候选凭证晚于流水日即"先付款后收票"，不得建议跨期配对。"""
+    """跨期护栏：候选凭证所属月晚于流水月才拒绝，同一记账期间内放行。
+
+    回归 2026-12 生产：原实现按自然日比较，把同月「11-09 付款 / 11-10 发票」
+    误判为跨期，结账向导「关联疑似流水」必弹 CROSS_PERIOD_MATCH。
+    """
     from services.bank_service import _entry_not_after_statement as guard
 
+    # 跨月仍拒绝（5 月流水不得配 6 月凭证）
     assert guard("2033-06-02", "2033-05-31") is False
+    assert guard("2033-06-01", "2033-05-31") is False
     assert guard("2033-05-31", "2033-05-31") is True
     assert guard("2033-05-30", "2033-05-31") is True
+    # 同一记账期间内先付款、后开票（流水 11-09 / 凭证 11-10）不是跨期
+    assert guard("2033-05-02", "2033-05-01") is True
+    assert guard("2033-05-31", "2033-05-01") is True
     # 空日期无法判定 → 放行（不误伤日期缺失的历史凭证）
     assert guard("", "2033-05-31") is True
     assert guard("2033-06-02", "") is True
@@ -934,3 +944,156 @@ def test_rule_match_reimbursement_flow_via_merchant_in_memo():
     assert suggestion is not None
     assert suggestion["confidence"] > 0.60
     assert "不一致" not in suggestion["reason"]
+
+
+def test_sms_service_charge_hits_bank_fee_fast_rule_and_passes_guard():
+    """银行短信收费（含「短信收费 / SMSP」）应直接命中银行手续费快规则并通过守卫。"""
+    stmt = {
+        "id": "stmt-smsp-fee",
+        "description": "短信收费 · SMSP Service Charge",
+        "amount": Decimal("-10.00"),
+        "transaction_date": "2026-10-05",
+    }
+
+    rule = identify_statement_fast_rule(stmt)
+    assert rule is not None
+    assert rule["rule"] == "bank_fee"
+    assert rule["category"] == "银行及金融手续费"
+    assert rule["accountCode"] == "5603002"
+    assert rule["accountName"] == "财务费用-手续费"
+    assert rule["confidence"] == 0.98
+
+    guarded = guard_statement_classification(
+        stmt,
+        {
+            "direction": "expense",
+            "category": "银行及金融手续费",
+            "accountCode": "5603002",
+            "accountName": "财务费用-手续费",
+            "confidence": 0.95,
+        },
+    )
+    assert guarded["category"] == "银行及金融手续费"
+    assert guarded["accountCode"] == "5603002"
+    assert extract_statement_purpose_key(stmt["description"]) == "银行手续费"
+
+
+def test_bank_fee_fast_rule_handles_corporate_ebanking_and_bank_counterparty():
+    """企业网银服务费与银行机构对手方的转账手续费均应命中 bank_fee 快规则。"""
+    ebank_stmt = {
+        "id": "stmt-ebank-fast",
+        "description": "企业银行各项费用 | 网上企业银行-网上企业银行服务费 (对方: 对公中间业务收入-网上其他收入)",
+        "amount": Decimal("-25.00"),
+        "transaction_date": "2026-10-02",
+    }
+    ebank_rule = identify_statement_fast_rule(ebank_stmt)
+    assert ebank_rule is not None
+    assert ebank_rule["rule"] == "bank_fee"
+    assert ebank_rule["category"] == "银行及金融手续费"
+
+    bank_cp_stmt = {
+        "id": "stmt-bank-cp-fast",
+        "description": "转账手续费 (对方: 招商银行股份有限公司杭州分行)",
+        "amount": Decimal("-5.00"),
+        "transaction_date": "2026-10-03",
+    }
+    bank_cp_rule = identify_statement_fast_rule(bank_cp_stmt)
+    assert bank_cp_rule is not None
+    assert bank_cp_rule["rule"] == "bank_fee"
+    assert bank_cp_rule["category"] == "银行及金融手续费"
+
+
+def test_bank_fee_fast_rule_skips_income_refund_and_non_bank_vendor():
+    """收入方向、退款、非银行第三方公司及普通「服务费」不得误命中 bank_fee 快规则。"""
+    income_stmt = {
+        "id": "stmt-fee-income",
+        "description": "个税手续费返还",
+        "amount": Decimal("50.00"),
+        "transaction_date": "2026-10-06",
+    }
+    assert identify_statement_fast_rule(income_stmt) is None
+
+    refund_stmt = {
+        "id": "stmt-fee-refund",
+        "description": "退回短信收费",
+        "amount": Decimal("-10.00"),
+        "transaction_date": "2026-10-06",
+    }
+    assert identify_statement_fast_rule(refund_stmt) is None
+
+    vendor_stmt = {
+        "id": "stmt-fee-vendor",
+        "description": "代办工商工本费 (对方: 杭州某某财税咨询有限公司)",
+        "amount": Decimal("-200.00"),
+        "transaction_date": "2026-10-06",
+    }
+    assert identify_statement_fast_rule(vendor_stmt) is None
+
+    generic_stmt = {
+        "id": "stmt-fee-generic",
+        "description": "服务费",
+        "amount": Decimal("-300.00"),
+        "transaction_date": "2026-10-06",
+    }
+    assert identify_statement_fast_rule(generic_stmt) is None
+
+
+def test_valid_suggested_sub_account_survives_and_lifts_low_confidence():
+    """业务明确且 LLM 建议了合法新建二级科目时，不应因暂填「其他支出」被打成 <0.5 兜底。"""
+    stmt = {
+        "id": "stmt-assoc-fee",
+        "description": "海口市秀英区财税服务行业协会 · 转账支出 · 年会员",
+        "amount": Decimal("-500.00"),
+        "transaction_date": "2026-10-20",
+    }
+    raw_llm = {
+        "direction": "expense",
+        "category": "其他支出",
+        "accountCode": "5602999",
+        "accountName": "管理费用-其他",
+        "title": "行业协会年会员费",
+        "confidence": 0.45,
+        "reason": "支付行业协会年费，标准映射无细分科目，建议新建二级科目管理费用-协会会费",
+        "suggestedSubAccount": {"parentCode": "5602", "name": "管理费用-协会会费"},
+    }
+
+    directed = _ensure_classification_direction(stmt, raw_llm)
+    guarded = guard_statement_classification(stmt, directed)
+
+    assert guarded["suggestedSubAccount"] == {
+        "parentCode": "5602",
+        "name": "管理费用-协会会费",
+    }
+    assert guarded["confidence"] >= 0.75
+
+
+def test_invalid_suggested_sub_account_parent_code_is_stripped():
+    """非法父科目代码（如不存在的 6602 或非 4 位编码）必须剥离且不得抬高置信度。"""
+    stmt = {
+        "id": "stmt-bad-sub",
+        "description": "转账支出",
+        "amount": Decimal("-500.00"),
+        "transaction_date": "2026-10-20",
+    }
+    raw_llm = {
+        "direction": "expense",
+        "category": "其他支出",
+        "confidence": 0.40,
+        "suggestedSubAccount": {"parentCode": "6602", "name": "管理费用-杂项"},
+    }
+
+    directed = _ensure_classification_direction(stmt, raw_llm)
+    assert directed["suggestedSubAccount"] is None
+    assert directed["confidence"] == 0.40
+
+    short_parent = _ensure_classification_direction(
+        stmt,
+        {
+            "direction": "expense",
+            "category": "其他支出",
+            "confidence": 0.42,
+            "suggestedSubAccount": {"parentCode": "999", "name": "其他"},
+        },
+    )
+    assert short_parent["suggestedSubAccount"] is None
+    assert short_parent["confidence"] == 0.42

@@ -362,3 +362,100 @@ async def test_import_keeps_distinct_llm_calls_when_business_remark_differs(monk
     saved, _ = await _import_many(monkeypatch, rows)
     assert calls == 2
     assert {entry["category"] for entry in saved} == {"办公费", "广告费"}
+
+
+async def test_telecom_carrier_matches_communication_fee_and_not_water_electric():
+    """中国电信/移动/联通高频发票（含套餐费等非宽带品名）确定性归入通讯费（5602004），不误入水电费。"""
+    assert (
+        match_category_by_item(
+            "*电信服务*套餐费",
+            "expense",
+            seller_name="中国电信股份有限公司海口分公司",
+        )
+        == "通讯费"
+    )
+    assert (
+        match_category_by_item(
+            "*现代服务*通信服务",
+            "expense",
+            seller_name="中国移动通信集团海南有限公司",
+        )
+        == "通讯费"
+    )
+    # 明确采购硬件设备时不强行归入通讯费
+    assert (
+        match_category_by_item(
+            "*通信设备*华为手机终端",
+            "expense",
+            seller_name="中国电信股份有限公司海口分公司",
+        )
+        is None
+    )
+
+    parsed = await parse_invoice_rows([
+        {
+            "invoice_number": "26442000000000000099",
+            "invoice_date": "2026-11-15",
+            "total_amount": "100.00",
+            "seller_name": "中国电信股份有限公司海南分公司",
+            "buyer_name": "海南中旗网络科技有限公司",
+            "item_name": "*电信服务*月租套餐费",
+            "direction": "expense",
+        }
+    ])
+    assert parsed["valid"][0]["suggestedCategory"] == "通讯费"
+
+
+async def test_industry_cost_keywords_skip_consult_shortcut_and_inject_prompt(monkeypatch):
+    """知产/商务服务业外采同行商标代理发票不被咨询费短路，且 AI 提示词携带行业成本口诀可落入服务外包成本。"""
+    # 普通企业无行业外采关键词时仍命中咨询费确定性规则
+    assert (
+        match_category_by_item("*经纪代理服务*商标代理咨询费", "expense")
+        == "咨询费"
+    )
+    # 命中行业外采关键词后跳过咨询费短路，交由带行业上下文的 LLM 判断
+    assert (
+        match_category_by_item(
+            "*经纪代理服务*商标代理咨询费",
+            "expense",
+            seller_name="海口某知识产权代理有限公司",
+            industry_cost_keywords=("商标", "专利", "知识产权"),
+        )
+        is None
+    )
+
+    from services import industry_template_service
+
+    async def fake_guide(company_id: str):
+        return {
+            "industryName": "商务服务业",
+            "industryCode": "ind___12_02",
+            "costKeywords": ["商标", "专利", "知识产权", "代理服务"],
+            "classificationPrompt": "本公司主营商务/知识产权代理，向同行采购的商标、专利外采服务优先归入「服务外包成本」。",
+        }
+
+    captured: dict[str, str] = {}
+
+    def fake_llm(system_prompt: str, user_prompt: str, **kwargs):
+        captured["prompt"] = user_prompt
+        return {
+            "direction": "expense",
+            "category": "服务外包成本",
+            "reason": "商务服务业外采同行商标代理属于直接交付成本",
+        }
+
+    monkeypatch.setattr(industry_template_service, "get_company_classification_guide", fake_guide)
+    monkeypatch.setattr(invoice_service, "safe_chat_text_json", fake_llm)
+
+    res = await invoice_service.classify_invoice(
+        _expense_row(
+            seller_name="海南同行知识产权代理有限公司",
+            buyer_name="海口中旗红知识产权有限公司",
+            item_name="*经纪代理服务*商标代理服务费",
+        ),
+        "海口中旗红知识产权有限公司",
+        company_id="co-zhongqihong",
+    )
+    assert res["category"] == "服务外包成本"
+    assert "商务服务业" in captured["prompt"]
+    assert "服务外包成本" in captured["prompt"]

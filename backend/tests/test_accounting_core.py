@@ -12,7 +12,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from core.errors import AccountingError, ENTRY_BEFORE_START_DATE, ENTRY_POSTED_IMMUTABLE, PERIOD_CLOSED
+from core.errors import AccountingError, BACKFILL_REASON_REQUIRED, ENTRY_BEFORE_START_DATE, ENTRY_POSTED_IMMUTABLE, PERIOD_CLOSED
 from core.money import ZERO, money, money_text
 from db.base import Base
 from db.models import (
@@ -1362,6 +1362,85 @@ async def test_posted_entry_allows_billing_status_only_update(accounting_session
 
 
 @pytest.mark.asyncio
+async def test_posted_invoice_tracking_keeps_bank_reconciled_status(accounting_sessions):
+    """开票结论写 invoiceTrackingStatus：不得覆盖银行对账 reconciled，清空后仍可回落。"""
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-invoice-tracking", "owner-1")
+            await create_entry(
+                session,
+                {**sample_payload("tracking-1"), "billingStatus": "reconciled"},
+                company_id="c-invoice-tracking",
+                user_id="owner-1",
+                request_id="req-create",
+                confirm=True,
+            )
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            updated = await update_draft(
+                session,
+                "tracking-1",
+                {"invoiceTrackingStatus": "no_invoice"},
+                company_id="c-invoice-tracking",
+                user_id="owner-1",
+                request_id="req-mark",
+            )
+            rendered = await serialize_journal(session, updated)
+            assert rendered["invoiceTrackingStatus"] == "no_invoice"
+            assert rendered["billingStatus"] == "reconciled"
+            projection = await session.get(LegacyEntryProjection, "tracking-1")
+            projection_payload = json.loads(projection.payload)
+            assert projection_payload["invoiceTrackingStatus"] == "no_invoice"
+            assert projection_payload["billingStatus"] == "reconciled"
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            cleared = await update_draft(
+                session,
+                "tracking-1",
+                {"invoiceTrackingStatus": ""},
+                company_id="c-invoice-tracking",
+                user_id="owner-1",
+                request_id="req-clear",
+            )
+            rendered = await serialize_journal(session, cleared)
+            # 显式空串落投影，不能回落到 metadata 的旧值；对账状态保持不动
+            assert rendered["invoiceTrackingStatus"] == ""
+            assert rendered["billingStatus"] == "reconciled"
+
+
+@pytest.mark.asyncio
+async def test_invoice_tracking_mirrors_billing_status_when_not_reconciled(accounting_sessions):
+    """未对账凭证仍镜像旧字段，保证尚未迁移的读路径看到同一结论。"""
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-invoice-mirror", "owner-1")
+            await create_entry(
+                session,
+                {**sample_payload("mirror-1"), "billingStatus": "no_document"},
+                company_id="c-invoice-mirror",
+                user_id="owner-1",
+                request_id="req-create",
+                confirm=True,
+            )
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            updated = await update_draft(
+                session,
+                "mirror-1",
+                {"invoiceTrackingStatus": "has_invoice"},
+                company_id="c-invoice-mirror",
+                user_id="owner-1",
+                request_id="req-mark",
+            )
+            rendered = await serialize_journal(session, updated)
+            assert rendered["invoiceTrackingStatus"] == "has_invoice"
+            assert rendered["billingStatus"] == "has_invoice"
+
+
+@pytest.mark.asyncio
 async def test_posted_entry_payment_status_is_tracking_only(accounting_sessions):
     """付款状态只写投影、不动借贷；但去向与凭证科目矛盾（贷记 1002 却标未付/垫付）必须冲销重记。"""
     async with accounting_sessions() as session:
@@ -2392,6 +2471,66 @@ async def _alipay_settlement_fixture(session, orders=1):
     )
 
 
+async def _huilaimi_settlement_fixture(session, orders=1):
+    ids = []
+    for index in range(orders):
+        for kind, value, debit, credit in [
+            ("sale", "100.00", "1012099", "5001"),
+            ("fee", "0.60", "5603002", "1012099"),
+        ]:
+            entry_id = f"hui-{kind}-{index}"
+            await create_entry(session, {
+                "id": entry_id, "source": "huilaimi_bill", "amount": value,
+                "direction": "income" if kind == "sale" else "expense", "occurDate": "2026-07-31",
+                "title": f"汇来米{kind}", "platform_order_no": f"hui-order-{index}",
+                "voucherLines": {"debit": [{"accountCode": debit, "amount": value}],
+                                 "credit": [{"accountCode": credit, "amount": value}]},
+            }, company_id="c-huilaimi-settlement", user_id="owner", request_id=entry_id, confirm=True)
+            ids.append(entry_id)
+    net = money("99.40") * orders
+    await import_statements_core(session, company_id="c-huilaimi-settlement", user_id="owner", rows=[{
+        "transaction_date": "2026-08-01",
+        "description": "汇来米结算款 (对方: 广州合利宝支付科技有限公司)",
+        "amount": money_text(net), "balance": money_text(net),
+    }], statement_id="huilaimi-settlement", request_id="bank")
+    bank = (await session.execute(
+        select(SourceTransaction).where(SourceTransaction.source_type == "bank")
+    )).scalar_one()
+    return ids, dict(
+        company_id="c-huilaimi-settlement", user_id="owner",
+        statement_id=bank.external_key, request_id="match",
+    )
+
+
+@pytest.mark.asyncio
+async def test_huilaimi_settlement_creates_settlement_voucher(accounting_sessions):
+    """汇来米到账要生成 1002/1012099 结算凭证，把其他平台待结算清零。"""
+    async with accounting_sessions() as session:
+        async with session.begin():
+            ids, args = await _huilaimi_settlement_fixture(session)
+            result = await confirm_statement_match(session, **args, entry_ids=ids)
+
+            assert result["settlementCreated"] and result["settlementStatus"] == "draft"
+            entry = await get_journal(session, result["settlementEntryId"], company_id="c-huilaimi-settlement")
+            metadata = entry.metadata_json
+            assert metadata["source"] == "huilaimi_settlement"
+            assert metadata["category"] == "其他平台结算"
+            assert metadata["reconciliationType"] == "huilaimi_settlement"
+            assert metadata["direction"] == "owner_transfer"
+
+            payload = await serialize_journal(session, entry)
+            debit_codes = {line["accountCode"] for line in payload["voucherLines"]["debit"]}
+            credit_codes = {line["accountCode"] for line in payload["voucherLines"]["credit"]}
+            assert debit_codes == {"1002"}
+            assert credit_codes == {"1012099"}
+
+            links = (await session.execute(
+                select(ReconciliationLink).where(ReconciliationLink.status == "confirmed")
+            )).scalars().all()
+            assert len(links) == 3
+            assert {link.journal_entry_id for link in links} == {*ids, entry.id}
+
+
 @pytest.mark.asyncio
 async def test_alipay_settlement_creates_alipay_voucher(accounting_sessions):
     """支付宝到账要生成 1002/1012002 结算凭证，与微信走同一条核销路径。"""
@@ -2724,6 +2863,163 @@ async def test_serialize_reflects_archive_flag_from_legacy_projection(accounting
 
 
 @pytest.mark.asyncio
+async def test_update_draft_archive_flag_syncs_legacy_projection(accounting_sessions):
+    """草稿改归档标志时，旧投影的 false 不能反灌覆盖 metadata 的 true。
+
+    复现 2026-12-11 平台手续费发票修复：update_draft 写 metadata 后，
+    _sync_projection 以旧投影为准回填，把 false 又写回投影，导致 API 和结账
+    批量过账仍把归档底稿当作参与记账。
+    """
+    async with accounting_sessions() as session:
+        async with session.begin():
+            entry = await create_entry(
+                session,
+                sample_payload("archive-update-entry"),
+                company_id="c-archive-update",
+                user_id="owner",
+                request_id="req-archive-update-create",
+                confirm=False,
+            )
+            await update_draft(
+                session,
+                entry.id,
+                {"is_archive_only": True, "isArchiveOnly": True},
+                company_id="c-archive-update",
+                user_id="owner",
+                request_id="req-archive-update",
+            )
+            projection = await session.get(LegacyEntryProjection, entry.id)
+            payload = json.loads(projection.payload)
+            assert payload["is_archive_only"] is True
+            assert payload["isArchiveOnly"] is True
+            after = await serialize_journal(session, entry)
+            assert after["is_archive_only"] is True
+            assert after["isArchiveOnly"] is True
+
+
+@pytest.mark.asyncio
+async def test_posted_entry_customer_and_invoice_tracking_can_be_cleared(accounting_sessions):
+    """已过账凭证取消客户归属/发票关联时必须写显式空串，不能回落到 metadata 旧值。"""
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-receipt-clear", "owner-1")
+            entry = await create_entry(
+                session,
+                {
+                    **sample_payload("receipt-clear-1"),
+                    "sourceType": "huilaimi_bill",
+                    "partnerId": "partner-a",
+                    "partnerName": "杭州甲客户",
+                    "billingStatus": "issued",
+                    "invoiceNumber": "INV-001",
+                    "invoiceType": "增值税普通发票",
+                    "linkedInvoiceEntryId": "invoice-entry-1",
+                },
+                company_id="c-receipt-clear",
+                user_id="owner-1",
+                request_id="req-create",
+                confirm=True,
+            )
+            assert entry.status == "posted"
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            updated = await update_draft(
+                session,
+                "receipt-clear-1",
+                {
+                    "partnerId": "",
+                    "partnerName": "",
+                    "linkedInvoiceEntryId": None,
+                    "invoiceNumber": "",
+                    "invoiceType": "",
+                    "billingStatus": "no_document",
+                },
+                company_id="c-receipt-clear",
+                user_id="owner-1",
+                request_id="req-clear",
+            )
+            assert updated.status == "posted"
+            rendered = await serialize_journal(session, updated)
+            assert rendered["partnerId"] == ""
+            assert rendered["partnerName"] == ""
+            assert rendered["linkedInvoiceEntryId"] == ""
+            assert rendered["invoiceNumber"] == ""
+            assert rendered["invoiceType"] == ""
+            assert rendered["billingStatus"] == "no_document"
+            # 权威层 metadata 不被污染：清空只落在投影
+            assert updated.metadata_json["partnerId"] == "partner-a"
+            projection = await session.get(LegacyEntryProjection, "receipt-clear-1")
+            assert json.loads(projection.payload)["partnerId"] == ""
+
+
+@pytest.mark.asyncio
+async def test_auto_repost_keeps_cleared_receipt_tracking_fields(accounting_sessions):
+    """清空客户/发票跟踪后自动冲销重记，新凭证不能从旧 metadata 把值带回来。"""
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-receipt-repost", "owner-1")
+            await create_entry(
+                session,
+                {
+                    **sample_payload("receipt-repost-1"),
+                    "sourceType": "huilaimi_bill",
+                    "partnerId": "partner-b",
+                    "partnerName": "宁波乙客户",
+                    "billingStatus": "issued",
+                    "invoiceNumber": "INV-002",
+                    "invoiceType": "增值税普通发票",
+                    "linkedInvoiceEntryId": "invoice-entry-2",
+                },
+                company_id="c-receipt-repost",
+                user_id="owner-1",
+                request_id="req-create",
+                confirm=True,
+            )
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await update_draft(
+                session,
+                "receipt-repost-1",
+                {
+                    "partnerId": "",
+                    "partnerName": "",
+                    "linkedInvoiceEntryId": "",
+                    "invoiceNumber": "",
+                    "invoiceType": "",
+                    "billingStatus": "no_document",
+                },
+                company_id="c-receipt-repost",
+                user_id="owner-1",
+                request_id="req-clear",
+            )
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            # paymentStatus 与凭证科目矛盾，触发自动红冲重记
+            reposted = await update_draft(
+                session,
+                "receipt-repost-1",
+                {"paymentStatus": "unpaid", "autoReverseRepost": True},
+                company_id="c-receipt-repost",
+                user_id="owner-1",
+                request_id="req-repost",
+            )
+            assert reposted.id != "receipt-repost-1"
+            assert reposted.status == "posted"
+            original = await get_journal(session, "receipt-repost-1", company_id="c-receipt-repost")
+            assert original.status == "reversed"
+            rendered = await serialize_journal(session, reposted)
+            assert rendered["partnerId"] == ""
+            assert rendered["partnerName"] == ""
+            assert rendered["linkedInvoiceEntryId"] == ""
+            assert rendered["invoiceNumber"] == ""
+            assert rendered["invoiceType"] == ""
+            assert rendered["billingStatus"] == "no_document"
+
+
+@pytest.mark.asyncio
 async def test_reversal_defaults_to_original_period(accounting_sessions):
     """红字冲销默认落原凭证期间：与原凭证同期相消，月度报表不失真。"""
     async with accounting_sessions() as session:
@@ -3031,9 +3327,11 @@ async def test_start_date_move_conflicts_with_existing_entries():
 
     async with aiosqlite.connect(":memory:") as conn:
         await conn.execute(
-            "CREATE TABLE journal_entries (company_id TEXT, occurred_on TEXT, entry_type TEXT)"
+            "CREATE TABLE journal_entries (company_id TEXT, occurred_on TEXT, entry_type TEXT, status TEXT)"
         )
-        await conn.execute("INSERT INTO journal_entries VALUES ('c-x', '2026-03-01', 'standard')")
+        await conn.execute(
+            "INSERT INTO journal_entries VALUES ('c-x', '2026-03-01', 'standard', 'posted')"
+        )
         await conn.commit()
         with pytest.raises(AccountingError) as exc_info:
             await _assert_start_date_not_before_entries(conn, "c-x", "2026-07-01")
@@ -3047,7 +3345,18 @@ async def test_start_date_move_conflicts_with_existing_entries():
         await conn.commit()
         await _assert_start_date_not_before_entries(conn, "c-x", "2026-07-01")
         # 期初凭证承载启用前历史，不参与比较
-        await conn.execute("INSERT INTO journal_entries VALUES ('c-x', '2026-03-01', 'opening')")
+        await conn.execute("INSERT INTO journal_entries VALUES ('c-x', '2026-03-01', 'opening', 'posted')")
+        await conn.commit()
+        await _assert_start_date_not_before_entries(conn, "c-x", "2026-07-01")
+        # 已冲销原分录与冲销分录净额为零：冲销后应允许把启用日期改到期后，
+        # 否则「先冲销启用前错账、再改启用日期」会被自己的冲销记录永久挡住
+        await conn.execute("DELETE FROM journal_entries")
+        await conn.execute(
+            "INSERT INTO journal_entries VALUES ('c-x', '2026-03-01', 'standard', 'reversed')"
+        )
+        await conn.execute(
+            "INSERT INTO journal_entries VALUES ('c-x', '2026-03-01', 'reversal', 'posted')"
+        )
         await conn.commit()
         await _assert_start_date_not_before_entries(conn, "c-x", "2026-07-01")
 
@@ -3465,6 +3774,116 @@ async def test_close_rejects_period_before_book_start(accounting_sessions):
             rows = (
                 await session.execute(
                     select(AccountingPeriod).where(AccountingPeriod.company_id == "c-close-floor")
+                )
+            ).scalars().all()
+            assert rows == []
+
+
+def _posted_opening_entry(company_id: str, user_id: str, occurred_on: date) -> JournalEntry:
+    return JournalEntry(
+        id=f"opening-{company_id}-2026",
+        company_id=company_id,
+        occurred_on=occurred_on,
+        period_start=date(occurred_on.year, occurred_on.month, 1),
+        summary=f"{occurred_on.strftime('%Y 年 %m 月')}期初余额",
+        status="posted",
+        entry_type="opening",
+        currency="CNY",
+        created_by=user_id,
+        posted_by=user_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_salary_accrual_before_opening_cutoff_rejected(accounting_sessions):
+    """期初已覆盖的月份不能再计提工资。
+
+    回归 2026-11 生产实例：期初 2026-11-01 生效，10 月工资却因只校验「启用日期」
+    而计提成功，随后 10 月账簿（期初不可见）与报表（全年期初）出现 0.00 / 945.37
+    的假差异。工资计提与手工凭证必须共用期初截止日。
+    """
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-cutoff", "owner-1")
+            company = await session.get(Company, "c-cutoff")
+            company.payload = {**(company.payload or {}), "startDate": "2023-08-26"}
+            session.add(_posted_opening_entry("c-cutoff", "owner-1", date(2026, 11, 1)))
+            await session.flush()
+
+        async with session.begin():
+            with pytest.raises(AccountingError) as exc:
+                await create_entry(
+                    session,
+                    {**sample_payload("salary-oct", "2026-10-31"), "sourceType": "salary_accrual"},
+                    company_id="c-cutoff",
+                    user_id="owner-1",
+                    request_id="req-cutoff-oct",
+                    confirm=True,
+                )
+            assert exc.value.code == "ENTRY_BEFORE_OPENING_CUTOFF"
+            assert exc.value.context["openingCutoff"] == "2026-11-01"
+
+            # 期初生效当天起正常记账，不能被闸门误伤
+            nov = await create_entry(
+                session,
+                sample_payload("salary-nov", "2026-11-01"),
+                company_id="c-cutoff",
+                user_id="owner-1",
+                request_id="req-cutoff-nov",
+                confirm=True,
+            )
+            assert nov.status == "posted"
+
+
+@pytest.mark.asyncio
+async def test_available_periods_and_close_exclude_pre_opening_months(accounting_sessions):
+    """期初生效前的月份不进入期次选择器，也不能单独结账。"""
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-cutoff-periods", "owner-1")
+            company = await session.get(Company, "c-cutoff-periods")
+            # 启用日期填成立日期，正是生产实例的自相矛盾状态
+            company.payload = {**(company.payload or {}), "startDate": "2023-08-26"}
+            session.add(_posted_opening_entry("c-cutoff-periods", "owner-1", date(2026, 11, 1)))
+            # 期初生效前遗留的 10 月分录（历史数据，绕过新守卫直接落库）
+            session.add(
+                JournalEntry(
+                    id="je-legacy-oct",
+                    company_id="c-cutoff-periods",
+                    occurred_on=date(2026, 10, 31),
+                    period_start=date(2026, 10, 1),
+                    summary="10 月工资",
+                    status="posted",
+                    entry_type="standard",
+                    currency="CNY",
+                    created_by="owner-1",
+                    posted_by="owner-1",
+                )
+            )
+            await session.flush()
+
+        async with session.begin():
+            periods = await available_periods(session, "c-cutoff-periods")
+            assert [row["month"] for row in periods["months"]] == ["2026-11"]
+            assert await preceding_open_months(
+                session, "c-cutoff-periods", date(2026, 11, 1)
+            ) == (0, None)
+
+        async with session.begin():
+            with pytest.raises(AccountingError) as exc:
+                await close_period(
+                    session, "c-cutoff-periods", "2026-10",
+                    user_id="owner-1", request_id="req-cutoff-close",
+                )
+            assert exc.value.code == "PERIOD_BEFORE_OPENING"
+            assert exc.value.context["openingCutoff"] == "2026-11-01"
+
+        async with session.begin():
+            rows = (
+                await session.execute(
+                    select(AccountingPeriod).where(
+                        AccountingPeriod.company_id == "c-cutoff-periods"
+                    )
                 )
             ).scalars().all()
             assert rows == []
@@ -4633,6 +5052,316 @@ async def test_record_audit_bounds_long_request_id_for_postgres_varchar128(accou
             assert len(ev_b.request_id) <= 128
             assert ev_a.request_id.startswith(base_uuid)
             assert ev_a.request_id != ev_b.request_id
+
+
+@pytest.mark.asyncio
+async def test_close_period_auto_posts_1012099_platform_clearing_balanced(accounting_sessions):
+    """含 1012099（其他平台待结算）草稿关账自动过账后，货币资金与资产负债表保持精确平衡。"""
+    from services.accounting_core_service import close_period, period_close_checks
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-1012099", "owner")
+            await create_entry(
+                session,
+                {
+                    "id": "e-alipay-1012099",
+                    "source": "alipay_bill",
+                    "direction": "income",
+                    "amount": "5.00",
+                    "occurDate": "2026-11-30",
+                    "title": "支付宝账单汇总-2026-11",
+                    "category": "主营业务收入",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "1012099", "accountName": "其他平台待结算", "amount": "5.00"}],
+                        "credit": [
+                            {"accountCode": "5001", "accountName": "主营业务收入", "amount": "4.95"},
+                            {"accountCode": "2221026", "accountName": "应交税费-应交增值税（小规模纳税人专用）", "amount": "0.05"},
+                        ],
+                    },
+                },
+                company_id="c-1012099",
+                user_id="owner",
+                request_id="create-1012099-draft",
+                confirm=True,
+            )
+            closed = await close_period(
+                session,
+                company_id="c-1012099",
+                month="2026-11",
+                user_id="owner",
+                request_id="close-1012099",
+            )
+            assert closed["status"] == "closed"
+            checks_after = await period_close_checks(session, "c-1012099", "2026-11")
+            by_code = {c["code"]: c for c in checks_after["checks"]}
+            assert by_code["LEDGER_TO_REPORT"]["status"] == "passed"
+            assert by_code["REPORT_TO_TAX"]["status"] == "passed"
+            assert by_code["LEDGER_TO_REPORT"]["ledgerCash"] == "5.00"
+            assert by_code["LEDGER_TO_REPORT"]["reportCash"] == "5.00"
+
+
+@pytest.mark.asyncio
+async def test_auto_repost_in_closed_period_requires_backfill_confirmation(accounting_sessions):
+    """已关账期间的已过账发票切「老板垫付」时，未确认补记必须返回 409 PERIOD_CLOSED + 可补记提示，不能静默写库。"""
+    from services.accounting_core_service import get_or_create_period
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-closed-repost-req", "owner-1")
+            session.add(
+                Partner(
+                    id="pt-supplier",
+                    company_id="c-closed-repost-req",
+                    code="S-001",
+                    name="浙江长龙航空股份有限公司",
+                    type="supplier",
+                )
+            )
+            await session.flush()
+            await create_entry(
+                session,
+                {
+                    **sample_payload("inv-closed-1", occurred_on="2026-07-15"),
+                    "direction": "expense",
+                    "title": "发票-浙江长龙航空股份有限公司",
+                    "category": "差旅费",
+                    "sourceType": "invoice_import",
+                    "invoiceNumber": "26338891111091254018",
+                    "payer": "company_account",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602006", "accountName": "管理费用-差旅费", "amount": "710.00"}],
+                        "credit": [
+                            {
+                                "accountCode": "2241",
+                                "accountName": "其他应付款",
+                                "amount": "710.00",
+                                "auxiliary": {"partner_id": "pt-supplier", "partner_name": "浙江长龙航空股份有限公司"},
+                            }
+                        ],
+                    },
+                },
+                company_id="c-closed-repost-req",
+                user_id="owner-1",
+                request_id="req-closed-1",
+                confirm=True,
+            )
+            period = await get_or_create_period(session, "c-closed-repost-req", date(2026, 7, 1))
+            period.status = "closed"
+            await session.flush()
+
+    async with accounting_sessions() as session:
+        with pytest.raises(AccountingError) as exc:
+            async with session.begin():
+                await update_draft(
+                    session,
+                    "inv-closed-1",
+                    {
+                        "payer": "boss_personal",
+                        "paymentStatus": "paid",
+                        "billingStatus": "reconciled",
+                        "autoReverseRepost": True,
+                    },
+                    company_id="c-closed-repost-req",
+                    user_id="owner-1",
+                    request_id="req-closed-2",
+                )
+        assert exc.value.code == PERIOD_CLOSED
+        assert exc.value.status_code == 409
+        assert exc.value.context["period"] == "2026-07"
+        assert exc.value.context["canBackfill"] is True
+        assert exc.value.context["suggestedPostingPeriod"] == "2026-08"
+
+    async with accounting_sessions() as session:
+        orig = await get_journal(session, "inv-closed-1", company_id="c-closed-repost-req")
+        assert orig.status == "posted"
+        reversals = (
+            await session.execute(
+                select(JournalEntry).where(
+                    JournalEntry.company_id == "c-closed-repost-req",
+                    JournalEntry.entry_type == "reversal",
+                )
+            )
+        ).scalars().all()
+        assert reversals == []
+
+
+@pytest.mark.asyncio
+async def test_auto_repost_in_closed_period_without_backfill_reason_returns_422(accounting_sessions):
+    """开启 allowBackfill 但未填写原因时，必须拒绝并回滚，不能冲销原凭证。"""
+    from services.accounting_core_service import get_or_create_period
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-closed-repost-422", "owner-1")
+            await create_entry(
+                session,
+                {
+                    **sample_payload("inv-closed-422", occurred_on="2026-07-15"),
+                    "direction": "expense",
+                    "title": "发票-中国铁路",
+                    "category": "差旅费",
+                    "sourceType": "invoice_import",
+                    "invoiceNumber": "26339190041013277404",
+                    "payer": "company_account",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602006", "accountName": "管理费用-差旅费", "amount": "37.00"}],
+                        "credit": [{"accountCode": "2241", "accountName": "其他应付款", "amount": "37.00"}],
+                    },
+                },
+                company_id="c-closed-repost-422",
+                user_id="owner-1",
+                request_id="req-422-1",
+                confirm=True,
+            )
+            period = await get_or_create_period(session, "c-closed-repost-422", date(2026, 7, 1))
+            period.status = "closed"
+            await session.flush()
+
+    async with accounting_sessions() as session:
+        with pytest.raises(AccountingError) as exc:
+            async with session.begin():
+                await update_draft(
+                    session,
+                    "inv-closed-422",
+                    {
+                        "payer": "boss_personal",
+                        "paymentStatus": "paid",
+                        "billingStatus": "reconciled",
+                        "autoReverseRepost": True,
+                        "allowBackfill": True,
+                        "backfillReason": "   ",
+                    },
+                    company_id="c-closed-repost-422",
+                    user_id="owner-1",
+                    request_id="req-422-2",
+                )
+        assert exc.value.code == BACKFILL_REASON_REQUIRED
+        assert exc.value.status_code == 422
+
+    async with accounting_sessions() as session:
+        orig = await get_journal(session, "inv-closed-422", company_id="c-closed-repost-422")
+        assert orig.status == "posted"
+
+
+@pytest.mark.asyncio
+async def test_auto_repost_in_closed_period_with_backfill_aligns_reversal_and_repost_period(accounting_sessions):
+    """已关账期间带 allowBackfill + backfillReason 切「老板垫付」：红字与重记双双落入同一开放期间并迁移发票绑定。"""
+    from models.schemas import EntryUpdateRequest
+    from services.accounting_core_service import get_or_create_period
+
+    req = EntryUpdateRequest(
+        payer="boss_personal",
+        paymentStatus="paid",
+        billingStatus="reconciled",
+        autoReverseRepost=True,
+        allowBackfill=True,
+        backfillReason="7月已结账，8月确认老板垫付",
+    )
+    payload = req.model_dump(exclude_unset=True)
+    assert payload["allowBackfill"] is True
+    assert payload["backfillReason"] == "7月已结账，8月确认老板垫付"
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-closed-repost-ok", "owner-1")
+            session.add(
+                Partner(
+                    id="pt-supplier-ok",
+                    company_id="c-closed-repost-ok",
+                    code="S-001",
+                    name="浙江长龙航空股份有限公司",
+                    type="supplier",
+                )
+            )
+            await session.flush()
+            await create_entry(
+                session,
+                {
+                    **sample_payload("inv-closed-ok", occurred_on="2026-07-15"),
+                    "direction": "expense",
+                    "title": "发票-浙江长龙航空股份有限公司",
+                    "category": "差旅费",
+                    "sourceType": "invoice_import",
+                    "invoiceNumber": "26338891111091254099",
+                    "payer": "company_account",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602006", "accountName": "管理费用-差旅费", "amount": "710.00"}],
+                        "credit": [
+                            {
+                                "accountCode": "2241",
+                                "accountName": "其他应付款",
+                                "amount": "710.00",
+                                "auxiliary": {"partner_id": "pt-supplier-ok", "partner_name": "浙江长龙航空股份有限公司"},
+                            }
+                        ],
+                    },
+                },
+                company_id="c-closed-repost-ok",
+                user_id="owner-1",
+                request_id="req-ok-1",
+                confirm=True,
+            )
+            session.add(
+                Invoice(
+                    id="inv-row-closed-ok",
+                    company_id="c-closed-repost-ok",
+                    entry_id="inv-closed-ok",
+                    direction="expense",
+                    invoice_number="26338891111091254099",
+                    invoice_date=date(2026, 7, 15),
+                    seller_name="浙江长龙航空股份有限公司",
+                    amount_incl_tax=Decimal("710.00"),
+                    dedup_fingerprint="26338891111091254099",
+                )
+            )
+            period = await get_or_create_period(session, "c-closed-repost-ok", date(2026, 7, 1))
+            period.status = "closed"
+            await session.flush()
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            reposted = await update_draft(
+                session,
+                "inv-closed-ok",
+                payload,
+                company_id="c-closed-repost-ok",
+                user_id="owner-1",
+                request_id="req-ok-2",
+            )
+            orig = await get_journal(session, "inv-closed-ok", company_id="c-closed-repost-ok")
+            assert orig.status == "reversed"
+            assert orig.period_start == date(2026, 7, 1)
+
+            reversal = (
+                await session.execute(
+                    select(JournalEntry).where(
+                        JournalEntry.company_id == "c-closed-repost-ok",
+                        JournalEntry.reversal_of_id == "inv-closed-ok",
+                    )
+                )
+            ).scalar_one()
+            assert reversal.status == "posted"
+            assert reversal.period_start == date(2026, 8, 1)
+
+            assert reposted.id != "inv-closed-ok"
+            assert reposted.status == "posted"
+            assert reposted.period_start == date(2026, 8, 1)
+            assert reposted.occurred_on == date(2026, 7, 15)
+            assert reposted.summary.startswith("补记2026-07｜")
+
+            invoice = (
+                await session.execute(select(Invoice).where(Invoice.id == "inv-row-closed-ok"))
+            ).scalar_one()
+            assert invoice.entry_id == reposted.id
+
+            proj = await session.get(LegacyEntryProjection, reposted.id)
+            assert proj is not None
+            proj_data = json.loads(proj.payload)
+            assert proj_data["invoiceNumber"] == "26338891111091254099"
+            assert proj_data["payer"] == "boss_personal"
+            assert proj_data["billingStatus"] == "reconciled"
+
 
 
 

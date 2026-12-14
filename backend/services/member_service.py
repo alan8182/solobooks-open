@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import JWT_EXPIRES_IN
 from core.errors import FORBIDDEN, NOT_FOUND, AccountingError
-from db.models import AuthUser, Company, CompanyInvitation, CompanyMember
+from db.models import AuthUser, Company, CompanyInvitation, CompanyMember, MCPAccessToken
 from db.session import session_scope
 from services.accounting_core_service import ensure_tenant, record_audit, require_role
 from services.token_service import create_access_token
@@ -221,6 +221,22 @@ async def update_member(
     return {"userId": member.user_id, **after}
 
 
+async def _revoke_member_mcp_tokens(
+    session: AsyncSession, company_id: str, user_id: str, now: datetime
+) -> int:
+    """吊销指定成员在该企业下尚未吊销的 MCP PAT 令牌。"""
+    res = await session.execute(
+        update(MCPAccessToken)
+        .where(
+            MCPAccessToken.company_id == company_id,
+            MCPAccessToken.user_id == user_id,
+            MCPAccessToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+    return int(getattr(res, "rowcount", 0) or 0)
+
+
 async def remove_member(
     session: AsyncSession,
     company_id: str,
@@ -229,15 +245,81 @@ async def remove_member(
     target_user_id: str,
     request_id: str,
 ) -> dict[str, Any]:
-    return await update_member(
-        session,
-        company_id,
-        actor_user_id,
-        target_user_id=target_user_id,
-        role=None,
-        status="disabled",
-        request_id=request_id,
+    company, _ = await ensure_tenant(session, company_id, actor_user_id)
+    await require_role(session, company_id, actor_user_id, {"owner"})
+    member = await session.get(CompanyMember, {"company_id": company_id, "user_id": target_user_id})
+    if member is None:
+        raise AccountingError(NOT_FOUND, "企业成员不存在", 404)
+    if member.role == "owner" or target_user_id == company.owner_user_id:
+        raise AccountingError(FORBIDDEN, "不能取消企业所有者的授权", 403)
+
+    before = {"role": member.role, "status": member.status}
+    await session.delete(member)
+    await session.flush()
+
+    await session.execute(
+        update(AuthUser)
+        .where(AuthUser.user_id == target_user_id, AuthUser.current_company_id == company_id)
+        .values(current_company_id="")
     )
+    revoked_tokens = await _revoke_member_mcp_tokens(session, company_id, target_user_id, _utcnow())
+
+    await record_audit(
+        session,
+        company_id=company_id,
+        user_id=actor_user_id,
+        action="remove_company_member",
+        entity_type="company_member",
+        entity_id=target_user_id,
+        request_id=request_id,
+        before=before,
+        after={"removed": True, "revokedMcpTokens": revoked_tokens},
+    )
+    return {"userId": target_user_id, "role": before["role"], "status": "removed", "removed": True}
+
+
+async def leave_company(
+    session: AsyncSession,
+    company_id: str,
+    actor_user_id: str,
+    *,
+    request_id: str,
+) -> dict[str, Any]:
+    company = await session.get(Company, company_id)
+    if company is None:
+        raise AccountingError(NOT_FOUND, "企业不存在", 404)
+    if company.owner_user_id == actor_user_id:
+        raise AccountingError(FORBIDDEN, "企业所有者不能退出自己的企业", 403)
+
+    member = await session.get(CompanyMember, {"company_id": company_id, "user_id": actor_user_id})
+    if member is None:
+        raise AccountingError(NOT_FOUND, "您不是该企业的协作成员", 404)
+    if member.role == "owner":
+        raise AccountingError(FORBIDDEN, "企业所有者不能退出自己的企业", 403)
+
+    before = {"role": member.role, "status": member.status}
+    await session.delete(member)
+    await session.flush()
+
+    await session.execute(
+        update(AuthUser)
+        .where(AuthUser.user_id == actor_user_id, AuthUser.current_company_id == company_id)
+        .values(current_company_id="")
+    )
+    revoked_tokens = await _revoke_member_mcp_tokens(session, company_id, actor_user_id, _utcnow())
+
+    await record_audit(
+        session,
+        company_id=company_id,
+        user_id=actor_user_id,
+        action="leave_company",
+        entity_type="company_member",
+        entity_id=actor_user_id,
+        request_id=request_id,
+        before=before,
+        after={"left": True, "revokedMcpTokens": revoked_tokens},
+    )
+    return {"companyId": company_id, "userId": actor_user_id, "left": True}
 
 
 def _effective_invitation_status(inv: CompanyInvitation, now: datetime) -> str:

@@ -263,6 +263,15 @@ QUOTA_ENFORCEMENT_ENABLED = os.getenv("QUOTA_ENFORCEMENT_ENABLED", "0").strip().
     "on",
 )
 
+# 协审链接（Solo Audit Share）种子白名单：逗号分隔的老板手机号或 company_id，
+# 供云端 SaaS 在未购买「人机双签版（pro）」前向种子/试点企业开放外部协审链接。
+AUDIT_SHARE_WHITELIST_PHONES = tuple(
+    p.strip() for p in os.getenv("AUDIT_SHARE_WHITELIST_PHONES", "").split(",") if p.strip()
+)
+AUDIT_SHARE_WHITELIST_COMPANIES = tuple(
+    c.strip() for c in os.getenv("AUDIT_SHARE_WHITELIST_COMPANIES", "").split(",") if c.strip()
+)
+
 # ── 主动提醒引擎（微信小程序订阅消息 / 群机器人 Webhook / SMTP 邮件）──────────
 WECHAT_SUBSCRIBE_TAX_TEMPLATE_ID = os.getenv("WECHAT_SUBSCRIBE_TAX_TEMPLATE_ID", "").strip()
 WECHAT_SUBSCRIBE_TODO_TEMPLATE_ID = os.getenv("WECHAT_SUBSCRIBE_TODO_TEMPLATE_ID", "").strip()

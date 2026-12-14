@@ -75,12 +75,25 @@ describe('sidebar navigation structure', () => {
     expect(NAV_ITEMS.some((item) => item.label === '财务工具')).toBe(false)
   })
 
-  it('keeps invoice ledger as a top-level direct navigation item in accounting group', () => {
+  it('keeps invoice management as a top-level direct navigation item in accounting group', () => {
     const invoiceItem = NAV_ITEMS.find((item) => item.path === '/invoices')
     expect(invoiceItem).toBeDefined()
-    expect(invoiceItem?.label).toBe('发票台账')
+    expect(invoiceItem?.label).toBe('发票管理')
     expect(invoiceItem?.group).toBe('账务')
     expect(invoiceItem?.children).toBeUndefined()
+  })
+
+  it('redirects legacy /invoices/receivables into unified /invoices with tab query preserved', () => {
+    const record = router.resolve('/invoices/receivables').matched.find((r) => r.name === 'InvoiceReceivables')
+    expect(record?.redirect).toBeTypeOf('function')
+    expect((record?.redirect as any)({ query: {} })).toEqual({
+      path: '/invoices',
+      query: { tab: 'sales' },
+    })
+    expect((record?.redirect as any)({ query: { tab: 'purchase', month: '2026-11' } })).toEqual({
+      path: '/invoices',
+      query: { tab: 'purchase', month: '2026-11' },
+    })
   })
 
   it('never exposes a navigation path that does not resolve to a route', () => {

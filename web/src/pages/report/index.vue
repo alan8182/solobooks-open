@@ -17,6 +17,8 @@ import {
 } from '@/api/report'
 import { exportSmallBusinessMonthQuarterTaxReport } from '@/api/tax-report'
 import { getAvailablePeriods, type AvailablePeriodItem } from '@/api/accounting'
+import { fetchCashAccountsSummary } from '@/api/bankAccounts'
+import type { CashAccountsSummary } from '@/utils/cashAccounts'
 import { formatMoney, getCurrentMonth } from '@/utils/format'
 import {
   buildReportPeriodOptions,
@@ -260,6 +262,12 @@ const periodTypeName = computed(() => {
   return '月份'
 })
 
+const cashAccountsSummary = ref<CashAccountsSummary | null>(null)
+const cashBreakdownExpanded = ref(false)
+const hasMultiCashBreakdown = computed(() =>
+  Boolean(cashAccountsSummary.value && (cashAccountsSummary.value.accounts || []).length >= 2),
+)
+
 // ── 真金白银与经营关键指标 ──────────────────────────────────────────
 const cashAmount = computed(() => {
   if (report.value?.availableCash !== undefined && report.value.availableCash !== null) {
@@ -496,12 +504,22 @@ async function handleExportTaxXls() {
   }
 }
 
+// 分户余额只是「账上现钱」的补充明细，失败或慢不应拖住主报表
+async function loadCashAccountsSummary() {
+  try {
+    cashAccountsSummary.value = await fetchCashAccountsSummary(representativeMonth.value)
+  } catch {
+    cashAccountsSummary.value = null
+  }
+}
+
 async function loadReport() {
   loading.value = true
   try {
     if (entryStore.activeEntries.length === 0) {
       await entryStore.fetchEntries()
     }
+    loadCashAccountsSummary()
     const [reportRes, balanceRes] = await Promise.allSettled([
       getMonthlyReport(selectedPeriod.value, periodType.value, false, viewStore.isBoss),
       getBalanceSheet(representativeMonth.value),
@@ -1022,6 +1040,38 @@ watch([attributionMode, representativeMonth], () => {
                 <template v-else>
                   公司银行账户与手头随时可支配现金
                 </template>
+                <button
+                  v-if="hasMultiCashBreakdown"
+                  type="button"
+                  class="cash-breakdown-toggle"
+                  @click="cashBreakdownExpanded = !cashBreakdownExpanded"
+                >
+                  {{ cashBreakdownExpanded ? '收起分户' : `分户明细 (${cashAccountsSummary?.accounts.length || 0})` }}
+                </button>
+              </div>
+              <div v-if="hasMultiCashBreakdown && cashBreakdownExpanded && cashAccountsSummary" class="cash-breakdown-list">
+                <div
+                  v-for="acct in cashAccountsSummary.accounts"
+                  :key="acct.id"
+                  class="cash-breakdown-row"
+                >
+                  <span>{{ acct.name }}</span>
+                  <strong>{{ formatMoney(acct.bookBalance) }}</strong>
+                </div>
+                <div
+                  v-if="Math.abs(cashAccountsSummary.inTransitBalance) > 0.01"
+                  class="cash-breakdown-row"
+                >
+                  <span>跨行互转在途（1012003）</span>
+                  <strong>{{ formatMoney(cashAccountsSummary.inTransitBalance) }}</strong>
+                </div>
+                <div
+                  v-if="Math.abs(cashAccountsSummary.unassignedBankBookBalance) > 0.01"
+                  class="cash-breakdown-row"
+                >
+                  <span>历史未指定银行账户</span>
+                  <strong>{{ formatMoney(cashAccountsSummary.unassignedBankBookBalance) }}</strong>
+                </div>
               </div>
             </div>
           </div>
@@ -2048,7 +2098,38 @@ watch([attributionMode, representativeMonth], () => {
 }
 
 .text-indigo {
-  color: #1747b0;
+  color: var(--solo-primary, #1747b0);
+}
+.cash-breakdown-toggle {
+  margin-left: 6px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--solo-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cash-breakdown-list {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--solo-border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cash-breakdown-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--solo-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.cash-breakdown-row strong {
+  color: var(--solo-text-primary);
+  font-weight: 600;
 }
 
 .position-info {

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -16,15 +17,22 @@ from sqlalchemy.pool import StaticPool
 
 from core.errors import AccountingError, ENTRY_POSTED_IMMUTABLE, UNBALANCED_ENTRY
 from db.base import Base
-from db.models import AuditEvent, JournalLine
+from db.models import AccountingPeriod, AuditEvent, JournalLine, Partner
 import db.models  # noqa: F401
+from db.session import get_engine, session_scope
 from services.accounting_core_service import (
     adjust_voucher_lines,
     create_entry,
+    create_reclassification_entry,
+    ensure_tenant,
     get_journal,
+    issue_step_up_token,
     serialize_journal,
     update_draft,
 )
+from services.auxiliary_ledger_service import query_auxiliary_balances
+from services.cash_account_summary_service import get_cash_accounts_summary
+from services.opening_balance_service import save_opening_balances
 
 
 @pytest.fixture
@@ -273,3 +281,272 @@ async def test_non_financial_edit_keeps_manual_lines(sessions):
     assert payload["title"] == "改成新的摘要"
     assert payload["voucherLines"]["debit"][0]["accountCode"] == "1122"
     assert payload["voucherManuallyAdjusted"] is True
+
+
+@pytest.mark.asyncio
+async def test_adjust_voucher_lines_sets_and_clears_partner_auxiliary(sessions):
+    """人工调整分录支持指定、保留与清空往来单位辅助核算。"""
+    await _create(sessions, "adj-aux")
+    async with sessions() as session:
+        async with session.begin():
+            partner = Partner(
+                id="pt-adj-alipay",
+                company_id="c-adjust",
+                code="P001",
+                name="支付宝账户",
+                type="both",
+                is_active=True,
+            )
+            session.add(partner)
+            partner_id = partner.id
+
+    # 1) 调整科目并显式指定 1122 贷方往来单位
+    entry = await _adjust(
+        sessions,
+        "adj-aux",
+        [
+            {"direction": "debit", "accountCode": "1012002", "amount": "101.00", "auxiliary": {}},
+            {
+                "direction": "credit",
+                "accountCode": "1122",
+                "amount": "101.00",
+                "auxiliary": {"partner_id": partner_id},
+            },
+        ],
+    )
+    async with sessions() as session:
+        payload = await serialize_journal(session, entry)
+    credit_line = payload["voucherLines"]["credit"][0]
+    assert credit_line["accountCode"] == "1122"
+    assert credit_line["auxiliary"]["partner_id"] == partner_id
+    assert credit_line["auxiliary"]["partner_name"] == "支付宝账户"
+
+    # 2) 未传 auxiliary 时保留同科目同方向原往来单位
+    entry2 = await _adjust(
+        sessions,
+        "adj-aux",
+        _lines(("debit", "1012002", "101.00"), ("credit", "1122", "101.00")),
+    )
+    async with sessions() as session:
+        payload2 = await serialize_journal(session, entry2)
+    assert payload2["voucherLines"]["credit"][0]["auxiliary"]["partner_id"] == partner_id
+
+    # 3) 显式传 auxiliary={} 时清空往来单位
+    entry3 = await _adjust(
+        sessions,
+        "adj-aux",
+        [
+            {"direction": "debit", "accountCode": "1012002", "amount": "101.00", "auxiliary": {}},
+            {"direction": "credit", "accountCode": "1122", "amount": "101.00", "auxiliary": {}},
+        ],
+    )
+    async with sessions() as session:
+        payload3 = await serialize_journal(session, entry3)
+    assert not payload3["voucherLines"]["credit"][0].get("auxiliary")
+
+
+@pytest.mark.asyncio
+async def test_reclassification_moves_1122_alipay_partner_to_1012002_and_updates_ledgers():
+    """科目重分类可将期初误挂在 1122 支付宝账户的余额调至 1012002 并同步更新核算项目余额表与资金账户总览。"""
+    engine = get_engine()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    cid = "c-reclass-alipay"
+    uid = "u-reclass-1"
+    async with session_scope() as session:
+        await ensure_tenant(session, cid, uid)
+        token = await issue_step_up_token(
+            session, company_id=cid, user_id=uid, action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid,
+            2026,
+            [
+                {
+                    "account_code": "1122",
+                    "account_name": "应收账款",
+                    "partner_name": "支付宝账户",
+                    "debit_balance": "2500.00",
+                    "credit_balance": "0.00",
+                },
+                {
+                    "account_code": "3001",
+                    "account_name": "实收资本",
+                    "debit_balance": "0.00",
+                    "credit_balance": "2500.00",
+                },
+            ],
+            user_id=uid,
+            step_up_token=token,
+            start_period="2026-10",
+            request_id="req-open-reclass",
+            session=session,
+        )
+
+    bal_before = await query_auxiliary_balances(cid, "partner", "2026-10", include_zero=True)
+    alipay_row = next(r for r in bal_before["items"] if r["itemName"] == "支付宝账户")
+    assert alipay_row["closing"] == "2500.00"
+
+    async with session_scope() as session:
+        entry = await create_reclassification_entry(
+            session,
+            {
+                "fromAccountCode": "1122",
+                "fromPartnerId": alipay_row["itemId"],
+                "toAccountCode": "1012002",
+                "amount": "2500.00",
+                "occurDate": "2026-10-15",
+                "fromDirection": "debit",
+                "reason": "将期初支付宝余额调入支付宝待结算",
+                "postNow": True,
+            },
+            company_id=cid,
+            user_id=uid,
+            request_id="req-reclass-1",
+        )
+        payload = await serialize_journal(session, entry)
+
+    assert entry.status == "posted"
+    assert payload["voucherLines"]["debit"][0]["accountCode"] == "1012002"
+    assert payload["voucherLines"]["debit"][0]["amount"] == "2500.00"
+    assert payload["voucherLines"]["credit"][0]["accountCode"] == "1122"
+    assert payload["voucherLines"]["credit"][0]["amount"] == "2500.00"
+    assert payload["voucherLines"]["credit"][0]["auxiliary"]["partner_name"] == "支付宝账户"
+
+    bal_after = await query_auxiliary_balances(cid, "partner", "2026-10", include_zero=True)
+    alipay_after = next(r for r in bal_after["items"] if r["itemName"] == "支付宝账户")
+    assert alipay_after["closing"] == "0.00"
+
+    cash_summary = await get_cash_accounts_summary(cid, "2026-10")
+    ali_acct = next(a for a in cash_summary["accounts"] if a["kind"] == "alipay")
+    assert ali_acct["bookBalance"] == 2500.0
+
+
+@pytest.mark.asyncio
+async def test_reclassification_credit_direction_and_validation_guards(sessions):
+    """贷方重分类生成借原贷新分录，draft 模式不自动过账，且拦截容器科目、权益结转科目、同科目同辅助、零金额与已关账期间。"""
+    async with sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-reclass-guard", "u-guard-1")
+            p1 = Partner(
+                id="pt-guard-1",
+                company_id="c-reclass-guard",
+                code="P001",
+                name="测试客商A",
+                type="both",
+                is_active=True,
+            )
+            session.add(p1)
+            await session.flush()
+
+            # credit 方向：2202 贷方余额转出 -> 2241 贷方（借 2202 / 贷 2241），postNow=False -> draft
+            draft_entry = await create_reclassification_entry(
+                session,
+                {
+                    "fromAccountCode": "2202",
+                    "fromPartnerId": p1.id,
+                    "toAccountCode": "2241",
+                    "toPartnerId": p1.id,
+                    "amount": "800.00",
+                    "occurDate": "2026-10-12",
+                    "fromDirection": "credit",
+                    "postNow": False,
+                },
+                company_id="c-reclass-guard",
+                user_id="u-guard-1",
+                request_id="req-reclass-credit",
+            )
+            payload = await serialize_journal(session, draft_entry)
+            assert draft_entry.status == "draft"
+            assert payload["voucherLines"]["debit"][0]["accountCode"] == "2202"
+            assert payload["voucherLines"]["credit"][0]["accountCode"] == "2241"
+            assert payload["voucherLines"]["debit"][0]["auxiliary"]["partner_id"] == p1.id
+
+            # 拦截容器科目 1221
+            with pytest.raises(AccountingError):
+                await create_reclassification_entry(
+                    session,
+                    {
+                        "fromAccountCode": "1221",
+                        "toAccountCode": "1012002",
+                        "amount": "100.00",
+                        "occurDate": "2026-10-12",
+                    },
+                    company_id="c-reclass-guard",
+                    user_id="u-guard-1",
+                    request_id="req-guard-container",
+                )
+
+            # 拦截本年利润 3103
+            with pytest.raises(AccountingError) as exc_3103:
+                await create_reclassification_entry(
+                    session,
+                    {
+                        "fromAccountCode": "3103",
+                        "toAccountCode": "1012002",
+                        "amount": "100.00",
+                        "occurDate": "2026-10-12",
+                    },
+                    company_id="c-reclass-guard",
+                    user_id="u-guard-1",
+                    request_id="req-guard-3103",
+                )
+            assert exc_3103.value.code == "RECLASS_ACCOUNT_FORBIDDEN"
+
+            # 拦截同科目同辅助
+            with pytest.raises(AccountingError) as exc_noop:
+                await create_reclassification_entry(
+                    session,
+                    {
+                        "fromAccountCode": "1122",
+                        "fromPartnerId": p1.id,
+                        "toAccountCode": "1122",
+                        "toPartnerId": p1.id,
+                        "amount": "100.00",
+                        "occurDate": "2026-10-12",
+                    },
+                    company_id="c-reclass-guard",
+                    user_id="u-guard-1",
+                    request_id="req-guard-noop",
+                )
+            assert exc_noop.value.code == "RECLASS_NOOP"
+
+            # 拦截零金额
+            with pytest.raises(AccountingError) as exc_zero:
+                await create_reclassification_entry(
+                    session,
+                    {
+                        "fromAccountCode": "1122",
+                        "toAccountCode": "1012002",
+                        "amount": "0",
+                        "occurDate": "2026-10-12",
+                    },
+                    company_id="c-reclass-guard",
+                    user_id="u-guard-1",
+                    request_id="req-guard-zero",
+                )
+            assert exc_zero.value.code == "ZERO_AMOUNT"
+
+            # 拦截已关账期间
+            session.add(
+                AccountingPeriod(
+                    company_id="c-reclass-guard",
+                    period_start=date(2026, 9, 1),
+                    status="closed",
+                )
+            )
+            await session.flush()
+            with pytest.raises(AccountingError):
+                await create_reclassification_entry(
+                    session,
+                    {
+                        "fromAccountCode": "1122",
+                        "toAccountCode": "1012002",
+                        "amount": "100.00",
+                        "occurDate": "2026-09-20",
+                    },
+                    company_id="c-reclass-guard",
+                    user_id="u-guard-1",
+                    request_id="req-guard-closed",
+                )

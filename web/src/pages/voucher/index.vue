@@ -25,11 +25,13 @@ import {
 } from '@/api/accounting'
 import type { Entry } from '@/api/types'
 import { getCategories } from '@/api/category'
-import { formatMoney } from '@/utils/format'
+import { formatMoney, getCurrentMonth } from '@/utils/format'
 import { formatAuxiliaryLineText } from '@/utils/auxiliary'
+import ReclassifyVoucherModal from '@/components/business/ReclassifyVoucherModal.vue'
 import { exportVouchersToExcel } from '@/utils/export'
 import {
   collectAccountOptions,
+  effectiveInvoiceStatus,
   entryPeriodMonth,
   filterAndSortVouchers,
   hasVoucherDocument,
@@ -253,7 +255,7 @@ function lineQuantityText(quantity?: number, unitPrice?: number, unit?: string):
 }
 
 function docBadgeTone(entry: Entry): 'info' | 'neutral' | 'warning' {
-  if (entry.direction === 'income' && entry.billingStatus === 'no_invoice') return 'info'
+  if (entry.direction === 'income' && effectiveInvoiceStatus(entry) === 'no_invoice') return 'info'
   return hasVoucherDocument(entry) ? 'neutral' : 'warning'
 }
 
@@ -473,6 +475,11 @@ async function submitSettle() {
 onMounted(() => {
   void loadPendingAccruals()
 })
+
+const reclassifyVisible = ref(false)
+async function handleReclassifySuccess() {
+  await entryStore.fetchEntries()
+}
 </script>
 
 <template>
@@ -497,6 +504,10 @@ onMounted(() => {
         <NButton size="small" secondary @click="router.push({ path: '/vouchers/book', query: { month: targetMonth } })">
           <template #icon><i class="ri-booklet-line" /></template>
           装订凭证册
+        </NButton>
+        <NButton size="small" secondary @click="reclassifyVisible = true">
+          <template #icon><i class="ri-exchange-funds-line" /></template>
+          科目重分类
         </NButton>
         <NButton size="small" secondary @click="openAccrualForm">
           <template #icon><i class="ri-file-add-line" /></template>
@@ -942,6 +953,12 @@ onMounted(() => {
         </div>
       </template>
     </SoloDrawer>
+
+    <ReclassifyVoucherModal
+      v-model:show="reclassifyVisible"
+      :initial-month="targetMonth || getCurrentMonth()"
+      @success="handleReclassifySuccess"
+    />
   </div>
 </template>
 

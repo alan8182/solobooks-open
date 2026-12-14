@@ -138,6 +138,22 @@ async def delete_member_route(
     )
 
 
+@router.post("/companies/{company_id}/leave")
+async def leave_company_route(
+    company_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_user_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """受邀成员主动退出协作企业。"""
+    return await svc.leave_company(
+        session,
+        company_id,
+        ctx.user_id,
+        request_id=_request_id(request),
+    )
+
+
 @router.post("/companies/{company_id}/invitations")
 async def create_invitation_route(
     company_id: str,

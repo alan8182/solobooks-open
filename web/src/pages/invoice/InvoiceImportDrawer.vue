@@ -1,27 +1,27 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
 import { ref, h, computed, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
-  NButton, NDataTable, NInput, NSelect, NSpace, NSpin, NTag, useMessage,
+  NAlert, NButton, NCheckbox, NDataTable, NSelect, NSpace, NSpin, NTag, useMessage,
 } from 'naive-ui'
 import * as XLSX from 'xlsx'
 import { readFileAsArrayBuffer } from '@/utils/workbookFile'
 import { parseInvoiceRows, importInvoices } from '@/api/invoice'
 import { relinkInvoiceAttachments, uploadInvoiceAttachments } from '@/api/invoices'
 import type { InvoiceImportRow } from '@/api/invoices'
-import { getRdExpenseTypes, getRdProjects } from '@/api/rd'
-import type { RdExpenseTypeOption, RdProject } from '@/api/types'
-import { usePayeeEmployees } from '@/composables/usePayeeEmployees'
 import {
-  INVOICE_PAYER_OPTIONS,
-  hasUnnamedEmployeePayer,
+  formatMonthSpan,
+  formatPreOpeningSummaryText,
+  invoiceBackfillPayload,
   invoiceCategoryPayload,
   invoiceFileRejection,
   invoicePreviewRow,
-  invoiceRowPayer,
-  type InvoicePayerState,
+  isInvoiceRowImportable,
+  preOpeningCutoffLabel,
+  preOpeningRowTagText,
+  summarizePreOpeningRows,
 } from '@/utils/invoiceImport'
-import type { PayerKind } from '@/utils/fundsChannel'
 import { formatMoney } from '@/utils/format'
 import { isMatchedOrDuplicateOnly, matchedUploadNotice, summarizeUploadResults } from '@/utils/invoiceAttachments'
 import { SoloDrawer } from '@/components/ui'
@@ -42,6 +42,13 @@ const emit = defineEmits<{
 }>()
 
 const message = useMessage()
+const router = (() => {
+  try {
+    return useRouter()
+  } catch {
+    return null
+  }
+})()
 const authStore = (() => {
   try {
     return useAuthStore()
@@ -50,6 +57,27 @@ const authStore = (() => {
   }
 })()
 const openingBlocked = computed(() => Boolean(authStore?.openingBalanceRequired))
+
+function goToCompanySettings() {
+  emit('update:show', false)
+  const companyId = authStore?.currentCompanyId
+  const target = { path: '/mine/companies', query: companyId ? { edit: companyId } : {} }
+  if (router?.push) {
+    void router.push(target)
+  } else if (typeof window !== 'undefined') {
+    const query = companyId ? `?edit=${encodeURIComponent(companyId)}` : ''
+    window.location.assign(`/mine/companies${query}`)
+  }
+}
+
+function goToOpeningSetup() {
+  emit('update:show', false)
+  if (router?.push) {
+    void router.push('/mine/opening')
+  } else if (typeof window !== 'undefined') {
+    window.location.assign('/mine/opening')
+  }
+}
 
 type Step = 'upload' | 'mapping' | 'preview'
 const step = ref<Step>('upload')
@@ -63,13 +91,13 @@ const columnMapping = ref<Record<string, string>>({})
 
 // Validated rows
 const classifiedRows = ref<any[]>([])
-
-// RD options
-const rdProjects = ref<RdProject[]>([])
-const rdExpenseTypes = ref<RdExpenseTypeOption[]>([])
-
-// 垫付人名单：只有选了「员工垫付」才懒加载，老板走固定选项不查员工档案
-const payerEmployees = usePayeeEmployees()
+const openingDate = ref<string | null>(null)
+const bookStartDate = ref<string | null>(null)
+const cutoffDate = ref<string | null>(null)
+const cutoffKind = ref<string | null>(null)
+const backfillDate = ref<string | null>(null)
+const preOpeningHint = ref('')
+const previewFromMapping = ref(false)
 
 const directionOptions = [
   { label: '进项 (支出)', value: 'expense' },
@@ -129,20 +157,9 @@ const TAX_BUREAU_MAP: Record<string, string> = {
   '备注': 'remark',
 }
 
-async function loadRdOptions() {
-  try {
-    const [projects, expenseTypes] = await Promise.all([getRdProjects(), getRdExpenseTypes()])
-    rdProjects.value = projects.filter(project => project.status === 'active')
-    rdExpenseTypes.value = expenseTypes.items
-  } catch {
-    // 研发项目非强制
-  }
-}
-
 watch(() => props.show, (val) => {
   if (val) {
     reset()
-    loadRdOptions()
   }
 })
 
@@ -152,6 +169,13 @@ function reset() {
   excelColumns.value = []
   columnMapping.value = {}
   classifiedRows.value = []
+  openingDate.value = null
+  bookStartDate.value = null
+  cutoffDate.value = null
+  cutoffKind.value = null
+  backfillDate.value = null
+  preOpeningHint.value = ''
+  previewFromMapping.value = false
   loading.value = false
   importing.value = false
 }
@@ -263,6 +287,7 @@ async function proceedToPreview() {
     return out
   })
 
+  previewFromMapping.value = true
   await enterPreview(mapped)
 }
 
@@ -310,6 +335,7 @@ async function handleXmlFile(file: File) {
 
     const summary = summarizeUploadResults(results)
     if (summary) message.info(summary)
+    previewFromMapping.value = false
     await enterPreview(importRows)
   } catch {
     message.error('上传原件失败，请稍后重试')
@@ -325,6 +351,14 @@ async function enterPreview(rows: any[]) {
   try {
     const result = await parseInvoiceRows(rows)
     classifiedRows.value = result.valid.map((r: any) => invoicePreviewRow(r))
+    openingDate.value = result.opening_date ?? null
+    bookStartDate.value = result.book_start_date ?? null
+    cutoffDate.value = result.cutoff_date ?? result.opening_date ?? result.book_start_date ?? null
+    cutoffKind.value =
+      result.cutoff_kind ??
+      (result.opening_date ? 'opening_date' : result.book_start_date ? 'start_date' : null)
+    backfillDate.value = result.backfill_date ?? null
+    preOpeningHint.value = result.pre_opening_hint ?? ''
     if (result.errors.length > 0) {
       message.warning(`${result.errors.length} 行数据无效已跳过`)
     }
@@ -347,131 +381,146 @@ async function openWithRows(rows: InvoiceImportRow[]) {
     reset()
   }
   emit('update:show', true)
+  previewFromMapping.value = false
   await enterPreview(rows)
 }
 
 defineExpose({ openWithRows })
 
-function setRowPayer(row: any, kind: PayerKind) {
-  row._payer = {
-    kind,
-    employeeName: kind === 'employee_personal' ? (row._payer?.employeeName || '') : '',
-  } as InvoicePayerState
-  if (kind === 'employee_personal') void payerEmployees.ensure()
+function formatPreviewDate(val: unknown): string {
+  const raw = String(val ?? '').trim()
+  if (!raw) return '—'
+  const match = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/)
+  if (match) {
+    return `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`
+  }
+  return raw.slice(0, 10)
 }
 
-function setRowEmployee(row: any, name: string) {
-  row._payer = { kind: 'employee_personal', employeeName: name || '' } as InvoicePayerState
+function shortInvoiceNo(val: unknown): string {
+  const s = String(val ?? '').trim()
+  return s.length > 10 ? `…${s.slice(-6)}` : s
 }
 
 const previewColumns = computed(() => [
   {
-    title: '发票号码',
-    key: 'invoice_number',
-    width: 200,
-    render: (row: any) => {
-      const children = [h('span', { class: 'font-mono' }, row.invoice_number || '—')]
-      if (row.is_duplicate) {
-        children.push(
-          h(NTag, { size: 'tiny', type: 'warning', style: 'margin-left: 6px;' }, () => '已存在/重复')
-        )
-      }
-      return h('div', { style: 'display: flex; align-items: center;' }, children)
-    },
+    title: '开票日期',
+    key: 'invoice_date',
+    width: 96,
+    className: 'font-mono',
+    render: (row: any) => formatPreviewDate(row.invoice_date),
   },
-  { title: '开票日期', key: 'invoice_date', width: 105 },
   {
     title: '对方单位',
-    key: 'seller_name',
-    render: (row: any) => row._direction === 'income' ? (row.buyer_name || '—') : (row.seller_name || '—'),
+    key: 'counterparty',
+    minWidth: 220,
+    render: (row: any) => {
+      const counterparty = row._direction === 'income' ? (row.buyer_name || '—') : (row.seller_name || '—')
+      const mainChildren: any[] = [h('span', { class: 'counterparty-name' }, counterparty)]
+      if (row.is_duplicate) {
+        mainChildren.push(
+          h(NTag, { size: 'tiny', type: 'warning' }, () => '已存在/重复')
+        )
+      } else if (row.is_pre_opening) {
+        mainChildren.push(
+          h(
+            NTag,
+            { size: 'tiny', type: row._backfillPriorPeriod ? 'info' : 'default' },
+            () => preOpeningRowTagText(row),
+          )
+        )
+      }
+
+      const itemName = String(row.item_name ?? '').trim()
+      const invoiceNo = String(row.invoice_number ?? '').trim()
+      const metaChildren: any[] = []
+      if (itemName) {
+        metaChildren.push(h('span', { class: 'counterparty-item', title: itemName }, itemName))
+      }
+      if (itemName && invoiceNo) {
+        metaChildren.push(h('span', { class: 'counterparty-sep' }, ' · '))
+      }
+      if (invoiceNo) {
+        metaChildren.push(
+          h('span', { class: 'counterparty-invno font-mono', title: invoiceNo }, `票号 ${shortInvoiceNo(invoiceNo)}`)
+        )
+      }
+
+      const cellChildren: any[] = [h('div', { class: 'counterparty-main' }, mainChildren)]
+      if (metaChildren.length > 0) {
+        cellChildren.push(h('div', { class: 'counterparty-meta' }, metaChildren))
+      }
+      return h('div', { class: 'counterparty-cell' }, cellChildren)
+    },
   },
   {
     title: '价税合计',
     key: 'total_amount',
-    width: 105,
-    render: (row: any) => formatMoney(row.total_amount || row.amount || 0),
+    width: 110,
+    align: 'right' as const,
+    className: 'font-mono',
+    render: (row: any) => formatMoney(Number(row.total_amount || row.amount || 0)),
   },
   {
     title: '方向',
     key: '_direction',
-    width: 120,
+    width: 116,
     render: (row: any) => h(NSelect, {
       value: row._direction,
-      'onUpdate:value': (v: string) => { row._direction = v },
+      'onUpdate:value': (v: string) => {
+        if (v !== row._direction) {
+          row._direction = v
+          // 方向切换后旧方向下的品名建议可能与新方向反向，退回自动补分类
+          row._categorySource = 'fallback'
+        }
+      },
       options: directionOptions,
       size: 'tiny',
     }),
   },
   {
-    title: '分类',
-    key: '_category',
-    width: 150,
-    render: (row: any) => h('div', { class: 'category-cell' }, [
-      h(NInput, {
-        value: row._category,
-        'onUpdate:value': (v: string) => {
-          row._category = v
-          // 用户自己改过分类就是明确决定，导入时必须原样提交
-          row._categorySource = 'explicit'
-          // 用户自己改过分类就不再保留「按品名建议」的说明，避免提示与实际值不一致
-          row._categoryHint = ''
-        },
-        size: 'tiny',
-      }),
-      row._categoryHint ? h('div', { class: 'category-hint' }, row._categoryHint) : null,
-    ]),
-  },
-  {
-    title: '付款方',
-    key: '_payer',
-    width: 170,
-    render: (row: any) => {
-      // 销项票的结算方式由应收科目决定，不在这里改对手方
-      if (row._direction !== 'expense') {
-        return h('span', { class: 'payer-na' }, '—')
-      }
-      const children: any[] = [
-        h(NSelect, {
-          value: row._payer?.kind || 'company_account',
-          'onUpdate:value': (v: PayerKind) => setRowPayer(row, v),
-          options: INVOICE_PAYER_OPTIONS,
-          size: 'tiny',
-          'data-testid': 'invoice-payer-kind',
-        }),
-      ]
-      if (row._payer?.kind === 'employee_personal') {
-        children.push(h(NSelect, {
-          value: row._payer?.employeeName || null,
-          'onUpdate:value': (v: string) => setRowEmployee(row, v),
-          options: payerEmployees.options(row._payer?.employeeName),
-          size: 'tiny',
-          filterable: true,
-          clearable: true,
-          loading: payerEmployees.loading.value,
-          placeholder: '选择垫付员工',
-          style: 'margin-top: 4px;',
-          'data-testid': 'invoice-payer-employee',
-        }))
-      }
-      return h('div', { class: 'payer-cell' }, children)
-    },
-  },
-  {
     title: '操作',
     key: 'action',
-    width: 65,
+    width: 100,
     align: 'center' as const,
-    render: (_: any, index: number) => h(NButton, {
-      size: 'tiny',
-      quaternary: true,
-      type: 'error',
-      onClick: () => deletePreviewRow(index),
-    }, () => '删除'),
+    render: (row: any, index: number) => {
+      const items: any[] = []
+      if (row.is_pre_opening && !row.is_duplicate) {
+        items.push(
+          h(
+            NCheckbox,
+            {
+              size: 'small',
+              checked: Boolean(row._backfillPriorPeriod),
+              'onUpdate:checked': (v: boolean) => { row._backfillPriorPeriod = v },
+              'data-testid': 'invoice-pre-opening-backfill',
+            },
+            () => '补记当期',
+          )
+        )
+      }
+      items.push(
+        h(NButton, {
+          size: 'tiny',
+          quaternary: true,
+          type: 'error',
+          onClick: () => deletePreviewRow(index),
+        }, () => '删除')
+      )
+      return h('div', { class: 'action-cell' }, items)
+    },
   },
 ])
 
-const validImportableRows = computed(() => classifiedRows.value.filter(r => !r.is_duplicate))
+const validImportableRows = computed(() => classifiedRows.value.filter(r => isInvoiceRowImportable(r)))
 const duplicatesCount = computed(() => classifiedRows.value.filter(r => r.is_duplicate).length)
+const preOpeningCount = computed(() => classifiedRows.value.filter(r => !r.is_duplicate && r.is_pre_opening).length)
+const skippedPreOpeningCount = computed(() => classifiedRows.value.filter(r => !r.is_duplicate && r.is_pre_opening && !r._backfillPriorPeriod).length)
+const backfillCount = computed(() => classifiedRows.value.filter(r => !r.is_duplicate && r.is_pre_opening && r._backfillPriorPeriod).length)
+const cutoffLabel = computed(() => preOpeningCutoffLabel(cutoffKind.value))
+const skippedPreOpeningSummary = computed(() => summarizePreOpeningRows(classifiedRows.value))
+const skippedSummaryText = computed(() => formatPreOpeningSummaryText(skippedPreOpeningSummary.value))
+const skippedMonthSpan = computed(() => formatMonthSpan(skippedPreOpeningSummary.value.months))
 
 /** 本批发票涉及的月份（去重升序），用于导入成功后提示去哪个账期查看 */
 function importedInvoiceMonths(rows: Array<{ invoice_date?: unknown }>): string[] {
@@ -485,47 +534,45 @@ function importedInvoiceMonths(rows: Array<{ invoice_date?: unknown }>): string[
 
 async function handleImport() {
   if (validImportableRows.value.length === 0) {
-    message.warning('预览中的发票均已存在于系统中，无需重复导入')
-    return
-  }
-
-  // 研发费用分类前置检查
-  const incompleteRdRow = validImportableRows.value.find(row =>
-    row._category === '研发支出-费用化支出' && (!row._rdProjectId || !row._rdExpenseType)
-  )
-  if (incompleteRdRow) {
-    message.warning(`发票 ${incompleteRdRow.invoice_number || ''} 的研发项目或费用类别未选择`)
-    return
-  }
-
-  // 员工垫付必须选到人：裸 employee_personal 不建个人往来，2241 会没有对手方
-  if (hasUnnamedEmployeePayer(
-    validImportableRows.value.map(r => ({ direction: r._direction, payer: r._payer })),
-  )) {
-    message.warning('请选择垫付的员工，或改为老板垫付')
+    if (skippedPreOpeningCount.value > 0 && duplicatesCount.value === 0) {
+      message.warning(`预览中的发票均早于${cutoffLabel.value}，已默认跳过；若确有原账漏记，请勾选对应行的「补记当期」`)
+    } else if (skippedPreOpeningCount.value > 0) {
+      message.warning('预览中的发票均已存在或早于期初/启用日默认跳过，无需导入')
+    } else {
+      message.warning('预览中的发票均已存在于系统中，无需重复导入')
+    }
     return
   }
 
   importing.value = true
   try {
-    const rows = validImportableRows.value.map(r => ({
-      ...r,
-      direction: r._direction,
-      // 兜底分类不提交：交给后端按品名规则/LLM 补分类，避免把「其他支出」
-      // 当成用户确认值写进凭证。
-      ...invoiceCategoryPayload(r),
-      // 默认公司账户（沿用原行为），选了垫付才让后端把 2241 挂到垫付人
-      payer: invoiceRowPayer(r._direction, r._payer),
-      rdProjectId: r._rdProjectId,
-      rdExpenseType: r._rdExpenseType,
-      rdOriginalAmount: r.amount,
-      rdAllocationMethod: 'direct',
-    }))
+    const rows = validImportableRows.value.map(r => {
+      const { category: _ignoredCat, suggestedCategory: _ignoredSuggested, ...rest } = r
+      const base = r._categorySource === 'fallback' ? rest : r
+      return {
+        ...base,
+        direction: r._direction,
+        // 兜底分类不提交：交给后端按品名规则/LLM 补分类，避免把「其他支出」
+        // 当成用户确认值写进凭证。
+        ...invoiceCategoryPayload(r),
+        ...invoiceBackfillPayload(r),
+      }
+    })
     const result = await importInvoices(rows, true)
     if (result.imported > 0) {
-      let successText = duplicatesCount.value > 0
-        ? `成功导入 ${result.imported} 张发票，已自动剔除 ${duplicatesCount.value} 张重复发票`
-        : `成功导入 ${result.imported} 张发票`
+      let successText = `成功导入 ${result.imported} 张发票`
+      if (duplicatesCount.value > 0) {
+        successText += `，已自动剔除 ${duplicatesCount.value} 张重复发票`
+      }
+      const skippedPre = Number(result.skipped_pre_opening ?? skippedPreOpeningCount.value) || 0
+      if (skippedPre > 0) {
+        successText += `，已跳过 ${skippedPre} 张早于${cutoffLabel.value}的历史发票`
+      }
+      const backfilled = Number(result.backfilled_prior_period ?? backfillCount.value) || 0
+      if (backfilled > 0) {
+        const targetPeriod = (result.backfill_date || backfillDate.value || '').slice(0, 7)
+        successText += `（其中 ${backfilled} 张已补记至开放期${targetPeriod ? ` ${targetPeriod}` : ''}）`
+      }
       const offsets = (result as any).offsets || []
       if (offsets.length > 0) {
         successText += `；已自动冲抵 ${offsets.length} 笔历史往来暂付款（${offsets.map((o: any) => `¥${o.amount}`).join('、')}）`
@@ -535,6 +582,11 @@ async function handleImport() {
         successText += `；发票月份 ${months.join('、')}，如台账当前筛选不在此月份，切换月份即可查看`
       }
       message.success(successText)
+      const failedEntries = ((result as any).entries || []).filter((r: any) => r?.success === false)
+      if (failedEntries.length > 0) {
+        const firstErr = failedEntries.find((r: any) => r?.error)?.error || '请检查凭证科目或金额'
+        message.warning(`另有 ${failedEntries.length} 张发票导入失败：${firstErr}`)
+      }
       // 未匹配原件按发票号幂等回挂（本次导入可能正好补上了它们的发票）
       try {
         const relink = await relinkInvoiceAttachments()
@@ -659,10 +711,13 @@ async function handleImport() {
               <span v-if="duplicatesCount > 0" class="dup-text">
                 （含 {{ duplicatesCount }} 张重复发票，入账时自动剔除）
               </span>
+              <span v-if="skippedPreOpeningCount > 0" class="dup-text">
+                （已默认跳过 {{ skippedPreOpeningCount }} 张早于{{ cutoffLabel }}的发票）
+              </span>
             </p>
           </div>
           <NSpace>
-            <NButton @click="step = 'mapping'">返回上一步</NButton>
+            <NButton @click="step = previewFromMapping ? 'mapping' : 'upload'">返回上一步</NButton>
             <NButton
               type="primary"
               :loading="importing"
@@ -674,19 +729,74 @@ async function handleImport() {
           </NSpace>
         </div>
 
+        <NAlert
+          v-if="preOpeningCount > 0"
+          type="info"
+          :bordered="false"
+          style="margin-bottom: 12px;"
+        >
+          <div class="pre-opening-banner">
+            <p class="pre-opening-banner-main">
+              {{ preOpeningHint || `检测到 ${preOpeningCount} 张早于${cutoffLabel}（${cutoffDate || ''}）的历史发票，已默认跳过以避免重复记账；若确有原账漏记，可勾选对应行的「补记当期」。` }}
+            </p>
+            <p
+              v-if="skippedPreOpeningSummary.count > 0 && skippedSummaryText"
+              class="pre-opening-banner-summary"
+              data-testid="pre-opening-summary"
+            >
+              本次跳过汇总（{{ skippedMonthSpan ? `${skippedMonthSpan}，` : '' }}共 {{ skippedPreOpeningSummary.count }} 张）：
+              <span class="font-mono">{{ skippedSummaryText }}</span>
+            </p>
+            <p
+              v-else-if="skippedPreOpeningSummary.count === 0 && backfillCount > 0"
+              class="pre-opening-banner-summary"
+              data-testid="pre-opening-summary"
+            >
+              以上 {{ backfillCount }} 张历史发票均已勾选补记至开放期{{ backfillDate ? ` ${backfillDate.slice(0, 7)}` : '' }}。
+            </p>
+            <ul class="pre-opening-guidance" data-testid="pre-opening-guidance">
+              <li>仅录启用后业务：直接点击右上角「确认导入」，历史票会自动忽略不入账；</li>
+              <li>个别原账漏记：勾选对应行「补记当期」{{ backfillDate ? `（记入 ${backfillDate.slice(0, 7)}）` : '' }}；</li>
+              <li class="pre-opening-guidance-links">
+                需调整账期或核算全年税负：
+                <NButton
+                  text
+                  size="tiny"
+                  type="primary"
+                  data-testid="go-company-start-date"
+                  @click="goToCompanySettings"
+                >
+                  去主体管理前移启用日期
+                </NButton>
+                <span class="pre-opening-guidance-sep">·</span>
+                <NButton
+                  text
+                  size="tiny"
+                  type="primary"
+                  data-testid="go-opening-setup"
+                  @click="goToOpeningSetup"
+                >
+                  去期初设置填全年累计
+                </NButton>
+              </li>
+            </ul>
+          </div>
+        </NAlert>
+
         <NSpin :show="loading">
           <NDataTable
             :columns="previewColumns"
             :data="classifiedRows"
             :bordered="false"
             :single-line="true"
+            :scroll-x="640"
+            :row-class-name="(row: any) => (row.is_duplicate ? 'preview-row-dup' : '')"
             size="small"
             :max-height="480"
           />
         </NSpin>
-        <p class="step-sub import-payment-hint">
-          付款方「公司账户（未付款）」= 先挂应付，银行实际付款后在流水页确认配对；
-          「老板/员工垫付」= 计入公司欠个人款，报销流水配对时再冲减。
+        <p class="step-sub import-preview-hint">
+          导入后生成待过账草稿并自动按品名归类，分类与垫付方式可在对账或凭证中核对修改。
         </p>
       </div>
     </div>
@@ -716,30 +826,87 @@ async function handleImport() {
   font-size: 13px;
   color: var(--solo-text-muted, #6b7280);
 }
-.import-payment-hint {
+.import-preview-hint {
   margin-top: 10px;
-  line-height: 1.7;
+  line-height: 1.6;
 }
 .dup-text {
   color: var(--solo-warning, #f59e0b);
 }
-.payer-cell {
+.pre-opening-banner {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.5;
 }
-.category-cell {
+.pre-opening-banner-main {
+  margin: 0;
+  color: var(--solo-text-primary);
+}
+.pre-opening-banner-summary {
+  margin: 0;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+.pre-opening-guidance {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--solo-text-secondary);
+}
+.pre-opening-guidance-links {
+  display: list-item;
+}
+.pre-opening-guidance-sep {
+  margin: 0 4px;
+  color: var(--solo-text-muted);
+}
+.counterparty-cell {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  min-width: 0;
 }
-.category-hint {
-  font-size: 11px;
+.counterparty-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.counterparty-name {
+  font-weight: 500;
+  color: var(--solo-text, #1f2937);
+  word-break: break-word;
+}
+.counterparty-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--solo-text-muted, #6b7280);
+  min-width: 0;
 }
-.payer-na {
-  color: var(--solo-text-muted, #9ca3af);
+.counterparty-item {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+.counterparty-sep,
+.counterparty-invno {
+  flex-shrink: 0;
+}
+.action-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+:deep(.preview-row-dup td) {
+  opacity: 0.6;
 }
 .upload-tip {
   margin-top: 16px;

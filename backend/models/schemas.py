@@ -4,7 +4,7 @@
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import date, datetime
 from pydantic import BaseModel as PydanticBaseModel, ConfigDict, Field
-from typing import Optional, List, Literal
+from typing import Any, Optional, List, Literal
 
 
 def d2(value) -> Decimal:
@@ -151,6 +151,8 @@ class ConfirmRequest(BaseModel):
     departmentId: Optional[str] = None
     employee_id: Optional[str] = None
     employeeId: Optional[str] = None
+    bank_account_id: Optional[str] = None
+    bankAccountId: Optional[str] = None
     # 数量金额式（P1 WP-D）：confirm 时由服务端挂到勾选了数量核算的科目行上；
     # 数量×单价与金额的一致性在 _normalize_voucher_lines 校验（容差 1 分）。
     quantity: Optional[Decimal] = None
@@ -214,11 +216,13 @@ class EntryUpdateRequest(BaseModel):
     direction: Optional[Literal["income", "expense", "owner_transfer"]] = None
     category: Optional[str] = None
     billingStatus: Optional[str] = None
+    invoiceTrackingStatus: Optional[str] = None
     paymentStatus: Optional[Literal["paid", "unpaid"]] = None
     accountCode: Optional[str] = None
     accountName: Optional[str] = None
     meta: Optional[dict] = None
     payer: Optional[str] = None
+    offsetAccountCode: Optional[str] = None
     invoiceType: Optional[str] = None
     invoiceNumber: Optional[str] = None
     buyerTaxId: Optional[str] = None
@@ -246,6 +250,8 @@ class EntryUpdateRequest(BaseModel):
     # 前端弹窗确认后置 True 才允许覆盖；默认 None 由后端拦下，避免静默丢失。
     confirmRegenerateVoucher: Optional[bool] = None
     autoReverseRepost: Optional[bool] = None
+    allowBackfill: Optional[bool] = None
+    backfillReason: Optional[str] = None
 
 
 class VoucherPreviewRequest(BaseModel):
@@ -253,6 +259,7 @@ class VoucherPreviewRequest(BaseModel):
 
     payer: Optional[str] = None
     paymentStatus: Optional[Literal["paid", "unpaid"]] = None
+    offsetAccountCode: Optional[str] = None
     category: Optional[str] = None
     accountCode: Optional[str] = None
     accountName: Optional[str] = None
@@ -275,6 +282,7 @@ class VoucherLineAdjustItem(BaseModel):
     accountCode: str
     amount: Decimal
     accountName: Optional[str] = None
+    auxiliary: Optional[dict[str, Any]] = None
 
 
 class VoucherLinesAdjustRequest(BaseModel):
@@ -283,6 +291,22 @@ class VoucherLinesAdjustRequest(BaseModel):
     lines: Optional[list[VoucherLineAdjustItem]] = None
     reason: Optional[str] = None
     resetToSystem: bool = False
+
+
+class ReclassificationCreateRequest(BaseModel):
+    """科目重分类调整凭证请求（如将 1122/1221 下的支付宝余额重分类至 1012002）。"""
+
+    fromAccountCode: str
+    toAccountCode: str
+    amount: Decimal
+    occurDate: str
+    fromDirection: Literal["debit", "credit"] = "debit"
+    fromPartnerId: Optional[str] = None
+    toPartnerId: Optional[str] = None
+    fromBankAccountId: Optional[str] = None
+    toBankAccountId: Optional[str] = None
+    reason: str = ""
+    postNow: bool = True
 
 
 class JournalActionResponse(BaseModel):
