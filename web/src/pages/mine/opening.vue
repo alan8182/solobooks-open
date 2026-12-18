@@ -21,15 +21,23 @@ import { useAuthStore } from '@/stores/auth'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { copyToClipboard } from '@/utils/clipboard'
 import { reportErrorToast } from '@/utils/errorPresenter'
-import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone } from '@/utils/verificationCode'
+import { useVerificationCodeSender } from '@/composables/useVerificationCodeSender'
 import { SoloFieldHelp } from '@/components/ui'
 import {
   buildAgencyRequestCopy,
+  buildOpeningBaselineFingerprint,
   buildOpeningNextStepPlan,
+  clearOpeningBaselineExportReceipt,
   isTaxRegistrationDone,
+  loadOpeningBaselineExportReceipt,
+  requiresOpeningBaselineExport,
+  saveOpeningBaselineExportReceipt,
   shouldShowOpeningBalanceRow,
   type AgencyRequestScene,
   type OpeningAccountScope,
+  type OpeningBaselineExportFormat,
+  type OpeningBaselineExportReceipt,
   type OpeningCompletionMode,
   type OpeningNextStepAction,
 } from '@/utils/openingView'
@@ -128,7 +136,11 @@ const phone = ref('')
 const boundPhone = computed(() => String(authStore.user?.phone || phone.value || '').trim())
 const code = ref('')
 const bizId = ref('')
-const sendingCode = ref(false)
+const {
+  loading: sendingCode,
+  countdown: codeCountdown,
+  send: sendCodeRequest,
+} = useVerificationCodeSender()
 
 // 只认 posted：冲销后的凭证是审计墓碑，页面必须解锁让用户重新导入
 const isLocked = computed(() =>
@@ -154,8 +166,10 @@ const zeroStartCompleted = ref(false)
 const healthBaseline = ref<OpeningHealthBaseline | null>(null)
 const previewBaseline = ref<OpeningHealthBaseline | null>(null)
 const previewBaselineLoading = ref(false)
+const previewBaselineError = ref(false)
 const previewAiLoading = ref(false)
 const baselineDrawerVisible = ref(false)
+const baselineExportReceipt = ref<OpeningBaselineExportReceipt | null>(null)
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 let previewSeq = 0
 
@@ -200,6 +214,7 @@ function clearPreviewBaseline() {
   previewSeq += 1
   previewBaseline.value = null
   previewBaselineLoading.value = false
+  previewBaselineError.value = false
   previewAiLoading.value = false
 }
 
@@ -210,6 +225,7 @@ async function fetchPreviewBaseline() {
   }
   const seq = ++previewSeq
   previewBaselineLoading.value = true
+  previewBaselineError.value = false
   previewAiLoading.value = false
   const payload = {
     fiscal_year: fiscalYear.value,
@@ -264,7 +280,10 @@ async function fetchPreviewBaseline() {
       }
     }
   } catch {
-    // 预检为只读辅助能力，失败时不打断期初录入主流程
+    // 预检失败时记录错误态，提示用户重试（不静默放行锁账）
+    if (seq === previewSeq) {
+      previewBaselineError.value = true
+    }
   } finally {
     if (seq === previewSeq) {
       previewBaselineLoading.value = false
@@ -289,10 +308,6 @@ function openBaselineDrawer() {
   baselineDrawerVisible.value = true
 }
 
-function openPreviewBaselineDrawer() {
-  importModalVisible.value = false
-  baselineDrawerVisible.value = true
-}
 
 const showNextStepBanner = computed(() => isLocked.value || zeroStartCompleted.value)
 const hasOpeningPayroll = computed(() =>
@@ -416,6 +431,65 @@ function getAccountCategoryLabel(code: string): string {
 }
 
 const balanceItems = computed(() => items.value.filter(i => isBalanceAccount(i.account_code)))
+
+const currentBaselineFingerprint = computed(() =>
+  buildOpeningBaselineFingerprint({
+    fiscalYear: fiscalYear.value,
+    startPeriod: startPeriod.value,
+    items: balanceItems.value,
+    ytdItems: isMidYear.value ? ytdItems.value : [],
+  }),
+)
+
+const baselineExportRequired = computed(
+  () => !isLocked.value && requiresOpeningBaselineExport(previewBaseline.value),
+)
+
+const baselineExportedForCurrent = computed(() =>
+  Boolean(
+    baselineExportReceipt.value
+    && baselineExportReceipt.value.fingerprint === currentBaselineFingerprint.value,
+  ),
+)
+
+const baselineExportPending = computed(
+  () => baselineExportRequired.value && !baselineExportedForCurrent.value,
+)
+
+watch(
+  [() => authStore.currentCompanyId, fiscalYear, startPeriod, currentBaselineFingerprint],
+  ([companyId, year, period, fingerprint]) => {
+    baselineExportReceipt.value = loadOpeningBaselineExportReceipt(
+      companyId,
+      year,
+      period,
+      fingerprint,
+    )
+  },
+  { immediate: true },
+)
+
+function handleBaselineExported(format: OpeningBaselineExportFormat) {
+  if (!isBaselinePreview.value) return
+  const receipt: OpeningBaselineExportReceipt = {
+    format,
+    exportedAt: new Date().toISOString(),
+    fingerprint: currentBaselineFingerprint.value,
+    focusCount: previewBaseline.value?.counts?.focus || 0,
+  }
+  baselineExportReceipt.value = receipt
+  saveOpeningBaselineExportReceipt(
+    authStore.currentCompanyId,
+    fiscalYear.value,
+    startPeriod.value,
+    receipt,
+  )
+}
+
+function handleProceedLockFromDrawer() {
+  baselineDrawerVisible.value = false
+  openSaveModal()
+}
 
 const commonBalanceCount = computed(() =>
   balanceItems.value.filter((item) =>
@@ -1225,6 +1299,23 @@ function openSaveModal() {
     )
     return
   }
+  if (previewBaselineLoading.value && !previewBaseline.value) {
+    message.warning('正在生成期初余额排查结果，请稍候片刻再锁定期初')
+    return
+  }
+  if (previewBaselineError.value && !previewBaseline.value) {
+    message.warning('期初余额排查加载失败，正在为您重试，请待排查完成后再锁定期初')
+    void fetchPreviewBaseline()
+    return
+  }
+  if (baselineExportRequired.value && !baselineExportedForCurrent.value) {
+    importModalVisible.value = false
+    baselineDrawerVisible.value = true
+    message.warning(
+      `检测到 ${previewBaseline.value?.counts?.focus || 0} 项启用前重点关注事项，请先导出 PDF 底稿留证后再锁定期初`,
+    )
+    return
+  }
   stepUpMode.value = 'save'
   stepUpVisible.value = true
 }
@@ -1235,17 +1326,12 @@ function openResetModal() {
 }
 
 async function sendCode() {
-  sendingCode.value = true
-  try {
-    const outcome = await sendVerificationCode(
-      message,
-      boundPhone.value,
-      '当前账号尚未绑定手机号，请先前往个人设置绑定',
-    )
-    if (outcome.ok) bizId.value = outcome.bizId
-  } finally {
-    sendingCode.value = false
-  }
+  const outcome = await sendCodeRequest(
+    message,
+    boundPhone.value,
+    '当前账号尚未绑定手机号，请先前往个人设置绑定',
+  )
+  if (outcome.ok) bizId.value = outcome.bizId
 }
 
 async function confirmStepUpAction() {
@@ -1287,6 +1373,8 @@ async function confirmStepUpAction() {
       zeroStartCompleted.value = false
       baselineDrawerVisible.value = false
       healthBaseline.value = null
+      baselineExportReceipt.value = null
+      clearOpeningBaselineExportReceipt(authStore.currentCompanyId, fiscalYear.value, startPeriod.value)
       clearPreviewBaseline()
       message.success('原期初凭证已红字冲销，现在可以重新编辑或导入期初余额')
       await load()
@@ -1344,6 +1432,9 @@ async function confirmStepUpAction() {
               }))
             : undefined,
         ai_review: previewBaseline.value?.aiReview || undefined,
+        baseline_export_receipt: baselineExportedForCurrent.value
+          ? baselineExportReceipt.value
+          : undefined,
       },
       {
         headers: {
@@ -1354,6 +1445,8 @@ async function confirmStepUpAction() {
     )
     stepUpVisible.value = false
     code.value = ''
+    baselineExportReceipt.value = null
+    clearOpeningBaselineExportReceipt(authStore.currentCompanyId, fiscalYear.value, startPeriod.value)
     message.success(viewStore.isBoss ? '初始余额已确认并锁定' : '期初凭证已生成并过账锁定')
     await load()
     await Promise.all([
@@ -1447,6 +1540,7 @@ watch(
     zeroStartCompleted.value = false
     baselineDrawerVisible.value = false
     healthBaseline.value = null
+    baselineExportReceipt.value = null
     clearPreviewBaseline()
     taxRegistrationDone.value = false
     manualEntryExpanded.value = false
@@ -1553,7 +1647,7 @@ onBeforeUnmount(() => {
             v-model:value="startMonth"
             :options="monthOptions"
             :disabled="isLocked"
-            style="width: 172px"
+            style="width: 210px"
             size="medium"
           />
         </div>
@@ -1584,8 +1678,8 @@ onBeforeUnmount(() => {
           <NButton
             v-else
             size="medium"
-            :type="isBalanced && !hasOpeningYtdBlock ? 'primary' : 'default'"
-            :secondary="!isBalanced || hasOpeningYtdBlock"
+            :type="isBalanced && !hasOpeningYtdBlock && !baselineExportPending ? 'primary' : 'default'"
+            :secondary="!isBalanced || hasOpeningYtdBlock || baselineExportPending"
             :loading="saving"
             :disabled="!isBalanced"
             @click="openSaveModal"
@@ -1790,6 +1884,10 @@ onBeforeUnmount(() => {
             </template>
             确认该账套无历史科目余额并转为「从零起账」？切换后将解除导入与记账限制（系统会记录本次变更审计日志）。
           </NPopconfirm>
+          <NButton size="small" quaternary @click="router.push('/')">
+            暂时没拿到表，先去工作台看看
+            <template #icon><i class="ri-arrow-right-line" /></template>
+          </NButton>
         </div>
       </div>
     </NSpin>
@@ -1898,16 +1996,14 @@ onBeforeUnmount(() => {
             核对损益累计
           </NButton>
         </template>
-        <template v-else-if="isBalanced">
-          <span class="verdict-badge badge-balanced">
-            <i class="ri-checkbox-circle-line" />
-            {{ viewStore.isBoss ? '账已配平 · 可以确认锁定' : '借贷平衡 · 满足建账标准' }}
-          </span>
-          <NButton type="primary" size="small" :loading="saving" @click="openSaveModal">
-            <template #icon><i class="ri-shield-check-line" /></template>
-            {{ viewStore.isBoss ? '确认并锁定期初' : '生成期初凭证' }}
-          </NButton>
-        </template>
+        <span v-else-if="isBalanced && baselineExportPending" class="verdict-badge badge-warning">
+          <i class="ri-shield-check-line" />
+          {{ viewStore.isBoss ? '账已配平 · 待导出排查底稿' : '借贷平衡 · 待导出排查底稿' }}
+        </span>
+        <span v-else-if="isBalanced" class="verdict-badge badge-balanced">
+          <i class="ri-checkbox-circle-line" />
+          {{ viewStore.isBoss ? '账已配平 · 可以确认锁定' : '借贷平衡 · 满足建账标准' }}
+        </span>
         <span v-else-if="totalDebit === 0 && totalCredit === 0" class="verdict-badge badge-empty">
           <i class="ri-information-line" />
           待录入或导入期初余额
@@ -1954,7 +2050,7 @@ onBeforeUnmount(() => {
 
     <!-- 锁账前只读预检：期初余额排查卡片（紧跟试算平衡栏，锁账前先看清历史问题） -->
     <div
-      v-if="!isLocked && isBalanced && (previewBaselineLoading || previewBaseline)"
+      v-if="!isLocked && isBalanced && (previewBaselineLoading || previewBaseline || previewBaselineError)"
       class="opening-baseline-card is-preview"
       role="region"
       aria-label="期初余额排查"
@@ -1962,6 +2058,10 @@ onBeforeUnmount(() => {
       <div v-if="previewBaselineLoading && !previewBaseline" class="baseline-preview-loading">
         <NSpin size="small" />
         <span>正在核对当前导入的历史期初余额...</span>
+      </div>
+      <div v-else-if="previewBaselineError && !previewBaseline" class="baseline-preview-error">
+        <span><i class="ri-error-warning-line" /> 期初余额排查加载失败，请重试后再锁定期初</span>
+        <NButton size="small" @click="fetchPreviewBaseline">重新排查</NButton>
       </div>
       <template v-else-if="previewBaseline">
         <div class="baseline-card-left">
@@ -1983,6 +2083,18 @@ onBeforeUnmount(() => {
           <div class="baseline-card-copy">
             <div class="baseline-head-line">
               <strong class="baseline-title">期初余额排查</strong>
+              <span
+                v-if="baselineExportPending"
+                class="baseline-gate-pill is-required"
+              >
+                <i class="ri-shield-check-line" /> 需先导出底稿
+              </span>
+              <span
+                v-else-if="baselineExportedForCurrent"
+                class="baseline-gate-pill is-done"
+              >
+                <i class="ri-checkbox-circle-line" /> 已导出 PDF
+              </span>
               <template v-if="previewBaseline.status === 'ready'">
                 <span class="baseline-stats">
                   <strong v-if="previewBaseline.counts.focus > 0" class="stat-focus">
@@ -1995,11 +2107,14 @@ onBeforeUnmount(() => {
                   <span>{{ previewBaseline.counts.passed }} 项通过</span>
                 </span>
               </template>
-              <span class="baseline-meta">
-                锁账后自动留痕
-                <template v-if="previewAiLoading"> · 深度核对中...</template>
+              <span
+                v-if="!baselineExportPending || previewAiLoading || previewBaseline.aiReview?.findings?.length"
+                class="baseline-meta"
+              >
+                <template v-if="!baselineExportPending">锁账后自动留痕</template>
+                <template v-if="previewAiLoading">{{ baselineExportPending ? '深度核对中...' : ' · 深度核对中...' }}</template>
                 <template v-else-if="previewBaseline.aiReview?.findings?.length">
-                  · 补充识别 {{ previewBaseline.aiReview.findings.length }} 项
+                  {{ baselineExportPending ? `补充识别 ${previewBaseline.aiReview.findings.length} 项` : ` · 补充识别 ${previewBaseline.aiReview.findings.length} 项` }}
                 </template>
               </span>
             </div>
@@ -2012,8 +2127,12 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="baseline-card-actions">
-          <NButton size="small" @click="baselineDrawerVisible = true">
-            查看明细
+          <NButton
+            size="small"
+            :type="baselineExportPending ? 'primary' : 'default'"
+            @click="baselineDrawerVisible = true"
+          >
+            {{ baselineExportPending ? '排查并导出' : '查看明细' }}
             <template #icon><i class="ri-arrow-right-s-line" /></template>
           </NButton>
         </div>
@@ -2065,7 +2184,7 @@ onBeforeUnmount(() => {
               @click="activeTab = 'balance'"
             >
               <i class="ri-scales-3-line" />
-              <span>资产负债期初余额</span>
+              <span>资产负债期初</span>
               <span class="tab-count">{{ filledBalanceCount }} / {{ balanceItems.length }}</span>
             </button>
 
@@ -2077,7 +2196,7 @@ onBeforeUnmount(() => {
               @click="activeTab = 'ytd'"
             >
               <i class="ri-line-chart-line" />
-              <span>损益本年累计发生额（{{ ytdStartMonth }}-{{ Math.max(1, startMonthNum - 1) }}月）</span>
+              <span>损益本年累计（{{ ytdStartMonth }}-{{ Math.max(1, startMonthNum - 1) }}月）</span>
               <span class="tab-count">{{ filledYtdCount }} / {{ ytdItems.length }}</span>
             </button>
 
@@ -2691,46 +2810,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 导入弹窗内首屏：平衡后立即展示期初余额排查摘要 -->
-        <div
-          v-if="importSummary.isBalanced && (previewBaselineLoading || previewBaseline)"
-          class="import-baseline-card"
-        >
-          <div v-if="previewBaselineLoading && !previewBaseline" class="baseline-preview-loading">
-            <NSpin size="small" />
-            <span>正在核对导入的历史期初余额...</span>
-          </div>
-          <template v-else-if="previewBaseline">
-            <div class="baseline-strip-main">
-              <div class="baseline-strip-head">
-                <strong>期初余额排查</strong>
-                <span class="strip-score" :class="`tone-${baselineScoreToneOf(previewBaseline)}`">
-                  {{ previewBaseline.status === 'skipped' ? '干净起点' : `${previewBaseline.totalScore ?? '—'} 分` }}
-                </span>
-                <span class="stat-sep" aria-hidden="true">·</span>
-                <span class="strip-stat" :class="{ 'is-focus': previewBaseline.counts.focus > 0 }">
-                  {{ previewBaseline.counts.focus > 0 ? `${previewBaseline.counts.focus} 项待重点核对` : previewBaseline.levelLabel }}
-                </span>
-                <span class="baseline-meta">
-                  锁账后留痕
-                  <template v-if="previewAiLoading"> · 深度核对中...</template>
-                  <template v-else-if="previewBaseline.aiReview?.findings?.length">
-                    · 补充识别 {{ previewBaseline.aiReview.findings.length }} 项
-                  </template>
-                </span>
-              </div>
-              <p v-if="baselineFocusLineOf(previewBaseline)" class="baseline-strip-desc">
-                <span class="baseline-detail-label">主要问题：</span>{{ baselineFocusLineOf(previewBaseline) }}
-              </p>
-              <p v-else class="baseline-strip-desc">
-                {{ viewStore.isBoss ? previewBaseline.summaryBoss : previewBaseline.summaryAccounting }}
-              </p>
-            </div>
-            <NButton size="small" @click="openPreviewBaselineDrawer">
-              查看明细
-            </NButton>
-          </template>
-        </div>
 
         <div
           v-if="unmatchedRows.length > 0 || importPreviewRows.length > 0"
@@ -2913,8 +2992,8 @@ onBeforeUnmount(() => {
       <NFormItem label="短信验证码">
         <NSpace :wrap="false" style="width: 100%">
           <NInput v-model:value="code" placeholder="请输入 6 位验证码" :disabled="!boundPhone" />
-          <NButton :loading="sendingCode" :disabled="!boundPhone || sendingCode" @click="sendCode">
-            发送验证码
+          <NButton :loading="sendingCode" :disabled="!boundPhone || sendingCode || codeCountdown > 0" @click="sendCode">
+            {{ codeCountdown > 0 ? `${codeCountdown}s 后重发` : '发送验证码' }}
           </NButton>
         </NSpace>
       </NFormItem>
@@ -3074,6 +3153,13 @@ onBeforeUnmount(() => {
       :is-boss="viewStore.isBoss"
       :company-name="currentCompany?.name || ''"
       :voucher-no="voucherNo || ''"
+      :export-required="baselineExportRequired"
+      :exported-format="baselineExportedForCurrent ? baselineExportReceipt?.format || null : null"
+      :show-lock-action="isBaselinePreview && isBalanced && !hasOpeningYtdBlock"
+      :lock-action-label="viewStore.isBoss ? '下一步：确认并锁定期初' : '下一步：生成期初凭证'"
+      :lock-action-loading="saving"
+      @exported="handleBaselineExported"
+      @proceed-lock="handleProceedLockFromDrawer"
     />
     </div>
   </div>
@@ -3529,19 +3615,22 @@ onBeforeUnmount(() => {
 .sheet-tabs {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .sheet-tab-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 14px;
+  padding: 7px 12px;
   border-radius: var(--solo-radius);
   border: 1px solid transparent;
   background: var(--solo-bg-soft);
   color: var(--solo-text-secondary);
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
@@ -3556,6 +3645,8 @@ onBeforeUnmount(() => {
   border-radius: var(--solo-radius-pill);
   background: var(--solo-bg-card);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .sheet-tab-btn.active .tab-count {
   background: var(--solo-primary-glow);
@@ -4530,6 +4621,40 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.5;
   color: var(--solo-text-secondary);
+}
+.baseline-gate-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.baseline-gate-pill.is-required {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+.baseline-gate-pill.is-done {
+  color: var(--solo-income);
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+.baseline-preview-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  font-size: 13px;
+  color: var(--solo-expense);
+}
+.baseline-preview-error > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 @media (max-width: 760px) {
   .import-kpi-grid {

@@ -951,3 +951,50 @@ async def test_vat_mismatch_ignores_entries_without_vat(sessions):
 
     assert payload["count"] == 0
     assert payload["records"] == []
+
+
+@pytest.mark.asyncio
+async def test_update_draft_unchanged_date_on_backfilled_entry_stays_writable(sessions):
+    """已补记草稿在第二步改分类/摘要时保留原 occurDate 不应再次触发 PERIOD_CLOSED。"""
+    async with sessions() as session:
+        async with session.begin():
+            await _seed(session, "c-backfill-keep-date")
+            _close(session, "c-backfill-keep-date", "2026-08")
+            await session.flush()
+            entry = await create_entry(
+                session,
+                _payload(
+                    "bf-keep-1",
+                    "2026-08-15",
+                    allowBackfill=True,
+                    backfillReason="8 月票据迟到补记",
+                ),
+                company_id="c-backfill-keep-date",
+                user_id="owner",
+                request_id="req-bf-keep-1",
+                confirm=False,
+            )
+            assert entry.period_start == date(2026, 9, 1)
+
+            updated = await update_draft(
+                session,
+                entry.id,
+                {"occurDate": "2026-08-15", "category": "差旅费", "amount": "200.00"},
+                company_id="c-backfill-keep-date",
+                user_id="owner",
+                request_id="req-bf-keep-2",
+            )
+            ledger = (
+                await session.execute(
+                    select(PeriodBackfill).where(
+                        PeriodBackfill.company_id == "c-backfill-keep-date",
+                        PeriodBackfill.journal_entry_id == entry.id,
+                    )
+                )
+            ).scalar_one()
+
+    assert updated.occurred_on == date(2026, 8, 15)
+    assert updated.period_start == date(2026, 9, 1)
+    assert (updated.metadata_json or {}).get("isBackfill") is True
+    assert ledger.status == "active"
+    assert ledger.amount == Decimal("200.00")

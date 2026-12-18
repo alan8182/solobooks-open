@@ -497,3 +497,98 @@ async def test_switching_posted_non_bank_payer_to_platform_fee_deduct_reverses_a
         ("credit", "5001", "21.80"),
         ("debit", "5602015", "22.02"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_preview_matches_update_draft_when_resetting_unreconciled_invoice_draft(preview_sessions):
+    """未对账销项/进项发票草稿切回公户且清空 paymentStatus 时，预览与落账同为 1122/2241。"""
+    async with preview_sessions() as session:
+        async with session.begin():
+            await create_entry(
+                session,
+                {
+                    "id": "preview-inv-income",
+                    "direction": "income",
+                    "amount": "2450.00",
+                    "title": "发票-客户A",
+                    "buyerName": "客户A",
+                    "category": "主营业务收入",
+                    "occurDate": "2026-11-25",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "billingStatus": "has_invoice",
+                    "paymentStatus": "unpaid",
+                    "payer": "company_account",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "2450.00"}],
+                        "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "2450.00"}],
+                    },
+                },
+                company_id="c-preview-inv-reset",
+                user_id="owner",
+                request_id="req-preview-inv-in",
+                confirm=False,
+            )
+            await create_entry(
+                session,
+                {
+                    "id": "preview-inv-expense",
+                    "direction": "expense",
+                    "amount": "300.00",
+                    "title": "发票-供应商B",
+                    "merchant": "供应商B",
+                    "category": "信息技术服务费",
+                    "occurDate": "2026-11-25",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "billingStatus": "has_invoice",
+                    "payer": "boss_personal",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602015", "accountName": "管理费用-信息技术服务费", "amount": "300.00"}],
+                        "credit": [{"accountCode": "2241", "accountName": "其他应付款", "amount": "300.00"}],
+                    },
+                },
+                company_id="c-preview-inv-reset",
+                user_id="owner",
+                request_id="req-preview-inv-ex",
+                confirm=False,
+            )
+
+            preview_in = await preview_voucher_lines(
+                session,
+                "preview-inv-income",
+                company_id="c-preview-inv-reset",
+                payer="company_account",
+                payment_status="",
+            )
+            await update_draft(
+                session,
+                "preview-inv-income",
+                {"paymentStatus": None, "payer": "company_account"},
+                company_id="c-preview-inv-reset",
+                user_id="owner",
+                request_id="req-preview-inv-in-upd",
+            )
+            written_in = await _lines(session, "preview-inv-income")
+
+            preview_ex = await preview_voucher_lines(
+                session,
+                "preview-inv-expense",
+                company_id="c-preview-inv-reset",
+                payer="company_account",
+                payment_status="",
+            )
+            await update_draft(
+                session,
+                "preview-inv-expense",
+                {"paymentStatus": None, "payer": "company_account"},
+                company_id="c-preview-inv-reset",
+                user_id="owner",
+                request_id="req-preview-inv-ex-upd",
+            )
+            written_ex = await _lines(session, "preview-inv-expense")
+
+    assert _preview_pairs(preview_in) == _written_pairs(written_in)
+    assert any(line.direction == "debit" and line.account_code == "1122" for line in written_in)
+    assert _preview_pairs(preview_ex) == _written_pairs(written_ex)
+    assert any(line.direction == "credit" and line.account_code == "2241" for line in written_ex)

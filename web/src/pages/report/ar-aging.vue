@@ -39,8 +39,13 @@ interface AgingResult {
   buckets: AgingBucket[]
   groups?: AgingGroup[]
   unassigned?: AgingGroup | null
-  total: number
+  total: number | string
   count: number
+  oppositeBuckets?: AgingBucket[]
+  oppositeGroups?: AgingGroup[]
+  oppositeUnassigned?: AgingGroup | null
+  oppositeTotal?: number | string
+  oppositeCount?: number
 }
 
 const route = useRoute()
@@ -62,6 +67,15 @@ const groupedRows = computed(() => {
   if (!data.value?.groups) return []
   return data.value.unassigned ? [...data.value.groups, data.value.unassigned] : data.value.groups
 })
+
+const oppositeRows = computed(() => {
+  if (!data.value?.oppositeGroups) return []
+  return data.value.oppositeUnassigned
+    ? [...data.value.oppositeGroups, data.value.oppositeUnassigned]
+    : data.value.oppositeGroups
+})
+
+const hasOppositeBalance = computed(() => Number(data.value?.oppositeTotal || 0) > 0)
 
 function bucketAmount(group: AgingGroup, label: string) {
   return Number(group.buckets.find((bucket) => bucket.label === label)?.total || 0)
@@ -131,7 +145,11 @@ onMounted(load)
           </div>
           <div class="report-summary-item">
             <span class="report-summary-label">未收总额</span>
-            <span class="report-summary-val">{{ formatMoney(data?.total || 0) }}</span>
+            <span class="report-summary-val">{{ formatMoney(Number(data?.total || 0)) }}</span>
+          </div>
+          <div v-if="hasOppositeBalance" class="report-summary-item">
+            <span class="report-summary-label">应收贷方余额（预收）</span>
+            <span class="report-summary-val opposite-val">{{ formatMoney(Number(data?.oppositeTotal || 0)) }}</span>
           </div>
         </div>
       </NCard>
@@ -199,6 +217,76 @@ onMounted(load)
           </div>
         </NCard>
       </div>
+
+      <!-- 应收账款贷方余额（负数应收 = 实质预收/多收款，不计入客户欠款合计） -->
+      <NCard v-if="hasOppositeBalance" :bordered="false" class="report-card mb-4 opposite-card">
+        <div class="opposite-header">
+          <div class="opposite-title-wrap">
+            <h3 class="opposite-title">应收账款贷方余额（实质为前期预收 / 多收款）</h3>
+            <NTag type="warning" :bordered="false" round size="small">不计入上方未收总额</NTag>
+          </div>
+          <span class="bucket-total">
+            {{ data?.oppositeCount || 0 }} 笔，合计 {{ formatMoney(Number(data?.oppositeTotal || 0)) }}
+          </span>
+        </div>
+        <p class="opposite-desc">
+          以下款项在 1122 应收账款为贷方余额（负数），属客户提前打款或多收款，不计入上方应收欠款；后续开具销项发票时可在结账向导选择「冲前期预收」并切换对应科目核销。
+        </p>
+
+        <div v-if="groupBy === 'partner'" class="report-table-wrapper">
+          <table class="report-table">
+            <thead>
+              <tr>
+                <th>往来单位</th>
+                <th v-for="label in bucketLabels" :key="label" style="width: 110px; text-align: right;">{{ label }}</th>
+                <th style="width: 130px; text-align: right;">贷方合计</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="group in oppositeRows" :key="group.partnerId || group.partnerName" :class="{ 'unassigned-row': group.unassigned }">
+                <td>{{ group.partnerName }}</td>
+                <td v-for="label in bucketLabels" :key="label" class="amount-cell">
+                  {{ bucketAmount(group, label) ? formatMoney(bucketAmount(group, label)) : '—' }}
+                </td>
+                <td class="amount-cell opposite-amount">{{ formatMoney(Number(group.total)) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-else class="opposite-buckets">
+          <div v-for="bucket in data?.oppositeBuckets || []" :key="bucket.label" class="mb-4">
+            <div class="bucket-header">
+              <NTag :type="(bucketColors[bucket.label] || 'default') as any" :bordered="false" round size="small">
+                {{ bucket.label }}
+              </NTag>
+              <span class="bucket-total">{{ bucket.count }} 笔，合计 {{ formatMoney(bucket.total) }}</span>
+            </div>
+            <div class="report-table-wrapper">
+              <table class="report-table">
+                <thead>
+                  <tr>
+                    <th class="col-date">日期</th>
+                    <th class="col-title">摘要</th>
+                    <th class="col-dir">方向</th>
+                    <th class="col-amount">金额</th>
+                    <th class="col-days">天数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(item, idx) in bucket.items" :key="idx">
+                    <td>{{ formatDate(item.date) }}</td>
+                    <td>{{ item.title }}</td>
+                    <td>{{ item.direction }}</td>
+                    <td class="amount-cell">{{ formatMoney(item.amount) }}</td>
+                    <td class="col-days">{{ item.days }}天</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </NCard>
     </NSpin>
   </div>
 </template>
@@ -226,4 +314,11 @@ onMounted(load)
 .balance { font-weight: 700; color: var(--solo-primary); }
 .unassigned-row td { color: var(--solo-text-muted); font-style: italic; }
 .group-hint { display: flex; align-items: center; gap: 6px; margin: 12px 0 0; font-size: 12px; color: var(--solo-text-muted); }
+.opposite-card { border-top: 2px solid var(--solo-border); }
+.opposite-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.opposite-title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.opposite-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--solo-text-primary); }
+.opposite-desc { margin: 0 0 12px; font-size: 12px; color: var(--solo-text-secondary); }
+.opposite-amount, .opposite-val { font-weight: 700; color: var(--solo-text-secondary); }
+.opposite-buckets { margin-top: 8px; }
 </style>

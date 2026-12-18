@@ -786,6 +786,12 @@
         "direction": "debit",
         "parentCode": "5401"
       },
+      "5401003": {
+        "name": "主营业务成本-服务交付",
+        "type": "成本",
+        "direction": "debit",
+        "parentCode": "5401"
+      },
       "5402": {
         "name": "其他业务成本",
         "type": "费用",

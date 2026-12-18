@@ -114,9 +114,15 @@ CATEGORY_TO_ACCOUNT = {
         "accountType": "损益-成本",
         "defaultCounterparty": "1002"
     },
+    "主营业务成本": {
+        "accountCode": "5401003",
+        "accountName": "主营业务成本-服务交付",
+        "accountType": "损益-成本",
+        "defaultCounterparty": "1002"
+    },
     "服务外包成本": {
-        "accountCode": "5401002",
-        "accountName": "主营业务成本-生产",
+        "accountCode": "5401003",
+        "accountName": "主营业务成本-服务交付",
         "accountType": "损益-成本",
         "defaultCounterparty": "1002"
     },
@@ -544,6 +550,13 @@ CATEGORY_TO_ACCOUNT = {
         "accountType": "资产",
         "defaultCounterparty": "1002"
     },
+    "收回客户欠款": {
+        # 客户归还前期应收欠款或已开票货款，贷记 1122 应收账款，不重复确认收入
+        "accountCode": "1122",
+        "accountName": "应收账款",
+        "accountType": "资产",
+        "defaultCounterparty": "1002"
+    },
     "股东垫付报销": {
         "accountCode": "2241",
         "accountName": "其他应付款",
@@ -621,12 +634,32 @@ from services.vat_service import (
 )
 
 PREPAID_OFFSET_ACCOUNT_CODES = ("1123", "122199", "2202", "2203")
+PREPAID_OFFSET_ACCOUNT_PREFIXES = PREPAID_OFFSET_ACCOUNT_CODES
 PREPAID_OFFSET_ACCOUNT_NAMES = {
     "1123": "预付账款",
     "122199": "其他应收款-其他往来",
     "2202": "应付账款",
     "2203": "预收账款",
 }
+ADVANCE_OFFSET_ACCOUNT_CODES = ("2203", "1122", "2241")
+ADVANCE_OFFSET_ACCOUNT_PREFIXES = ADVANCE_OFFSET_ACCOUNT_CODES
+ADVANCE_OFFSET_ACCOUNT_NAMES = {
+    "2203": "预收账款",
+    "1122": "应收账款",
+    "2241": "其他应付款",
+}
+
+
+def is_valid_prepaid_offset_code(code: Any) -> bool:
+    """是否为预存扣款允许冲减的往来科目或其子科目。"""
+    raw = str(code or "").strip()
+    return bool(raw and raw.isdigit() and raw.startswith(PREPAID_OFFSET_ACCOUNT_PREFIXES))
+
+
+def is_valid_advance_offset_code(code: Any) -> bool:
+    """是否为冲前期预收允许冲减的往来科目或其子科目（含期初负应收 1122* / 2241*）。"""
+    raw = str(code or "").strip()
+    return bool(raw and raw.isdigit() and raw.startswith(ADVANCE_OFFSET_ACCOUNT_PREFIXES))
 
 # 未知分类兜底：支出落"管理费用-其他"，收入必须落收入科目。
 # 历史缺陷：收入分类没命中映射时会落到 5602999，把收入记成负的费用。
@@ -662,6 +695,7 @@ CATEGORY_ALIASES: set[str] = {
     "房租物业",
     "通讯费",
     "设备采购",
+    "服务外包成本",
 }
 
 # 内部自动核销/结算分类：由对账或工资模块专用，不放入通用记账/发票 OCR Prompt 候选
@@ -704,6 +738,7 @@ CATEGORY_GROUPS: dict[str, str] = {
     "社保公积金": "员工成本",
     "个税代缴": "员工成本",
     # 费用支出（日常管理与经营）
+    "主营业务成本": "费用支出",
     "差旅费": "费用支出",
     "办公费": "费用支出",
     "业务招待费": "费用支出",
@@ -756,6 +791,7 @@ CATEGORY_GROUPS: dict[str, str] = {
     "其他应付款": "采购与往来",
     "往来款": "采购与往来",
     "往来退款": "采购与往来",
+    "收回客户欠款": "采购与往来",
     "税费缴纳": "采购与往来",
     "所得税费用": "采购与往来",
     # 资本与股东往来
@@ -784,6 +820,7 @@ _CATEGORY_DIRECTION_OVERRIDES: dict[str, str] = {
     "盘盈收益": "income",
     "利息收入": "income",
     "往来退款": "income",
+    "收回客户欠款": "income",
     "股东投入": "owner_transfer",
     "资本公积": "owner_transfer",
     "股东垫付": "owner_transfer",
@@ -801,6 +838,7 @@ _CATEGORY_DIRECTION_OVERRIDES: dict[str, str] = {
 }
 
 CATEGORY_PROMPT_HINTS: dict[str, str] = {
+    "主营业务成本": "直接用于客户订单交付的外采服务、分包费，或知产/企服代理公司为客户办理案件缴纳的商标/专利注册官费等直接交付成本（5401003）",
     "工资发放": "必须走工资模块按流水核销，不得直接记费用",
     "社保公积金": "已计提时走工资模块缴纳",
     "个税代缴": "代扣代缴员工个税，走工资模块按流水核销应交个人所得税，不得记所得税费用",
@@ -815,6 +853,7 @@ CATEGORY_PROMPT_HINTS: dict[str, str] = {
     "汇兑损益": "外币结算或结汇汇率差",
     "往来款": "支出记其他应收款-待收款项、收入记其他应付款",
     "往来退款": "前期暂付款的退回，冲减往来，不算收入",
+    "收回客户欠款": "收回客户前期或已开票的应收欠款，贷记 1122 应收账款，不重复确认收入",
 }
 
 _OCR_VAT_RATE_BY_CATEGORY: dict[str, str] = {
@@ -1180,16 +1219,17 @@ def get_voucher_hint(
     elif payer == "prepaid_deduct":
         if direction == "expense":
             raw_offset = str(offset_account_code or "").strip()
-            if raw_offset and raw_offset not in PREPAID_OFFSET_ACCOUNT_CODES:
+            if raw_offset and not is_valid_prepaid_offset_code(raw_offset):
                 raise AccountingError(
                     "INVALID_OFFSET_ACCOUNT",
-                    f"预存扣款不支持冲减科目 {raw_offset}，仅支持 {', '.join(PREPAID_OFFSET_ACCOUNT_CODES)}",
+                    f"预存扣款不支持冲减科目 {raw_offset}，仅支持 {', '.join(PREPAID_OFFSET_ACCOUNT_CODES)} 及其子科目",
                     422,
                 )
             counterparty = raw_offset or "1123"
             payable_name = (
                 COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName")
-                or PREPAID_OFFSET_ACCOUNT_NAMES.get(counterparty, "预付账款")
+                or PREPAID_OFFSET_ACCOUNT_NAMES.get(counterparty)
+                or PREPAID_OFFSET_ACCOUNT_NAMES.get(counterparty[:4], "预付账款")
             )
         else:
             counterparty = acct.get("defaultCounterparty", "1002")
@@ -1203,8 +1243,19 @@ def get_voucher_hint(
             payable_name = COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName", "银行存款")
     elif payer == "advance_offset":
         if direction == "income":
-            counterparty = "2203"
-            payable_name = "预收账款"
+            raw_offset = str(offset_account_code or "").strip()
+            if raw_offset and not is_valid_advance_offset_code(raw_offset):
+                raise AccountingError(
+                    "INVALID_OFFSET_ACCOUNT",
+                    f"冲前期预收不支持冲减科目 {raw_offset}，仅支持 {', '.join(ADVANCE_OFFSET_ACCOUNT_CODES)} 及其子科目",
+                    422,
+                )
+            counterparty = raw_offset or "2203"
+            payable_name = (
+                COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName")
+                or ADVANCE_OFFSET_ACCOUNT_NAMES.get(counterparty)
+                or ADVANCE_OFFSET_ACCOUNT_NAMES.get(counterparty[:4], "预收账款")
+            )
         else:
             counterparty = acct.get("defaultCounterparty", "1002")
             payable_name = COUNTERPARTY_ACCOUNTS.get(counterparty, {}).get("accountName", "银行存款")

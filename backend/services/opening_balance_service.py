@@ -36,7 +36,7 @@ _RESCUE_LINE_LIMIT = 10
 # 枚举永远追不上 COA 新增明细（5602016 单位社保就曾漏掉，导致试算平衡把
 # 损益科目当资产科目合计）。
 EXPENSE_REVENUE_CODES = frozenset([
-    "5001", "5051", "5111", "5301", "5401", "5401001", "5401002", "5402", "5403",
+    "5001", "5051", "5111", "5301", "5401", "5401001", "5401002", "5401003", "5402", "5403",
     "5601", "5601001", "5601006", "5601011", "5601015", "5601016",
     "5602", "5602001", "5602002", "5602004", "5602005", "5602006", "5602007",
     "5602011", "5602013", "5602014", "5602015", "5602016", "5602017", "5602999",
@@ -1044,6 +1044,27 @@ def _ytd_profit_consistency(
     }
 
 
+def _sanitize_baseline_export_receipt(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """清洗锁账前期初排查底稿导出回执，仅作凭证 metadata 审计留痕。"""
+    if not isinstance(raw, dict):
+        return None
+    fmt = str(raw.get("format") or "").strip().lower()
+    if fmt not in ("image", "pdf"):
+        return None
+    exported_at = str(raw.get("exportedAt") or raw.get("exported_at") or "").strip()[:40]
+    fingerprint = str(raw.get("fingerprint") or "").strip()[:80]
+    try:
+        focus_count = max(0, int(raw.get("focusCount") or raw.get("focus_count") or 0))
+    except (TypeError, ValueError):
+        focus_count = 0
+    return {
+        "format": fmt,
+        "exportedAt": exported_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        **({"fingerprint": fingerprint} if fingerprint else {}),
+        "focusCount": focus_count,
+    }
+
+
 async def save_opening_balances(
     company_id: str,
     fiscal_year: int,
@@ -1062,6 +1083,7 @@ async def save_opening_balances(
     trial_balance_columns: dict[str, str] | None = None,
     bank_accounts: list[dict[str, Any]] | None = None,
     cached_ai_review: dict[str, Any] | None = None,
+    baseline_export_receipt: dict[str, Any] | None = None,
     session: AsyncSession | None = None,
 ) -> dict[str, Any]:
     if session is None:
@@ -1083,6 +1105,7 @@ async def save_opening_balances(
                 trial_balance_columns=trial_balance_columns,
                 bank_accounts=bank_accounts,
                 cached_ai_review=cached_ai_review,
+                baseline_export_receipt=baseline_export_receipt,
                 session=owned_session,
             )
     await require_role(session, company_id, user_id, POSTING_ROLES)
@@ -1469,6 +1492,11 @@ async def save_opening_balances(
             **({"trialBalanceRows": trial_balance_payload} if trial_balance_payload else {}),
             **({"trialBalanceColumns": trial_balance_columns} if trial_balance_columns else {}),
             **({"healthBaseline": health_baseline} if health_baseline else {}),
+            **(
+                {"baselineExportReceipt": clean_export_receipt}
+                if (clean_export_receipt := _sanitize_baseline_export_receipt(baseline_export_receipt))
+                else {}
+            ),
         },
         company_id=company_id,
         user_id=user_id,

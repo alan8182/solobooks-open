@@ -73,7 +73,7 @@ def serialize_action(row: AgentAction) -> Dict[str, Any]:
 
 def _is_closing_repair(action_type: str, evidence: Dict[str, Any] | None) -> bool:
     evidence = evidence or {}
-    if action_type in {"propose_match", "propose_accrual"}:
+    if action_type in {"propose_match", "propose_accrual", "propose_closing_bundle"}:
         return True
     # Bank-statement voucher drafts remain usable as ordinary daily bookkeeping.
     # Only actions explicitly created by the old closing flow or bound to a
@@ -105,11 +105,12 @@ async def create_action(
         "propose_manual_voucher",
         "propose_match",
         "propose_accrual",
+        "propose_closing_bundle",
         "propose_company_setup",
     ):
         raise ValueError(f"unsupported action_type: {action_type}")
-    if action_type == "propose_vouchers" and not _batch_items(payload):
-        raise ValueError("propose_vouchers payload items is empty")
+    if action_type in ("propose_vouchers", "propose_closing_bundle") and not _batch_items(payload):
+        raise ValueError(f"{action_type} payload items is empty")
     if action_type == "propose_manual_voucher":
         lines = payload.get("lines")
         if not isinstance(lines, list) or len(lines) < 2:
@@ -256,6 +257,10 @@ async def approve_action(
     stale_action_snapshot: Dict[str, Any] | None = None
     result: Dict[str, Any] = {}
     archive_plan: Optional[Dict[str, Any]] = None
+    bundle_indexed_results: Dict[int, Dict[str, Any]] = {}
+    bundle_deferred_payroll: List[tuple[int, Dict[str, Any]]] = []
+    bundle_total_count = 0
+    action_snapshot: Dict[str, Any] = {}
 
     # 先在独立的短事务里校验角色/确保租户存在，提交释放 SQLite 写锁；
     # 否则后续 propose_company_setup 调用 create_company()（独立 aiosqlite 连接）会自死锁。
@@ -272,7 +277,7 @@ async def approve_action(
 
             needed_roles = (
                 POSTING_ROLES
-                if pre_row.action_type in ("propose_match", "propose_accrual")
+                if pre_row.action_type in ("propose_match", "propose_accrual", "propose_closing_bundle")
                 else WRITE_ROLES
             )
             await require_role(perm_session, company_id, user_id, needed_roles)
@@ -345,6 +350,25 @@ async def approve_action(
                 status_code=422,
                 detail="结账修复动作只能按系统快照执行，不能修改金额、日期或科目字段",
             )
+        elif row.action_type == "propose_closing_bundle" and edit_map:
+            raise HTTPException(
+                status_code=422,
+                detail="结账修复包不支持直接修改金额、日期或分录，请取消勾选对应行或让 AI 重新起草",
+            )
+        elif row.action_type == "propose_closing_bundle":
+            bundle_items = _batch_items(row.payload or {})
+            bundle_total_count = len(bundle_items)
+            bundle_indexed_results, bundle_deferred_payroll = await _approve_closing_bundle_phase1(
+                session,
+                row,
+                bundle_items,
+                user_id=user_id,
+                company_id=company_id,
+                exclude_set=exclude_set,
+                allow_backfill=allow_backfill,
+                backfill_reason=backfill_reason,
+            )
+            result = _build_closing_bundle_result(bundle_indexed_results, bundle_total_count)
         elif row.action_type == "propose_manual_voucher" and edit_map:
             raise HTTPException(
                 status_code=422,
@@ -569,6 +593,29 @@ async def approve_action(
         )
         raise stale_error
 
+    if bundle_deferred_payroll:
+        # Phase 1 事务已提交并释放 SQLite 写锁；现在顺序执行依赖独立 get_conn() 的工资操作。
+        await _execute_closing_bundle_phase2_payroll(
+            action_id=action_id,
+            company_id=company_id,
+            user_id=user_id,
+            deferred_ops=bundle_deferred_payroll,
+            indexed_results=bundle_indexed_results,
+            allow_backfill=allow_backfill,
+        )
+        result = _build_closing_bundle_result(bundle_indexed_results, bundle_total_count)
+        async with session_scope() as finalize_session:
+            action_row = (
+                await finalize_session.execute(
+                    select(AgentAction).where(
+                        AgentAction.id == action_id, AgentAction.company_id == company_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if action_row is not None:
+                action_row.result = result
+        action_snapshot["result"] = result
+
     for update in profile_updates:
         try:
             from agent.memory import record_category_correction
@@ -612,7 +659,11 @@ async def reject_action(
 
         from services.accounting_core_service import POSTING_ROLES, WRITE_ROLES, require_role
 
-        needed_roles = POSTING_ROLES if row.action_type in ("propose_match", "propose_accrual") else WRITE_ROLES
+        needed_roles = (
+            POSTING_ROLES
+            if row.action_type in ("propose_match", "propose_accrual", "propose_closing_bundle")
+            else WRITE_ROLES
+        )
         await require_role(session, company_id, user_id, needed_roles)
         row.status = "rejected"
         row.resolved_at = _now()
@@ -938,3 +989,253 @@ async def _book_voucher_payload(
         "category": payload.get("category"),
         "title": payload.get("title"),
     }
+
+
+def _bundle_error_item(index: int, item: Dict[str, Any], exc: Exception) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "index": index,
+        "op": item.get("op"),
+        "statementId": item.get("statementId"),
+        "status": "failed",
+    }
+    if isinstance(exc, HTTPException):
+        out["error"] = exc.detail
+    elif isinstance(exc, AccountingError):
+        out["error"] = exc.message
+        out["code"] = exc.code
+        out["context"] = exc.context
+    else:
+        out["error"] = str(exc)
+    return out
+
+
+def _build_closing_bundle_result(
+    indexed_results: Dict[int, Dict[str, Any]],
+    total_count: int,
+) -> Dict[str, Any]:
+    ordered = [indexed_results[i] for i in range(total_count) if i in indexed_results]
+    return {
+        "items": ordered,
+        "appliedCount": sum(1 for item in ordered if item.get("status") == "applied"),
+        "excludedCount": sum(1 for item in ordered if item.get("status") == "excluded"),
+        "failedCount": sum(1 for item in ordered if item.get("status") == "failed"),
+    }
+
+
+async def _approve_closing_bundle_phase1(
+    session,
+    row: AgentAction,
+    items: List[Dict[str, Any]],
+    *,
+    user_id: str,
+    company_id: str,
+    exclude_set: set,
+    allow_backfill: bool = False,
+    backfill_reason: Optional[str] = None,
+) -> tuple[Dict[int, Dict[str, Any]], List[tuple[int, Dict[str, Any]]]]:
+    """阶段一（持账期写锁事务内）：执行 match_statement 与 classify_statement_with_partner。"""
+    from services.accounting_core_service import create_entry, ensure_tenant
+    from services.bank_settlement_service import confirm_statement_match
+
+    indexed_results: Dict[int, Dict[str, Any]] = {}
+    deferred_payroll: List[tuple[int, Dict[str, Any]]] = []
+
+    for index, item in enumerate(items):
+        op = str(item.get("op") or "")
+        sid = str(item.get("statementId") or "")
+        if index in exclude_set:
+            indexed_results[index] = {
+                "index": index,
+                "op": op,
+                "statementId": sid,
+                "status": "excluded",
+            }
+            continue
+
+        if op in ("payroll_supplement_and_pay", "payroll_settle_record"):
+            deferred_payroll.append((index, item))
+            indexed_results[index] = {
+                "index": index,
+                "op": op,
+                "statementId": sid,
+                "status": "pending_payroll",
+            }
+            continue
+
+        try:
+            async with session.begin_nested():
+                if op == "match_statement":
+                    match_res = await confirm_statement_match(
+                        session,
+                        company_id=company_id,
+                        user_id=user_id,
+                        statement_id=sid,
+                        entry_ids=list(item.get("entryIds") or []),
+                        request_id=f"agent-action-{row.id}-{index}",
+                        allow_backfill=allow_backfill,
+                        backfill_reason=backfill_reason,
+                    )
+                    indexed_results[index] = {
+                        "index": index,
+                        "op": op,
+                        "statementId": sid,
+                        "status": "applied",
+                        "match": match_res,
+                    }
+                elif op == "classify_statement_with_partner":
+                    direction = str(item.get("direction") or "")
+                    if direction not in ("income", "expense", "owner_transfer"):
+                        raise HTTPException(status_code=422, detail=f"无效的收支方向：{direction!r}")
+                    category = str(item.get("category") or "").strip()
+                    amount_val = item.get("amount")
+                    vat = compute_vat(amount_val, category, direction)
+                    if direction == "income" and is_vat_sales_entry(category):
+                        try:
+                            vat_config = await get_vat_config_from_session(session, company_id)
+                        except ValueError as exc:
+                            raise HTTPException(status_code=422, detail=str(exc)) from exc
+                        net_amount, tax_amount = split_income_vat(amount_val, vat_config.rate)
+                        vat = {
+                            "vatRate": vat_config.rate,
+                            "vatAmount": tax_amount,
+                            "amountExcludingTax": net_amount,
+                            "vatExempt": False,
+                        }
+                    voucher_payload: Dict[str, Any] = {
+                        "id": new_id(),
+                        "direction": direction,
+                        "amount": amount_val,
+                        "title": str(item.get("title") or ""),
+                        "category": category,
+                        "payer": "company_account",
+                        "occurDate": str(item.get("date") or ""),
+                        "paymentDate": str(item.get("date") or ""),
+                        "source": "bank_import",
+                        "sourceType": "bank_statement",
+                        "linkedStatementId": sid,
+                        "billingStatus": "reconciled",
+                        "vatRate": vat.get("vatRate"),
+                        "vatAmount": vat.get("vatAmount"),
+                        "vatSeparated": bool(direction == "income" and is_vat_sales_entry(category)),
+                        "amountExcludingTax": vat.get("amountExcludingTax"),
+                        "taxDeductible": is_tax_deductible(
+                            category, direction, billing_status="reconciled", has_invoice_number=False
+                        ),
+                        "riskTags": get_risk_tags(category, direction),
+                    }
+                    if item.get("accountCode"):
+                        voucher_payload["accountCode"] = str(item["accountCode"])
+                    if item.get("counterparty"):
+                        voucher_payload["counterparty"] = str(item["counterparty"])
+                    if item.get("bankAccountId"):
+                        voucher_payload["bankAccountId"] = str(item["bankAccountId"])
+                    effective_pid = item.get("partnerId") or item.get("offsetPartnerId")
+                    if effective_pid:
+                        voucher_payload["partnerId"] = str(effective_pid)
+                    if item.get("offsetPartnerId"):
+                        voucher_payload["offsetPartnerId"] = str(item["offsetPartnerId"])
+                    if allow_backfill:
+                        voucher_payload["allowBackfill"] = True
+                        voucher_payload["backfillReason"] = backfill_reason or ""
+
+                    await ensure_tenant(session, company_id, user_id)
+                    entry = await create_entry(
+                        session,
+                        voucher_payload,
+                        company_id=company_id,
+                        user_id=user_id,
+                        request_id=f"agent-action-{row.id}-{index}",
+                        confirm=True,
+                    )
+                    bank_match = await confirm_statement_match(
+                        session,
+                        company_id=company_id,
+                        user_id=user_id,
+                        statement_id=sid,
+                        entry_ids=[entry.id],
+                        request_id=f"agent-action-{row.id}-{index}-bank-match",
+                        allow_backfill=allow_backfill,
+                        backfill_reason=backfill_reason,
+                    )
+                    indexed_results[index] = {
+                        "index": index,
+                        "op": op,
+                        "statementId": sid,
+                        "status": "applied",
+                        "entryId": entry.id,
+                        "voucherStatus": entry.status,
+                        "voucherRef": entry.voucher_no,
+                        "category": category,
+                        "bankMatch": bank_match,
+                    }
+                else:
+                    raise HTTPException(status_code=422, detail=f"不支持的修复包操作类型：{op!r}")
+        except (HTTPException, AccountingError, Exception) as exc:
+            if not isinstance(exc, (HTTPException, AccountingError)):
+                logger.exception("closing bundle phase1 item %s (%s) failed", index, op)
+            indexed_results[index] = _bundle_error_item(index, item, exc)
+
+    return indexed_results, deferred_payroll
+
+
+async def _execute_closing_bundle_phase2_payroll(
+    *,
+    action_id: str,
+    company_id: str,
+    user_id: str,
+    deferred_ops: List[tuple[int, Dict[str, Any]]],
+    indexed_results: Dict[int, Dict[str, Any]],
+    allow_backfill: bool = False,
+) -> None:
+    """阶段二（写锁释放后）：顺序执行依赖独立 get_conn() 的工资补提/核销操作。"""
+    import services.salary_service as salary_service
+
+    for index, item in deferred_ops:
+        op = str(item.get("op") or "")
+        sid = str(item.get("statementId") or "")
+        try:
+            if op == "payroll_supplement_and_pay":
+                res = await salary_service.supplement_salary_from_statement(
+                    company_id,
+                    user_id,
+                    sid,
+                    request_id=f"agent-action-{action_id}-{index}",
+                    employee_name=item.get("employeeName"),
+                    reason=item.get("reason"),
+                    allow_backfill=allow_backfill,
+                )
+            elif op == "payroll_settle_record":
+                stmt_ids = list(item.get("statementIds") or ([sid] if sid else []))
+                res = await salary_service.apply_salary_payment_from_statement(
+                    company_id,
+                    user_id,
+                    str(item.get("salaryMonth") or ""),
+                    sid,
+                    request_id=f"agent-action-{action_id}-{index}",
+                    record_id=str(item.get("recordId") or ""),
+                    statement_ids=stmt_ids,
+                )
+            else:
+                raise ValueError(f"不支持的工资阶段操作：{op!r}")
+
+            if res.get("linked") is False:
+                indexed_results[index] = {
+                    "index": index,
+                    "op": op,
+                    "statementId": sid,
+                    "status": "failed",
+                    "error": str(res.get("linkError") or "工资发放核销流水失败"),
+                    "salary": res,
+                }
+            else:
+                indexed_results[index] = {
+                    "index": index,
+                    "op": op,
+                    "statementId": sid,
+                    "status": "applied",
+                    "salary": res,
+                }
+        except (HTTPException, AccountingError, Exception) as exc:
+            if not isinstance(exc, (HTTPException, AccountingError)):
+                logger.exception("closing bundle phase2 item %s (%s) failed", index, op)
+            indexed_results[index] = _bundle_error_item(index, item, exc)

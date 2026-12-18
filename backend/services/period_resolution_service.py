@@ -235,3 +235,68 @@ async def resolve_posting_period(
         cross_year=cross_year,
         reason=reason,
     )
+
+
+async def preview_closed_period_backfill(
+    session: AsyncSession,
+    company_id: str,
+    business_date: Any,
+) -> dict[str, Any]:
+    """只读预判业务日期是否落在已关账期间，以及自动补记的目标开放期。"""
+    occurred_on = _as_date(business_date)
+    try:
+        resolution = await resolve_posting_period(
+            session,
+            company_id,
+            occurred_on,
+            allow_backfill=True,
+            allow_cross_year=True,
+        )
+    except AccountingError as exc:
+        if exc.code == BACKFILL_NO_OPEN_PERIOD:
+            return {
+                "is_closed_period": True,
+                "closed_period": occurred_on.strftime("%Y-%m"),
+                "target_period": None,
+                "cross_quarter": False,
+                "cross_year": False,
+                "blocked": True,
+                "block_reason": "没有可用的未关账期间，无法补记，请先反结账后再导入",
+            }
+        raise
+
+    if not resolution.is_backfill:
+        return {
+            "is_closed_period": False,
+            "closed_period": "",
+            "target_period": None,
+            "cross_quarter": False,
+            "cross_year": False,
+            "blocked": False,
+            "block_reason": "",
+        }
+
+    if resolution.cross_year:
+        return {
+            "is_closed_period": True,
+            "closed_period": resolution.business_period.strftime("%Y-%m"),
+            "target_period": None,
+            "cross_quarter": True,
+            "cross_year": True,
+            "blocked": True,
+            "block_reason": (
+                f"单据日期 {resolution.business_date.isoformat()} 属于 {resolution.business_period.year} 年，"
+                "系统不支持跨年自动补记，请由财税人员按以前年度应扣未扣支出专项申报"
+                "（追补期 5 年）或先处理年结前调整"
+            ),
+        }
+
+    return {
+        "is_closed_period": True,
+        "closed_period": resolution.business_period.strftime("%Y-%m"),
+        "target_period": resolution.posting_period.strftime("%Y-%m"),
+        "cross_quarter": resolution.cross_quarter,
+        "cross_year": False,
+        "blocked": False,
+        "block_reason": "",
+    }

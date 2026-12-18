@@ -124,9 +124,7 @@ function pickIncorporationMonth() {
       class="book-start-preview"
     >
       <i class="ri-information-line" aria-hidden="true" />
-      <div>
-        <p v-for="line in previewLines" :key="line">{{ line }}</p>
-      </div>
+      <p>{{ previewLines.join('') }}</p>
     </div>
   </div>
 </template>
@@ -213,9 +211,6 @@ function pickIncorporationMonth() {
 
 .book-start-preview p {
   margin: 0;
-}
-
-.book-start-preview p + p {
-  margin-top: 2px;
+  min-width: 0;
 }
 </style>

@@ -407,7 +407,7 @@ async def test_telecom_carrier_matches_communication_fee_and_not_water_electric(
 
 
 async def test_industry_cost_keywords_skip_consult_shortcut_and_inject_prompt(monkeypatch):
-    """知产/商务服务业外采同行商标代理发票不被咨询费短路，且 AI 提示词携带行业成本口诀可落入服务外包成本。"""
+    """知产/商务服务业外采同行商标代理发票不被咨询费短路，且 AI 提示词携带行业成本口诀可落入主营业务成本。"""
     # 普通企业无行业外采关键词时仍命中咨询费确定性规则
     assert (
         match_category_by_item("*经纪代理服务*商标代理咨询费", "expense")
@@ -431,7 +431,7 @@ async def test_industry_cost_keywords_skip_consult_shortcut_and_inject_prompt(mo
             "industryName": "商务服务业",
             "industryCode": "ind___12_02",
             "costKeywords": ["商标", "专利", "知识产权", "代理服务"],
-            "classificationPrompt": "本公司主营商务/知识产权代理，向同行采购的商标、专利外采服务优先归入「服务外包成本」。",
+            "classificationPrompt": "本公司主营商务/知识产权代理，向同行采购的商标、专利外采服务优先归入「主营业务成本」。",
         }
 
     captured: dict[str, str] = {}
@@ -440,7 +440,7 @@ async def test_industry_cost_keywords_skip_consult_shortcut_and_inject_prompt(mo
         captured["prompt"] = user_prompt
         return {
             "direction": "expense",
-            "category": "服务外包成本",
+            "category": "主营业务成本",
             "reason": "商务服务业外采同行商标代理属于直接交付成本",
         }
 
@@ -456,6 +456,66 @@ async def test_industry_cost_keywords_skip_consult_shortcut_and_inject_prompt(mo
         "海口中旗红知识产权有限公司",
         company_id="co-zhongqihong",
     )
-    assert res["category"] == "服务外包成本"
+    assert res["category"] == "主营业务成本"
     assert "商务服务业" in captured["prompt"]
-    assert "服务外包成本" in captured["prompt"]
+    assert "主营业务成本" in captured["prompt"]
+    assert "服务外包成本" not in captured["prompt"]
+
+
+async def test_ip_agency_official_fee_skips_admin_shortcut_and_includes_official_fee_prompt(monkeypatch):
+    """知产行业模板覆盖商标局/专利局注册官费，classify_invoice 注入官费口诀并推荐主营业务成本。"""
+    from services import industry_template_service
+
+    seed_items = industry_template_service._load_seed_items()
+    biz_service = next(item for item in seed_items if item.get("code") == "ind___12_02")
+    cost_keywords = biz_service["config"]["costKeywords"]
+    assert "官费" in cost_keywords
+    assert "商标局" in cost_keywords
+    assert "注册官费" in biz_service["config"]["classificationPrompt"]
+    assert "主营业务成本" in biz_service["config"]["classificationPrompt"]
+
+    assert (
+        match_category_by_item(
+            "受理商标注册费",
+            "expense",
+            seller_name="国家知识产权局商标局",
+            industry_cost_keywords=cost_keywords,
+        )
+        is None
+    )
+
+    async def fake_guide(company_id: str):
+        return {
+            "industryName": biz_service["name"],
+            "industryCode": biz_service["code"],
+            "costKeywords": cost_keywords,
+            "classificationPrompt": biz_service["config"]["classificationPrompt"],
+        }
+
+    captured: dict[str, str] = {}
+
+    def fake_llm(system_prompt: str, user_prompt: str, **kwargs):
+        captured["prompt"] = user_prompt
+        return {
+            "direction": "expense",
+            "category": "主营业务成本",
+            "reason": "知识产权代理公司缴纳商标注册官费属于直接交付成本",
+        }
+
+    monkeypatch.setattr(industry_template_service, "get_company_classification_guide", fake_guide)
+    monkeypatch.setattr(invoice_service, "safe_chat_text_json", fake_llm)
+
+    res = await invoice_service.classify_invoice(
+        _expense_row(
+            seller_name="国家知识产权局商标局",
+            buyer_name="海口中旗红知识产权有限公司",
+            item_name="受理商标注册费",
+        ),
+        "海口中旗红知识产权有限公司",
+        company_id="co-zhongqihong",
+    )
+    assert res["category"] == "主营业务成本"
+    assert "商务服务业" in captured["prompt"]
+    assert "注册官费" in captured["prompt"]
+    assert "国家知识产权局商标局" in captured["prompt"]
+    assert "服务外包成本" not in captured["prompt"]

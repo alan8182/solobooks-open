@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -15,11 +16,11 @@ from datetime import date
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import bindparam, delete as sa_delete, inspect as sa_inspect, select, text, update as sa_update
+from sqlalchemy import bindparam, delete as sa_delete, inspect as sa_inspect, or_, select, text, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services.database import get_conn
@@ -142,6 +143,46 @@ PAYROLL_TAX_KEYWORDS = (
 def is_salary_payment_description(description: str) -> bool:
     text = str(description or "")
     return any(keyword in text for keyword in SALARY_PAYMENT_KEYWORDS)
+
+
+EMPLOYEE_COMPENSATION_KEYWORDS = (
+    "提成", "绩效", "业绩奖", "全勤奖", "补贴", "津贴", "补助", "加班费",
+)
+_EMPLOYEE_NON_PAYROLL_RE = re.compile(
+    r"报销|垫付|借款|还款|押金|保证金|退款|分红|股利|退回|货款|采购"
+)
+
+
+def _format_employee_tag(emp: Mapping[str, Any]) -> str:
+    emp_name = str(emp.get("name") or "").strip()
+    dept = str(emp.get("department") or "").strip()
+    return f"{emp_name}（{dept}）" if dept else emp_name
+
+
+def _match_active_employee(
+    description: str, roster: Mapping[str, Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """按流水对手方精确匹配在职员工花名册，不做全文子串猜测。"""
+    if not roster:
+        return None
+    counterparty = extract_statement_counterparty(str(description or ""))
+    key = _person_name_key(counterparty)
+    if not key:
+        return None
+    return roster.get(key)
+
+
+def is_employee_compensation_description(
+    description: str, roster: Mapping[str, Dict[str, Any]]
+) -> bool:
+    """对手方在员工花名册且摘要属提成/绩效/补贴等薪酬性质（非报销/借款）时归入工资发放。"""
+    if _match_active_employee(description, roster) is None:
+        return False
+    text_val = re.sub(r"[(（]对方\s*[:：].*?[)）]\s*$", "", str(description or ""), flags=re.I)
+    text_val = re.sub(r"对方户名\s*[:：]\s*[^\s|｜,，;；)）]+", "", text_val)
+    if _EMPLOYEE_NON_PAYROLL_RE.search(text_val):
+        return False
+    return any(keyword in text_val for keyword in EMPLOYEE_COMPENSATION_KEYWORDS)
 
 
 def is_ambiguous_tax_channel_description(description: str) -> bool:
@@ -2109,7 +2150,8 @@ async def _ensure_schema() -> None:
             "  created_at TEXT NOT NULL,"
             "  transaction_reference TEXT,"
             "  source_row_index INTEGER,"
-            "  bank_account_id TEXT"
+            "  bank_account_id TEXT,"
+            "  ai_classify_cache TEXT"
             ")"
         )
         columns = await (await conn.execute("PRAGMA table_info(bank_statements)")).fetchall()
@@ -2130,6 +2172,10 @@ async def _ensure_schema() -> None:
         if "bank_account_id" not in column_names:
             await conn.execute(
                 "ALTER TABLE bank_statements ADD COLUMN bank_account_id TEXT"
+            )
+        if "ai_classify_cache" not in column_names:
+            await conn.execute(
+                "ALTER TABLE bank_statements ADD COLUMN ai_classify_cache TEXT"
             )
         await conn.execute(
             "CREATE TABLE IF NOT EXISTS bank_accounts ("
@@ -3259,6 +3305,7 @@ async def get_statements(
             match_map.setdefault(str(match_row["statement_id"]), []).append(str(match_row["entry_id"]))
 
         for row in rows:
+            row.pop("ai_classify_cache", None)
             ids = list(match_map.get(str(row["id"]), []))
             legacy_id = str(row.get("matched_entry_id") or "").strip()
             if legacy_id:
@@ -3305,6 +3352,12 @@ def _has_text_similarity(desc: str, title: str) -> bool:
 
 
 _COUNTERPARTY_PATTERN = re.compile(r"[(（]对方[:：]\s*([^)）]+)[)）]")
+_BANK_BRANCH_NOISE_RE = re.compile(
+    r"[\u4e00-\u9fa5]{2,14}银行(?:股份有限公司)?(?:[\u4e00-\u9fa5]{0,16}(?:支行|分行|营业部|分理处))?"
+)
+_CORP_LEGAL_SUFFIX_RE = re.compile(
+    r"(?:有限责任公司|股份有限公司|有限合伙企业|有限合伙|有限公司|股份公司|集团公司|分公司|公司|企业|集团)"
+)
 
 
 def statement_counterparty(description: str) -> str:
@@ -3315,6 +3368,13 @@ def statement_counterparty(description: str) -> str:
 
 def _affinity_clean(text: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fa5]", "", text or "")
+
+
+def _affinity_core(text: str, *, strip_bank_branch: bool = False) -> str:
+    raw = str(text or "")
+    if strip_bank_branch:
+        raw = _BANK_BRANCH_NOISE_RE.sub("", raw)
+    return _CORP_LEGAL_SUFFIX_RE.sub("", _affinity_clean(raw))
 
 
 def _han_set(text: str) -> set:
@@ -3342,12 +3402,11 @@ def seller_affinity(stmt_desc: str, entry: Dict) -> bool:
     """发票对手方（进项取销方、销项取购方）与流水是否相关——金额+日期之外的第三道证据。
 
     任一满足即相关：
-    - 流水「对方」与发票对手方互相包含（≥2 字：「王翼」＝「王翼」、
-      「deepseek调用服务费」的对方就是销方全称）
-    - 去掉对方段后的描述与发票对手方有足够汉字交集。报销场景（描述含「报销/垫付」）
-      商户名常只有 2 字品牌（百度/智谱），阈值放宽到 2；非报销场景保持 ≥3，
-      否则「杭州」这类地名交集会把社保金库配到科技公司发票上
-    - 清洗后整段互相包含（≥6 字）
+    - 流水「对方」与发票对手方互相包含（≥2 字，同时按去掉公司/股份后缀的核心商号比对）
+    - 去掉对方段与银行/支行名称、公司后缀后的描述与发票核心商号有足够汉字交集：
+      报销场景（描述含「报销/垫付」）放宽到 ≥2，非报销场景保持 ≥3，
+      避免「中国银行股份有限公司」与「某某有限公司」因共有「有限公司」击穿守门
+    - 清洗后核心商号整段互相包含（≥6 字）
 
     只有金额和日期接近、对手方毫无关系的配对（社保金库 vs 科技公司
     发票）不构成相关，调用方应降置信或改为人工核实，而不是当建议推。
@@ -3356,18 +3415,30 @@ def seller_affinity(stmt_desc: str, entry: Dict) -> bool:
     seller = _affinity_clean(_entry_invoice_counterparty(entry))
     if not seller:
         return True
+    seller_core = _affinity_core(seller)
     desc = str(stmt_desc or "")
     counterparty = _affinity_clean(statement_counterparty(desc))
     if len(counterparty) >= 2 and (
         counterparty == seller or counterparty in seller or seller in counterparty
     ):
         return True
-    desc_body = _affinity_clean(_COUNTERPARTY_PATTERN.sub("", desc))
+    counterparty_core = _affinity_core(counterparty)
+    if len(counterparty_core) >= 2 and len(seller_core) >= 2 and (
+        counterparty_core == seller_core
+        or counterparty_core in seller_core
+        or seller_core in counterparty_core
+    ):
+        return True
+    if not seller_core:
+        return False
+    desc_raw_body = _COUNTERPARTY_PATTERN.sub("", desc)
+    desc_body = _affinity_clean(desc_raw_body)
+    desc_core = _affinity_core(desc_raw_body, strip_bank_branch=True)
     is_reimbursement = "报销" in desc_body or "垫付" in desc_body
     threshold = 2 if is_reimbursement else 3
-    if len(_han_set(desc_body) & _han_set(seller)) >= threshold:
+    if len(_han_set(desc_core) & _han_set(seller_core)) >= threshold:
         return True
-    if len(desc_body) >= 6 and (desc_body in seller or seller in desc_body):
+    if len(desc_core) >= 6 and (desc_core in seller_core or seller_core in desc_core):
         return True
     return False
 
@@ -3397,6 +3468,13 @@ def _build_match_candidates(
                 # 仅归档不记账的底稿凭证（如"先付款后收票"时发票自动归档）不是可核销
                 # 凭证：voucherLines 带 1002 行但余额核对按同口径排除它，配上去银行
                 # 账永远关不上。候选层不推荐，确认层（bank_settlement_service）再硬拒。
+                continue
+            source_type = str(payload.get("sourceType") or payload.get("source") or "").strip()
+            category = str(payload.get("category") or "").strip()
+            if (
+                source_type in {"reclassification", "manual_adjustment", "agent_manual_adjustment"}
+                or category in {"往来客商合并结转", "科目重分类", "科目调账"}
+            ):
                 continue
 
             voucher = payload.get("voucherLines") or {}
@@ -3498,6 +3576,7 @@ async def auto_match(company_id: str) -> dict:
 
     reversed_ids = await _load_reversed_entry_ids(company_id)
     entries = _build_match_candidates(rows, already_matched_ids, allow_advancement=False, reversed_ids=reversed_ids)
+    offset_covered_entry_ids = await _entries_with_partner_offset_balance(company_id, entries)
 
     suggestions = []
     used_entry_ids = set(already_matched_ids)
@@ -3508,7 +3587,9 @@ async def auto_match(company_id: str) -> dict:
             and _direction_matches_statement(stmt["amount"], e.get("direction", "expense"))
             and _entry_not_after_statement(e.get("occurDate"), stmt.get("transaction_date"))
         ]
-        rule_match = _try_rule_match(stmt, available_entries)
+        rule_match = _try_rule_match(
+            stmt, available_entries, offset_covered_entry_ids=offset_covered_entry_ids
+        )
         if not rule_match:
             continue
 
@@ -4245,8 +4326,115 @@ def _refund_pair_suggestion(stmt: Dict[str, Any], pair: Dict[str, Any]) -> Dict[
     }
 
 
+_AI_CACHE_VERSION = 1
+
+
+def _hash_ai_cache_key(payload: Any) -> str:
+    raw = json_dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _parse_stmt_ai_cache(raw: Any) -> Dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    if not isinstance(raw, dict) or raw.get("v") != _AI_CACHE_VERSION:
+        return {}
+    return dict(raw)
+
+
+def _ai_classify_cache_key(
+    stmt: Dict[str, Any], industry_block: str, employee_block: str = ""
+) -> str:
+    return _hash_ai_cache_key([
+        _AI_CACHE_VERSION,
+        str(stmt.get("transaction_date") or ""),
+        str(stmt.get("description") or ""),
+        str(safe_money(stmt.get("amount"))),
+        str(safe_money(stmt.get("balance"))),
+        industry_block,
+        employee_block,
+    ])
+
+
+def _ai_match_cache_key(stmt: Dict[str, Any], candidates: List[Dict[str, Any]]) -> str:
+    cand_sig = [
+        [
+            str(c.get("id") or ""),
+            str(c.get("title") or ""),
+            str(safe_money(c.get("amount"))),
+            str(c.get("occurDate") or ""),
+            str(c.get("direction") or ""),
+            str(c.get("category") or ""),
+        ]
+        for c in candidates
+    ]
+    return _hash_ai_cache_key([
+        _AI_CACHE_VERSION,
+        str(stmt.get("transaction_date") or ""),
+        str(stmt.get("description") or ""),
+        str(safe_money(stmt.get("amount"))),
+        cand_sig,
+    ])
+
+
+def _ai_sub_account_cache_key(
+    stmt_payload: Dict[str, Any], entry_titles: str, industry_block: str
+) -> str:
+    return _hash_ai_cache_key([
+        _AI_CACHE_VERSION,
+        str(stmt_payload.get("date") or ""),
+        str(stmt_payload.get("description") or ""),
+        str(safe_money(stmt_payload.get("amount"))),
+        entry_titles,
+        industry_block,
+    ])
+
+
+async def _persist_stmt_ai_caches(company_id: str, updates: Dict[str, Dict[str, Any]]) -> None:
+    """持久化流水级 LLM 推理缓存，避免同月反复操作时重跑大模型。"""
+    if not updates:
+        return
+    # ponytail: 缓存写回仅用于加速与稳定展示，失败打日志不阻塞对账建议返回；单行按 id 批量提交
+    conn = await get_conn()
+    try:
+        for sid, payload in updates.items():
+            await conn.execute(
+                "UPDATE bank_statements SET ai_classify_cache = ? WHERE company_id = ? AND id = ?",
+                (json_dumps(payload, ensure_ascii=False), company_id, sid),
+            )
+        await conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("写入银行流水 AI 缓存失败 company=%s: %s", company_id, exc)
+    finally:
+        await conn.close()
+
+
+def _attach_difference_match(sug: Dict[str, Any], near_match: Dict[str, Any]) -> Dict[str, Any]:
+    """在新建凭证建议上附加差额候选单据线索，保留人工复核语义而不直接 1:1 核销。"""
+    diff_reason = str(near_match.get("reason") or "").strip()
+    sug["type"] = "difference"
+    sug["matchedEntryId"] = near_match["entry_id"]
+    sug["matchedEntry"] = near_match["entry"]
+    sug["amountDifference"] = near_match.get("amount_difference", ZERO)
+    if diff_reason:
+        sug["differenceReason"] = diff_reason
+        sug["reason"] = diff_reason
+    sug["requiresReview"] = True
+    return sug
+
+
 async def ai_suggest_matches(
-    company_id: str, limit: int = 20, month: str | None = None, *, user_id: str = ""
+    company_id: str,
+    limit: int = 20,
+    month: str | None = None,
+    *,
+    user_id: str = "",
+    force_refresh: bool = False,
 ) -> List[Dict[str, Any]]:
     """AI-powered matching suggestions for unmatched bank statements.
 
@@ -4270,10 +4458,16 @@ async def ai_suggest_matches(
             end = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
             sql += "AND transaction_date >= ? AND transaction_date < ? "
             params.extend([start.isoformat(), end.isoformat()])
-        sql += "ORDER BY transaction_date DESC LIMIT ?"
-        params.append(limit)
+            sql += f"ORDER BY {_STATEMENT_ORDER} LIMIT ?"
+            effective_limit = max(limit, 200)
+        else:
+            sql += "ORDER BY transaction_date DESC, id ASC LIMIT ?"
+            effective_limit = limit
+        params.append(effective_limit)
         cursor = await conn.execute(sql, tuple(params))
         statements = [dict(r) for r in await cursor.fetchall()]
+        if month and len(statements) > 1:
+            statements = _order_statements_chronologically(statements)
     finally:
         await conn.close()
 
@@ -4288,7 +4482,7 @@ async def ai_suggest_matches(
     try:
         try:
             cursor = await conn.execute(
-                "SELECT id, payload FROM entries WHERE company_id = ? ORDER BY updated_at DESC LIMIT 100",
+                "SELECT id, payload FROM entries WHERE company_id = ? ORDER BY created_at DESC, id ASC LIMIT 200",
                 (company_id,),
             )
             rows = await cursor.fetchall()
@@ -4301,13 +4495,27 @@ async def ai_suggest_matches(
 
     company_rules = await _load_company_category_rules(company_id)
     company_name, own_accounts = await _load_company_name_and_accounts(company_id)
+    industry_block = await _company_industry_prompt_block(company_id)
+    active_employees = await _load_active_employee_roster(company_id)
     closed_months = await _load_closed_bank_months(company_id)
     reversed_ids = await _load_reversed_entry_ids(company_id)
     entries = _build_match_candidates(rows, already_matched_ids, allow_advancement=True, reversed_ids=reversed_ids)
+    # 确定性排序（先按 id 升序、再按业务日期降序），防止改单据更新 updated_at 后同分候选互换
+    entries.sort(key=lambda e: str(e.get("id") or ""))
+    entries.sort(key=lambda e: str(e.get("occurDate") or ""), reverse=True)
+    offset_covered_entry_ids = await _entries_with_partner_offset_balance(company_id, entries)
+
+    stmt_cache_map: Dict[str, Dict[str, Any]] = {
+        str(s["id"]): ({} if force_refresh else _parse_stmt_ai_cache(s.get("ai_classify_cache")))
+        for s in statements
+    }
+    dirty_cache_ids: set[str] = set()
+    llm_sem = asyncio.Semaphore(6)
 
     suggestions = []
     used_suggested_entry_ids = set(already_matched_ids)
     recorded_rule_hits: list[tuple[Dict[str, Any], str]] = []
+    rule_diff_hints: Dict[str, Dict[str, Any]] = {}
 
     # B. 一付一退对冲：退款与原付款互相挂钩，双双挂往来不进损益/平台结算
     refund_pairs = _detect_refund_pairs(statements)
@@ -4326,7 +4534,9 @@ async def ai_suggest_matches(
             and _direction_matches_statement(stmt["amount"], e.get("direction", "expense"))
             and _entry_not_after_statement(e.get("occurDate"), stmt.get("transaction_date"))
         ]
-        rule_match = _try_rule_match(stmt, available_entries)
+        rule_match = _try_rule_match(
+            stmt, available_entries, offset_covered_entry_ids=offset_covered_entry_ids
+        )
         multi_match = None if (rule_match and rule_match.get("type") == "match") else _try_multi_invoice_match(stmt, available_entries)
         if multi_match:
             ids = multi_match["entry_ids"]
@@ -4352,29 +4562,33 @@ async def ai_suggest_matches(
             })
             continue
         if rule_match:
-            if rule_match.get("type") == "match":
-                used_suggested_entry_ids.add(rule_match["entry_id"])
-            mismatch = bool(rule_match.get("counterparty_mismatch"))
-            sug_item: Dict[str, Any] = {
-                "statementId": stmt["id"],
-                "statement": {
-                    "date": stmt["transaction_date"],
-                    "description": stmt["description"],
-                    "amount": stmt["amount"],
-                    "balance": stmt["balance"],
-                },
-                "type": rule_match.get("type", "match"),
-                "matchedEntryId": rule_match["entry_id"],
-                "matchedEntry": rule_match["entry"],
-                "confidence": rule_match["confidence"],
-                "reason": rule_match["reason"],
-                "amountDifference": rule_match.get("amount_difference", 0),
-            }
-            if mismatch:
-                sug_item["counterpartyMismatch"] = True
-                sug_item["requiresReview"] = True
-            suggestions.append(sug_item)
-            continue
+            if rule_match.get("type") == "difference":
+                # 差额候选不能阻断后续分类与 1122/2241 往来增强：暂存线索后继续走分类流
+                rule_diff_hints[str(stmt["id"])] = rule_match
+            else:
+                if rule_match.get("type") == "match":
+                    used_suggested_entry_ids.add(rule_match["entry_id"])
+                mismatch = bool(rule_match.get("counterparty_mismatch"))
+                sug_item: Dict[str, Any] = {
+                    "statementId": stmt["id"],
+                    "statement": {
+                        "date": stmt["transaction_date"],
+                        "description": stmt["description"],
+                        "amount": stmt["amount"],
+                        "balance": stmt["balance"],
+                    },
+                    "type": rule_match.get("type", "match"),
+                    "matchedEntryId": rule_match["entry_id"],
+                    "matchedEntry": rule_match["entry"],
+                    "confidence": rule_match["confidence"],
+                    "reason": rule_match["reason"],
+                    "amountDifference": rule_match.get("amount_difference", 0),
+                }
+                if mismatch:
+                    sug_item["counterpartyMismatch"] = True
+                    sug_item["requiresReview"] = True
+                suggestions.append(sug_item)
+                continue
 
         # C. 企业记忆规则（用户确认过的规则压过系统关键词启发式——否则
         #    「记住此规则」在快规则命中的流水上永远不生效）
@@ -4533,14 +4747,21 @@ async def ai_suggest_matches(
             continue
 
         stmt_amount_val = safe_money(stmt["amount"])
-        if stmt_amount_val < ZERO and is_payroll_liability_description(str(stmt.get("description") or "")):
+        stmt_desc = str(stmt.get("description") or "")
+        if stmt_amount_val < ZERO and is_payroll_liability_description(stmt_desc):
             suggestions.append(_build_payroll_classification_suggestion(stmt, "liability"))
             continue
-        if stmt_amount_val < ZERO and is_payroll_tax_description(str(stmt.get("description") or "")):
+        if stmt_amount_val < ZERO and is_payroll_tax_description(stmt_desc):
             suggestions.append(_build_payroll_classification_suggestion(stmt, "tax"))
             continue
-        if stmt_amount_val < ZERO and is_salary_payment_description(str(stmt.get("description") or "")):
-            suggestions.append(_build_payroll_classification_suggestion(stmt, "salary"))
+        if stmt_amount_val < ZERO and (
+            is_salary_payment_description(stmt_desc)
+            or is_employee_compensation_description(stmt_desc, active_employees)
+        ):
+            matched_emp = _match_active_employee(stmt_desc, active_employees)
+            suggestions.append(
+                _build_payroll_classification_suggestion(stmt, "salary", matched_employee=matched_emp)
+            )
             continue
         # 财税库行通道（「税费社保」）归税费缴纳模糊组：不猜社保/个税/罚款。
         # 放在工资/个税关键词之后：摘要若明确写了「工资」「个人所得税」仍先走工资模块。
@@ -4554,7 +4775,10 @@ async def ai_suggest_matches(
 
     if need_ai_statements:
         async def _ai_suggest_single(stmt: dict, cand_entries: list) -> dict:
+            sid = str(stmt["id"])
+            near_match: Optional[Dict[str, Any]] = rule_diff_hints.get(sid)
             try:
+                cache = stmt_cache_map.setdefault(sid, {})
                 stmt_amount = abs(safe_money(stmt["amount"]))
                 # ponytail: 金额阈值必须用 Decimal，混合 float 会 TypeError → 整条建议退化成兜底
                 amount_gap = stmt_amount * Decimal("0.5") + Decimal("10")
@@ -4563,60 +4787,102 @@ async def ai_suggest_matches(
                     if _direction_matches_statement(stmt["amount"], e.get("direction", "expense"))
                     and abs(abs(safe_money(e["amount"])) - stmt_amount) < amount_gap
                     and _entry_not_after_statement(e.get("occurDate"), stmt.get("transaction_date"))
+                    and not (
+                        str(e.get("id") or "") in offset_covered_entry_ids
+                        and e.get("source") in ("invoice_import", "receipt_import")
+                        and not seller_affinity(str(stmt.get("description", "")), e)
+                    )
                 ][:10]  # Max 10 candidates for token efficiency
 
-                if candidates:
-                    user_msg = f"银行流水：\n- 日期：{stmt['transaction_date']}\n- 摘要：{stmt['description']}\n- 金额：{stmt['amount']}\n\n候选账目记录：\n{json_dumps(candidates, ensure_ascii=False, indent=2)}"
-                    
-                    # Parallel thread executor for synchronous chat
-                    match_result = await asyncio.to_thread(
-                        safe_chat_text_json,
-                        BANK_MATCH_PROMPT, user_msg,
-                        fallback={"matchedEntryId": None, "confidence": 0, "reason": "无法判断"},
-                        max_retries=1,
-                        temperature=0,
-                        scene="bank_statement",
-                        user_id=user_id,
-                        company_id=company_id,
-                    )
+                if not near_match and candidates:
+                    m_key = _ai_match_cache_key(stmt, candidates)
+                    if cache.get("matchKey") == m_key and isinstance(cache.get("match"), dict):
+                        match_result = cache["match"]
+                    else:
+                        user_msg = f"银行流水：\n- 日期：{stmt['transaction_date']}\n- 摘要：{stmt['description']}\n- 金额：{stmt['amount']}\n\n候选账目记录：\n{json_dumps(candidates, ensure_ascii=False, indent=2)}"
+                        match_fallback = {"matchedEntryId": None, "confidence": 0, "reason": "无法判断"}
+                        async with llm_sem:
+                            # Parallel thread executor for synchronous chat
+                            match_result = await asyncio.to_thread(
+                                safe_chat_text_json,
+                                BANK_MATCH_PROMPT, user_msg,
+                                fallback=match_fallback,
+                                max_retries=1,
+                                temperature=0,
+                                scene="bank_statement",
+                                user_id=user_id,
+                                company_id=company_id,
+                            )
+                        if match_result is not match_fallback and isinstance(match_result, dict):
+                            cache["v"] = _AI_CACHE_VERSION
+                            cache["matchKey"] = m_key
+                            cache["match"] = dict(match_result)
+                            dirty_cache_ids.add(sid)
 
                     if match_result.get("matchedEntryId") and match_result.get("confidence", 0) >= 0.5:
                         matched_entry = next((e for e in candidates if e["id"] == match_result["matchedEntryId"]), None)
                         if matched_entry:
                             amount_diff = abs(abs(safe_money(matched_entry.get("amount"))) - abs(safe_money(stmt["amount"])))
-                            match_type = "match" if amount_diff < RECONCILIATION_AMOUNT_TOLERANCE else "difference"
-                            return {
-                                "statementId": stmt["id"],
-                                "statement": {
-                                    "date": stmt["transaction_date"],
-                                    "description": stmt["description"],
-                                    "amount": stmt["amount"],
-                                    "balance": stmt["balance"],
-                                },
-                                "type": match_type,
-                                "matchedEntryId": matched_entry["id"],
-                                "matchedEntry": matched_entry,
-                                "confidence": match_result["confidence"],
-                                "reason": match_result["reason"],
-                                "amountDifference": money(amount_diff),
+                            if amount_diff < RECONCILIATION_AMOUNT_TOLERANCE:
+                                return {
+                                    "statementId": stmt["id"],
+                                    "statement": {
+                                        "date": stmt["transaction_date"],
+                                        "description": stmt["description"],
+                                        "amount": stmt["amount"],
+                                        "balance": stmt["balance"],
+                                    },
+                                    "type": "match",
+                                    "matchedEntryId": matched_entry["id"],
+                                    "matchedEntry": matched_entry,
+                                    "confidence": match_result["confidence"],
+                                    "reason": match_result["reason"],
+                                    "amountDifference": money(amount_diff),
+                                }
+                            near_match = {
+                                "entry_id": matched_entry["id"],
+                                "entry": matched_entry,
+                                "amount_difference": money(amount_diff),
+                                "reason": match_result.get("reason", ""),
                             }
 
-                classify_msg = f"银行流水：\n- 日期：{stmt['transaction_date']}\n- 摘要：{stmt['description']}\n- 金额：{stmt['amount']}\n- 余额：{stmt['balance']}"
-                classify_result = await asyncio.to_thread(
-                    safe_chat_text_json,
-                    BANK_CLASSIFY_PROMPT, classify_msg,
-                    fallback=_fallback_classification_for_statement(stmt),
-                    max_retries=1,
-                    retry_on_parse=True,
-                    temperature=0,
-                    scene="bank_statement",
-                    user_id=user_id,
-                    company_id=company_id,
-                )
-                classify_result = _ensure_classification_direction(stmt, classify_result)
+                employee_block = _employee_roster_prompt_block(stmt, active_employees)
+                c_key = _ai_classify_cache_key(stmt, industry_block, employee_block)
+                if cache.get("classifyKey") == c_key and isinstance(cache.get("classify"), dict):
+                    raw_classify = dict(cache["classify"])
+                else:
+                    classify_msg = f"银行流水：\n- 日期：{stmt['transaction_date']}\n- 摘要：{stmt['description']}\n- 金额：{stmt['amount']}\n- 余额：{stmt['balance']}"
+                    if industry_block:
+                        classify_msg += industry_block
+                    if employee_block:
+                        classify_msg += employee_block
+                    classify_fallback = _fallback_classification_for_statement(stmt)
+                    async with llm_sem:
+                        classify_result = await asyncio.to_thread(
+                            safe_chat_text_json,
+                            BANK_CLASSIFY_PROMPT, classify_msg,
+                            fallback=classify_fallback,
+                            max_retries=1,
+                            retry_on_parse=True,
+                            temperature=0,
+                            scene="bank_statement",
+                            user_id=user_id,
+                            company_id=company_id,
+                        )
+                    if (
+                        classify_result is not classify_fallback
+                        and isinstance(classify_result, dict)
+                        and str(classify_result.get("category") or "").strip()
+                    ):
+                        cache["v"] = _AI_CACHE_VERSION
+                        cache["classifyKey"] = c_key
+                        cache["classify"] = dict(classify_result)
+                        dirty_cache_ids.add(sid)
+                    raw_classify = dict(classify_result) if isinstance(classify_result, dict) else dict(classify_fallback)
+                classify_result = _ensure_classification_direction(stmt, raw_classify)
                 classify_result = guard_statement_classification(stmt, classify_result)
 
-                return {
+                sug: Dict[str, Any] = {
                     "statementId": stmt["id"],
                     "statement": {
                         "date": stmt["transaction_date"],
@@ -4629,12 +4895,15 @@ async def ai_suggest_matches(
                     "confidence": classify_result.get("confidence", 0.5),
                     "reason": classify_result.get("reason", ""),
                 }
+                if near_match and sid not in rule_diff_hints:
+                    _attach_difference_match(sug, near_match)
+                return sug
             except AccountingError:
                 raise  # 配额超限必须对上层可见（402），不能伪装成单条兜底建议
             except Exception:
                 logger.exception("ai_suggest_single 兜底：statement=%s", stmt.get("id"))
                 fb = _fallback_classification_for_statement(stmt, confidence=0.2)
-                return {
+                fb_sug: Dict[str, Any] = {
                     "statementId": stmt["id"],
                     "statement": {
                         "date": stmt["transaction_date"],
@@ -4647,6 +4916,9 @@ async def ai_suggest_matches(
                     "confidence": fb.get("confidence", 0.2),
                     "reason": fb.get("reason", ""),
                 }
+                if near_match and sid not in rule_diff_hints:
+                    _attach_difference_match(fb_sug, near_match)
+                return fb_sug
 
         # Concurrently gather suggestions
         tasks = [
@@ -4683,15 +4955,43 @@ async def ai_suggest_matches(
             else:
                 suggestions.append(res)
 
+    if rule_diff_hints:
+        for sug in suggestions:
+            hint = rule_diff_hints.get(str(sug.get("statementId") or ""))
+            if hint and sug.get("type") == "new":
+                _attach_difference_match(sug, hint)
+
     await _enrich_payroll_settlement_suggestions(company_id, suggestions)
     await _enrich_advance_payable_suggestions(company_id, suggestions)
+    await _enrich_customer_receivable_suggestions(
+        company_id, suggestions, matched_entry_ids=set(already_matched_ids)
+    )
     await _enrich_invoice_reimbursement_suggestions(company_id, suggestions)
     _mark_fallback_category_matches(suggestions)
+    await _enrich_fallback_match_sub_accounts(
+        company_id,
+        user_id,
+        suggestions,
+        industry_block=industry_block,
+        stmt_cache_map=stmt_cache_map,
+        dirty_cache_ids=dirty_cache_ids,
+        llm_sem=llm_sem,
+    )
+    if dirty_cache_ids:
+        await _persist_stmt_ai_caches(
+            company_id,
+            {sid: stmt_cache_map[sid] for sid in dirty_cache_ids if sid in stmt_cache_map},
+        )
     await _record_company_category_rule_hits(company_id, recorded_rule_hits)
     return suggestions
 
 
-def _try_rule_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
+def _try_rule_match(
+    stmt: Dict,
+    entries: List[Dict],
+    *,
+    offset_covered_entry_ids: Optional[set[str]] = None,
+) -> Optional[Dict]:
     """Try to match a bank statement against accounting entries using tiered rules.
 
     Tiers:
@@ -4728,6 +5028,12 @@ def _try_rule_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
         # 降置信并在理由里写明，让人工核实而不是当成高置信建议推。
         if entry.get("source") in ("invoice_import", "receipt_import"):
             affine = seller_affinity(str(stmt.get("description", "")), entry)
+            if (
+                not affine
+                and offset_covered_entry_ids
+                and str(entry.get("id") or "") in offset_covered_entry_ids
+            ):
+                continue
             if entry.get("source") == "receipt_import":
                 affinity_note = "" if affine else "；流水对方与凭证收款方不一致，请人工核实"
             else:
@@ -4745,9 +5051,11 @@ def _try_rule_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
 
             date_diff = abs((stmt_date - entry_date).days)
 
+            affinity_penalty = 0 if affine else 500
+
             # Tier 1: exact amount + within 5 days
             if amount_diff < RECONCILIATION_AMOUNT_TOLERANCE and date_diff <= 5:
-                score = date_diff
+                score = date_diff + affinity_penalty
                 if score < best_score:
                     best_score = score
                     confidence = max(0.95, 1.0 - date_diff * 0.01)
@@ -4765,7 +5073,7 @@ def _try_rule_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
 
             # Tier 2: exact amount + within 30 days
             elif amount_diff < RECONCILIATION_AMOUNT_TOLERANCE and date_diff <= 30:
-                score = 100 + date_diff
+                score = 100 + date_diff + affinity_penalty
                 if score < best_score:
                     best_score = score
                     confidence = max(0.75, 0.90 - date_diff * 0.005)
@@ -4785,7 +5093,7 @@ def _try_rule_match(stmt: Dict, entries: List[Dict]) -> Optional[Dict]:
             # 仅限 100 元以上大额，且通过文本关键词比对，防止乱匹配
             elif stmt_abs >= Decimal("100.00") and amount_diff <= max(stmt_abs * Decimal("0.05"), Decimal("5.00")) and date_diff <= 10:
                 if _has_text_similarity(stmt.get("description", ""), entry.get("title", "")):
-                    score = 200 + date_diff * 10 + amount_diff
+                    score = 200 + date_diff * 10 + amount_diff + affinity_penalty
                     if score < best_score:
                         best_score = score
                         best = {
@@ -5055,6 +5363,7 @@ async def classify_single_statement(
     stmt_amount = safe_money(stmt["amount"])
     context = (business_context or "").strip()
     entity_type = await get_company_entity_type(company_id)
+    active_employees = await _load_active_employee_roster(company_id)
 
     if not context:
         if stmt_amount < ZERO and is_payroll_liability_description(stmt["description"]):
@@ -5080,17 +5389,32 @@ async def classify_single_statement(
                 "requiresSalarySettlement": True,
                 "reason": "识别为个税代缴：应在工资模块按流水核销应交个人所得税，不能记所得税费用",
             }
-        if stmt_amount < ZERO and is_salary_payment_description(stmt["description"]):
-            return {
-                "direction": "expense",
-                "category": "工资发放",
-                "accountCode": "221101",
-                "accountName": "应付职工薪酬-工资",
-                "title": "工资发放",
-                "confidence": 0.95,
-                "requiresSalarySettlement": True,
-                "reason": "识别为工资发放：工资费用应在所属月计提，此处只核销应付职工薪酬，请到工资模块按流水确认发放",
-            }
+        if stmt_amount < ZERO and (
+            is_salary_payment_description(stmt["description"])
+            or is_employee_compensation_description(stmt["description"], active_employees)
+        ):
+            matched_emp = _match_active_employee(stmt["description"], active_employees)
+            if matched_emp and not is_salary_payment_description(stmt["description"]):
+                reason = (
+                    f"已识别对方「{_format_employee_tag(matched_emp)}」为员工花名册在职员工，"
+                    "附言属提成/绩效等薪酬性质：应归入工资发放，在对应月份工资表计提后核销应付职工薪酬（221101），"
+                    "不得直接记入人力成本或费用"
+                )
+            else:
+                reason = "识别为工资发放：工资费用应在所属月计提，此处只核销应付职工薪酬，请到工资模块按流水确认发放"
+            return _normalize_statement_classification(
+                {
+                    "direction": "expense",
+                    "category": "工资发放",
+                    "accountCode": "221101",
+                    "accountName": "应付职工薪酬-工资",
+                    "title": "工资发放",
+                    "confidence": 0.95,
+                    "requiresSalarySettlement": True,
+                    "reason": reason,
+                },
+                entity_type=entity_type,
+            )
         if stmt_amount < ZERO and is_ambiguous_tax_channel_description(stmt["description"]):
             # 无业务说明时也只给税费模糊组，交用户在候选里拍板；补充说明后走 LLM
             return _normalize_statement_classification(_tax_channel_classification(stmt), entity_type=entity_type)
@@ -5117,11 +5441,17 @@ async def classify_single_statement(
                 payload_rule["accountName"] = fast_rule["accountName"]
             return _normalize_statement_classification(payload_rule, entity_type=entity_type)
 
+    industry_block = await _company_industry_prompt_block(company_id)
     classify_msg = f"""银行流水：
 - 日期：{stmt['transaction_date']}
 - 摘要：{stmt['description']}
 - 金额：{stmt['amount']}
 - 余额：{stmt['balance']}"""
+    if industry_block:
+        classify_msg += industry_block
+    employee_block = _employee_roster_prompt_block(stmt, active_employees)
+    if employee_block:
+        classify_msg += employee_block
     if not pays_corporate_income_tax(entity_type):
         classify_msg += "\n- 主体提示：本主体为个体工商户/个人独资企业，不缴纳企业所得税；如为业主缴纳经营所得个人所得税，请归入「经营所得个税缴纳」（122102，owner_transfer），不得归入「所得税费用」（5801）。"
     if context:
@@ -5227,8 +5557,8 @@ _OPENING_PAYROLL_ACCOUNT_NAMES: Dict[str, str] = {
 }
 
 
-def _extract_payroll_month_hint(description: str, stmt_date_str: str) -> str:
-    """从银行摘要提取工资归属月（如「26年9月工资」→ 2026-09），缺失时回落到流水上月。"""
+def _extract_explicit_payroll_month(description: str) -> str:
+    """仅当银行摘要显式写出年月（如「26年9月工资」「2026-09」）时返回 YYYY-MM，否则返回空串。"""
     text_val = str(description or "")
     m_cn = re.search(r"(?:20)?(\d{2})\s*年\s*(\d{1,2})\s*月", text_val)
     if m_cn:
@@ -5242,6 +5572,14 @@ def _extract_payroll_month_hint(description: str, stmt_date_str: str) -> str:
         month = int(m_iso.group(2))
         if 1 <= month <= 12:
             return f"{year:04d}-{month:02d}"
+    return ""
+
+
+def _extract_payroll_month_hint(description: str, stmt_date_str: str) -> str:
+    """从银行摘要提取工资归属月（如「26年9月工资」→ 2026-09），缺失时回落到流水上月。"""
+    explicit = _extract_explicit_payroll_month(description)
+    if explicit:
+        return explicit
     try:
         dt = date.fromisoformat(str(stmt_date_str or "")[:10])
     except ValueError:
@@ -5295,7 +5633,12 @@ def _build_tax_channel_suggestion(stmt: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _build_payroll_classification_suggestion(stmt: Dict[str, Any], kind: str) -> Dict[str, Any]:
+def _build_payroll_classification_suggestion(
+    stmt: Dict[str, Any],
+    kind: str,
+    *,
+    matched_employee: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """为工资发放或社保公积金扣款流水生成标准分类建议。"""
     abs_amount = abs(safe_money(stmt.get("amount")))
     desc = str(stmt.get("description") or "")
@@ -5356,8 +5699,15 @@ def _build_payroll_classification_suggestion(stmt: Dict[str, Any], kind: str) ->
                 "reason": reason,
             },
         }
-    reason = "识别为工资发放：工资费用应在所属月计提，此处只核销应付职工薪酬，请到工资模块按流水确认发放"
-    return {
+    if matched_employee and not is_salary_payment_description(desc):
+        reason = (
+            f"已识别对方「{_format_employee_tag(matched_employee)}」为员工花名册在职员工，"
+            "附言属提成/绩效等薪酬性质：应归入工资发放，在对应月份工资表计提后核销应付职工薪酬（221101），"
+            "不得直接记入人力成本或费用"
+        )
+    else:
+        reason = "识别为工资发放：工资费用应在所属月计提，此处只核销应付职工薪酬，请到工资模块按流水确认发放"
+    suggestion: Dict[str, Any] = {
         "statementId": stmt["id"],
         "statement": {
             "date": stmt["transaction_date"],
@@ -5381,12 +5731,33 @@ def _build_payroll_classification_suggestion(stmt: Dict[str, Any], kind: str) ->
             "reason": reason,
         },
     }
+    if matched_employee:
+        suggestion["matchedEmployee"] = {
+            "name": str(matched_employee.get("name") or "").strip(),
+            "department": str(matched_employee.get("department") or "").strip(),
+            "isOwner": bool(matched_employee.get("is_owner")),
+        }
+    return suggestion
 
 
 def _public_opening_payroll_ctx(ctx: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if ctx is None:
         return None
     return {k: v for k, v in ctx.items() if k != "debitAllocations"}
+
+
+_PAYROLL_MODULE_SOURCE_TYPES = (
+    "salary_accrual",
+    "salary_pay",
+    "salary_social",
+    "salary_housing_fund",
+    "salary_iit",
+    "annual_bonus_accrual",
+    "annual_bonus_pay",
+    "annual_bonus_iit",
+    "salary_supplement_accrual",
+    "salary_supplement_pay",
+)
 
 
 async def _evaluate_opening_payroll_settlement(
@@ -5469,13 +5840,17 @@ async def _evaluate_opening_payroll_settlement(
         await session.execute(
             select(JournalLine.account_code, func.coalesce(func.sum(JournalLine.amount), 0))
             .join(JournalEntry, JournalLine.journal_entry_id == JournalEntry.id)
-            .join(SourceTransaction, JournalEntry.source_transaction_id == SourceTransaction.id)
+            .outerjoin(SourceTransaction, JournalEntry.source_transaction_id == SourceTransaction.id)
             .where(
                 JournalEntry.company_id == company_id,
                 JournalEntry.status.in_(("draft", "pending_review", "posted")),
+                JournalEntry.entry_type == "standard",
                 JournalEntry.occurred_on >= date(stmt_date.year, 1, 1),
                 JournalEntry.occurred_on <= date(stmt_date.year, 12, 31),
-                SourceTransaction.source_type == "opening_payroll_settlement",
+                or_(
+                    SourceTransaction.source_type.is_(None),
+                    ~SourceTransaction.source_type.in_(_PAYROLL_MODULE_SOURCE_TYPES),
+                ),
                 JournalLine.company_id == company_id,
                 JournalLine.direction == "debit",
                 JournalLine.account_code.in_(target_codes),
@@ -5505,12 +5880,20 @@ async def _evaluate_opening_payroll_settlement(
     if not has_primary_liability:
         available_total = ZERO
 
+    # 只有开账首月发放上月应付，或后续月份流水摘要显式注明建账前归属月（如「补发26年9月工资」）时，
+    # 才允许冲销 2211/2221012 期初贷方余额；避免次月及以后常规工资/提成流水被期初残留余额抢单。
     is_opening_month = stmt_date.year == start_date.year and stmt_date.month == start_date.month
-    eligible = has_primary_liability and (is_opening_month or available_total > ZERO)
-    can_settle = eligible and abs_amount > ZERO and available_total >= abs_amount
+    start_period = f"{start_date.year:04d}-{start_date.month:02d}"
+    explicit_month = _extract_explicit_payroll_month(desc)
+    is_explicit_pre_opening = bool(explicit_month and explicit_month < start_period)
+    eligible = has_primary_liability and (
+        is_opening_month or (is_explicit_pre_opening and available_total > ZERO)
+    )
+    can_allocate = has_primary_liability and abs_amount > ZERO and available_total >= abs_amount
+    can_settle = eligible and can_allocate
 
     debit_allocations: list[Dict[str, Any]] = []
-    if can_settle:
+    if can_allocate:
         remaining = abs_amount
         for code in target_codes:
             if remaining <= ZERO:
@@ -5538,9 +5921,9 @@ async def _evaluate_opening_payroll_settlement(
         for item in debit_allocations
     ]
     primary_available = available_by_code.get(primary_code, ZERO)
-    if can_settle and len(debit_allocations) == 1:
+    if can_allocate and len(debit_allocations) == 1:
         remaining_after = max(primary_available - debit_allocations[0]["amount"], ZERO)
-    elif can_settle:
+    elif can_allocate:
         remaining_after = max(available_total - abs_amount, ZERO)
     else:
         remaining_after = available_total
@@ -5553,10 +5936,14 @@ async def _evaluate_opening_payroll_settlement(
             reason = "opening_balance_insufficient"
         else:
             reason = "outside_opening_period"
+    can_settle_historical = bool(
+        not can_settle and reason == "outside_opening_period" and can_allocate
+    )
 
     return {
         "eligible": eligible,
         "canSettle": can_settle,
+        "canSettleHistorical": can_settle_historical,
         "reason": reason,
         "bookStartDate": start_date.isoformat(),
         "accountCode": primary_code,
@@ -5692,7 +6079,7 @@ async def _enrich_payroll_settlement_suggestions(
     payroll_items: list[tuple[Dict[str, Any], str]] = []
     tax_ambiguity_items: list[Dict[str, Any]] = []
     for sug in suggestions:
-        if sug.get("type") != "new":
+        if sug.get("type") not in ("new", "difference"):
             continue
         stmt_meta = sug.get("statement") or {}
         if safe_money(stmt_meta.get("amount")) >= ZERO:
@@ -5720,10 +6107,14 @@ async def _enrich_payroll_settlement_suggestions(
 
     salary_res = await salary_service.list_salary_payment_suggestions(company_id)
     liability_res = await salary_service.list_payroll_liability_payment_suggestions(company_id)
-    salary_by_stmt = {
-        str((item.get("statement") or {}).get("id") or ""): item
-        for item in (salary_res.get("suggestions") or [])
-    }
+    salary_by_stmt: Dict[str, Dict[str, Any]] = {}
+    for item in (salary_res.get("suggestions") or []):
+        sids = [str(x) for x in (item.get("statementIds") or []) if x]
+        primary_sid = str((item.get("statement") or {}).get("id") or "")
+        if primary_sid and primary_sid not in sids:
+            sids.append(primary_sid)
+        for sid in sids:
+            salary_by_stmt[sid] = item
     liability_by_stmt = {
         str((item.get("statement") or {}).get("id") or ""): item
         for item in (liability_res.get("suggestions") or [])
@@ -5741,14 +6132,37 @@ async def _enrich_payroll_settlement_suggestions(
                 hit = None
         if hit:
             if kind == "salary":
+                emp_name = str(hit.get("employeeName") or "").strip()
+                rec_id = hit.get("recordId")
+                stmt_ids = [str(x) for x in (hit.get("statementIds") or []) if x]
+                is_combo = len(stmt_ids) > 1
                 settlement = {
                     "mode": "salary_sheet",
                     "kind": "salary",
                     "month": hit.get("month") or "",
-                    "label": "工资发放",
+                    "label": (
+                        f"工资发放（{emp_name}，合并 {len(stmt_ids)} 笔）"
+                        if emp_name and is_combo
+                        else (f"工资发放（{emp_name}）" if emp_name else "工资发放")
+                    ),
                     "amount": hit.get("netSalary") or "",
+                    **(
+                        {"recordId": str(rec_id), "employeeName": emp_name, "scope": "employee"}
+                        if rec_id
+                        else {"scope": "sheet"}
+                    ),
+                    **({"statementIds": stmt_ids} if is_combo else {}),
                 }
-                reason = f"已匹配 {settlement['month']} 工资表实发金额 ¥{settlement['amount']}，点击即可核销并生成发放凭证"
+                if is_combo and hit.get("reason"):
+                    reason = str(hit["reason"])
+                elif emp_name:
+                    reason = (
+                        f"已匹配 {settlement['month']} 工资表「{emp_name}」实发金额 ¥{settlement['amount']}，点击即可核销并生成发放凭证"
+                    )
+                else:
+                    reason = (
+                        f"已匹配 {settlement['month']} 工资表实发金额 ¥{settlement['amount']}，点击即可核销并生成发放凭证"
+                    )
             else:
                 settlement = {
                     "mode": "salary_sheet",
@@ -5760,6 +6174,9 @@ async def _enrich_payroll_settlement_suggestions(
                 reason = f"已匹配 {settlement['month']} {settlement['label']}应付金额 ¥{settlement['amount']}，点击即可核销并生成付款凭证"
             sug["payrollSettlement"] = settlement
             sug["requiresReview"] = False
+            matched_emp = sug.get("matchedEmployee")
+            if matched_emp and not is_salary_payment_description(str(stmt_meta.get("description") or "")):
+                reason = f"已识别对方「{_format_employee_tag(matched_emp)}」为花名册在职员工，本笔提成/薪酬归入工资发放；{reason}"
             sug["reason"] = reason
             entry_meta["reason"] = reason
             entry_meta["requiresSalarySettlement"] = True
@@ -5854,16 +6271,75 @@ async def _enrich_payroll_settlement_suggestions(
     except Exception:
         logger.warning("评估期初应付工资可用余额失败，回落到工资表引导 company=%s", company_id, exc_info=True)
 
+    diag_inputs: list[Dict[str, Any]] = []
+    built_opening: list[tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Dict[str, Any], str, bool]] = []
     for sug, kind in need_opening_eval:
         stmt_id = str(sug.get("statementId") or "")
         stmt_meta = sug.get("statement") or {}
-        entry_meta = sug.setdefault("suggestedEntry", {})
         opening_ctx = opening_results.get(stmt_id)
         settlement, reason, requires_review = _build_opening_payroll_settlement(
             kind, opening_ctx, stmt_meta
         )
+        if settlement.get("mode") == "salary_module_required":
+            if opening_ctx and opening_ctx.get("canSettleHistorical"):
+                settlement["historicalOpening"] = {
+                    "canSettle": True,
+                    "accountCode": opening_ctx["accountCode"],
+                    "accountName": opening_ctx["accountName"],
+                    "availableCredit": opening_ctx["availableOpeningCredit"],
+                    "bookStartDate": opening_ctx["bookStartDate"],
+                }
+            if kind == "salary":
+                stmt_date_str = str(stmt_meta.get("date") or "")
+                stmt_month = stmt_date_str[:7]
+                target_month = str(settlement.get("suggestedMonth") or stmt_month)
+                matched_emp = sug.get("matchedEmployee")
+                emp_name = (
+                    str(matched_emp.get("name") or "").strip()
+                    if isinstance(matched_emp, dict)
+                    else extract_statement_counterparty(str(stmt_meta.get("description") or ""))
+                )
+                diag_inputs.append({
+                    "statementId": stmt_id,
+                    "targetMonth": target_month,
+                    "statementMonth": stmt_month or target_month,
+                    "employeeName": emp_name,
+                    "amount": stmt_meta.get("amount") or 0,
+                })
+        built_opening.append((sug, kind, opening_ctx, settlement, reason, requires_review))
+
+    diag_map: Dict[str, Dict[str, Any]] = {}
+    if diag_inputs:
+        try:
+            diag_map = await salary_service.diagnose_unmatched_salary_statements(company_id, diag_inputs)
+        except Exception:
+            logger.warning("批量诊断未匹配工资流水失败 company=%s", company_id, exc_info=True)
+
+    for sug, kind, opening_ctx, settlement, reason, requires_review in built_opening:
+        stmt_id = str(sug.get("statementId") or "")
+        stmt_meta = sug.get("statement") or {}
+        entry_meta = sug.setdefault("suggestedEntry", {})
+        diag = diag_map.get(stmt_id)
+        if diag:
+            settlement["diagnosis"] = diag
+            if diag.get("recommendedMonth"):
+                settlement["suggestedMonth"] = diag["recommendedMonth"]
+            reason = str(diag.get("summary") or reason)
+            hist = settlement.get("historicalOpening")
+            if isinstance(hist, dict) and hist.get("canSettle"):
+                reason = (
+                    f"{reason}（若本笔确属建账前遗留应付，期初「{hist['accountCode']}」尚余 ¥{hist['availableCredit']} 可冲销）"
+                )
+        elif isinstance(settlement.get("historicalOpening"), dict) and settlement["historicalOpening"].get("canSettle"):
+            hist = settlement["historicalOpening"]
+            reason = (
+                f"{reason}；若本笔确属建账前遗留应付，期初「{hist['accountCode']}」尚余 ¥{hist['availableCredit']} 可冲销"
+            )
         sug["payrollSettlement"] = settlement
         sug["requiresReview"] = requires_review
+        matched_emp = sug.get("matchedEmployee")
+        if matched_emp and not is_salary_payment_description(str(stmt_meta.get("description") or "")):
+            reason = f"已识别对方「{_format_employee_tag(matched_emp)}」为花名册在职员工，本笔提成/薪酬归入工资发放；{reason}"
         sug["reason"] = reason
         entry_meta["reason"] = reason
         entry_meta["requiresSalarySettlement"] = True
@@ -6108,7 +6584,7 @@ async def _enrich_advance_payable_suggestions(
     boss_key = ""
     boss_resolved = False
     for sug in suggestions:
-        if sug.get("type") != "new" or sug.get("payrollSettlement"):
+        if sug.get("type") not in ("new", "difference") or sug.get("payrollSettlement"):
             continue
         stmt_meta = sug.get("statement") or {}
         amount = safe_money(stmt_meta.get("amount"))
@@ -6190,8 +6666,398 @@ async def _enrich_advance_payable_suggestions(
         sug["reason"] = reason
         sug["rule"] = "advance_payable"
         # 改的是入账科目（资产→负债），必须逐笔确认，且不能沉淀成自动规则。
+        sug["confidence"] = max(float(sug.get("confidence") or 0), 0.85)
         sug["requiresReview"] = True
         hit["available"] = money(available - amount)
+
+
+def _extract_entry_counterparty_name(entry: Dict[str, Any]) -> str:
+    direction = str(entry.get("direction") or "expense")
+    if direction == "income":
+        raw = str(entry.get("buyer_name") or entry.get("buyerName") or entry.get("merchant") or "").strip()
+    else:
+        raw = str(entry.get("merchant") or entry.get("sellerName") or "").strip()
+    if raw:
+        return raw
+    title = str(entry.get("title") or "").strip()
+    if title.startswith("发票-"):
+        return title[3:].strip()
+    return ""
+
+
+async def _entries_with_partner_offset_balance(
+    company_id: str,
+    entries: List[Dict[str, Any]],
+) -> set[str]:
+    """找出已有同客商足额预收/预付（或期初负往来）挂账的发票 entry_id，防止无关客商纯金额巧合抢占。"""
+    invoice_entries = [
+        e for e in entries
+        if str(e.get("source") or "") == "invoice_import" and str(e.get("id") or "")
+    ]
+    if not invoice_entries:
+        return set()
+    try:
+        from db.session import session_scope
+        from services.account_mapper import ADVANCE_OFFSET_ACCOUNT_CODES, PREPAID_OFFSET_ACCOUNT_CODES
+        from services.invoice_prior_payment_service import _norm_partner_name, _partner_core_name
+
+        async with session_scope() as session:
+            result = await session.execute(
+                text(
+                    "SELECT l.account_code AS account_code, l.direction AS direction, "
+                    "l.amount AS amount, l.auxiliary AS auxiliary "
+                    "FROM journal_lines l "
+                    "JOIN journal_entries e ON e.id = l.journal_entry_id "
+                    "WHERE e.company_id = :company_id "
+                    "AND e.status IN ('posted', 'reversed') "
+                    "AND ("
+                    "l.account_code LIKE '2203%' OR l.account_code LIKE '1122%' "
+                    "OR l.account_code LIKE '2241%' OR l.account_code LIKE '1123%' "
+                    "OR l.account_code LIKE '122199%' OR l.account_code LIKE '2202%'"
+                    ")"
+                ),
+                {"company_id": company_id},
+            )
+            rows = result.fetchall()
+            partner_rows = (
+                await session.execute(
+                    text("SELECT id, name FROM partners WHERE company_id = :company_id"),
+                    {"company_id": company_id},
+                )
+            ).fetchall()
+            partner_name_by_id = {
+                str(r.id): str(r.name or "").strip()
+                for r in partner_rows
+                if str(r.id or "").strip() and str(r.name or "").strip()
+            }
+    except Exception:
+        # ponytail: legacy SQLite 测试夹具无权威分录表时安全降级为空集合
+        return set()
+
+    if not rows:
+        return set()
+
+    exact_buckets: Dict[str, Dict[str, Dict[str, Decimal]]] = {}
+    core_buckets: Dict[str, Dict[str, Dict[str, Decimal]]] = {}
+
+    def _add_delta(bucket_map: Dict[str, Dict[str, Dict[str, Decimal]]], key: str, code: str, credit_delta: Decimal) -> None:
+        if not key:
+            return
+        acct_map = bucket_map.setdefault(key, {})
+        pair = acct_map.setdefault(code, {"credit": ZERO, "debit": ZERO})
+        if credit_delta >= ZERO:
+            pair["credit"] = money(pair["credit"] + credit_delta)
+        else:
+            pair["debit"] = money(pair["debit"] + (-credit_delta))
+
+    for row in rows:
+        aux = row.auxiliary
+        if isinstance(aux, str):
+            try:
+                aux = json.loads(aux) if aux else {}
+            except (TypeError, ValueError):
+                aux = {}
+        if not isinstance(aux, dict):
+            continue
+        pname = str(aux.get("partner_name") or partner_name_by_id.get(str(aux.get("partner_id") or "")) or "").strip()
+        if not pname:
+            continue
+        code = str(row.account_code or "")
+        amt = money(row.amount or ZERO)
+        signed = amt if str(row.direction or "").lower() == "credit" else -amt
+        _add_delta(exact_buckets, _norm_partner_name(pname), code, signed)
+        core = _partner_core_name(pname)
+        if len(core) >= 4:
+            _add_delta(core_buckets, core, code, signed)
+
+    covered: set[str] = set()
+    for entry in invoice_entries:
+        cp_name = _extract_entry_counterparty_name(entry)
+        if not cp_name:
+            continue
+        norm_cp = _norm_partner_name(cp_name)
+        core_cp = _partner_core_name(cp_name)
+        acct_map = exact_buckets.get(norm_cp) or (core_buckets.get(core_cp) if len(core_cp) >= 4 else None)
+        if not acct_map:
+            continue
+        need_amt = abs(safe_money(entry.get("amount")))
+        if need_amt <= ZERO:
+            continue
+        is_income = str(entry.get("direction") or "expense") == "income"
+        prefixes = ADVANCE_OFFSET_ACCOUNT_CODES if is_income else PREPAID_OFFSET_ACCOUNT_CODES
+        for code, sums in acct_map.items():
+            if not code.startswith(prefixes):
+                continue
+            net = money(sums["credit"] - sums["debit"]) if is_income else money(sums["debit"] - sums["credit"])
+            if net >= need_amt - RECONCILIATION_AMOUNT_TOLERANCE:
+                covered.add(str(entry["id"]))
+                break
+    return covered
+
+
+_RECEIVABLE_SKIP_RULES = {
+    "refund_pair",
+    "micro_auth",
+    "internal_transfer",
+    "wechat_withdrawal",
+    "alipay_withdrawal",
+    "huilaimi_withdrawal",
+    "platform_withdrawal",
+    "interest_income",
+}
+_RECEIVABLE_SKIP_CATEGORIES = {
+    "自有账户互转",
+    "利息收入",
+    "微信支付结算",
+    "支付宝结算",
+    "其他平台结算",
+    "平台提现结算",
+    "股东投入",
+    "资本公积",
+    "股东垫付",
+    "往来退款",
+    "收回客户欠款",
+}
+
+
+async def _customer_receivable_balances(
+    company_id: str,
+    *,
+    matched_entry_ids: set[str] | None = None,
+) -> tuple[Dict[str, Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
+    """按客商汇总 1122 应收账款余额（已过账期初/前期欠款 + 未核销销项发票草稿）。"""
+    exact_map: Dict[str, Dict[str, Any]] = {}
+    core_map: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        from db.session import session_scope
+        from services.invoice_prior_payment_service import _norm_partner_name, _partner_core_name
+
+        async with session_scope() as session:
+            result = await session.execute(
+                text(
+                    "SELECT l.direction AS direction, l.amount AS amount, l.auxiliary AS auxiliary, "
+                    "e.id AS entry_id, e.status AS status, e.entry_type AS entry_type, e.metadata AS metadata "
+                    "FROM journal_lines l "
+                    "JOIN journal_entries e ON e.id = l.journal_entry_id "
+                    "WHERE e.company_id = :company_id "
+                    "AND e.status IN ('posted', 'reversed', 'draft', 'pending_review') "
+                    "AND l.account_code LIKE '1122%'"
+                ),
+                {"company_id": company_id},
+            )
+            rows = result.fetchall()
+    except Exception:
+        # ponytail: legacy SQLite 测试夹具无权威分录表时安全降级为空字典
+        return {}, {}
+
+    matched_set = matched_entry_ids or set()
+    by_partner: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        aux = row.auxiliary
+        if isinstance(aux, str):
+            try:
+                aux = json.loads(aux) if aux else {}
+            except (TypeError, ValueError):
+                aux = {}
+        if not isinstance(aux, dict):
+            aux = {}
+        meta = row.metadata
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta) if meta else {}
+            except (TypeError, ValueError):
+                meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        pname = str(
+            aux.get("partner_name")
+            or meta.get("buyerName")
+            or meta.get("buyer_name")
+            or meta.get("counterparty")
+            or ""
+        ).strip()
+        pid = str(aux.get("partner_id") or "").strip()
+        norm_name = _norm_partner_name(pname)
+        if not norm_name:
+            continue
+        amt = money(row.amount or ZERO)
+        status = str(row.status or "")
+        direction = str(row.direction or "").lower()
+        bucket = by_partner.setdefault(
+            norm_name,
+            {
+                "partnerId": pid,
+                "partnerName": pname,
+                "postedDebit": ZERO,
+                "postedCredit": ZERO,
+                "draftInvoiceTotal": ZERO,
+                "hasOpening": False,
+            },
+        )
+        if pid and not bucket["partnerId"]:
+            bucket["partnerId"] = pid
+
+        if status in ("posted", "reversed"):
+            if direction == "debit":
+                bucket["postedDebit"] = money(bucket["postedDebit"] + amt)
+                if str(row.entry_type or "") == "opening":
+                    bucket["hasOpening"] = True
+            else:
+                bucket["postedCredit"] = money(bucket["postedCredit"] + amt)
+        elif direction == "debit" and str(row.entry_id) not in matched_set:
+            if (
+                str(meta.get("source") or "") == "invoice_import"
+                and str(meta.get("direction") or "") == "income"
+                and not (meta.get("is_archive_only") or meta.get("isArchiveOnly"))
+                and str(meta.get("billingStatus") or "") != "reconciled"
+                and str(meta.get("payer") or "company_account") in ("", "company_account")
+            ):
+                bucket["draftInvoiceTotal"] = money(bucket["draftInvoiceTotal"] + amt)
+
+    for norm_name, b in by_partner.items():
+        posted_bal = money(b["postedDebit"] - b["postedCredit"])
+        draft_total = b["draftInvoiceTotal"]
+        total = money(posted_bal + draft_total)
+        item = {
+            "partnerId": b["partnerId"],
+            "partnerName": b["partnerName"],
+            "postedBalance": posted_bal,
+            "draftInvoiceTotal": draft_total,
+            "totalReceivable": total,
+            "hasOpening": b["hasOpening"],
+        }
+        exact_map[norm_name] = item
+        core = _partner_core_name(b["partnerName"])
+        if len(core) >= 4:
+            core_map.setdefault(core, []).append(item)
+
+    return exact_map, core_map
+
+
+async def _enrich_customer_receivable_suggestions(
+    company_id: str,
+    suggestions: List[Dict[str, Any]],
+    *,
+    matched_entry_ids: set[str] | None = None,
+) -> None:
+    """收款流水（未精确配对发票）：若客户在 1122 有应收欠款，提示按「收回客户欠款」入账，防止重复记收入。"""
+    candidates: list[tuple[Dict[str, Any], str]] = []
+    for sug in suggestions:
+        if sug.get("type") not in ("new", "difference") or sug.get("payrollSettlement") or sug.get("advancePayable"):
+            continue
+        rule = str(sug.get("rule") or "")
+        if rule in _RECEIVABLE_SKIP_RULES or rule.endswith("_withdrawal"):
+            continue
+        category = str((sug.get("suggestedEntry") or {}).get("category") or "").strip()
+        if category in _RECEIVABLE_SKIP_CATEGORIES:
+            continue
+        stmt_meta = sug.get("statement") or {}
+        if safe_money(stmt_meta.get("amount")) <= ZERO:
+            continue
+        cp = extract_statement_counterparty(str(stmt_meta.get("description") or ""))
+        if len(cp.strip()) < 2:
+            continue
+        candidates.append((sug, cp.strip()))
+
+    if not candidates:
+        return
+
+    exact_map, core_map = await _customer_receivable_balances(
+        company_id, matched_entry_ids=matched_entry_ids
+    )
+    if not exact_map and not core_map:
+        return
+
+    from services.invoice_prior_payment_service import _norm_partner_name, _partner_core_name
+
+    for sug, cp in candidates:
+        norm_cp = _norm_partner_name(cp)
+        core_cp = _partner_core_name(cp)
+        hit = exact_map.get(norm_cp)
+        is_fuzzy = False
+        if hit and hit["totalReceivable"] > ZERO:
+            if len(core_cp) >= 4 and len(core_map.get(core_cp, [])) > 1:
+                net_posted = money(sum((x["postedBalance"] for x in core_map[core_cp]), ZERO))
+                net_draft = money(sum((x["draftInvoiceTotal"] for x in core_map[core_cp]), ZERO))
+                if money(net_posted + net_draft) <= ZERO:
+                    continue
+        else:
+            core_hits = core_map.get(core_cp, []) if len(core_cp) >= 4 else []
+            if not core_hits:
+                continue
+            net_posted = money(sum((x["postedBalance"] for x in core_hits), ZERO))
+            net_draft = money(sum((x["draftInvoiceTotal"] for x in core_hits), ZERO))
+            net_total = money(net_posted + net_draft)
+            if net_total <= ZERO:
+                continue
+            positive_ref = max(core_hits, key=lambda x: x["totalReceivable"])
+            hit = {
+                "partnerId": positive_ref["partnerId"],
+                "partnerName": positive_ref["partnerName"],
+                "postedBalance": net_posted,
+                "draftInvoiceTotal": net_draft,
+                "totalReceivable": net_total,
+                "hasOpening": any(x["hasOpening"] for x in core_hits),
+            }
+            is_fuzzy = True
+
+        if not hit or hit["totalReceivable"] <= ZERO:
+            continue
+
+        entry_meta = sug.setdefault("suggestedEntry", {})
+        original = {
+            "direction": entry_meta.get("direction"),
+            "category": entry_meta.get("category"),
+            "accountCode": entry_meta.get("accountCode"),
+            "accountName": entry_meta.get("accountName"),
+            "title": entry_meta.get("title"),
+        }
+        partner_name = hit["partnerName"]
+        posted_bal = hit["postedBalance"]
+        draft_total = hit["draftInvoiceTotal"]
+        total_rec = hit["totalReceivable"]
+        parts: list[str] = []
+        if posted_bal < ZERO and draft_total > ZERO:
+            detail_text = (
+                f"待核销销项发票 ¥{money_text(draft_total)}"
+                f"（抵扣前期预收 ¥{money_text(-posted_bal)} 后净应收 ¥{money_text(total_rec)}）"
+            )
+        else:
+            if posted_bal > ZERO:
+                parts.append(
+                    f"{'期初/前期' if hit['hasOpening'] else '账上'}应收欠款 ¥{money_text(posted_bal)}"
+                )
+            if draft_total > ZERO:
+                parts.append(f"待核销销项发票 ¥{money_text(draft_total)}")
+            detail_text = "、".join(parts) if parts else f"应收余额 ¥{money_text(total_rec)}"
+        reason = (
+            f"客户「{partner_name}」账上尚有{detail_text}，"
+            "本笔收款疑似收回欠款/部分回款，建议按「收回客户欠款」贷记 1122 应收账款，避免重复记收入"
+        )
+        entry_meta.update({
+            "direction": "income",
+            "category": "收回客户欠款",
+            "accountCode": "1122",
+            "accountName": "应收账款",
+            "counterparty": partner_name,
+            "reason": reason,
+        })
+        sug["receivableSettlement"] = {
+            "counterparty": partner_name,
+            "partnerId": hit["partnerId"],
+            "accountCode": "1122",
+            "accountName": "应收账款",
+            "postedBalance": money_text(posted_bal),
+            "draftInvoiceTotal": money_text(draft_total),
+            "totalReceivable": money_text(total_rec),
+            "hasOpening": hit["hasOpening"],
+            "fuzzyPartnerMatch": is_fuzzy,
+            "original": original,
+        }
+        sug["reason"] = reason
+        sug["rule"] = "customer_receivable"
+        sug["confidence"] = max(float(sug.get("confidence") or 0), 0.85)
+        sug["requiresReview"] = True
 
 
 async def _enrich_invoice_reimbursement_suggestions(
@@ -6369,6 +7235,208 @@ def _mark_fallback_category_matches(suggestions: List[Dict[str, Any]]) -> None:
             sug["requiresReview"] = True
 
 
+async def _company_industry_prompt_block(company_id: str) -> str:
+    """读取公司行业与成本归类口诀片段，用于注入银行流水分类提示词。"""
+    if not str(company_id or "").strip():
+        return ""
+    try:
+        from services.industry_template_service import get_company_classification_guide
+
+        guide = await get_company_classification_guide(company_id)
+    except Exception:
+        return ""
+    industry_name = str((guide or {}).get("industryName") or "").strip()
+    industry_prompt = str((guide or {}).get("classificationPrompt") or "").strip()
+    lines: list[str] = []
+    if industry_name:
+        lines.append(f"- 本公司所属行业：{industry_name}")
+    if industry_prompt:
+        lines.append(f"- 本行业成本归类口诀：{industry_prompt}")
+    return ("\n" + "\n".join(lines)) if lines else ""
+
+
+async def _load_active_employee_roster(company_id: str) -> Dict[str, Dict[str, Any]]:
+    """读取本公司在职员工花名册（按归一化姓名索引），用于流水身份核验与薪酬识别。"""
+    if not str(company_id or "").strip():
+        return {}
+    roster: Dict[str, Dict[str, Any]] = {}
+    try:
+        from db.models import Employee
+        from db.session import session_scope
+
+        async with session_scope() as session:
+            rows = (
+                await session.execute(
+                    select(Employee.name, Employee.department, Employee.is_owner).where(
+                        Employee.company_id == company_id,
+                        Employee.is_active == 1,
+                    )
+                )
+            ).all()
+            for emp_name, dept, is_owner in rows:
+                clean_name = str(emp_name or "").strip()
+                key = _person_name_key(clean_name)
+                if key:
+                    roster[key] = {
+                        "name": clean_name,
+                        "department": str(dept or "").strip(),
+                        "is_owner": bool(is_owner),
+                    }
+    except Exception:
+        # SQLite legacy test fixtures may not have employees initialized.
+        return {}
+    return roster
+
+
+def _employee_roster_prompt_block(
+    stmt: Dict[str, Any], roster: Mapping[str, Dict[str, Any]]
+) -> str:
+    """将交易对方是否命中员工花名册作为事实上下文注入银行流水分类提示词。"""
+    if not roster:
+        return ""
+    counterparty = extract_statement_counterparty(str(stmt.get("description") or ""))
+    if not counterparty:
+        return ""
+    matched = roster.get(_person_name_key(counterparty))
+    if matched:
+        role_parts: list[str] = []
+        if matched.get("is_owner"):
+            role_parts.append("业主/老板")
+        if matched.get("department"):
+            role_parts.append(str(matched["department"]))
+        role_suffix = f"（{' / '.join(role_parts)}）" if role_parts else ""
+        if safe_money(stmt.get("amount")) < ZERO:
+            return (
+                f"\n- 对方身份核验：交易对方「{matched['name']}」为本公司员工花名册在职员工{role_suffix}；"
+                "向在职员工发放的工资、提成、绩效、奖金、补贴/津贴等劳动报酬必须归入「工资发放」（221101），"
+                "不得归入主营业务成本-人力或劳务费；若是费用报销或还垫付款则按报销/往来规则处理。"
+            )
+        return f"\n- 对方身份核验：交易对方「{matched['name']}」为本公司员工花名册在职员工{role_suffix}。"
+
+    from services.auxiliary_service import counterparty_partner_type
+
+    if counterparty_partner_type(counterparty) == "person":
+        return (
+            f"\n- 对方身份核验：交易对方「{counterparty}」不在本公司当前在职员工花名册中"
+            f"（当前在职 {len(roster)} 人），如涉及提成/劳务报酬按外部人力成本或劳务费处理，"
+            "并提醒取得劳务发票及代扣劳务报酬个税。"
+        )
+    return ""
+
+
+def _describe_matched_entry_for_llm(entry: Dict[str, Any]) -> str:
+    title = str(entry.get("title") or entry.get("remark") or "").strip()
+    merchant = str(entry.get("merchant") or entry.get("payeeName") or entry.get("sellerName") or "").strip()
+    item_name = str(entry.get("itemName") or entry.get("item_name") or "").strip()
+    extras = [p for p in (merchant, item_name) if p and p not in title]
+    if title and extras:
+        return f"{title}（{' / '.join(extras)}）"
+    return title or " / ".join(extras)
+
+
+async def _enrich_fallback_match_sub_accounts(
+    company_id: str,
+    user_id: Optional[str],
+    suggestions: List[Dict[str, Any]],
+    *,
+    industry_block: Optional[str] = None,
+    stmt_cache_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    dirty_cache_ids: Optional[set[str]] = None,
+    llm_sem: Optional[asyncio.Semaphore] = None,
+) -> None:
+    """为匹配到兜底科目发票的流水补充 suggestedSubAccount，使前端可直接展示「建议新建科目」。"""
+    from services.bank_ai_prompts import BANK_CLASSIFY_PROMPT
+    from services.llm import safe_chat_text_json
+
+    targets = [
+        sug for sug in suggestions
+        if sug.get("type") == "match"
+        and sug.get("fallbackCategory") is True
+        and not sug.get("suggestedSubAccount")
+    ]
+    if not targets:
+        return
+
+    resolved_industry = (
+        industry_block
+        if industry_block is not None
+        else await _company_industry_prompt_block(company_id)
+    )
+
+    async def _classify_one(sug: Dict[str, Any]) -> None:
+        sid = str(sug.get("statementId") or "")
+        stmt = sug.get("statement") or {}
+        matched_entries = sug.get("matchedEntries")
+        if not isinstance(matched_entries, list) or not matched_entries:
+            single = sug.get("matchedEntry")
+            matched_entries = [single] if isinstance(single, dict) else []
+        entry_titles = "、".join(
+            desc for e in matched_entries
+            if (desc := _describe_matched_entry_for_llm(e))
+        )
+        sub_key = _ai_sub_account_cache_key(stmt, entry_titles, resolved_industry)
+        cache = stmt_cache_map.setdefault(sid, {}) if (stmt_cache_map is not None and sid) else None
+        if cache is not None and cache.get("subAccountKey") == sub_key and "subAccount" in cache:
+            cached_sub = cache.get("subAccount")
+            if isinstance(cached_sub, dict) and cached_sub:
+                sug["suggestedSubAccount"] = dict(cached_sub)
+            return
+
+        classify_msg = (
+            f"银行流水：\n- 日期：{stmt.get('date', '')}\n"
+            f"- 摘要：{stmt.get('description', '')}\n"
+            f"- 金额：{stmt.get('amount', '')}"
+        )
+        if entry_titles:
+            classify_msg += f"\n- 匹配单据：{entry_titles}"
+        if resolved_industry:
+            classify_msg += resolved_industry
+        sub_fallback: Dict[str, Any] = {}
+        try:
+            if llm_sem is not None:
+                async with llm_sem:
+                    raw = await asyncio.to_thread(
+                        safe_chat_text_json,
+                        BANK_CLASSIFY_PROMPT,
+                        classify_msg,
+                        fallback=sub_fallback,
+                        max_retries=1,
+                        retry_on_parse=True,
+                        temperature=0,
+                        scene="bank_statement",
+                        user_id=user_id,
+                        company_id=company_id,
+                    )
+            else:
+                raw = await asyncio.to_thread(
+                    safe_chat_text_json,
+                    BANK_CLASSIFY_PROMPT,
+                    classify_msg,
+                    fallback=sub_fallback,
+                    max_retries=1,
+                    retry_on_parse=True,
+                    temperature=0,
+                    scene="bank_statement",
+                    user_id=user_id,
+                    company_id=company_id,
+                )
+            cleaned = _sanitize_suggested_sub_account(raw if isinstance(raw, dict) else {})
+            sub_val = cleaned.get("suggestedSubAccount")
+            if sub_val:
+                sug["suggestedSubAccount"] = sub_val
+            if cache is not None and raw is not sub_fallback and isinstance(raw, dict):
+                cache["v"] = _AI_CACHE_VERSION
+                cache["subAccountKey"] = sub_key
+                cache["subAccount"] = dict(sub_val) if isinstance(sub_val, dict) else None
+                if dirty_cache_ids is not None:
+                    dirty_cache_ids.add(sid)
+        except Exception:
+            # ponytail: 仅增强提示，失败不阻塞对账主流程
+            pass
+
+    await asyncio.gather(*(_classify_one(sug) for sug in targets))
+
+
 async def _handle_payroll_guard_in_confirm(
     *,
     kind: str,
@@ -6405,11 +7473,16 @@ async def _handle_payroll_guard_in_confirm(
         default_title = "工资发放（冲销期初）"
         category = "工资发放"
 
-    matched_sheet_ids = {
-        str((item.get("statement") or {}).get("id") or "")
-        for item in (res.get("suggestions") or [])
-        if kind != "tax" or str(item.get("kind") or "") == "tax"
-    }
+    matched_sheet_ids: set[str] = set()
+    for item in (res.get("suggestions") or []):
+        if kind == "tax" and str(item.get("kind") or "") != "tax":
+            continue
+        for sid in (item.get("statementIds") or []):
+            if sid:
+                matched_sheet_ids.add(str(sid))
+        primary_sid = str((item.get("statement") or {}).get("id") or "")
+        if primary_sid:
+            matched_sheet_ids.add(primary_sid)
     matched_sheet_hit = str(req.statement_id) in matched_sheet_ids
 
     opening_ctx: Optional[Dict[str, Any]] = None
@@ -6418,11 +7491,16 @@ async def _handle_payroll_guard_in_confirm(
             session, company_id, dict(stmt), kind
         )
 
+    allow_opening = bool(opening_ctx and opening_ctx.get("canSettle"))
+    allow_historical_opening = bool(
+        getattr(req, "confirmHistoricalOpeningPayroll", False)
+        and opening_ctx
+        and opening_ctx.get("canSettleHistorical")
+    )
     if (
         bool(getattr(req, "settleOpeningPayroll", False))
         and not matched_sheet_hit
-        and opening_ctx
-        and opening_ctx.get("canSettle")
+        and (allow_opening or allow_historical_opening)
     ):
         stmt_date = str(stmt["transaction_date"][:10])
         abs_amount = abs(money(stmt["amount"] or ZERO))
@@ -6432,11 +7510,18 @@ async def _handle_payroll_guard_in_confirm(
         alloc_summary = " + ".join(
             f"{a['accountCode']} ¥{money_text(a['amount'])}" for a in debit_allocations
         )
-        remark = (
-            f"冲销期初应付余额（{alloc_summary}，开账日 {opening_ctx['bookStartDate']} 前遗留）"
-            if len(debit_allocations) > 1
-            else f"冲销期初应付余额（开账日 {opening_ctx['bookStartDate']} 前遗留）"
-        )
+        if allow_historical_opening and not allow_opening:
+            remark = (
+                f"跨期冲销期初应付余额（{alloc_summary}，用户人工确认归属开账日 {opening_ctx['bookStartDate']} 前遗留）"
+                if len(debit_allocations) > 1
+                else f"跨期冲销期初应付余额（用户人工确认归属开账日 {opening_ctx['bookStartDate']} 前遗留）"
+            )
+        else:
+            remark = (
+                f"冲销期初应付余额（{alloc_summary}，开账日 {opening_ctx['bookStartDate']} 前遗留）"
+                if len(debit_allocations) > 1
+                else f"冲销期初应付余额（开账日 {opening_ctx['bookStartDate']} 前遗留）"
+            )
         settled_entry = {
             **entry_data,
             "id": entry_id,
@@ -7301,6 +8386,12 @@ async def confirm_suggestion_flow(
         counterparty = extract_statement_counterparty(str(stmt["description"] or ""))
         if counterparty and not str(entry_data.get("counterparty") or "").strip():
             entry_data["counterparty"] = counterparty
+        if "partnerId" in entry_data:
+            clean_partner_id = str(entry_data.get("partnerId") or "").strip()
+            if clean_partner_id:
+                entry_data["partnerId"] = clean_partner_id
+            else:
+                entry_data.pop("partnerId", None)
 
         entry_id = f"bank-{req.statement_id}"
         occupied_row = None
@@ -7400,3 +8491,399 @@ async def confirm_suggestion_flow(
         return await respond(response_data)
 
     return await respond({"status": "error", "message": "无效的请求"})
+
+
+_PERSON_ADVANCE_CATEGORIES = frozenset(
+    {"股东垫付报销", "员工垫付报销", "老板垫付报销", "还老板垫付款", "还员工垫付款"}
+)
+
+
+def _fmt_cny(val: Decimal) -> str:
+    return f"¥{money(val):,.2f}"
+
+
+def _format_signed_balance_label(signed: Decimal, normal_side: str) -> str:
+    if abs(signed) <= money("0.005"):
+        return "¥0.00"
+    if signed > ZERO:
+        side = "借余" if normal_side == "debit" else "贷余"
+    else:
+        side = "贷余" if normal_side == "debit" else "借余"
+    return f"{side} {_fmt_cny(abs(signed))}"
+
+
+async def preview_bank_manual_classify(
+    session: AsyncSession,
+    *,
+    company_id: str,
+    statement_id: str,
+    direction: str,
+    category: str,
+    account_code: str = "",
+    account_name: str = "",
+    partner_id: str | None = None,
+    period: str | None = None,
+) -> Dict[str, Any]:
+    """银行流水「修改分类与记账明细」弹窗的只读预览：解析往来客商、科目余额与借贷分录。"""
+    from core.chart_policy import auxiliary_kinds_for_account
+    from db.models import BankAccount, ChartAccount, JournalEntry, JournalLine, Partner
+    from services.accounting_core_service import (
+        _normalize_voucher_lines,
+        _resolve_custom_account_override,
+        _resolve_explicit_offset_partner,
+    )
+    from services.invoice_prior_payment_service import _norm_partner_name, _partner_core_name
+
+    stmt_row = (
+        await session.execute(
+            text(
+                "SELECT id, transaction_date, description, amount, bank_account_id "
+                "FROM bank_statements WHERE id = :sid AND company_id = :cid"
+            ),
+            {"sid": statement_id, "cid": company_id},
+        )
+    ).mappings().fetchone()
+    if not stmt_row:
+        raise HTTPException(status_code=404, detail="流水不存在")
+
+    stmt_amount = money(stmt_row["amount"] or ZERO)
+    resolved_direction = str(direction or "").strip() or ("income" if stmt_amount >= ZERO else "expense")
+    resolved_category = str(category or "").strip()
+    if resolved_direction == "expense" and resolved_category in ("股东垫付报销", "员工垫付报销"):
+        resolved_direction = "owner_transfer"
+
+    resolved_acct = await _resolve_custom_account_override(
+        session,
+        company_id,
+        direction=resolved_direction,
+        category=resolved_category,
+        account_code=account_code or None,
+        account_name=account_name or None,
+    )
+    effective_code = resolved_acct[0] if resolved_acct else (str(account_code or "").strip() or None)
+    effective_name = resolved_acct[1] if resolved_acct else (str(account_name or "").strip() or None)
+
+    entry_meta: Dict[str, Any] = {
+        "direction": resolved_direction,
+        "category": resolved_category,
+        "payer": "company_account",
+        "source": "bank_import",
+        "amount": (
+            money_text(abs(stmt_amount))
+            if resolved_direction in ("income", "expense")
+            else money_text(stmt_amount)
+        ),
+        "occurDate": str(stmt_row["transaction_date"] or "")[:10],
+    }
+    if effective_code:
+        entry_meta["accountCode"] = effective_code
+    if effective_name:
+        entry_meta["accountName"] = effective_name
+    stmt_ba_id = str(stmt_row.get("bank_account_id") or "").strip()
+    if stmt_ba_id:
+        entry_meta["bankAccountId"] = stmt_ba_id
+
+    lines = _normalize_voucher_lines(entry_meta)
+    line_codes = list({str(line["accountCode"]) for line in lines})
+    chart_rows = (
+        (
+            await session.execute(
+                select(ChartAccount).where(
+                    ChartAccount.company_id == company_id,
+                    ChartAccount.code.in_(line_codes),
+                )
+            )
+        )
+        .scalars()
+        .all()
+        if line_codes
+        else []
+    )
+    chart_names = {str(row.code): str(row.name) for row in chart_rows}
+
+    bank_account_name = ""
+    if stmt_ba_id:
+        ba_row = (
+            await session.execute(
+                select(BankAccount).where(
+                    BankAccount.company_id == company_id,
+                    BankAccount.id == stmt_ba_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if ba_row:
+            bank_account_name = str(ba_row.name or "")
+
+    target_line = next(
+        (
+            line
+            for line in lines
+            if "partner" in auxiliary_kinds_for_account(str(line["accountCode"]))
+            and not str(line["accountCode"]).startswith("1002")
+        ),
+        None,
+    )
+
+    def _serialize_preview_lines(partner_label: str = "") -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for line in lines:
+            code = str(line["accountCode"])
+            name = chart_names.get(code) or str(line.get("accountName") or code)
+            p_name = ""
+            if target_line is not None and line is target_line and partner_label:
+                p_name = partner_label
+            elif code.startswith("1002") and bank_account_name:
+                p_name = bank_account_name
+            out.append(
+                {
+                    "direction": str(line["direction"]),
+                    "accountCode": code,
+                    "accountName": name,
+                    "amount": money_text(line["amount"]),
+                    "partnerName": p_name,
+                }
+            )
+        return out
+
+    if target_line is None or resolved_category in _PERSON_ADVANCE_CATEGORIES:
+        return {
+            "showPartnerPreview": False,
+            "voucherLines": _serialize_preview_lines(),
+        }
+
+    target_code = str(target_line["accountCode"])
+    target_name = chart_names.get(target_code) or str(target_line.get("accountName") or target_code)
+    stmt_counterparty = extract_statement_counterparty(str(stmt_row["description"] or ""))
+
+    resolved_pid = ""
+    resolved_pname = ""
+    is_new_partner = False
+    resolution_source = "none"
+    clean_partner_id = str(partner_id or "").strip()
+
+    if clean_partner_id:
+        resolved_pid, resolved_pname = await _resolve_explicit_offset_partner(
+            session, company_id, clean_partner_id
+        )
+        resolution_source = "explicit"
+    elif stmt_counterparty:
+        norm_cp = _norm_partner_name(stmt_counterparty)
+        partners = (
+            (
+                await session.execute(
+                    select(Partner).where(Partner.company_id == company_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        matched_partner = next(
+            (p for p in partners if p.is_active and _norm_partner_name(str(p.name or "")) == norm_cp),
+            None,
+        ) or next(
+            (p for p in partners if _norm_partner_name(str(p.name or "")) == norm_cp),
+            None,
+        )
+        if matched_partner is not None:
+            resolved_pid = str(matched_partner.id)
+            resolved_pname = str(matched_partner.name)
+            resolution_source = "statement_exact"
+        else:
+            resolved_pname = stmt_counterparty
+            is_new_partner = True
+            resolution_source = "statement_new"
+
+    as_of_period_start: date | None = None
+    clean_period = str(period or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}", clean_period):
+        try:
+            as_of_period_start = date(int(clean_period[:4]), int(clean_period[5:7]), 1)
+        except ValueError:
+            as_of_period_start = None
+
+    normal_side = "debit" if target_code.startswith(("1122", "1123", "1221")) else "credit"
+    line_amt = money(target_line["amount"])
+    line_direction = str(target_line["direction"])
+    line_delta = line_amt if line_direction == normal_side else -line_amt
+
+    posted_signed = ZERO
+    draft_signed = ZERO
+    future_posted_signed = ZERO
+    draft_entry_ids: set[str] = set()
+    fuzzy_buckets: Dict[str, Dict[str, Any]] = {}
+
+    target_norm = _norm_partner_name(resolved_pname)
+    target_core = _partner_core_name(resolved_pname or stmt_counterparty)
+
+    if resolved_pname or len(target_core) >= 4:
+        journal_rows = (
+            await session.execute(
+                select(
+                    JournalLine.direction,
+                    JournalLine.amount,
+                    JournalLine.auxiliary,
+                    JournalEntry.id,
+                    JournalEntry.status,
+                    JournalEntry.period_start,
+                    JournalEntry.metadata_json,
+                )
+                .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+                .where(
+                    JournalEntry.company_id == company_id,
+                    JournalEntry.status.in_(("posted", "reversed", "draft", "pending_review")),
+                    JournalEntry.id != f"bank-{statement_id}",
+                    JournalLine.company_id == company_id,
+                    JournalLine.account_code == target_code,
+                )
+            )
+        ).all()
+
+        for j_dir, j_amt, j_aux, j_eid, j_status, j_period_start, j_meta in journal_rows:
+            aux = j_aux if isinstance(j_aux, dict) else {}
+            aux_pid = str(aux.get("partner_id") or "").strip()
+            aux_pname = str(aux.get("partner_name") or "").strip()
+            is_posted = str(j_status) in ("posted", "reversed")
+            if not aux_pid and not aux_pname and not is_posted and isinstance(j_meta, dict):
+                # 历史未修前的草稿可能丢失 auxiliary：只读按票面/流水对手方补全识别
+                fallback_keys = (
+                    ("buyerName", "buyer_name", "counterparty")
+                    if target_code.startswith(("1122", "2203"))
+                    else ("sellerName", "seller_name", "merchant", "counterparty")
+                )
+                aux_pname = next(
+                    (str(j_meta.get(k) or "").strip() for k in fallback_keys if str(j_meta.get(k) or "").strip()),
+                    "",
+                )
+            amt = money(j_amt or ZERO)
+            signed_delta = amt if str(j_dir) == normal_side else -amt
+            in_as_of = as_of_period_start is None or j_period_start <= as_of_period_start
+
+            is_target_line = False
+            if resolved_pid and aux_pid:
+                is_target_line = aux_pid == resolved_pid
+            elif resolved_pname and not aux_pid and aux_pname:
+                is_target_line = _norm_partner_name(aux_pname) == target_norm
+
+            if is_target_line:
+                if in_as_of:
+                    if is_posted:
+                        posted_signed = money(posted_signed + signed_delta)
+                    else:
+                        draft_signed = money(draft_signed + signed_delta)
+                        draft_entry_ids.add(str(j_eid))
+                elif is_posted:
+                    future_posted_signed = money(future_posted_signed + signed_delta)
+            elif (
+                in_as_of
+                and aux_pname
+                and len(target_core) >= 4
+                and _partner_core_name(aux_pname) == target_core
+            ):
+                fkey = aux_pid or _norm_partner_name(aux_pname)
+                fb = fuzzy_buckets.get(fkey)
+                if fb is None:
+                    fb = {
+                        "partnerId": aux_pid,
+                        "partnerName": aux_pname,
+                        "signed": ZERO,
+                    }
+                    fuzzy_buckets[fkey] = fb
+                fb["signed"] = money(fb["signed"] + signed_delta)
+
+    current_signed = money(posted_signed + draft_signed)
+    after_signed = money(current_signed + line_delta)
+
+    fuzzy_matches = []
+    merged_fuzzy_names: list[str] = []
+    for fb in fuzzy_buckets.values():
+        bal = fb["signed"]
+        if abs(bal) <= money("0.005"):
+            continue
+        # 若该相近客商在本期前的余额正好与后续期间结转到当前客商的金额相等（同向于 future_posted_signed），
+        # 说明已在后续期间合并结转到当前客商，不重复展示两条相近/跨期提示
+        if (
+            abs(future_posted_signed) > money("0.005")
+            and abs(money(bal - future_posted_signed)) <= money("0.005")
+        ):
+            merged_fuzzy_names.append(str(fb["partnerName"]))
+            continue
+        side = (
+            ("借余" if normal_side == "debit" else "贷余")
+            if bal > ZERO
+            else ("贷余" if normal_side == "debit" else "借余")
+        )
+        fuzzy_matches.append(
+            {
+                "partnerId": fb["partnerId"],
+                "partnerName": fb["partnerName"],
+                "signedBalance": money_text(bal),
+                "balanceSide": side,
+                "balanceAbs": money_text(abs(bal)),
+            }
+        )
+
+    warning = ""
+    if line_delta < ZERO and after_signed < ZERO:
+        reverse_amt = _fmt_cny(abs(after_signed))
+        if target_code.startswith("1122"):
+            warning = (
+                f"该客商在「{target_name}（{target_code}）」当前余额不足，"
+                f"本笔入账后将形成贷方余额 {reverse_amt}（相当于预收/多收款）"
+            )
+        elif target_code.startswith("2202"):
+            warning = (
+                f"该客商在「{target_name}（{target_code}）」当前余额不足，"
+                f"本笔入账后将形成借方余额 {reverse_amt}（相当于预付/多付款）"
+            )
+        else:
+            warning = (
+                f"该客商在「{target_name}（{target_code}）」当前余额不足，"
+                f"本笔入账后将形成反向余额 {reverse_amt}"
+            )
+
+    future_note = ""
+    if abs(future_posted_signed) > money("0.005"):
+        future_side = _format_signed_balance_label(future_posted_signed, normal_side)
+        final_bal = money(after_signed + future_posted_signed)
+        final_label = "已清零 ¥0.00" if abs(final_bal) <= money("0.005") else _format_signed_balance_label(final_bal, normal_side)
+        if merged_fuzzy_names:
+            future_note = f"后续期间已从「{merged_fuzzy_names[0]}」合并结转 {future_side}，跨期后余额{final_label if final_label.startswith('已') else '为 ' + final_label}"
+        else:
+            future_note = f"后续期间另有已过账变动（{future_side}），合并后余额{final_label if final_label.startswith('已') else '为 ' + final_label}"
+
+    override_note = ""
+    if (
+        resolution_source == "explicit"
+        and stmt_counterparty
+        and _norm_partner_name(stmt_counterparty) != target_norm
+    ):
+        override_note = f"流水对方为「{stmt_counterparty}」，已指定挂账至「{resolved_pname}」"
+
+    return {
+        "showPartnerPreview": True,
+        "allowPartnerOverride": True,
+        "accountCode": target_code,
+        "accountName": target_name,
+        "normalSide": normal_side,
+        "statementCounterparty": stmt_counterparty,
+        "resolutionSource": resolution_source,
+        "resolvedPartner": (
+            {"id": resolved_pid or None, "name": resolved_pname, "isNew": is_new_partner}
+            if resolved_pname
+            else None
+        ),
+        "postedSigned": money_text(posted_signed),
+        "draftSigned": money_text(draft_signed),
+        "draftCount": len(draft_entry_ids),
+        "currentSigned": money_text(current_signed),
+        "lineDirection": line_direction,
+        "lineAmount": money_text(line_amt),
+        "lineDelta": money_text(line_delta),
+        "afterSigned": money_text(after_signed),
+        "futurePostedSigned": money_text(future_posted_signed),
+        "futureNote": future_note,
+        "overrideNote": override_note,
+        "warning": warning,
+        "fuzzyMatches": fuzzy_matches,
+        "voucherLines": _serialize_preview_lines(resolved_pname),
+    }

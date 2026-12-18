@@ -90,3 +90,67 @@ export function assignEntryAuxiliary(
 ): Promise<{ ok: boolean; updatedLines: number }> {
   return apiClient.put(`/api/record/entries/${entryId}/auxiliary`, payload)
 }
+
+export interface PartnerMergeBalanceItem {
+  accountCode: string
+  accountName: string
+  direction: 'debit' | 'credit'
+  amount: string
+}
+
+export interface PartnerMergeDraftItem {
+  id: string
+  occurredOn: string
+  summary: string
+  status: string
+}
+
+export interface PartnerMergePreview {
+  source: AuxiliaryItem
+  target: AuxiliaryItem | null
+  balances: PartnerMergeBalanceItem[]
+  draftCount: number
+  drafts: PartnerMergeDraftItem[]
+  latestPostedDate: string | null
+  defaultOccurDate: string
+  boundShareholderName: string | null
+  agingResetWarning: boolean
+}
+
+export interface PartnerMergePayload {
+  targetPartnerId: string
+  occurDate?: string
+  reason?: string
+  rebindDrafts?: boolean
+  deactivateSource?: boolean
+}
+
+export interface PartnerMergeResult {
+  ok: boolean
+  source: AuxiliaryItem
+  target: AuxiliaryItem
+  entry: { id?: string; voucherNo?: string | null; voucher_no?: string | null } | null
+  transferredBalances: PartnerMergeBalanceItem[]
+  reboundDraftCount: number
+  reboundInvoiceCount: number
+  deactivated: boolean
+}
+
+export function previewPartnerMerge(
+  sourceId: string,
+  targetPartnerId?: string,
+): Promise<PartnerMergePreview> {
+  return apiClient.get(`/api/partners/${sourceId}/merge-preview`, {
+    params: targetPartnerId ? { targetPartnerId } : undefined,
+  })
+}
+
+export function mergePartner(
+  sourceId: string,
+  payload: PartnerMergePayload,
+  idempotencyKey?: string,
+): Promise<PartnerMergeResult> {
+  return apiClient.post(`/api/partners/${sourceId}/merge`, payload, {
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+  })
+}

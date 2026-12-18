@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 CLOSING_SCHEMA_VERSION = "closing.v1"
 CLOSING_RULE_VERSION = "closing-workflow-v1"
 CLOSING_ACTION_TYPES = frozenset(
-    {"propose_match", "propose_statement_vouchers", "propose_accrual"}
+    {"propose_match", "propose_statement_vouchers", "propose_accrual", "propose_closing_bundle"}
 )
 
 
@@ -766,6 +766,8 @@ def _repair_kind(action_type: str, payload: dict[str, Any]) -> str:
         for item in (payload.get("items") or [])
     ):
         return "statement_voucher"
+    if action_type == "propose_closing_bundle":
+        return "closing_bundle"
     if action_type == "propose_accrual":
         kind = str(payload.get("kind") or "").strip()
         if kind == "asset_closure":
@@ -781,7 +783,9 @@ def _payload_ids(payload: dict[str, Any]) -> dict[str, list[str]]:
     for item in payload.get("items") or []:
         if isinstance(item, dict):
             statement_ids.append(item.get("statementId"))
+            statement_ids.extend(item.get("statementIds") or [])
             entry_ids.append(item.get("entryId"))
+            entry_ids.extend(item.get("entryIds") or [])
             entry_ids.append(item.get("sourceEntryId"))
     statement_ids.append(payload.get("statementId"))
     entry_ids.extend(payload.get("entryIds") or [])
@@ -864,7 +868,15 @@ async def validate_closing_action_binding(
             finding_id=finding_id,
         )
     repair_kind = _repair_kind(action_type, payload)
-    if repair_kind not in set(finding.get("allowedRepairs") or []):
+    finding_repairs = set(finding.get("allowedRepairs") or [])
+    if repair_kind == "closing_bundle":
+        if finding.get("checkCode") != "BOOK_TO_ACTUAL" or not (finding_repairs & {"match", "statement_voucher"}):
+            raise _stale_error(
+                "该问题不允许通过当前动作处理，请回结账向导处理",
+                snapshot=snapshot,
+                finding_id=finding_id,
+            )
+    elif repair_kind not in finding_repairs:
         raise _stale_error(
             "该问题不允许通过当前动作处理，请回结账向导处理",
             snapshot=snapshot,
@@ -872,19 +884,44 @@ async def validate_closing_action_binding(
         )
     authoritative = finding.get("authoritativeIds") or {}
     requested = _payload_ids(payload)
-    for key in ("statementIds", "assetIds", "scheduleIds"):
-        allowed = set(authoritative.get(key) or [])
-        requested_values = set(requested.get(key) or [])
-        if requested_values and not requested_values.issubset(allowed):
+    if action_type == "propose_closing_bundle":
+        allowed_bundle_statements = {
+            sid
+            for item in snapshot.get("findings") or []
+            if item.get("checkCode") == "BOOK_TO_ACTUAL"
+            and (set(item.get("allowedRepairs") or []) & {"match", "statement_voucher"})
+            for sid in ((item.get("authoritativeIds") or {}).get("statementIds") or [])
+        }
+        requested_statements = set(requested.get("statementIds") or [])
+        if requested_statements and not requested_statements.issubset(allowed_bundle_statements):
             raise _stale_error(
                 "动作引用的权威记录不在当前结账问题中，请重新检查",
                 snapshot=snapshot,
                 finding_id=finding_id,
             )
+        for key in ("assetIds", "scheduleIds"):
+            allowed = set(authoritative.get(key) or [])
+            requested_values = set(requested.get(key) or [])
+            if requested_values and not requested_values.issubset(allowed):
+                raise _stale_error(
+                    "动作引用的权威记录不在当前结账问题中，请重新检查",
+                    snapshot=snapshot,
+                    finding_id=finding_id,
+                )
+    else:
+        for key in ("statementIds", "assetIds", "scheduleIds"):
+            allowed = set(authoritative.get(key) or [])
+            requested_values = set(requested.get(key) or [])
+            if requested_values and not requested_values.issubset(allowed):
+                raise _stale_error(
+                    "动作引用的权威记录不在当前结账问题中，请重新检查",
+                    snapshot=snapshot,
+                    finding_id=finding_id,
+                )
 
     requested_entries = set(requested.get("entryIds") or [])
     allowed_entries = set(authoritative.get("entryIds") or [])
-    if requested_entries and allowed_entries and not requested_entries.issubset(allowed_entries):
+    if action_type != "propose_closing_bundle" and requested_entries and allowed_entries and not requested_entries.issubset(allowed_entries):
         raise _stale_error(
             "动作引用的凭证已变化，请重新检查",
             snapshot=snapshot,

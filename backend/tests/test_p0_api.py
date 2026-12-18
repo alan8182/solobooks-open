@@ -142,8 +142,14 @@ def test_aging_excludes_reversal_pairs_api(client, auth_headers):
     asyncio.run(_seed())
     asyncio.run(_post_and_reverse())
 
-    headers = dict(auth_headers)
-    headers["X-Company-Id"] = company_id
+    from services.token_service import create_access_token
+
+    # test-token 兜底身份固定是共享测试账套 c1，会被其他用例留下的数据干扰；
+    # 这里签发绑定到独立账套的 JWT，保证断言只看见本用例的冲销对。
+    headers = {
+        **auth_headers,
+        "Authorization": f"Bearer {create_access_token({'sub': 'owner-1', 'company_id': company_id})}",
+    }
     response = client.get("/api/report/ar-aging", params={"group_by": "partner", "as_of": "2026-12-31"}, headers=headers)
     assert response.status_code == 200, response.text
     body = response.json()

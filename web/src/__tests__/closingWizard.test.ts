@@ -36,15 +36,23 @@ import {
   evaluateMultiMatchSelection,
   collectSuggestedMatchedEntryIds,
   formatMatchExplanation,
+  formatMatchedEntryChipLabel,
   formatMatchAccountLabel,
   formatMatchCategoryBasis,
   isFallbackInvoiceCategory,
   openingPayrollActionLabel,
   displayEntryTitle,
   extractRedOffsetInvoiceNumber,
+  isReceiptImportEntry,
+  isVatInvoiceEntry,
+  isStep1DocumentEntry,
+  receiptKindTagLabel,
+  step1DocumentTypeBadge,
   findFullRedInvoiceOffsetPairs,
   isRedInvoiceEntry,
   statementSellerAffinity,
+  isPlatformBillEntry,
+  isDirectInvoiceMatchCandidate,
   reconciliationDifference,
   voucherLinesSummary,
   signedInvoiceAmount,
@@ -58,6 +66,11 @@ import {
   pendingEntryCategoryBuckets,
   summarizeBatchDisposition,
   mergeSearchableCategoryOptions,
+  isBankManualPartnerAccount,
+  formatPartnerSignedBalance,
+  formatBankManualBalanceSummary,
+  formatPreviewWarningMessage,
+  previewWarningDialogTitle,
 } from '@/utils/closingWizard'
 import { sortEntriesByDateDescending } from '@/utils/entrySort'
 
@@ -193,6 +206,22 @@ describe('closing wizard invoice display helpers', () => {
       'missing-date',
     ])
     expect(entries.map((entry) => entry.id)).toEqual(['old', 'new-first', 'new-second', 'missing-date'])
+  })
+
+  it('breaks same-date ties deterministically by createdAt desc then id asc', () => {
+    const entries = [
+      { id: 'entry-c', occurDate: '2026-11-25', createdAt: '2026-12-17T07:02:52.465384Z' },
+      { id: 'entry-a', occurDate: '2026-11-25', createdAt: '2026-12-17T07:02:52.465384Z' },
+      { id: 'entry-b', occurDate: '2026-11-25', createdAt: '2026-12-17T07:02:52.465384Z' },
+      { id: 'entry-newer', occurDate: '2026-11-25', createdAt: '2026-12-17T08:00:00Z' },
+    ]
+
+    expect(sortEntriesByDateDescending(entries).map((entry) => entry.id)).toEqual([
+      'entry-newer',
+      'entry-a',
+      'entry-b',
+      'entry-c',
+    ])
   })
 
   it('maps readiness review steps to valid step indices (1 to 5)', () => {
@@ -589,6 +618,40 @@ describe('closing wizard invoice list dedup and status', () => {
     expect(invoiceNeedsAttention({ payer: 'boss_personal' })).toBe(false)
     expect(invoiceNeedsAttention({ is_archive_only: true })).toBe(false)
   })
+
+  it('classifies VAT invoices vs receipt imports and generates inline badges', () => {
+    const vatIncome = { id: 'v1', source: 'invoice_import', direction: 'income', invoiceNumber: 'INV-1' }
+    const vatExpenseRed = { id: 'v2', source: 'invoice_import', direction: 'expense', amount: -100, isRedInvoice: true }
+    const fiscal = { id: 'r1', source: 'receipt_import', documentKind: 'fiscal_receipt', direction: 'expense' }
+    const informal = { id: 'r2', source: 'receipt_import', documentKind: 'informal_receipt', direction: 'expense' }
+
+    expect(isVatInvoiceEntry(vatIncome)).toBe(true)
+    expect(isReceiptImportEntry(vatIncome)).toBe(false)
+    expect(isVatInvoiceEntry(fiscal)).toBe(false)
+    expect(isReceiptImportEntry(fiscal)).toBe(true)
+    expect(isStep1DocumentEntry(fiscal)).toBe(true)
+    expect(isStep1DocumentEntry({ id: 'm1', source: 'manual', direction: 'expense' })).toBe(false)
+
+    expect(receiptKindTagLabel(fiscal)).toBe('财政票据')
+    expect(receiptKindTagLabel({ source: 'receipt_import', documentKind: 'tax_payment_cert' })).toBe('完税证明')
+    expect(receiptKindTagLabel({ source: 'receipt_import', documentKind: 'foreign_invoice' })).toBe('境外账单')
+    expect(receiptKindTagLabel(informal)).toBe('其他凭证')
+
+    expect(step1DocumentTypeBadge(vatIncome)).toEqual({ label: '销项', tagType: 'info' })
+    expect(step1DocumentTypeBadge(vatExpenseRed)).toEqual({ label: '进项红字', tagType: 'error' })
+    expect(step1DocumentTypeBadge(fiscal)).toEqual({ label: '财政票据', tagType: 'warning' })
+    expect(step1DocumentTypeBadge(informal)).toEqual({ label: '其他凭证', tagType: 'default' })
+  })
+
+  it('preserves two same-day same-amount receipt imports without receipt numbers while deduplicating numbered receipts', () => {
+    const a = { id: 'r-a', source: 'receipt_import', direction: 'expense', title: '打车收据', occurDate: '2026-08-10', amount: 50 }
+    const b = { id: 'r-b', source: 'receipt_import', direction: 'expense', title: '打车收据', occurDate: '2026-08-10', amount: 50 }
+    expect(invoiceDedupKey(a)).not.toBe(invoiceDedupKey(b))
+
+    const n1 = { id: 'r-1', source: 'receipt_import', receiptCode: '033', receiptNumber: '10086', direction: 'expense', amount: 810 }
+    const n2 = { id: 'r-2', source: 'receipt_import', receiptCode: '033', receiptNumber: '10086', direction: 'expense', amount: 810 }
+    expect(invoiceDedupKey(n1)).toBe(invoiceDedupKey(n2))
+  })
 })
 
 
@@ -773,6 +836,87 @@ describe('发票销方与流水对手方亲和（疑似对应守门）', () => {
       { description: '提回对公户收款 | 26100900420688 (对方: 深圳市得同保险代理有限公司)' },
       { id: 'e6', title: '发票-杭州惠保信网络科技有限公司', direction: 'income' },
     )).toBe(true)
+  })
+
+  it('银行/支行名称与企业「有限公司」后缀不得击穿 statementSellerAffinity，但允许同商号近似名称', () => {
+    expect(statementSellerAffinity(
+      {
+        description: '小额普通 | 附言: beps.121.001.01 A100 R104641003352 中国银行股份有限公司海口海怡支行 (对方: 海南广联达通科技有限公司)',
+      },
+      {
+        id: 'e-zdx',
+        title: '发票-海南瞻达犀投资有限公司',
+        buyer_name: '海南瞻达犀投资有限公司',
+        direction: 'income',
+      },
+    )).toBe(false)
+    expect(statementSellerAffinity(
+      {
+        description: '小额普通 | 附言: beps.121.001.01 A100 R104641003352 中国银行股份有限公司海口海怡支行 (对方: 海南广联达通科技有限公司)',
+      },
+      {
+        id: 'e-gldt',
+        title: '发票-海南广联达通科技股份有限公司',
+        buyer_name: '海南广联达通科技股份有限公司',
+        direction: 'income',
+      },
+    )).toBe(true)
+  })
+
+  it('isDirectInvoiceMatchCandidate 拦截平台待结算账单、无购方名盲配与超 10 天跨期单据', () => {
+    const stmt = {
+      id: 'stmt-zg-380',
+      transaction_date: '2026-11-20',
+      description: '转账收入 | 附言: 商标注册 (对方: 海南止观山芝健康产业有限公司)',
+      amount: 380,
+    }
+    expect(isPlatformBillEntry({ source: 'huilaimi_bill' })).toBe(true)
+    expect(isPlatformBillEntry({ source: 'invoice_import' })).toBe(false)
+
+    // 10 天后的汇来米平台收款单（金额同为 380）绝不能当「吻合发票」直配给客户转账
+    expect(isDirectInvoiceMatchCandidate(stmt, {
+      id: 'hlm-380',
+      title: '海口中旗红知识产权代理有限公司',
+      direction: 'income',
+      amount: 380,
+      occurDate: '2026-11-30',
+      source: 'huilaimi_bill',
+    })).toBe(false)
+
+    // 同金额但缺 buyer_name 的销项发票遇上有明确对手方的流水，不盲配
+    expect(isDirectInvoiceMatchCandidate(stmt, {
+      id: 'inv-no-buyer',
+      title: '发票-海口中旗红知识产权代理有限公司',
+      direction: 'income',
+      amount: 380,
+      occurDate: '2026-11-21',
+      source: 'invoice_import',
+      invoiceNumber: '264600001',
+    })).toBe(false)
+
+    // 同客户且 ±10 天内的真实销项发票允许直配
+    expect(isDirectInvoiceMatchCandidate(stmt, {
+      id: 'inv-zg-380',
+      title: '发票-海南止观山芝健康产业有限公司',
+      buyer_name: '海南止观山芝健康产业有限公司',
+      direction: 'income',
+      amount: 380,
+      occurDate: '2026-11-25',
+      source: 'invoice_import',
+      invoiceNumber: '264600002',
+    })).toBe(true)
+
+    // 超过 10 天日期差不直配
+    expect(isDirectInvoiceMatchCandidate(stmt, {
+      id: 'inv-zg-380-late',
+      title: '发票-海南止观山芝健康产业有限公司',
+      buyer_name: '海南止观山芝健康产业有限公司',
+      direction: 'income',
+      amount: 380,
+      occurDate: '2026-12-05',
+      source: 'invoice_import',
+      invoiceNumber: '264600003',
+    })).toBe(false)
   })
 })
 
@@ -1004,6 +1148,30 @@ describe('multi-invoice and advancement reimbursement helpers', () => {
       matchedEntryId: 'hui-in',
       matchedEntry: { id: 'hui-in', occurDate: '2026-10-27', amount: 677.96, source: 'huilaimi_bill' },
     })).toBe('2026-10-27 汇来米账单原账目（¥677.96）· 确认后生成结算凭证，将到账额转入银行存款，不重复记收入')
+  })
+
+  it('labels platform bill chips by voucher kind instead of repeating the customer name', () => {
+    // 同一订单的原收入与手续费凭证标题都含客户名，chips 不能并排显示两遍客户名
+    expect(formatMatchedEntryChipLabel({
+      id: 'hui-in', title: '海口中旗红知识产权代理有限公司', amount: '680.00', direction: 'income', source: 'huilaimi_bill',
+    })).toBe('原收入 ¥680.00')
+    expect(formatMatchedEntryChipLabel({
+      id: 'hui-fee', title: '汇来米手续费-海口中旗红知识产权代理有限公司', amount: 2.04, direction: 'expense', source: 'huilaimi_bill',
+    })).toBe('手续费 ¥2.04')
+
+    // 退款红冲方向不变但金额为负：按退款/手续费退还标注
+    expect(formatMatchedEntryChipLabel({
+      title: '退款-海口中旗红知识产权代理有限公司', amount: -680, direction: 'income', source: 'huilaimi_bill',
+    })).toBe('退款 ¥680.00')
+    expect(formatMatchedEntryChipLabel({
+      title: '汇来米手续费退还-海口中旗红知识产权代理有限公司', amount: -2.04, direction: 'expense', source: 'huilaimi_bill',
+    })).toBe('手续费退还 ¥2.04')
+
+    // 非平台账单凭证保持原标题（发票、垫付等合并核销仍需看单据名）
+    expect(formatMatchedEntryChipLabel({
+      id: 'inv-1', title: '滴滴出行-行程报销', amount: 88, direction: 'expense', source: 'invoice_import',
+    })).toBe('滴滴出行-行程报销')
+    expect(formatMatchedEntryChipLabel({ id: 'entry-1', amount: 10, direction: 'expense' })).toBe('entry-1')
   })
 
   it('extracts matched entry account label for single matches', () => {
@@ -1554,5 +1722,160 @@ describe('red-letter invoice full offset detection', () => {
     ]
     expect(findFullRedInvoiceOffsetPairs(cross, { upToMonth: '2026-10' }).pairs).toHaveLength(0)
     expect(findFullRedInvoiceOffsetPairs(cross, { upToMonth: '2026-11' }).pairs).toHaveLength(1)
+  })
+
+  it('finds same-counterparty month statements (partial or already matched) across suffixes', async () => {
+    const { findSameCounterpartyMonthStatements } = await import('@/utils/closingWizard')
+    const entry = {
+      id: 'inv-zg-1260',
+      direction: 'income',
+      amount: 1260,
+      buyerName: '海南止观山芝健康产业有限公司',
+      title: '发票-海南止观山芝健康产业有限公司',
+    }
+    const monthStatements = [
+      {
+        id: 's-1',
+        transaction_date: '2026-11-06',
+        amount: 780,
+        matched_entry_id: 'bank-s-1',
+        description: '转账收入 | 附言: 商标版权 (对方: 海南止观山芝健康产业股份有限公司)',
+      },
+      {
+        id: 's-2',
+        transaction_date: '2026-11-20',
+        amount: 380,
+        matched_entry_id: null,
+        description: '转账收入 | 附言: 商标注册 (对方: 海南止观山芝健康产业有限公司)',
+      },
+      {
+        id: 's-outflow',
+        transaction_date: '2026-11-21',
+        amount: -100,
+        matched_entry_id: null,
+        description: '转账支出 (对方: 海南止观山芝健康产业有限公司)',
+      },
+      {
+        id: 's-other',
+        transaction_date: '2026-11-22',
+        amount: 2000,
+        matched_entry_id: null,
+        description: '转账收入 (对方: 海南广联达通科技有限公司)',
+      },
+    ]
+
+    const res = findSameCounterpartyMonthStatements(entry, monthStatements)
+    expect(res).not.toBeNull()
+    expect(res!.count).toBe(2)
+    expect(res!.totalAmount).toBe(1160)
+    expect(res!.items.map((i) => ({ id: i.id, matched: i.matched }))).toEqual([
+      { id: 's-1', matched: true },
+      { id: 's-2', matched: false },
+    ])
+
+    // 缺少明确购方名时不触发误匹配
+    expect(findSameCounterpartyMonthStatements({ id: 'e-no-party', direction: 'income', amount: 100 }, monthStatements)).toBeNull()
+  })
+
+  it('detects bank manual classify partner accounts and formats signed balances', () => {
+    expect(isBankManualPartnerAccount('1122', '收回客户欠款')).toBe(true)
+    expect(isBankManualPartnerAccount('112201', '收回客户欠款')).toBe(true)
+    expect(isBankManualPartnerAccount('2203', '收到预收款')).toBe(true)
+    expect(isBankManualPartnerAccount('2241', '往来款')).toBe(true)
+    expect(isBankManualPartnerAccount('5001', '主营业务收入')).toBe(false)
+    expect(isBankManualPartnerAccount('2241', '股东垫付报销')).toBe(false)
+    expect(isBankManualPartnerAccount('122103', '还员工垫付款')).toBe(false)
+
+    expect(formatPartnerSignedBalance('0.00', 'debit')).toBe('¥0.00')
+    expect(formatPartnerSignedBalance(450, 'debit')).toBe('借余 ¥450.00')
+    expect(formatPartnerSignedBalance(-2000, 'debit')).toBe('贷余 ¥2,000.00')
+    expect(formatPartnerSignedBalance(3200, 'credit')).toBe('贷余 ¥3,200.00')
+    expect(formatPartnerSignedBalance(-500, 'credit')).toBe('借余 ¥500.00')
+
+    expect(formatBankManualBalanceSummary({
+      accountCode: '1122',
+      normalSide: 'debit',
+      currentSigned: '2450.00',
+      draftCount: 1,
+      lineAmount: '2000.00',
+      lineDelta: '-2000.00',
+      afterSigned: '450.00',
+    })).toEqual({
+      text: '当前应收 ¥2,450.00（含本月草稿） → 冲减 ¥2,000.00 → 剩余应收 ¥450.00',
+      isWarning: false,
+    })
+
+    expect(formatBankManualBalanceSummary({
+      accountCode: '1122',
+      normalSide: 'debit',
+      currentSigned: '2000.00',
+      draftCount: 0,
+      lineAmount: '2000.00',
+      lineDelta: '-2000.00',
+      afterSigned: '0.00',
+    })).toEqual({
+      text: '当前应收 ¥2,000.00 → 冲减 ¥2,000.00 → 余额清零 ¥0.00',
+      isWarning: false,
+    })
+
+    expect(formatBankManualBalanceSummary({
+      accountCode: '1122',
+      normalSide: 'debit',
+      currentSigned: '0.00',
+      draftCount: 0,
+      lineAmount: '2000.00',
+      lineDelta: '-2000.00',
+      afterSigned: '-2000.00',
+    })).toEqual({
+      text: '当前应收 ¥0.00 → 入账后将形成预收/多收 ¥2,000.00',
+      isWarning: true,
+    })
+
+    expect(formatBankManualBalanceSummary({
+      accountCode: '2203',
+      normalSide: 'credit',
+      currentSigned: '0.00',
+      draftCount: 0,
+      lineAmount: '2000.00',
+      lineDelta: '2000.00',
+      afterSigned: '2000.00',
+    })).toEqual({
+      text: '当前预收 ¥0.00 → 新增 ¥2,000.00 → 合计预收 ¥2,000.00',
+      isWarning: false,
+    })
+  })
+
+  it('formats preview balance warnings in plain boss-friendly language vs accountant mode', () => {
+    const advanceWarn = {
+      code: 'ADVANCE_BALANCE_INSUFFICIENT',
+      currentBalance: '450.00',
+      deductAmount: '2450.00',
+      accountCode: '1122',
+      accountName: '应收账款',
+      message: 'raw',
+    }
+    const bossText = formatPreviewWarningMessage(advanceWarn, true)
+    expect(bossText).toContain('账上目前只有 ¥450.00 预收余额，不够抵扣这张 ¥2,450.00 的发票')
+    expect(bossText).toContain('差额 ¥2,000.00 会记为客户欠款')
+    expect(bossText).not.toContain('贷方')
+    expect(bossText).not.toContain('借方')
+    expect(bossText).not.toContain('1122')
+
+    const acctText = formatPreviewWarningMessage(advanceWarn, false)
+    expect(acctText).toContain('（应收账款 1122）')
+
+    const prepaidZero = formatPreviewWarningMessage({
+      code: 'PREPAID_BALANCE_INSUFFICIENT',
+      currentBalance: '0.00',
+      deductAmount: '500.00',
+      accountCode: '1123',
+      accountName: '预付账款',
+    }, true)
+    expect(prepaidZero).toContain('账上目前没有可用的预付余额')
+    expect(prepaidZero).toContain('全额 ¥500.00 会记为欠供应商款项')
+
+    expect(previewWarningDialogTitle([advanceWarn])).toBe('账上可抵扣余额不足')
+    expect(previewWarningDialogTitle([{ code: 'voucher_manually_adjusted' }, advanceWarn])).toBe('分录将被重新生成')
+    expect(previewWarningDialogTitle([{ code: 'PRIOR_PAYMENT_DUPLICATE_RISK' }])).toBe('疑似与前期公户付款重复入账')
   })
 })

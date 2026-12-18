@@ -281,6 +281,7 @@ def chat_text(system_prompt: str, user_message: str, **kwargs) -> str:
         raise RuntimeError("LLM calls are temporarily suspended due to previous quota/authorization errors.")
 
     def _call():
+        max_tokens = kwargs.get("max_tokens", 2048)
         resp = _oai().chat.completions.create(
             model=model,
             messages=[
@@ -288,15 +289,22 @@ def chat_text(system_prompt: str, user_message: str, **kwargs) -> str:
                 {"role": "user", "content": user_message},
             ],
             temperature=kwargs.get("temperature", 0.3),
-            max_tokens=kwargs.get("max_tokens", 2048),
+            max_tokens=max_tokens,
             # 同步 JSON 提取路径固定关闭深度思考，控制时延（Qwen 专有参数，其他供应商不发送）
             **({"extra_body": {"enable_thinking": False}} if LLM_SEND_ENABLE_THINKING else {}),
         )
-        content = resp.choices[0].message.content
+        choice = resp.choices[0]
+        content = choice.message.content
         if not content:
             # 空回复按可重试错误抛出：偶发空响应重打一次即可，
             # 放在 _retry 内才吃得到自动重试，直接 raise 会让调用方白白失败
             raise RuntimeError("LLM returned empty content")
+        if getattr(choice, "finish_reason", None) == "length":
+            # 截断的 JSON 只会表现为"无法解析"，把真实原因留在日志里便于排查
+            logger.warning(
+                "LLM 输出达到 max_tokens=%s 上限被截断 model=%s scene=%s",
+                max_tokens, model, attribution.get("scene"),
+            )
         return resp
 
     try:

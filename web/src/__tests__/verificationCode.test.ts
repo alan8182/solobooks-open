@@ -7,10 +7,11 @@
  * 历史导入三处曾各自吞掉详细原因，用户无法判断是限流还是号码问题。
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MessageApi } from 'naive-ui'
 import { sendPhoneCode } from '@/api/auth'
 import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
+import { useVerificationCodeSender } from '@/composables/useVerificationCodeSender'
 
 vi.mock('@/api/auth', () => ({ sendPhoneCode: vi.fn() }))
 
@@ -82,5 +83,57 @@ describe('sendVerificationCode', () => {
     expect(maskPhone(' 13912345678 ')).toBe('139****5678')
     expect(maskPhone('')).toBe('')
     expect(maskPhone(null)).toBe('')
+  })
+})
+
+describe('useVerificationCodeSender', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('发送成功后进入 60 秒倒计时并禁用重复发送', async () => {
+    const message = fakeMessage()
+    vi.mocked(sendPhoneCode).mockResolvedValue({ biz_id: 'biz-1' } as never)
+    const sender = useVerificationCodeSender()
+
+    const outcome = await sender.send(message, '13800000000', '请输入手机号')
+
+    expect(outcome).toEqual({ ok: true, bizId: 'biz-1' })
+    expect(sender.loading.value).toBe(false)
+    expect(sender.countdown.value).toBe(60)
+
+    // 倒计时期间重复点击不会再次请求后端
+    await sender.send(message, '13800000000', '请输入手机号')
+    expect(sendPhoneCode).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(59_000)
+    expect(sender.countdown.value).toBe(1)
+    await sender.send(message, '13800000000', '请输入手机号')
+    expect(sendPhoneCode).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(1_000)
+    expect(sender.countdown.value).toBe(0)
+    await sender.send(message, '13800000000', '请输入手机号')
+    expect(sendPhoneCode).toHaveBeenCalledTimes(2)
+    sender.stop()
+  })
+
+  it('发送失败不进入倒计时，允许立即重试', async () => {
+    const message = fakeMessage()
+    vi.mocked(sendPhoneCode).mockRejectedValue({
+      response: { status: 429, data: { detail: '发送过于频繁，请 42 秒后再试' } },
+    })
+    const sender = useVerificationCodeSender()
+
+    const outcome = await sender.send(message, '13800000000', '请输入手机号')
+
+    expect(outcome.ok).toBe(false)
+    expect(sender.loading.value).toBe(false)
+    expect(sender.countdown.value).toBe(0)
   })
 })

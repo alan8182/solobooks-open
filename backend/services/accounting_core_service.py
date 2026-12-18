@@ -16,7 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, select, text, update
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.chart_policy import (
@@ -56,6 +56,7 @@ from db.models import (
     JournalEntry,
     JournalLine,
     LegacyEntryProjection,
+    Partner,
     PeriodBackfill,
     PeriodCloseRun,
     ReconciliationLink,
@@ -66,12 +67,15 @@ from db.models import (
     VoucherSequence,
 )
 from services.account_mapper import (
+    ADVANCE_OFFSET_ACCOUNT_NAMES,
     CATEGORY_TO_ACCOUNT,
     COUNTERPARTY_ACCOUNTS,
     PREPAID_OFFSET_ACCOUNT_CODES,
     PREPAID_OFFSET_ACCOUNT_NAMES,
     get_voucher_hint,
     is_custom_account_override,
+    is_valid_advance_offset_code,
+    is_valid_prepaid_offset_code,
     normalize_entry_income_tax_payload,
     normalize_income_tax_category,
     normalize_payer,
@@ -756,8 +760,14 @@ async def get_or_create_period(
     period = (await session.execute(query)).scalar_one_or_none()
     if period is None:
         period = AccountingPeriod(company_id=company_id, period_start=month, status="open", version=1)
-        session.add(period)
-        await session.flush()
+        try:
+            async with session.begin_nested():
+                session.add(period)
+                await session.flush()
+        except IntegrityError:
+            period = (await session.execute(query)).scalar_one_or_none()
+            if period is None:
+                raise
     return period
 
 
@@ -1153,6 +1163,72 @@ def _preserve_settlement_lines(
     return output
 
 
+async def _has_confirmed_bank_link(session: AsyncSession, company_id: str, entry_id: str) -> bool:
+    linked = (
+        await session.execute(
+            select(ReconciliationLink.id)
+            .where(
+                ReconciliationLink.company_id == company_id,
+                ReconciliationLink.journal_entry_id == entry_id,
+                ReconciliationLink.status == "confirmed",
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return linked is not None
+
+
+def _should_use_pending_invoice_settlement(
+    entry: JournalEntry,
+    meta: dict[str, Any],
+    *,
+    has_bank_link: bool = False,
+) -> bool:
+    """未对账的发票/其他凭证草稿保持待收/待付挂账（1122/2241），不得在恢复待确认时误落 1002。"""
+    if entry.status not in {"draft", "pending_review"} or entry.entry_type == "reversal":
+        return False
+    source = str(meta.get("source") or meta.get("sourceType") or "").strip()
+    if source not in {"invoice_import", "receipt_import"}:
+        return False
+    if str(meta.get("billingStatus") or "").strip() == "reconciled":
+        return False
+    if meta.get("_bankPendingInvoiceSettled") or has_bank_link:
+        return False
+    if meta.get("isArchiveOnly") or meta.get("is_archive_only"):
+        return False
+    if str(meta.get("paymentStatus") or "").strip():
+        return False
+    if normalize_payer(meta.get("payer")) != "company_account":
+        return False
+    return str(meta.get("direction") or "").strip() in {"income", "expense"}
+
+
+def _apply_pending_invoice_settlement(
+    raw_lines: list[dict[str, Any]],
+    direction: str,
+) -> list[dict[str, Any]]:
+    target_side = _settlement_side_for(direction)
+    if target_side is None:
+        return raw_lines
+    pending_code, pending_name = (
+        ("1122", "应收账款-发票待收")
+        if direction == "income"
+        else ("2241", "其他应付款-发票待付款")
+    )
+    updated: list[dict[str, Any]] = []
+    for line in raw_lines:
+        if line["direction"] == target_side and line["accountCode"] == "1002":
+            updated.append({
+                **line,
+                "accountCode": pending_code,
+                "accountName": pending_name,
+                "auxiliary": {},
+            })
+        else:
+            updated.append(line)
+    return updated
+
+
 def _display_account_name(account: ChartAccount, parent_names: dict[str, str]) -> str:
     """凭证行上的科目名：子科目已自带父前缀时不重复拼接。
 
@@ -1272,20 +1348,42 @@ async def _add_lines(
                         "employee_id": person_employee["id"],
                         "employee_name": person_employee["name"],
                     }
-            # 预存扣款冲减往来科目（1123/122199/2202/2203）：强制沿用发票供应商往来单位，
+            # 预存扣款 / 冲前期预收冲减往来科目：强制沿用发票供应商/客户往来单位，
             # 确保往来余额表按客商同步归零，不会留下悬空正负行。
-            if (
-                normalize_payer(meta.get("payer")) == "prepaid_deduct"
+            norm_payer_for_offset = normalize_payer(meta.get("payer"))
+            is_prepaid_offset_line = (
+                norm_payer_for_offset == "prepaid_deduct"
                 and line["direction"] == "credit"
-                and account.code in PREPAID_OFFSET_ACCOUNT_CODES
+                and is_valid_prepaid_offset_code(account.code)
+            )
+            is_advance_offset_line = (
+                norm_payer_for_offset == "advance_offset"
+                and line["direction"] == "debit"
+                and is_valid_advance_offset_code(account.code)
+            )
+            if (
+                (is_prepaid_offset_line or is_advance_offset_line)
                 and not auxiliary.get("partner_id")
                 and not auxiliary.get("partner_name")
             ):
-                from services.invoice_prior_payment_service import _resolve_invoice_supplier_partner
+                from services.invoice_prior_payment_service import (
+                    _resolve_invoice_customer_partner,
+                    _resolve_invoice_supplier_partner,
+                )
 
-                supplier_pid = str(meta.get("_offsetPartnerId") or "").strip()
-                supplier_pname = str(meta.get("_offsetPartnerName") or "").strip()
-                if not supplier_pid:
+                offset_pid = ""
+                offset_pname = ""
+                explicit_partner_id = str(meta.get("offsetPartnerId") or "").strip()
+                if explicit_partner_id:
+                    resolved_explicit = await _resolve_explicit_offset_partner(
+                        session, entry.company_id, explicit_partner_id
+                    )
+                    if resolved_explicit:
+                        offset_pid, offset_pname = resolved_explicit
+                if not offset_pid:
+                    offset_pid = str(meta.get("_offsetPartnerId") or "").strip()
+                    offset_pname = str(meta.get("_offsetPartnerName") or "").strip()
+                if not offset_pid:
                     entry_invoices = (
                         await session.execute(
                             select(Invoice).where(
@@ -1294,43 +1392,122 @@ async def _add_lines(
                             )
                         )
                     ).scalars().all()
-                    resolved_supplier = await _resolve_invoice_supplier_partner(
+                    resolver = (
+                        _resolve_invoice_customer_partner
+                        if is_advance_offset_line
+                        else _resolve_invoice_supplier_partner
+                    )
+                    resolved_partner = await resolver(
                         session,
                         company_id=entry.company_id,
                         invoice_entry=entry,
                         invoices=list(entry_invoices),
                     )
-                    if resolved_supplier:
-                        supplier_pid, supplier_pname = resolved_supplier
-                if supplier_pid:
+                    if resolved_partner:
+                        offset_pid, offset_pname = resolved_partner
+                if offset_pid:
                     auxiliary = {
                         **auxiliary,
-                        "partner_id": supplier_pid,
-                        "partner_name": supplier_pname,
+                        "partner_id": offset_pid,
+                        "partner_name": offset_pname,
                     }
-            # 银行流水带来的交易对手：往来科目（1122/2202/122199/2241/3001）
-            # 没挂上单位时按对手方补档案。垫付类科目上一步已按付款人挂好，
-            # 发票导入已按票面购销方挂好——这里只补空位，绝不覆盖。
+            # 银行流水带来的交易对手 / 显式指定的往来客商 / 发票草稿重算时的客商：
+            # 往来科目（1122/2202/122199/2241/3001）没挂上单位时，优先认显式 partnerId
+            # （跨租户直接 422 拦断），其次按 counterparty 自动建/匹配档案；
+            # 若两者均空且属发票（invoice_import 或含票面购销方），按 1122/2203 客户、
+            # 2202/1123 供应商自动补挂档案，防止「客户未付款/还没付款」重建分录时清空客商。
+            # 垫付类科目上一步已按付款人挂好，发票导入已按票面购销方挂好——这里只补空位，绝不覆盖。
             if (
                 "partner" in auxiliary_kinds_for_account(account.code)
                 and not auxiliary.get("partner_id")
                 and not auxiliary.get("partner_name")
             ):
-                counterparty = str(meta.get("counterparty") or "").strip()
-                if counterparty:
-                    if not counterparty_partner_resolved:
-                        # 并发建同一对手方会撞 code 唯一键并毒化事务，先上锁
-                        await _advisory_lock(session, f"counterparty-partner:{entry.company_id}")
-                        counterparty_partner = await ensure_counterparty_partner(
-                            session, entry.company_id, counterparty
-                        )
-                        counterparty_partner_resolved = True
-                    if counterparty_partner:
+                explicit_partner_id = str(meta.get("partnerId") or "").strip()
+                if explicit_partner_id:
+                    resolved_explicit = await _resolve_explicit_offset_partner(
+                        session, entry.company_id, explicit_partner_id
+                    )
+                    if resolved_explicit:
                         auxiliary = {
                             **auxiliary,
-                            "partner_id": counterparty_partner["id"],
-                            "partner_name": counterparty_partner["name"],
+                            "partner_id": resolved_explicit[0],
+                            "partner_name": resolved_explicit[1],
                         }
+                else:
+                    counterparty = str(meta.get("counterparty") or "").strip()
+                    is_unpaid_payable = (
+                        account.code.startswith("2241")
+                        and str(meta.get("paymentStatus") or "").strip().lower() == "unpaid"
+                    )
+                    if not counterparty and (
+                        account.code.startswith(("1122", "2202", "2203", "1123")) or is_unpaid_payable
+                    ):
+                        is_invoice_like = (
+                            str(meta.get("source") or "").strip() == "invoice_import"
+                            or bool(
+                                meta.get("buyer_name")
+                                or meta.get("buyerName")
+                                or meta.get("seller_name")
+                                or meta.get("sellerName")
+                                or meta.get("invoiceNumber")
+                            )
+                        )
+                        if is_invoice_like:
+                            from services.invoice_prior_payment_service import (
+                                _resolve_invoice_customer_partner,
+                                _resolve_invoice_supplier_partner,
+                            )
+
+                            inv_rows = (
+                                await session.execute(
+                                    select(Invoice).where(
+                                        Invoice.company_id == entry.company_id,
+                                        Invoice.entry_id == entry.id,
+                                    )
+                                )
+                            ).scalars().all()
+                            is_customer_side = account.code.startswith(("1122", "2203"))
+                            inv_resolver = (
+                                _resolve_invoice_customer_partner
+                                if is_customer_side
+                                else _resolve_invoice_supplier_partner
+                            )
+                            resolved_inv_partner = await inv_resolver(
+                                session,
+                                company_id=entry.company_id,
+                                invoice_entry=entry,
+                                invoices=list(inv_rows),
+                            )
+                            if resolved_inv_partner:
+                                auxiliary = {
+                                    **auxiliary,
+                                    "partner_id": resolved_inv_partner[0],
+                                    "partner_name": resolved_inv_partner[1],
+                                }
+                            else:
+                                name_keys = (
+                                    ("buyerName", "buyer_name")
+                                    if is_customer_side
+                                    else ("sellerName", "seller_name", "merchant")
+                                )
+                                counterparty = next(
+                                    (str(meta.get(k) or "").strip() for k in name_keys if str(meta.get(k) or "").strip()),
+                                    "",
+                                )
+                    if counterparty and not auxiliary.get("partner_id"):
+                        if not counterparty_partner_resolved:
+                            # 并发建同一对手方会撞 code 唯一键并毒化事务，先上锁
+                            await _advisory_lock(session, f"counterparty-partner:{entry.company_id}")
+                            counterparty_partner = await ensure_counterparty_partner(
+                                session, entry.company_id, counterparty
+                            )
+                            counterparty_partner_resolved = True
+                        if counterparty_partner:
+                            auxiliary = {
+                                **auxiliary,
+                                "partner_id": counterparty_partner["id"],
+                                "partner_name": counterparty_partner["name"],
+                            }
             # 1002 银行存款：优先用业务载体（流水/表单）指定的 bankAccountId，
             # 否则仅当公司已建立启用中的默认 BankAccount 时自动补挂；
             # 无任何银行档案时不隐式建卡，避免干扰未建卡的纯会计测试。
@@ -1962,6 +2139,8 @@ PROJECTION_BACKFILL_KEYS = (
     "paymentStatus",
     "payer",
     "offsetAccountCode",
+    "offsetPartnerId",
+    "offsetPartnerName",
     "invoiceNumber",
     "invoiceType",
     "linkedInvoiceEntryId",
@@ -2225,7 +2404,7 @@ async def list_journals(
         await session.execute(
             select(JournalEntry)
             .where(JournalEntry.company_id == company_id, JournalEntry.status.in_(tuple(statuses)))
-            .order_by(JournalEntry.occurred_on.desc(), JournalEntry.created_at.desc())
+            .order_by(JournalEntry.occurred_on.desc(), JournalEntry.created_at.desc(), JournalEntry.id.asc())
         )
     ).scalars().all()
     return await serialize_journals(session, list(entries), api_money=api_money, lite=lite)
@@ -2264,6 +2443,8 @@ POSTED_PROJECTION_FIELDS = {
     "paymentStatus",
     "payer",
     "offsetAccountCode",
+    "offsetPartnerId",
+    "offsetPartnerName",
     "invoiceNumber",
     "invoiceType",
     "linkedInvoiceEntryId",
@@ -2639,7 +2820,7 @@ async def update_draft(
                 repost_reason = "研发归集明细已变更，需按新科目重记"
             # 付款去向决定借贷对手科目：已过账凭证的 1002 行不可改，去向与凭证不一致时必须冲销重记，
             # 否则账面银行存款与实际不符却被对账跳过。
-            if {"payer", "paymentStatus", "offsetAccountCode"} & set(updates):
+            if {"payer", "paymentStatus", "offsetAccountCode", "offsetPartnerId"} & set(updates):
                 merged = {**current_meta, **updates}
                 payer = str(merged.get("payer") or "")
                 wants_bank = not (
@@ -2661,10 +2842,19 @@ async def update_draft(
                 old_unpaid = str(current_meta.get("paymentStatus") or "").strip().lower() == "unpaid"
                 new_unpaid = str(merged.get("paymentStatus") or "").strip().lower() == "unpaid"
                 payer_changed = normalize_payer(merged.get("payer")) != normalize_payer(current_meta.get("payer"))
-                old_offset = str(current_meta.get("offsetAccountCode") or "1123").strip() or "1123"
-                new_offset = str(merged.get("offsetAccountCode") or "1123").strip() or "1123"
-                offset_changed = normalize_payer(merged.get("payer")) == "prepaid_deduct" and (
+                merged_norm_payer = normalize_payer(merged.get("payer"))
+                default_offset = (
+                    ADVANCE_ACCOUNT_CODE
+                    if merged_norm_payer == "advance_offset"
+                    else PREPAID_ACCOUNT_CODE
+                )
+                old_offset = str(current_meta.get("offsetAccountCode") or default_offset).strip() or default_offset
+                new_offset = str(merged.get("offsetAccountCode") or default_offset).strip() or default_offset
+                old_offset_partner = str(current_meta.get("offsetPartnerId") or "").strip()
+                new_offset_partner = str(merged.get("offsetPartnerId") or "").strip()
+                offset_changed = merged_norm_payer in _OFFSET_CAPABLE_PAYERS and (
                     old_offset != new_offset
+                    or old_offset_partner != new_offset_partner
                     or not any(line.account_code == new_offset for line in existing_lines)
                 )
                 if wants_bank != has_bank or person_changed or payer_changed or offset_changed or (old_unpaid != new_unpaid):
@@ -2747,28 +2937,59 @@ async def update_draft(
                             new_payload[k] = v
                         else:
                             new_payload.pop(k, None)
-                    if normalize_payer(new_payload.get("payer")) != "prepaid_deduct" and "offsetAccountCode" not in updates:
+                    repost_norm_payer = normalize_payer(new_payload.get("payer"))
+                    if repost_norm_payer not in _OFFSET_CAPABLE_PAYERS and "offsetAccountCode" not in updates:
                         new_payload.pop("offsetAccountCode", None)
-                    if normalize_payer(new_payload.get("payer")) == "prepaid_deduct":
-                        from services.invoice_prior_payment_service import _resolve_invoice_supplier_partner
-
-                        repost_invoices = (
-                            await session.execute(
-                                select(Invoice).where(
-                                    Invoice.company_id == company_id,
-                                    Invoice.entry_id == entry.id,
-                                )
-                            )
-                        ).scalars().all()
-                        resolved_supplier = await _resolve_invoice_supplier_partner(
-                            session,
-                            company_id=company_id,
-                            invoice_entry=entry,
-                            invoices=list(repost_invoices),
+                    if repost_norm_payer not in _OFFSET_CAPABLE_PAYERS and "offsetPartnerId" not in updates:
+                        new_payload.pop("offsetPartnerId", None)
+                        new_payload.pop("offsetPartnerName", None)
+                    if "offsetPartnerId" in updates:
+                        explicit_partner = await _resolve_explicit_offset_partner(
+                            session, company_id, updates.get("offsetPartnerId")
                         )
-                        if resolved_supplier:
-                            new_payload["_offsetPartnerId"] = resolved_supplier[0]
-                            new_payload["_offsetPartnerName"] = resolved_supplier[1]
+                        if explicit_partner:
+                            new_payload["offsetPartnerId"] = explicit_partner[0]
+                            new_payload["offsetPartnerName"] = explicit_partner[1]
+                        else:
+                            new_payload.pop("offsetPartnerId", None)
+                            new_payload.pop("offsetPartnerName", None)
+                    if repost_norm_payer in _OFFSET_CAPABLE_PAYERS:
+                        explicit_repost_partner = await _resolve_explicit_offset_partner(
+                            session, company_id, new_payload.get("offsetPartnerId")
+                        )
+                        if explicit_repost_partner:
+                            new_payload["offsetPartnerId"] = explicit_repost_partner[0]
+                            new_payload["offsetPartnerName"] = explicit_repost_partner[1]
+                            new_payload["_offsetPartnerId"] = explicit_repost_partner[0]
+                            new_payload["_offsetPartnerName"] = explicit_repost_partner[1]
+                        else:
+                            from services.invoice_prior_payment_service import (
+                                _resolve_invoice_customer_partner,
+                                _resolve_invoice_supplier_partner,
+                            )
+
+                            repost_invoices = (
+                                await session.execute(
+                                    select(Invoice).where(
+                                        Invoice.company_id == company_id,
+                                        Invoice.entry_id == entry.id,
+                                    )
+                                )
+                            ).scalars().all()
+                            resolver = (
+                                _resolve_invoice_customer_partner
+                                if repost_norm_payer == "advance_offset"
+                                else _resolve_invoice_supplier_partner
+                            )
+                            resolved_partner = await resolver(
+                                session,
+                                company_id=company_id,
+                                invoice_entry=entry,
+                                invoices=list(repost_invoices),
+                            )
+                            if resolved_partner:
+                                new_payload["_offsetPartnerId"] = resolved_partner[0]
+                                new_payload["_offsetPartnerName"] = resolved_partner[1]
                     if "category" in updates and "accountCode" not in updates:
                         new_payload.pop("accountCode", None)
                         new_payload.pop("accountName", None)
@@ -2805,6 +3026,11 @@ async def update_draft(
                             }
                         for key in PROJECTION_BACKFILL_KEYS:
                             if key in ("payer", "paymentStatus", "invoiceNumber", "invoiceType"):
+                                continue
+                            if key in ("offsetPartnerId", "offsetPartnerName") and (
+                                "offsetPartnerId" in updates
+                                or repost_norm_payer not in _OFFSET_CAPABLE_PAYERS
+                            ):
                                 continue
                             if key == "mixedUsePersonalBusiness":
                                 # 过账后切换 True -> False 只落在投影中；若本次未显式传值，重记时以投影最新布尔为准
@@ -2886,12 +3112,25 @@ async def update_draft(
     await assert_period_writable_for_actor(session, old_period, company_id=company_id, actor_role=actor_role)
     # confirmRegenerateVoucher 是控制位，不是凭证字段，绝不能写进 metadata
     confirm_regenerate = bool(updates.pop("confirmRegenerateVoucher", False))
-    regenerate_keys = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus", "offsetAccountCode"} & set(updates)
+    regenerate_keys = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus", "offsetAccountCode", "offsetPartnerId"} & set(updates)
     before = await serialize_journal(session, entry)
     metadata = dict(entry.metadata_json or {})
     metadata.update(_json_safe(updates))
-    if "payer" in updates and normalize_payer(updates.get("payer")) != "prepaid_deduct" and "offsetAccountCode" not in updates:
+    if "payer" in updates and normalize_payer(updates.get("payer")) not in _OFFSET_CAPABLE_PAYERS and "offsetAccountCode" not in updates:
         metadata.pop("offsetAccountCode", None)
+    if "payer" in updates and normalize_payer(updates.get("payer")) not in _OFFSET_CAPABLE_PAYERS and "offsetPartnerId" not in updates:
+        metadata.pop("offsetPartnerId", None)
+        metadata.pop("offsetPartnerName", None)
+    if "offsetPartnerId" in updates:
+        explicit_partner = await _resolve_explicit_offset_partner(
+            session, company_id, updates.get("offsetPartnerId")
+        )
+        if explicit_partner:
+            metadata["offsetPartnerId"] = explicit_partner[0]
+            metadata["offsetPartnerName"] = explicit_partner[1]
+        else:
+            metadata.pop("offsetPartnerId", None)
+            metadata.pop("offsetPartnerName", None)
     if "category" in updates and "accountCode" not in updates:
         metadata.pop("accountCode", None)
         metadata.pop("accountName", None)
@@ -2926,12 +3165,17 @@ async def update_draft(
         await assert_not_before_opening_cutoff(session, company_id, new_date, entry.entry_type)
         new_resolution: PeriodResolution | None = None
         if entry.entry_type not in SYSTEM_ENTRY_TYPES:
+            already_backfilled_same_date = (
+                bool((entry.metadata_json or {}).get("isBackfill"))
+                and new_date == entry.occurred_on
+                and updates.get("period") in (None, "")
+            )
             new_resolution = await resolve_posting_period(
                 session,
                 company_id,
                 new_date,
                 requested_period=updates.get("period"),
-                allow_backfill=bool(updates.get("allowBackfill")),
+                allow_backfill=bool(updates.get("allowBackfill")) or already_backfilled_same_date,
             )
             if new_resolution.is_backfill and not str(
                 updates.get("backfillReason") or metadata.get("backfillReason") or ""
@@ -2996,7 +3240,19 @@ async def update_draft(
                 metadata.pop(key, None)
             if ledger is not None and ledger.status == "active":
                 ledger.status = "reversed"
-    financial_fields = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus", "offsetAccountCode", "voucherLines"}
+    elif "amount" in updates and metadata.get("isBackfill"):
+        ledger = (
+            await session.execute(
+                select(PeriodBackfill).where(
+                    PeriodBackfill.company_id == company_id,
+                    PeriodBackfill.journal_entry_id == entry.id,
+                    PeriodBackfill.status == "active",
+                )
+            )
+        ).scalar_one_or_none()
+        if ledger is not None:
+            ledger.amount = abs(money(metadata.get("amount") or ZERO))
+    financial_fields = {"amount", "direction", "category", "accountCode", "payer", "paymentStatus", "offsetAccountCode", "offsetPartnerId", "voucherLines"}
     # 人工调整过的分录不能因为「顺手改个分类」被规则静默重算冲掉：
     # 必须由前端弹窗确认后带 confirmRegenerateVoucher 才允许覆盖。
     if (
@@ -3073,7 +3329,7 @@ async def update_draft(
         rebuilt_direction = str(rebuilt_payload.get("direction") or "expense")
         if (
             "voucherLines" not in updates
-            and not ({"payer", "paymentStatus", "amount", "direction", "offsetAccountCode"} & set(updates))
+            and not ({"payer", "paymentStatus", "amount", "direction", "offsetAccountCode", "offsetPartnerId"} & set(updates))
             and _settlement_side_for(rebuilt_direction) is not None
         ):
             rebuilt_voucher = {
@@ -3086,6 +3342,13 @@ async def update_draft(
                 rebuilt_direction,
             )
             raw_lines = _normalize_voucher_lines({"voucherLines": rebuilt_voucher})
+            _assert_no_self_offset(raw_lines)
+        elif "voucherLines" not in updates and _should_use_pending_invoice_settlement(
+            entry,
+            rebuilt_payload,
+            has_bank_link=await _has_confirmed_bank_link(session, company_id, entry.id),
+        ):
+            raw_lines = _apply_pending_invoice_settlement(raw_lines, rebuilt_direction)
             _assert_no_self_offset(raw_lines)
         await session.execute(delete(JournalLine).where(JournalLine.journal_entry_id == entry.id))
         await session.flush()
@@ -3251,29 +3514,79 @@ async def _preview_person_partner_name(
 
 
 PREPAID_ACCOUNT_CODE = "1123"  # 预付账款：预存扣款的冲减科目
+ADVANCE_ACCOUNT_CODE = "2203"  # 预收账款：冲前期预收的默认冲减科目
 RECEIVABLE_ACCOUNT_CODE = "1122"  # 应收账款：平台坐扣冲应收的核销科目
+_OFFSET_CAPABLE_PAYERS = ("prepaid_deduct", "advance_offset")
+
+
+def is_unconfirmed_pending_invoice_draft(entry: JournalEntry) -> bool:
+    """未对账且未指定去向的待核销发票/其他凭证草稿（挂在 1122/2241 等），不计入预收/预付可用余额。"""
+    if entry.status not in {"draft", "pending_review"}:
+        return False
+    meta = entry.metadata_json or {}
+    source = str(meta.get("source") or meta.get("sourceType") or "").strip()
+    if source not in {"invoice_import", "receipt_import"}:
+        return False
+    if str(meta.get("billingStatus") or "").strip() == "reconciled":
+        return False
+    if str(meta.get("paymentStatus") or "").strip():
+        return False
+    return normalize_payer(meta.get("payer")) == "company_account"
 
 
 async def _account_debit_balance(
-    session: AsyncSession, company_id: str, account_code: str
+    session: AsyncSession,
+    company_id: str,
+    account_code: str,
+    *,
+    include_drafts: bool = False,
+    exclude_entry_id: str | None = None,
 ) -> Decimal:
-    """指定资产类往来科目当前净余额：仅已过账凭证，借 - 贷。"""
-    totals = (
+    """指定资产类往来科目当前净余额（借 - 贷）；可选纳入已确认去向的草稿凭证。"""
+    if not include_drafts and not exclude_entry_id:
+        totals = (
+            await session.execute(
+                select(
+                    func.coalesce(func.sum(JournalLine.amount).filter(JournalLine.direction == "debit"), 0),
+                    func.coalesce(func.sum(JournalLine.amount).filter(JournalLine.direction == "credit"), 0),
+                )
+                .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+                .where(
+                    JournalEntry.company_id == company_id,
+                    JournalEntry.status == "posted",
+                    JournalLine.company_id == company_id,
+                    JournalLine.account_code == account_code,
+                )
+            )
+        ).one()
+        return money(totals[0]) - money(totals[1])
+
+    statuses = ("posted", "reversed", "draft", "pending_review") if include_drafts else ("posted",)
+    conditions = [
+        JournalEntry.company_id == company_id,
+        JournalEntry.status.in_(statuses),
+        JournalLine.company_id == company_id,
+        JournalLine.account_code == account_code,
+    ]
+    if exclude_entry_id:
+        conditions.append(JournalEntry.id != exclude_entry_id)
+    rows = (
         await session.execute(
-            select(
-                func.coalesce(func.sum(JournalLine.amount).filter(JournalLine.direction == "debit"), 0),
-                func.coalesce(func.sum(JournalLine.amount).filter(JournalLine.direction == "credit"), 0),
-            )
+            select(JournalLine.direction, JournalLine.amount, JournalEntry)
             .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
-            .where(
-                JournalEntry.company_id == company_id,
-                JournalEntry.status == "posted",
-                JournalLine.company_id == company_id,
-                JournalLine.account_code == account_code,
-            )
+            .where(*conditions)
         )
-    ).one()
-    return money(totals[0]) - money(totals[1])
+    ).all()
+    debit = ZERO
+    credit = ZERO
+    for line_dir, amount, je in rows:
+        if include_drafts and is_unconfirmed_pending_invoice_draft(je):
+            continue
+        if line_dir == "debit":
+            debit += money(amount)
+        elif line_dir == "credit":
+            credit += money(amount)
+    return debit - credit
 
 
 async def _prepaid_account_balance(session: AsyncSession, company_id: str) -> Decimal:
@@ -3285,30 +3598,75 @@ async def _prepaid_account_balance(session: AsyncSession, company_id: str) -> De
     return await _account_debit_balance(session, company_id, PREPAID_ACCOUNT_CODE)
 
 
+async def _resolve_explicit_offset_partner(
+    session: AsyncSession,
+    company_id: str,
+    offset_partner_id: Any,
+) -> tuple[str, str] | None:
+    """校验并解析显式指定的跨客商冲减往来单位（如合利宝公共预收池）。"""
+    pid = str(offset_partner_id or "").strip()
+    if not pid:
+        return None
+    partner = (
+        await session.execute(
+            select(Partner).where(
+                Partner.company_id == company_id,
+                Partner.id == pid,
+            )
+        )
+    ).scalar_one_or_none()
+    if partner is None:
+        raise AccountingError(
+            "INVALID_OFFSET_PARTNER",
+            "所选冲减往来单位不存在",
+            422,
+            {"offsetPartnerId": pid},
+        )
+    return str(partner.id), str(partner.name)
+
+
 async def _partner_account_debit_balance(
     session: AsyncSession,
     company_id: str,
     account_code: str,
     partner_id: str,
+    partner_name: str = "",
+    *,
+    include_drafts: bool = False,
+    exclude_entry_id: str | None = None,
 ) -> Decimal:
-    """指定往来科目 + 客商当前净借方余额（仅已过账凭证，借 - 贷）。"""
+    """指定往来科目 + 客商当前净借方余额（借 - 贷）；可选纳入已确认去向的草稿凭证。"""
+    statuses = ("posted", "reversed", "draft", "pending_review") if include_drafts else ("posted",)
+    conditions = [
+        JournalEntry.company_id == company_id,
+        JournalEntry.status.in_(statuses),
+        JournalLine.company_id == company_id,
+        JournalLine.account_code == account_code,
+    ]
+    if exclude_entry_id:
+        conditions.append(JournalEntry.id != exclude_entry_id)
     rows = (
         await session.execute(
-            select(JournalLine.direction, JournalLine.amount, JournalLine.auxiliary)
+            select(JournalLine.direction, JournalLine.amount, JournalLine.auxiliary, JournalEntry)
             .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
-            .where(
-                JournalEntry.company_id == company_id,
-                JournalEntry.status == "posted",
-                JournalLine.company_id == company_id,
-                JournalLine.account_code == account_code,
-            )
+            .where(*conditions)
         )
     ).all()
     debit = ZERO
     credit = ZERO
-    for line_dir, amount, aux in rows:
-        if str((aux or {}).get("partner_id") or "").strip() != partner_id:
+    norm_target = partner_name.strip().replace("（", "(").replace("）", ")").lower()
+    for line_dir, amount, aux, je in rows:
+        if include_drafts and is_unconfirmed_pending_invoice_draft(je):
             continue
+        aux_dict = aux or {}
+        aux_pid = str(aux_dict.get("partner_id") or "").strip()
+        if aux_pid:
+            if aux_pid != partner_id:
+                continue
+        else:
+            aux_pname = str(aux_dict.get("partner_name") or "").strip().replace("（", "(").replace("）", ")").lower()
+            if not norm_target or aux_pname != norm_target:
+                continue
         if line_dir == "debit":
             debit += money(amount)
         elif line_dir == "credit":
@@ -3327,6 +3685,7 @@ async def preview_voucher_lines(
     account_code: str | None = None,
     account_name: str | None = None,
     offset_account_code: str | None = None,
+    offset_partner_id: str | None = None,
     rd_detail: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """按「方向 + 分类 + 付款方式」预览将落账的借贷行，只读。
@@ -3343,12 +3702,21 @@ async def preview_voucher_lines(
     meta = dict(current)
     if payer is not None:
         meta["payer"] = payer
-        if normalize_payer(payer) != "prepaid_deduct" and offset_account_code is None:
+        if normalize_payer(payer) not in _OFFSET_CAPABLE_PAYERS and offset_account_code is None:
             meta.pop("offsetAccountCode", None)
+        if normalize_payer(payer) not in _OFFSET_CAPABLE_PAYERS and offset_partner_id is None:
+            meta.pop("offsetPartnerId", None)
+            meta.pop("offsetPartnerName", None)
     if payment_status is not None:
         meta["paymentStatus"] = payment_status
     if offset_account_code is not None:
         meta["offsetAccountCode"] = offset_account_code
+    if offset_partner_id is not None:
+        if str(offset_partner_id).strip():
+            meta["offsetPartnerId"] = str(offset_partner_id).strip()
+        else:
+            meta.pop("offsetPartnerId", None)
+            meta.pop("offsetPartnerName", None)
     if category is not None:
         meta["category"] = category
         if account_code is None:
@@ -3396,6 +3764,13 @@ async def preview_voucher_lines(
         )
         lines = _normalize_voucher_lines({"voucherLines": preview_voucher})
         _assert_no_self_offset(lines)
+    elif _should_use_pending_invoice_settlement(
+        entry,
+        meta,
+        has_bank_link=await _has_confirmed_bank_link(session, company_id, entry_id),
+    ):
+        lines = _apply_pending_invoice_settlement(lines, direction)
+        _assert_no_self_offset(lines)
     # 与落账同一套阶段路由与科目校验：草稿改单按 enforce_leaf=False 重放，
     # 已过账重记走 create_entry 按末级科目校验，预览不能比落账更宽松。
     await _normalize_rd_stage_lines(session, company_id, entry.occurred_on, lines)
@@ -3425,8 +3800,15 @@ async def preview_voucher_lines(
         payment_status=meta.get("paymentStatus"),
     )
     prepaid_supplier: tuple[str, str] | None = None
-    if normalize_payer(meta.get("payer")) == "prepaid_deduct" and direction == "expense":
-        from services.invoice_prior_payment_service import _resolve_invoice_supplier_partner
+    advance_customer: tuple[str, str] | None = None
+    preview_norm_payer = normalize_payer(meta.get("payer"))
+    if (preview_norm_payer == "prepaid_deduct" and direction == "expense") or (
+        preview_norm_payer == "advance_offset" and direction == "income"
+    ):
+        from services.invoice_prior_payment_service import (
+            _resolve_invoice_customer_partner,
+            _resolve_invoice_supplier_partner,
+        )
 
         preview_invoices = (
             await session.execute(
@@ -3436,12 +3818,23 @@ async def preview_voucher_lines(
                 )
             )
         ).scalars().all()
-        prepaid_supplier = await _resolve_invoice_supplier_partner(
-            session,
-            company_id=company_id,
-            invoice_entry=entry,
-            invoices=list(preview_invoices),
+        explicit_preview_partner = await _resolve_explicit_offset_partner(
+            session, company_id, meta.get("offsetPartnerId")
         )
+        if preview_norm_payer == "prepaid_deduct":
+            prepaid_supplier = explicit_preview_partner or await _resolve_invoice_supplier_partner(
+                session,
+                company_id=company_id,
+                invoice_entry=entry,
+                invoices=list(preview_invoices),
+            )
+        else:
+            advance_customer = explicit_preview_partner or await _resolve_invoice_customer_partner(
+                session,
+                company_id=company_id,
+                invoice_entry=entry,
+                invoices=list(preview_invoices),
+            )
     overrides = {"payer": payer, "paymentStatus": payment_status, "category": category, "accountCode": account_code}
     changes = [
         key
@@ -3462,11 +3855,18 @@ async def preview_voucher_lines(
             row["partnerName"] = partner_name
         elif (
             prepaid_supplier
-            and normalize_payer(meta.get("payer")) == "prepaid_deduct"
+            and preview_norm_payer == "prepaid_deduct"
             and line["direction"] == "credit"
-            and line["accountCode"] in PREPAID_OFFSET_ACCOUNT_CODES
+            and is_valid_prepaid_offset_code(line["accountCode"])
         ):
             row["partnerName"] = prepaid_supplier[1]
+        elif (
+            advance_customer
+            and preview_norm_payer == "advance_offset"
+            and line["direction"] == "debit"
+            and is_valid_advance_offset_code(line["accountCode"])
+        ):
+            row["partnerName"] = advance_customer[1]
         return row
 
     warnings: list[dict[str, str]] = []
@@ -3479,7 +3879,7 @@ async def preview_voucher_lines(
         )
     # 「预存扣款」守门：冲减的是前期预付余额，余额不足会把预付账款挂成贷方
     # （等于虚挂一笔应付），先在预览里把数字摆出来，确认权仍在用户。
-    if normalize_payer(meta.get("payer")) == "prepaid_deduct" and direction == "expense":
+    if preview_norm_payer == "prepaid_deduct" and direction == "expense":
         target_offset_code = str(meta.get("offsetAccountCode") or "").strip() or PREPAID_ACCOUNT_CODE
         deduct = sum(
             (money(line["amount"]) for line in lines if line["direction"] == "credit" and line["accountCode"] == target_offset_code),
@@ -3488,27 +3888,109 @@ async def preview_voucher_lines(
         if deduct > ZERO:
             if prepaid_supplier:
                 balance = await _partner_account_debit_balance(
-                    session, company_id, target_offset_code, prepaid_supplier[0]
+                    session,
+                    company_id,
+                    target_offset_code,
+                    prepaid_supplier[0],
+                    prepaid_supplier[1],
+                    include_drafts=True,
+                    exclude_entry_id=entry.id,
                 )
             else:
-                balance = await _account_debit_balance(session, company_id, target_offset_code)
+                balance = await _account_debit_balance(
+                    session,
+                    company_id,
+                    target_offset_code,
+                    include_drafts=True,
+                    exclude_entry_id=entry.id,
+                )
             if balance < deduct:
                 target_account = accounts.get(target_offset_code)
                 target_name = (
                     _display_account_name(target_account, parent_names)
                     if target_account
-                    else PREPAID_OFFSET_ACCOUNT_NAMES.get(target_offset_code, "预付账款")
+                    else PREPAID_OFFSET_ACCOUNT_NAMES.get(
+                        target_offset_code,
+                        PREPAID_OFFSET_ACCOUNT_NAMES.get(target_offset_code[:4], "预付账款"),
+                    )
+                )
+                prepaid_shortfall = money(deduct - balance)
+                prepaid_msg = (
+                    f"账上目前只有 ¥{money_text(balance)} 预付余额，不够抵扣这张 ¥{money_text(deduct)} 的发票；"
+                    f"确认后差额 ¥{money_text(prepaid_shortfall)} 会记为欠供应商款项。"
+                    "如果这笔钱之前已经直接记成费用，请改用「前期已付款」关联原记录"
+                    if balance > ZERO
+                    else f"账上目前没有可用的预付余额，无法抵扣这张 ¥{money_text(deduct)} 的发票；"
+                    f"确认后全额 ¥{money_text(deduct)} 会记为欠供应商款项。"
+                    "如果这笔钱之前已经直接记成费用，请改用「前期已付款」关联原记录"
                 )
                 warnings.append(
                     {
                         "code": "PREPAID_BALANCE_INSUFFICIENT",
-                        "message": (
-                            f"{target_name}（{target_offset_code}）当前余额 {money_text(balance)}，不足以冲减本笔 {money_text(deduct)}；"
-                            "确认后该往来科目将出现贷方余额（相当于对供应商的应付款）。"
-                            "若这笔钱此前已被记成费用，请改用「前期已付款」挂接原凭证"
-                        ),
+                        "message": prepaid_msg,
                         "currentBalance": money_text(balance),
                         "deductAmount": money_text(deduct),
+                        "accountCode": target_offset_code,
+                        "accountName": target_name,
+                    }
+                )
+    if preview_norm_payer == "advance_offset" and direction == "income":
+        target_offset_code = str(meta.get("offsetAccountCode") or "").strip() or ADVANCE_ACCOUNT_CODE
+        deduct = sum(
+            (money(line["amount"]) for line in lines if line["direction"] == "debit" and line["accountCode"] == target_offset_code),
+            ZERO,
+        )
+        if deduct > ZERO:
+            if advance_customer:
+                balance = -(
+                    await _partner_account_debit_balance(
+                        session,
+                        company_id,
+                        target_offset_code,
+                        advance_customer[0],
+                        advance_customer[1],
+                        include_drafts=True,
+                        exclude_entry_id=entry.id,
+                    )
+                )
+            else:
+                balance = -(
+                    await _account_debit_balance(
+                        session,
+                        company_id,
+                        target_offset_code,
+                        include_drafts=True,
+                        exclude_entry_id=entry.id,
+                    )
+                )
+            if balance < deduct:
+                target_account = accounts.get(target_offset_code)
+                target_name = (
+                    _display_account_name(target_account, parent_names)
+                    if target_account
+                    else ADVANCE_OFFSET_ACCOUNT_NAMES.get(
+                        target_offset_code,
+                        ADVANCE_OFFSET_ACCOUNT_NAMES.get(target_offset_code[:4], "预收账款"),
+                    )
+                )
+                advance_shortfall = money(deduct - balance)
+                advance_msg = (
+                    f"账上目前只有 ¥{money_text(balance)} 预收余额，不够抵扣这张 ¥{money_text(deduct)} 的发票；"
+                    f"确认后差额 ¥{money_text(advance_shortfall)} 会记为客户欠款。"
+                    "如果之前收的钱记在别的科目或客商名下，请在上方「冲减科目」或「冲减客商」里切换"
+                    if balance > ZERO
+                    else f"账上目前没有可用的预收余额，无法抵扣这张 ¥{money_text(deduct)} 的发票；"
+                    f"确认后全额 ¥{money_text(deduct)} 会记为客户欠款。"
+                    "如果之前收的钱记在别的科目或客商名下，请在上方「冲减科目」或「冲减客商」里切换"
+                )
+                warnings.append(
+                    {
+                        "code": "ADVANCE_BALANCE_INSUFFICIENT",
+                        "message": advance_msg,
+                        "currentBalance": money_text(balance),
+                        "deductAmount": money_text(deduct),
+                        "accountCode": target_offset_code,
+                        "accountName": target_name,
                     }
                 )
     if normalize_payer(meta.get("payer")) == "platform_fee_receivable" and direction == "expense":
@@ -3519,15 +4001,21 @@ async def preview_voucher_lines(
         if deduct > ZERO:
             balance = await _account_debit_balance(session, company_id, RECEIVABLE_ACCOUNT_CODE)
             if balance < deduct:
+                receivable_msg = (
+                    f"账上目前只有 ¥{money_text(balance)} 待核销的客户应收余额，不够抵扣这笔 ¥{money_text(deduct)} 手续费；"
+                    "如果此前没开过全额销项发票，请改选「平台坐扣 · 还原毛收入」"
+                    if balance > ZERO
+                    else f"账上目前没有待核销的客户应收余额，无法抵扣这笔 ¥{money_text(deduct)} 手续费；"
+                    "如果此前没开过全额销项发票，请改选「平台坐扣 · 还原毛收入」"
+                )
                 warnings.append(
                     {
                         "code": "RECEIVABLE_BALANCE_INSUFFICIENT",
-                        "message": (
-                            f"应收账款（1122）当前余额 {money_text(balance)}，不足以冲减本笔 {money_text(deduct)}；"
-                            "若这笔收款未曾开具全额销项发票挂应收，请改选「平台坐扣 · 还原毛收入」"
-                        ),
+                        "message": receivable_msg,
                         "currentBalance": money_text(balance),
                         "deductAmount": money_text(deduct),
+                        "accountCode": RECEIVABLE_ACCOUNT_CODE,
+                        "accountName": "应收账款",
                     }
                 )
     if str(meta.get("source") or "") == "invoice_import" and direction == "expense":
@@ -5016,7 +5504,8 @@ async def _salary_accrual_close_check(
         message = "工资计提凭证待复核，过账后才能结账"
     elif accrual_status == "posted":
         status, ui_status = "passed", "complete"
-        message = "工资已计提并发放" if str(sheet["payment_status"] or "") == "posted" else "工资已计提"
+        is_paid = str(sheet["payment_status"] or "") == "posted" or str(sheet["status"] or "") == "paid"
+        message = "工资已计提并发放" if is_paid else "工资已计提"
     else:
         status, ui_status = "blocking", "blocked"
         message = "工资表尚未完成计提"
@@ -5043,11 +5532,17 @@ async def _salary_accrual_close_check(
                     "  AND acc.company_id = ss.company_id "
                     "LEFT JOIN journal_entries pay ON pay.id = ss.payment_voucher_id "
                     "  AND pay.company_id = ss.company_id "
+                    "LEFT JOIN journal_entries rpay ON rpay.id = sr.payment_voucher_id "
+                    "  AND rpay.company_id = ss.company_id "
                     "WHERE ss.company_id = :company_id "
                     "AND acc.status = 'posted' "
                     "AND COALESCE(pay.status, '') != 'posted' "
+                    "AND COALESCE(rpay.status, '') != 'posted' "
+                    "AND COALESCE(sr.net_salary, 0) > 0 "
                     "AND ss.month < :month "
-                    "GROUP BY ss.month ORDER BY ss.month"
+                    "GROUP BY ss.month "
+                    "HAVING COALESCE(SUM(sr.net_salary), 0) > 0 "
+                    "ORDER BY ss.month"
                 ),
                 {"company_id": company_id, "month": month},
             )

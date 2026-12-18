@@ -513,3 +513,47 @@ def test_auxiliary_http_endpoints_end_to_end(client, auth_headers):
     # 停用测试职员，避免影响共用 c1 账套的其他测试
     deact = client.post(f"/api/employees/{emp_id}/deactivate", headers=headers)
     assert deact.status_code == 200
+
+    # 5) 往来客商合并预览 & 合并 HTTP 端点（含幂等键防重入）
+    p_old = client.post("/api/partners", json={"name": "HTTP错名客商股份有限公司"}, headers=headers)
+    p_new = client.post("/api/partners", json={"name": "HTTP错名客商有限公司"}, headers=headers)
+    assert p_old.status_code == 200 and p_new.status_code == 200
+    old_id, new_id = p_old.json()["id"], p_new.json()["id"]
+
+    rec_resp = client.post(
+        "/api/record/confirm",
+        json={
+            "direction": "income",
+            "amount": 320.0,
+            "title": "待合并应收",
+            "category": "主营业务收入",
+            "occurDate": "2026-10-25",
+            "payer": "receivable",
+            "partner_id": old_id,
+        },
+        headers=headers,
+    )
+    assert rec_resp.status_code == 200
+
+    prev_resp = client.get(
+        f"/api/partners/{old_id}/merge-preview",
+        params={"targetPartnerId": new_id},
+        headers=headers,
+    )
+    assert prev_resp.status_code == 200
+    assert prev_resp.json()["balances"] == [
+        {"accountCode": "1122", "accountName": "应收账款", "direction": "debit", "amount": "320.00"}
+    ]
+    assert prev_resp.json()["agingResetWarning"] is True
+
+    merge_headers = {**headers, "Idempotency-Key": "http-partner-merge-1"}
+    merge_body = {"targetPartnerId": new_id, "occurDate": "2026-10-28", "reason": "HTTP测试合并"}
+    m1 = client.post(f"/api/partners/{old_id}/merge", json=merge_body, headers=merge_headers)
+    assert m1.status_code == 200
+    assert m1.json()["ok"] is True
+    assert m1.json()["deactivated"] is True
+
+    # 同幂等键重放必须直接返回相同结果，不报 NOOP 且不重复记账
+    m2 = client.post(f"/api/partners/{old_id}/merge", json=merge_body, headers=merge_headers)
+    assert m2.status_code == 200
+    assert m2.json()["entry"]["id"] == m1.json()["entry"]["id"]

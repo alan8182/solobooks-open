@@ -232,13 +232,14 @@ describe('todo card presentation helpers', () => {
     expect(todoCardBadge(overdue)).toEqual({ label: '紧急', tone: 'urgent' })
   })
 
-  it('hides standalone checkbox on disposition-required todos unless batch mode or done', () => {
+  it('hides standalone checkbox on all pending todos in normal browse mode unless batch mode or done', () => {
     const invoiceTodo = todo({ done: false, meta: { ruleId: 'invoice_unpaid' } })
     const docTodo = todo({ done: false, meta: { ruleId: 'missing_document' } })
     expect(showCardCheckbox(invoiceTodo, false)).toBe(false)
     expect(showCardCheckbox(invoiceTodo, true)).toBe(true)
     expect(showCardCheckbox({ ...invoiceTodo, done: true }, false)).toBe(true)
-    expect(showCardCheckbox(docTodo, false)).toBe(true)
+    expect(showCardCheckbox(docTodo, false)).toBe(false)
+    expect(showCardCheckbox(docTodo, true)).toBe(true)
   })
 })
 

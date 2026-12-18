@@ -223,6 +223,7 @@ class EntryUpdateRequest(BaseModel):
     meta: Optional[dict] = None
     payer: Optional[str] = None
     offsetAccountCode: Optional[str] = None
+    offsetPartnerId: Optional[str] = None
     invoiceType: Optional[str] = None
     invoiceNumber: Optional[str] = None
     buyerTaxId: Optional[str] = None
@@ -260,6 +261,7 @@ class VoucherPreviewRequest(BaseModel):
     payer: Optional[str] = None
     paymentStatus: Optional[Literal["paid", "unpaid"]] = None
     offsetAccountCode: Optional[str] = None
+    offsetPartnerId: Optional[str] = None
     category: Optional[str] = None
     accountCode: Optional[str] = None
     accountName: Optional[str] = None

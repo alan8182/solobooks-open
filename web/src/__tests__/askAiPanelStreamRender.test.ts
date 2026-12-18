@@ -16,6 +16,8 @@ const harness = vi.hoisted(() => ({
   streamPromise: Promise.resolve() as Promise<void>,
   resolveStream: null as (() => void) | null,
   warning: vi.fn(),
+  approve: vi.fn(),
+  reject: vi.fn(),
 }))
 
 vi.mock('@/api/agent', () => ({
@@ -23,14 +25,32 @@ vi.mock('@/api/agent', () => ({
     harness.onEvent = onEvent
     return harness.streamPromise
   }),
+  approveAgentAction: harness.approve,
+  rejectAgentAction: harness.reject,
 }))
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({ token: '', fetchProfile: vi.fn() }),
+}))
+vi.mock('@/composables/usePayeeEmployees', async () => {
+  const { ref } = await import('vue')
+  return {
+    usePayeeEmployees: () => ({
+      loading: ref(false),
+      loaded: ref(true),
+      list: ref([]),
+      ensure: vi.fn(),
+      options: () => [],
+    }),
+  }
+})
+vi.mock('@/composables/startDateGuide', () => ({ guideStartDate: () => false }))
 vi.mock('naive-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('naive-ui')>()
   return {
     ...actual,
     // NModal 默认 teleport 到 body，替换成就地渲染的假壳才能断言内部气泡
     NModal: { props: ['show'], template: '<div v-if="show"><slot /></div>' },
-    useMessage: () => ({ warning: harness.warning }),
+    useMessage: () => ({ warning: harness.warning, success: vi.fn(), error: vi.fn(), info: vi.fn() }),
   }
 })
 
@@ -148,6 +168,85 @@ describe('问 AI 弹窗流式渲染节流', () => {
     await flushPromises()
     // 普通回车：已发送，新增用户气泡（占位气泡内容为空暂不渲染）
     expect(wrapper.findAll('.ask-ai-bubble').length).toBe(bubblesBefore + 1)
+    wrapper.unmount()
+  })
+
+  it('reconciliation_triage 模式下展示工具友好提示、内嵌修复包确认卡并透传 bundle-resolved 事件', async () => {
+    harness.approve.mockResolvedValue({
+      result: {
+        appliedCount: 1,
+        excludedCount: 0,
+        failedCount: 0,
+        items: [{ index: 0, op: 'classify_statement_with_partner', status: 'applied', voucherRef: '记-0101' }],
+      },
+    })
+
+    const wrapper = mount(AskAiPanel, {
+      props: {
+        stmt: null,
+        stmtTitle: '',
+        prompt: '请调用 inspect_reconciliation_exceptions',
+        candidateLines: [],
+        fallbackCategory: '',
+        confirming: false,
+        mode: 'reconciliation_triage',
+        month: '2026-12',
+        statementIds: ['bs-1', 'bs-2'],
+        show: false,
+      },
+    })
+    await flushPromises()
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('AI 疑难对账会诊（2026-12 · 2 笔）')
+    expect(wrapper.find('.ask-ai-confirm-row').exists()).toBe(false)
+
+    harness.onEvent!({ type: 'tool_call', name: 'inspect_reconciliation_exceptions' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在整理本月疑难流水档案')
+
+    harness.onEvent!({ type: 'tool_result', name: 'inspect_reconciliation_exceptions' })
+    harness.onEvent!({ type: 'token', content: '我已核对完成，请确认下方修复包。' })
+    harness.onEvent!({
+      type: 'action',
+      action: {
+        id: 'act-triage-bundle-1',
+        actionType: 'propose_closing_bundle',
+        status: 'pending',
+        title: '2026-12 结账修复包（1 项）',
+        payload: {
+          month: '2026-12',
+          items: [
+            {
+              op: 'classify_statement_with_partner',
+              statementId: 'bs-1',
+              date: '2026-12-15',
+              amount: 20000,
+              direction: 'income',
+              category: '收回客户欠款',
+              partnerName: '海南广联达通科技有限公司',
+              reason: '按确认冲抵应收欠款',
+            },
+          ],
+        },
+      },
+    })
+    harness.resolveStream!()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('收回客户欠款 · 海南广联达通科技有限公司')
+    const approveBtn = wrapper.findAll('button').find((b) => b.text().includes('确认执行（1 项）'))
+    expect(approveBtn).toBeTruthy()
+    await approveBtn!.trigger('click')
+    await flushPromises()
+
+    expect(harness.approve).toHaveBeenCalledWith('act-triage-bundle-1', {})
+    expect(wrapper.emitted('bundle-resolved')?.[0]?.[0]).toMatchObject({
+      actionId: 'act-triage-bundle-1',
+      status: 'approved',
+      result: { appliedCount: 1, excludedCount: 0, failedCount: 0 },
+    })
     wrapper.unmount()
   })
 })

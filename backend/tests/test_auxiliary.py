@@ -344,3 +344,237 @@ def test_counterparty_classification_and_statement_extraction():
     # 括号里是说明而不是对手方时不取，避免建出「个人客户」「5元」这种假档案
     assert extract_statement_counterparty("招行对公 | 转入-技术服务预付款(个人客户)") == ""
     assert extract_statement_counterparty("收费 | 跨行转账(5元)") == ""
+
+
+@pytest.mark.asyncio
+async def test_merge_partner_transfers_credit_and_debit_balances_rebinds_drafts_and_deactivates():
+    """往来客商合并：多科目借/贷余额生成结转凭证归零、改绑草稿及未入账发票、并停用旧客商。"""
+    from datetime import date
+    from decimal import Decimal
+    from db.models import Invoice, Partner
+    from db.session import session_scope
+    from services.accounting_core_service import get_or_create_period
+    from services.auxiliary_service import merge_partner, preview_partner_merge
+
+    cid = "c-aux-merge-full"
+    await _setup_company(cid)
+
+    wrong = await create_master(cid, "partner", {"name": "海南广联达通科技股份有限公司"}, user_id="owner-1")
+    correct = await create_master(cid, "partner", {"name": "海南广联达通科技有限公司"}, user_id="owner-1")
+
+    # 10月已关账期初（旧客商 1122 贷方 450 + 2241 借方 120）
+    async with session_scope() as session:
+        await create_entry(
+            session,
+            {
+                "id": "merge-op-1",
+                "direction": "expense",
+                "amount": "330.00",
+                "title": "10月期初余额",
+                "category": "期初",
+                "occurDate": "2026-10-01",
+                "entryType": "opening",
+                "sourceType": "manual",
+                "voucherLines": {
+                    "debit": [
+                        {"accountCode": "2241", "accountName": "其他应付款", "amount": "120.00", "auxiliary": {"partner_id": wrong["id"]}},
+                        {"accountCode": "1002", "accountName": "银行存款", "amount": "330.00"},
+                    ],
+                    "credit": [
+                        {"accountCode": "1122", "accountName": "应收账款", "amount": "450.00", "auxiliary": {"partner_id": wrong["id"]}},
+                    ],
+                },
+            },
+            company_id=cid,
+            user_id="owner-1",
+            request_id="merge-op-req",
+            confirm=True,
+        )
+        period_oct = await get_or_create_period(session, cid, date(2026, 10, 1))
+        period_oct.status = "closed"
+        await get_or_create_period(session, cid, date(2026, 11, 1))
+
+        # 11月挂在旧客商上的草稿与未入账发票
+        draft = await create_entry(
+            session,
+            {
+                "id": "merge-draft-1",
+                "direction": "income",
+                "amount": "200.00",
+                "title": "待确认销项发票",
+                "category": "主营业务收入",
+                "occurDate": "2026-11-20",
+                "sourceType": "invoice",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "200.00", "auxiliary": {"partner_id": wrong["id"]}}],
+                    "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "200.00"}],
+                },
+            },
+            company_id=cid,
+            user_id="owner-1",
+            request_id="merge-draft-req",
+            confirm=False,
+        )
+        inv = Invoice(
+            company_id=cid,
+            direction="income",
+            invoice_number="INV-MERGE-1",
+            invoice_date=date(2026, 11, 20),
+            seller_name="本公司",
+            buyer_name=wrong["name"],
+            amount_excl_tax=Decimal("200.00"),
+            tax_amount=Decimal("0.00"),
+            amount_incl_tax=Decimal("200.00"),
+            dedup_fingerprint="fp-merge-inv-1",
+            entry_id=draft.id,
+            partner_id=wrong["id"],
+        )
+        session.add(inv)
+
+    preview = await preview_partner_merge(cid, wrong["id"], target_id=correct["id"])
+    assert preview["balances"] == [
+        {"accountCode": "1122", "accountName": "应收账款", "direction": "credit", "amount": "450.00"},
+        {"accountCode": "2241", "accountName": "其他应付款", "direction": "debit", "amount": "120.00"},
+    ]
+    assert preview["draftCount"] == 1
+    assert preview["latestPostedDate"] == "2026-10-01"
+    assert preview["agingResetWarning"] is False
+
+    res = await merge_partner(
+        cid,
+        wrong["id"],
+        {
+            "targetPartnerId": correct["id"],
+            "occurDate": "2026-11-30",
+            "reason": "去掉多余股份二字",
+            "rebindDrafts": True,
+            "deactivateSource": True,
+        },
+        user_id="owner-1",
+        request_id="merge-exec-1",
+    )
+    assert res["ok"] is True
+    assert res["deactivated"] is True
+    assert res["reboundDraftCount"] == 1
+    assert res["reboundInvoiceCount"] == 1
+    assert res["entry"] is not None
+
+    # 旧客商 1122 与 2241 净余额均已归零，新客商承接精确余额
+    wrong_after = await preview_partner_merge(cid, wrong["id"])
+    assert wrong_after["balances"] == []
+    assert wrong_after["draftCount"] == 0
+    correct_after = await preview_partner_merge(cid, correct["id"])
+    assert correct_after["balances"] == [
+        {"accountCode": "1122", "accountName": "应收账款", "direction": "credit", "amount": "450.00"},
+        {"accountCode": "2241", "accountName": "其他应付款", "direction": "debit", "amount": "120.00"},
+    ]
+    bal_1122 = await query_partner_balances(cid, "1122", "2026-11")
+    by_pid_1122 = {item["partnerId"]: item for item in bal_1122["items"]}
+    assert by_pid_1122[wrong["id"]]["closing"] == "0.00"
+    assert by_pid_1122[correct["id"]]["closing"] == "-450.00"
+
+    ar = await query_ar_aging(cid, "2026-11-30", group_by="partner")
+    assert [g["partnerName"] for g in ar["oppositeGroups"]] == ["海南广联达通科技有限公司"]
+    assert ar["oppositeTotal"] == "450.00"
+
+    # 旧客商已停用，草稿及发票已改绑到新客商
+    async with session_scope() as session:
+        old_partner = await session.get(Partner, wrong["id"])
+        assert old_partner is not None and old_partner.is_active is False
+        rebound_inv = (
+            await session.execute(select(Invoice).where(Invoice.company_id == cid, Invoice.dedup_fingerprint == "fp-merge-inv-1"))
+        ).scalar_one()
+        assert rebound_inv.partner_id == correct["id"]
+
+
+@pytest.mark.asyncio
+async def test_merge_partner_rejects_closed_period_and_before_latest_posted_date():
+    """已关账期间 409 回滚、早于最晚过账日期 422 拦截、重复空合并 422 拦截。"""
+    from datetime import date
+    from db.models import Partner
+    from db.session import session_scope
+    from services.accounting_core_service import get_or_create_period
+    from services.auxiliary_service import merge_partner
+
+    cid = "c-aux-merge-guard"
+    await _setup_company(cid)
+    src = await create_master(cid, "partner", {"name": "错名客户"}, user_id="owner-1")
+    dst = await create_master(cid, "partner", {"name": "正名客户"}, user_id="owner-1")
+
+    await _post_receivable(cid, "mg-post-1", "2026-10-15", "600.00", src)
+    async with session_scope() as session:
+        p_oct = await get_or_create_period(session, cid, date(2026, 10, 1))
+        p_oct.status = "closed"
+        await get_or_create_period(session, cid, date(2026, 11, 1))
+
+    with pytest.raises(AccountingError) as before_err:
+        await merge_partner(
+            cid,
+            src["id"],
+            {"targetPartnerId": dst["id"], "occurDate": "2026-10-10"},
+            user_id="owner-1",
+        )
+    assert before_err.value.code == "MERGE_DATE_BEFORE_LATEST_POSTED"
+
+    with pytest.raises(AccountingError) as closed_err:
+        await merge_partner(
+            cid,
+            src["id"],
+            {"targetPartnerId": dst["id"], "occurDate": "2026-10-20"},
+            user_id="owner-1",
+        )
+    assert closed_err.value.code == "PERIOD_CLOSED"
+
+    # 失败回滚后，旧客商仍保持启用状态
+    async with session_scope() as session:
+        row = await session.get(Partner, src["id"])
+        assert row is not None and row.is_active is True
+
+    # 在开放期间 11 月正常合并后，再次合并应触发 PARTNER_MERGE_NOOP
+    await merge_partner(
+        cid,
+        src["id"],
+        {"targetPartnerId": dst["id"], "occurDate": "2026-11-30"},
+        user_id="owner-1",
+    )
+    with pytest.raises(AccountingError) as noop_err:
+        await merge_partner(
+            cid,
+            src["id"],
+            {"targetPartnerId": dst["id"], "occurDate": "2026-11-30"},
+            user_id="owner-1",
+        )
+    assert noop_err.value.code == "PARTNER_MERGE_NOOP"
+
+
+@pytest.mark.asyncio
+async def test_merge_partner_allows_already_inactive_source_with_residual_balance():
+    """已被停用但仍留有余额的旧客商，也能顺利结转余额并保持停用状态。"""
+    from db.models import Partner
+    from db.session import session_scope
+    from services.auxiliary_service import merge_partner
+
+    cid = "c-aux-merge-inactive-src"
+    await _setup_company(cid)
+    src = await create_master(cid, "partner", {"name": "先停用再合并客户"}, user_id="owner-1")
+    dst = await create_master(cid, "partner", {"name": "接收客户"}, user_id="owner-1")
+
+    await _post_receivable(cid, "mgi-1", "2026-11-05", "900.00", src)
+    await deactivate_master(cid, "partner", src["id"], user_id="owner-1")
+
+    res = await merge_partner(
+        cid,
+        src["id"],
+        {"targetPartnerId": dst["id"], "occurDate": "2026-11-30", "deactivateSource": True},
+        user_id="owner-1",
+    )
+    assert res["transferredBalances"] == [
+        {"accountCode": "1122", "accountName": "应收账款", "direction": "debit", "amount": "900.00"}
+    ]
+    bal = await query_partner_balances(cid, "1122", "2026-11")
+    by_pid = {item["partnerId"]: item for item in bal["items"]}
+    assert by_pid[src["id"]]["closing"] == "0.00"
+    assert by_pid[dst["id"]]["closing"] == "900.00"
+    async with session_scope() as session:
+        row = await session.get(Partner, src["id"])
+        assert row is not None and row.is_active is False

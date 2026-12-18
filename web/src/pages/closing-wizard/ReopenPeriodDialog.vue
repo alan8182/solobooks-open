@@ -13,7 +13,8 @@ import { NButton, NInput, NModal, useMessage } from 'naive-ui'
 import { reopenPeriod } from '@/api/accounting'
 import { requestStepUp } from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
-import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone } from '@/utils/verificationCode'
+import { useVerificationCodeSender } from '@/composables/useVerificationCodeSender'
 
 const props = defineProps<{ month: string }>()
 const emit = defineEmits<{ reopened: [] }>()
@@ -25,21 +26,20 @@ const reason = ref('')
 const boundPhone = computed(() => String(authStore.user?.phone || '').trim())
 const code = ref('')
 const bizId = ref('')
-const sending = ref(false)
+const {
+  loading: sending,
+  countdown: codeCountdown,
+  send: sendCodeRequest,
+} = useVerificationCodeSender()
 const submitting = ref(false)
 
 async function sendCode() {
-  sending.value = true
-  try {
-    const outcome = await sendVerificationCode(
-      message,
-      boundPhone.value,
-      '当前账号尚未绑定手机号，请先前往个人设置绑定',
-    )
-    if (outcome.ok) bizId.value = outcome.bizId
-  } finally {
-    sending.value = false
-  }
+  const outcome = await sendCodeRequest(
+    message,
+    boundPhone.value,
+    '当前账号尚未绑定手机号，请先前往个人设置绑定',
+  )
+  if (outcome.ok) bizId.value = outcome.bizId
 }
 
 async function submit() {
@@ -113,8 +113,8 @@ async function submit() {
         </div>
         <div class="reopen-verify">
           <NInput v-model:value="code" placeholder="短信验证码" :disabled="!boundPhone" />
-          <NButton size="small" :loading="sending" :disabled="!boundPhone || sending" @click="sendCode">
-            发送验证码
+          <NButton size="small" :loading="sending" :disabled="!boundPhone || sending || codeCountdown > 0" @click="sendCode">
+            {{ codeCountdown > 0 ? `${codeCountdown}s 后重发` : '发送验证码' }}
           </NButton>
         </div>
       </div>

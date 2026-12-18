@@ -25,6 +25,7 @@ import Navbar from './Navbar.vue'
 import PageTabs from './PageTabs.vue'
 import QuotaLowBanner from './QuotaLowBanner.vue'
 import FirmClientBanner from './FirmClientBanner.vue'
+import DemoSandboxBanner from './DemoSandboxBanner.vue'
 import WorkspaceViewNotice from './WorkspaceViewNotice.vue'
 import WorkspaceViewSwitch from '@/components/layout/WorkspaceViewSwitch.vue'
 import GlobalSearch from '@/components/GlobalSearch.vue'
@@ -200,6 +201,7 @@ onMounted(async () => {
       <Navbar class="no-print" @toggle-sidebar="toggleSidebar" @open-search="showSearch = true" />
       <PageTabs />
       <main class="content" data-page-scroll>
+        <DemoSandboxBanner />
         <FirmClientBanner />
         <WorkspaceViewNotice />
         <QuotaLowBanner />

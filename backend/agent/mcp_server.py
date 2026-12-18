@@ -58,6 +58,7 @@ MCP_READ_TOOLS = frozenset(
         "get_entry_detail",
         "run_close_checks",
         "list_unmatched",
+        "inspect_reconciliation_exceptions",
         "get_filing_deadlines",
         "generate_close_report",
         "generate_filing_package",
@@ -80,6 +81,7 @@ MCP_WRITE_TOOLS = frozenset(
         "propose_match",
         "propose_accrual",
         "propose_asset_closure",
+        "propose_closing_bundle",
         "record_private_expense",
     }
 )

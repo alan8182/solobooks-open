@@ -5,13 +5,18 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { NSelect } from 'naive-ui'
+import { NCheckbox, NSelect } from 'naive-ui'
 import AgentActionCard from '@/components/business/AgentActionCard.vue'
 import {
   buildBatchCategoryOptions,
+  buildReconciliationTriagePrompt,
   formatBatchCardTitle,
   formatBatchRowHeading,
+  formatClosingBundlePreviewLine,
+  formatClosingBundleRowHeadline,
+  groupClosingBundleItems,
   resolveBatchClosingMonth,
+  summarizeClosingBundleResult,
 } from '@/utils/agentActionCard'
 
 const harness = vi.hoisted(() => ({
@@ -275,5 +280,168 @@ describe('AgentActionCard manual adjustment voucher card', () => {
     expect(detailBtn).toBeTruthy()
     await detailBtn!.trigger('click')
     expect(harness.push).toHaveBeenCalledWith('/vouchers/entry-adj-99')
+  })
+})
+
+describe('closing bundle helpers & AgentActionCard bundle card', () => {
+  beforeEach(() => {
+    harness.approve.mockReset()
+    harness.reject.mockReset()
+    harness.push.mockReset()
+    harness.warning.mockReset()
+    harness.success.mockReset()
+    harness.error.mockReset()
+    harness.isBoss = true
+  })
+
+  it('groups items in canonical op order while preserving original payload indexes', () => {
+    const sections = groupClosingBundleItems([
+      { op: 'payroll_supplement_and_pay', employeeName: '张三', amount: 8000 },
+      { op: 'match_statement', statementId: 'bs-2', amount: 20000, entries: [{ title: '销项发票-广联达' }] },
+      { op: 'classify_statement_with_partner', category: '收回客户欠款', partnerName: '广联达通', amount: 15000 },
+    ])
+    expect(sections.map((s) => s.op)).toEqual([
+      'match_statement',
+      'classify_statement_with_partner',
+      'payroll_supplement_and_pay',
+    ])
+    expect(sections[0]!.items[0]!.index).toBe(1)
+    expect(sections[1]!.items[0]!.index).toBe(2)
+    expect(sections[2]!.items[0]!.index).toBe(0)
+  })
+
+  it('formats headlines, preview lines (boss vs accounting), result summary, and caps triage prompt at 15 ids', () => {
+    expect(
+      formatClosingBundleRowHeadline({
+        op: 'classify_statement_with_partner',
+        category: '收回客户欠款',
+        partnerName: '海南广联达通科技有限公司',
+        amount: 20000,
+      }),
+    ).toEqual({
+      primary: '收回客户欠款 · 海南广联达通科技有限公司',
+      secondary: '',
+      amountText: '¥20,000.00',
+    })
+
+    const line = {
+      direction: 'credit',
+      accountCode: '1122',
+      accountName: '应收账款',
+      amount: '20000.00',
+      partnerName: '海南广联达通科技有限公司',
+    }
+    expect(formatClosingBundlePreviewLine(line, true)).toBe('贷 应收账款 ¥20,000.00（海南广联达通科技有限公司）')
+    expect(formatClosingBundlePreviewLine(line, false)).toBe('贷 1122 应收账款 ¥20,000.00（海南广联达通科技有限公司）')
+
+    expect(summarizeClosingBundleResult({ appliedCount: 2, excludedCount: 1, failedCount: 0 }).text).toBe(
+      '已执行 2 项、跳过 1 项',
+    )
+
+    const ids = Array.from({ length: 20 }, (_, i) => `bs-${i + 1}`)
+    ids.unshift('bs-1')
+    const prompt = buildReconciliationTriagePrompt('2026-12', ids)
+    expect(prompt).toContain('15 笔疑难未平流水')
+    expect(prompt).toContain('"bs-15"')
+    expect(prompt).not.toContain('"bs-16"')
+  })
+
+  it('renders sectioned bundle card, maps unchecked reordered item to original excludeIndexes without edits, and emits resolved payload', async () => {
+    harness.approve.mockResolvedValue({
+      result: {
+        appliedCount: 2,
+        excludedCount: 1,
+        failedCount: 0,
+        items: [
+          { index: 0, op: 'payroll_supplement_and_pay', status: 'excluded' },
+          { index: 1, op: 'match_statement', status: 'applied', voucherRef: '记-0088' },
+          { index: 2, op: 'classify_statement_with_partner', status: 'applied', voucherRef: '记-0089' },
+        ],
+      },
+    })
+
+    const wrapper = mount(AgentActionCard, {
+      props: {
+        action: {
+          id: 'act-bundle-1',
+          actionType: 'propose_closing_bundle',
+          status: 'pending',
+          title: '2026-12 结账修复包（3 项）',
+          payload: {
+            month: '2026-12',
+            note: '按老板确认后的实收实付方案一次性处理。',
+            items: [
+              {
+                op: 'payroll_supplement_and_pay',
+                statementId: 'bs-salary',
+                date: '2026-12-18',
+                amount: 8000,
+                direction: 'expense',
+                employeeName: '张三',
+                salaryMonth: '2026-12',
+                reason: '补提 12 月工资并发放',
+              },
+              {
+                op: 'match_statement',
+                statementId: 'bs-match',
+                date: '2026-12-12',
+                amount: 12000,
+                direction: 'income',
+                entries: [{ entryId: 'ent-1', title: '销项发票-华润' }],
+                reason: '全额核销华润应收',
+              },
+              {
+                op: 'classify_statement_with_partner',
+                statementId: 'bs-partner',
+                date: '2026-12-15',
+                amount: 20000,
+                direction: 'income',
+                category: '收回客户欠款',
+                partnerName: '海南广联达通科技有限公司',
+                balanceWarning: '客商预收池将扣减 20,000.00 元',
+                previewLines: [
+                  { direction: 'debit', accountCode: '1002', accountName: '银行存款', amount: '20000.00' },
+                  { direction: 'credit', accountCode: '1122', accountName: '应收账款', amount: '20000.00', partnerName: '海南广联达通科技有限公司' },
+                ],
+                reason: '冲抵 11 月应收欠款',
+              },
+            ],
+          },
+        } as any,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('月度结账包')
+    expect(wrapper.text()).toContain('流水与已有凭证匹配')
+    expect(wrapper.text()).toContain('新建分类/往来凭证')
+    expect(wrapper.text()).toContain('补提并发放员工薪酬')
+    expect(wrapper.text()).toContain('客商预收池将扣减 20,000.00 元')
+    expect(wrapper.text()).toContain('借 银行存款 ¥20,000.00')
+
+    // 勾选框按展示顺序渲染：match(原index=1), classify(原index=2), payroll(原index=0)
+    const checkboxes = wrapper.findAllComponents(NCheckbox)
+    expect(checkboxes).toHaveLength(3)
+    // 取消勾选最后一个展示项（原 payload index = 0）
+    checkboxes[2]!.vm.$emit('update:checked', false)
+    await flushPromises()
+
+    const approveBtn = wrapper.findAll('button').find((b) => b.text().includes('确认执行（2 项）'))
+    expect(approveBtn).toBeTruthy()
+    await approveBtn!.trigger('click')
+    await flushPromises()
+
+    expect(harness.approve).toHaveBeenCalledTimes(1)
+    expect(harness.approve).toHaveBeenCalledWith('act-bundle-1', { excludeIndexes: [0] })
+    expect(harness.approve.mock.calls[0]![1]).not.toHaveProperty('edits')
+    expect(wrapper.emitted('resolved')?.[0]?.[0]).toMatchObject({
+      actionId: 'act-bundle-1',
+      status: 'approved',
+      result: { appliedCount: 2, excludedCount: 1, failedCount: 0 },
+    })
+    expect(wrapper.text()).toContain('已执行 2 项、跳过 1 项')
+    expect(wrapper.text()).toContain('已执行 记-0088')
+    expect(wrapper.text()).toContain('已跳过')
+    wrapper.unmount()
   })
 })

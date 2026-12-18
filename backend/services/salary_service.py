@@ -8,6 +8,7 @@ import os
 import re
 import json
 import calendar
+import itertools
 from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -178,6 +179,87 @@ async def _entry_statuses(company_id: str, entry_ids: list[Optional[str]]) -> di
             )
         ).all()
     return {str(row[0]): str(row[1]) for row in rows}
+
+
+def _record_payment_vids(rec: Dict[str, Any]) -> list[str]:
+    """读取单条工资记录关联的全部发放凭证 ID（兼容单列与 JSON 数组多笔拆单）。"""
+    vids: list[str] = []
+    raw_multi = rec.get("payment_voucher_ids")
+    if isinstance(raw_multi, list):
+        vids.extend(str(x).strip() for x in raw_multi if str(x or "").strip())
+    elif isinstance(raw_multi, str) and raw_multi.strip():
+        try:
+            parsed = json.loads(raw_multi)
+            if isinstance(parsed, list):
+                vids.extend(str(x).strip() for x in parsed if str(x or "").strip())
+        except ValueError:
+            pass
+    single = str(rec.get("payment_voucher_id") or "").strip()
+    if single and single not in vids:
+        vids.insert(0, single)
+    return list(dict.fromkeys(vids))
+
+
+def _format_record_payment_vids(vids: list[str]) -> tuple[Optional[str], Optional[str]]:
+    """把活跃凭证 ID 列表编码为 (payment_voucher_id, payment_voucher_ids)。
+
+    单笔保持 payment_voucher_ids 为 None，兼容既有单笔核销结构与 SQL JOIN。
+    """
+    clean = list(dict.fromkeys(str(v).strip() for v in vids if str(v or "").strip()))
+    if not clean:
+        return None, None
+    return clean[0], (json.dumps(clean, ensure_ascii=False) if len(clean) > 1 else None)
+
+
+async def _entry_payroll_debit_totals(company_id: str, entry_ids: list[Optional[str]]) -> dict[str, Decimal]:
+    """查询发放凭证借记 221101 的真实金额（用于多笔拆单与部分冲销的准确核对）。"""
+    ids = {str(entry_id) for entry_id in entry_ids if entry_id}
+    if not ids:
+        return {}
+    from sqlalchemy import func, select
+    from db.models import JournalLine
+    from db.session import session_scope
+
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(JournalLine.journal_entry_id, func.coalesce(func.sum(JournalLine.amount), 0))
+                .where(
+                    JournalLine.company_id == company_id,
+                    JournalLine.journal_entry_id.in_(ids),
+                    JournalLine.account_code == ACCT_PAYROLL_SALARY[0],
+                    JournalLine.direction == "debit",
+                )
+                .group_by(JournalLine.journal_entry_id)
+            )
+        ).all()
+    return {str(row[0]): money(row[1] or ZERO) for row in rows if money(row[1] or ZERO) > ZERO}
+
+
+def _compute_record_payment_state(
+    rec: Dict[str, Any],
+    statuses: Dict[str, str],
+    debit_totals: Dict[str, Decimal],
+) -> tuple[list[str], Decimal, Decimal, bool]:
+    """计算单条工资记录的有效发放凭证、已发金额、剩余未发金额及是否全额发放。"""
+    rec_net = money(rec.get("net_salary") or ZERO)
+    active_vids = [
+        vid for vid in _record_payment_vids(rec)
+        if statuses.get(vid) in ACTIVE_VOUCHER_STATUSES
+    ]
+    if not active_vids:
+        return [], ZERO, max(rec_net, ZERO), rec_net <= ZERO
+    is_legacy_single = len(active_vids) == 1 and not rec.get("payment_voucher_ids")
+    if is_legacy_single:
+        vid = active_vids[0]
+        paid_amt = debit_totals[vid] if vid in debit_totals else rec_net
+    else:
+        paid_amt = ZERO
+        for vid in active_vids:
+            paid_amt = money(paid_amt + (debit_totals[vid] if vid in debit_totals else ZERO))
+    paid_capped = min(paid_amt, rec_net) if rec_net > ZERO else paid_amt
+    remaining = max(money(rec_net - paid_capped), ZERO)
+    return active_vids, paid_capped, remaining, remaining == ZERO
 
 
 def _generation(sheet: Dict[str, Any], column: str) -> int:
@@ -1172,14 +1254,22 @@ async def _sync_sheet_lifecycle(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
         "hf": "hf_generation",
         "tax": "tax_generation",
     }
-    statuses = await _entry_statuses(
-        company_id, [sheet.get(column) for column in id_columns.values()]
+    cursor_recs = await conn.execute(
+        "SELECT id, employee_name, net_salary, payment_voucher_id, payment_voucher_ids, payment_generation "
+        "FROM salary_records WHERE sheet_id = ?",
+        (sheet["id"],),
     )
+    rec_rows = [dict(r) for r in await cursor_recs.fetchall()]
+    all_voucher_ids = [sheet.get(column) for column in id_columns.values()]
+    for r in rec_rows:
+        all_voucher_ids.extend(_record_payment_vids(r))
+    statuses = await _entry_statuses(company_id, all_voucher_ids)
     status_of = {
         key: statuses.get(str(sheet.get(column))) if sheet.get(column) else None
         for key, column in id_columns.items()
     }
 
+    now = _now_iso()
     updates: dict[str, Any] = {}
     for key, column in id_columns.items():
         if sheet.get(column) and status_of[key] not in ACTIVE_VOUCHER_STATUSES:
@@ -1188,11 +1278,63 @@ async def _sync_sheet_lifecycle(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
             sheet[column] = None
             status_of[key] = None
 
+    cleared_rec_ids: dict[str, dict[str, Any]] = {}
+    for rec in rec_rows:
+        orig_vids = _record_payment_vids(rec)
+        active_vids = [vid for vid in orig_vids if statuses.get(vid) in ACTIVE_VOUCHER_STATUSES]
+        if active_vids != orig_vids:
+            next_single, next_multi = _format_record_payment_vids(active_vids)
+            next_gen = int(rec.get("payment_generation") or 0) + 1
+            await conn.execute(
+                "UPDATE salary_records SET payment_voucher_id = ?, payment_voucher_ids = ?, payment_generation = ?, updated_at = ? "
+                "WHERE id = ?",
+                (next_single, next_multi, next_gen, now, rec["id"]),
+            )
+            rec["payment_voucher_id"] = next_single
+            rec["payment_voucher_ids"] = next_multi
+            rec["payment_generation"] = next_gen
+            cleared_rec_ids[str(rec["id"])] = {
+                "payment_voucher_id": next_single,
+                "payment_voucher_ids": next_multi,
+                "payment_generation": next_gen,
+            }
+
+    if cleared_rec_ids and isinstance(sheet.get("records"), list):
+        for r in sheet["records"]:
+            rid = str(r.get("id") or "")
+            if rid in cleared_rec_ids:
+                r.update(cleared_rec_ids[rid])
+
+    active_rec_vids = [
+        vid
+        for rec in rec_rows
+        for vid in _record_payment_vids(rec)
+        if statuses.get(vid) in ACTIVE_VOUCHER_STATUSES
+    ]
+    debit_totals = await _entry_payroll_debit_totals(company_id, active_rec_vids)
+
+    effective_payment_status = status_of["payment"]
+    if not effective_payment_status:
+        pos_recs = [r for r in rec_rows if money(r.get("net_salary") or ZERO) > ZERO]
+        full_rec_statuses: list[str] = []
+        has_any_rec_payment = False
+        for r in pos_recs:
+            r_active, r_paid, _, r_full = _compute_record_payment_state(r, statuses, debit_totals)
+            if r_active and r_paid > ZERO:
+                has_any_rec_payment = True
+            if r_full and r_active:
+                full_rec_statuses.append(
+                    "posted" if all(statuses.get(v) == "posted" for v in r_active) else "pending_review"
+                )
+        if pos_recs and len(full_rec_statuses) == len(pos_recs):
+            effective_payment_status = "posted" if all(s == "posted" for s in full_rec_statuses) else "pending_review"
+        elif has_any_rec_payment:
+            effective_payment_status = "partial"
+
     current = str(sheet.get("status") or "draft")
     accrual_status = status_of["accrual"]
-    payment_status = status_of["payment"]
     if accrual_status == "posted":
-        current = "paid" if payment_status == "posted" else "accrued"
+        current = "paid" if effective_payment_status == "posted" else "accrued"
     elif accrual_status == "pending_review":
         current = "pending_review"
     else:
@@ -1201,15 +1343,17 @@ async def _sync_sheet_lifecycle(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
     if current != str(sheet.get("status") or "draft"):
         updates["status"] = current
         sheet["status"] = current
-    if updates:
-        updates["updated_at"] = _now_iso()
-        set_clause = ", ".join(f"{column} = ?" for column in updates)
-        await conn.execute(
-            f"UPDATE salary_sheets SET {set_clause} WHERE id = ?",
-            [*updates.values(), sheet["id"]],
-        )
+    if updates or cleared_rec_ids:
+        if updates:
+            updates["updated_at"] = now
+            set_clause = ", ".join(f"{column} = ?" for column in updates)
+            await conn.execute(
+                f"UPDATE salary_sheets SET {set_clause} WHERE id = ?",
+                [*updates.values(), sheet["id"]],
+            )
         await conn.commit()
-    sheet["voucherStatuses"] = {
+
+    voucher_statuses = {
         lookup_id: status_of[key]
         for key, lookup_id in (
             (key, str(sheet.get(column)) if sheet.get(column) else None)
@@ -1217,6 +1361,11 @@ async def _sync_sheet_lifecycle(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
         )
         if lookup_id and status_of[key]
     }
+    for rec in rec_rows:
+        for rec_vid in _record_payment_vids(rec):
+            if rec_vid and statuses.get(rec_vid) in ACTIVE_VOUCHER_STATUSES:
+                voucher_statuses[rec_vid] = statuses[rec_vid]
+    sheet["voucherStatuses"] = voucher_statuses
     return sheet
 
 
@@ -1464,6 +1613,7 @@ async def _compute_missing_employees_signal(
 
 async def _enrich_salary_sheet(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
     records = list(sheet.get("records") or [])
+    all_rec_vids = [vid for r in records for vid in _record_payment_vids(r)]
     statuses = sheet.get("voucherStatuses") or await _entry_statuses(
         str(sheet["company_id"]),
         [
@@ -1472,6 +1622,7 @@ async def _enrich_salary_sheet(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
             sheet.get("ss_paid_voucher_id"),
             sheet.get("hf_paid_voucher_id"),
             sheet.get("tax_paid_voucher_id"),
+            *all_rec_vids,
         ],
     )
     lookup = {
@@ -1514,12 +1665,82 @@ async def _enrich_salary_sheet(conn, sheet: Dict[str, Any]) -> Dict[str, Any]:
         money(company_hf + personal_hf), vault_status["hf"]
     )
     sheet["taxPaymentStatus"] = payment_state(tax_total, vault_status["tax"])
+
+    record_payment_vouchers: list[Dict[str, Any]] = []
+    pos_records = [r for r in records if money(r.get("net_salary") or ZERO) > ZERO]
+    full_pos_statuses: list[str] = []
+    has_any_rec_payment = False
+    paid_salary_total = ZERO
+    unpaid_salary_total = ZERO
+    sheet_level_paid = vault_status["payment"] in ACTIVE_VOUCHER_STATUSES
+    active_rec_vids = [vid for vid in all_rec_vids if statuses.get(vid) in ACTIVE_VOUCHER_STATUSES]
+    debit_totals = (
+        await _entry_payroll_debit_totals(str(sheet["company_id"]), active_rec_vids)
+        if not sheet_level_paid and active_rec_vids
+        else {}
+    )
+    for r in records:
+        r_active_vids, r_paid, r_unpaid, r_full = _compute_record_payment_state(
+            r, statuses, debit_totals
+        )
+        if r_active_vids:
+            r["paymentVoucherStatus"] = (
+                "posted"
+                if all(statuses.get(v) == "posted" for v in r_active_vids)
+                else "pending_review"
+            )
+            r["paymentVoucherIds"] = r_active_vids
+        else:
+            r["paymentVoucherStatus"] = None
+            r["paymentVoucherIds"] = []
+        r_net = money(r.get("net_salary") or ZERO)
+        if sheet_level_paid:
+            if r_net > ZERO:
+                paid_salary_total = money(paid_salary_total + r_net)
+            continue
+        if r_active_vids:
+            is_legacy_single = len(r_active_vids) == 1 and not r.get("payment_voucher_ids")
+            for vid in r_active_vids:
+                v_amt = (
+                    debit_totals[vid]
+                    if vid in debit_totals
+                    else (r_net if is_legacy_single else ZERO)
+                )
+                record_payment_vouchers.append({
+                    "recordId": str(r.get("id") or ""),
+                    "employeeName": str(r.get("employee_name") or ""),
+                    "amount": money_text(v_amt),
+                    "voucherId": vid,
+                    "status": statuses.get(vid),
+                })
+            if r_net > ZERO:
+                if r_paid > ZERO:
+                    has_any_rec_payment = True
+                paid_salary_total = money(paid_salary_total + r_paid)
+                unpaid_salary_total = money(unpaid_salary_total + r_unpaid)
+                if r_full:
+                    full_pos_statuses.append(
+                        "posted"
+                        if all(statuses.get(v) == "posted" for v in r_active_vids)
+                        else "pending_review"
+                    )
+        elif r_net > ZERO:
+            unpaid_salary_total = money(unpaid_salary_total + r_net)
+
     if vault_status["payment"] == "posted":
         sheet["paymentStatus"] = "posted"
     elif vault_status["payment"] == "pending_review":
         sheet["paymentStatus"] = "pending_review"
+    elif pos_records and len(full_pos_statuses) == len(pos_records):
+        sheet["paymentStatus"] = "posted" if all(s == "posted" for s in full_pos_statuses) else "pending_review"
+    elif has_any_rec_payment:
+        sheet["paymentStatus"] = "partial"
     else:
         sheet["paymentStatus"] = "unpaid"
+
+    sheet["paidSalaryTotal"] = money_text(paid_salary_total)
+    sheet["unpaidSalaryTotal"] = money_text(unpaid_salary_total)
+    sheet["recordPaymentVouchers"] = record_payment_vouchers
 
     hf_parts, _, _ = await _per_employee_housing_fund_parts(conn, sheet, records)
     for r, (p_hf_part, c_hf_part) in zip(records, hf_parts):
@@ -1631,6 +1852,9 @@ async def _ensure_schema() -> None:
             "  total_cost NUMERIC(20,2) NOT NULL DEFAULT 0.0,"
             "  personal_housing_fund NUMERIC(20,2),"
             "  company_housing_fund NUMERIC(20,2),"
+            "  payment_voucher_id TEXT,"
+            "  payment_voucher_ids TEXT,"
+            "  payment_generation INTEGER NOT NULL DEFAULT 0,"
             "  created_at TEXT NOT NULL,"
             "  updated_at TEXT NOT NULL"
             ")"
@@ -1664,6 +1888,10 @@ async def _ensure_schema() -> None:
             ("salary_records", "company_housing_fund", "NUMERIC(20,2)"),
             # 补助/扣款说明：可打印工资表与工资条的备注列，2026-12-03 补丁
             ("salary_records", "remark", "TEXT"),
+            # 按员工分笔发薪核销凭证与代数，2026-12-17 补丁
+            ("salary_records", "payment_voucher_id", "TEXT"),
+            ("salary_records", "payment_voucher_ids", "TEXT"),
+            ("salary_records", "payment_generation", "INTEGER NOT NULL DEFAULT 0"),
         ):
             try:
                 await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
@@ -3502,8 +3730,20 @@ async def unaccrue_salary_sheet(
             for col, kind, label in downstream_slots
             if sheet.get(col) and voucher_statuses.get(str(sheet[col])) in ACTIVE_VOUCHER_STATUSES
         ]
+        seen_vids = {vid for _, vid, _ in active_downstream}
+        cursor_rec_vids = await conn.execute(
+            "SELECT id, payment_voucher_id, payment_voucher_ids FROM salary_records WHERE sheet_id = ? ORDER BY id",
+            (sheet["id"],),
+        )
+        for idx, rec_row in enumerate(await cursor_rec_vids.fetchall()):
+            for sub_idx, rec_vid in enumerate(_record_payment_vids(dict(rec_row))):
+                if rec_vid and rec_vid not in seen_vids and voucher_statuses.get(rec_vid) in ACTIVE_VOUCHER_STATUSES:
+                    seen_vids.add(rec_vid)
+                    active_downstream.append((f"payment-rec-{idx}-{sub_idx}", rec_vid, "工资发放"))
         if active_downstream and not include_payments:
-            labels = "、".join(label for _, _, label in reversed(active_downstream))
+            labels = "、".join(
+                dict.fromkeys(label for _, _, label in reversed(active_downstream))
+            )
             raise ValueError(
                 f"本月已存在有效的「{labels}」凭证，"
                 "请先冲销对应付款凭证或勾选连带冲销后再撤销工资表确认"
@@ -3699,40 +3939,72 @@ async def pay_salary_sheet(company_id: str, user_id: str, month: str, *, pay_dat
         sheet = await _sync_sheet_lifecycle(conn, dict(sheet_row))
         if sheet["status"] != "accrued":
             raise ValueError("Sheet must be accrued before it can be paid")
-        if sheet.get("payment_voucher_id"):
-            raise ValueError("本月工资已发放或发放凭证待复核，请勿重复操作")
-            
+        voucher_statuses = sheet.get("voucherStatuses") or {}
+
         # Load records
         cursor_recs = await conn.execute(
             "SELECT * FROM salary_records WHERE sheet_id = ?",
             (sheet["id"],),
         )
         records = [dict(r) for r in await cursor_recs.fetchall()]
+        pos_recs = [r for r in records if money(r["net_salary"]) > ZERO]
+        all_pos_vids = [vid for r in pos_recs for vid in _record_payment_vids(r)]
+        debit_totals = await _entry_payroll_debit_totals(company_id, all_pos_vids)
+        rec_states: dict[str, tuple[list[str], Decimal, Decimal, bool]] = {}
+        paid_recs: list[Dict[str, Any]] = []
+        unpaid_recs: list[Dict[str, Any]] = []
+        for r in pos_recs:
+            st = _compute_record_payment_state(r, voucher_statuses, debit_totals)
+            rec_states[str(r["id"])] = st
+            if st[0] and st[1] > ZERO:
+                paid_recs.append(r)
+            if st[2] > ZERO:
+                unpaid_recs.append(r)
+
+        if sheet.get("payment_voucher_id") or (paid_recs and not unpaid_recs):
+            raise ValueError("本月工资已发放或发放凭证待复核，请勿重复操作")
+
         net_salary_total = money(sum((money(r["net_salary"]) for r in records), ZERO))
         if net_salary_total <= ZERO:
             raise ValueError("Net salary payable must be greater than 0")
-            
+
+        is_remaining = bool(paid_recs)
+        pay_amount = (
+            money(sum((rec_states[str(r["id"])][2] for r in unpaid_recs), ZERO))
+            if is_remaining
+            else net_salary_total
+        )
+        if pay_amount <= ZERO:
+            raise ValueError("Net salary payable must be greater than 0")
+
         # Post payment voucher to ledger
         occur_date = pay_occur_date
-        
+        fp = _fingerprint(
+            "salary-pay-rem" if is_remaining else "salary-pay",
+            sheet["id"],
+            _generation(sheet, "payment_generation"),
+        )
+        title = (
+            f"银行代发{month}月剩余员工工资"
+            if is_remaining
+            else f"银行代发{month}月员工工资"
+        )
         voucher_payload = {
             "direction": "expense",
-            "amount": net_salary_total,
-            "title": f"银行代发{month}月员工工资",
+            "amount": pay_amount,
+            "title": title,
             "category": "人力成本",
             "accountCode": ACCT_PAYROLL_SALARY[0],
             "accountName": ACCT_PAYROLL_SALARY[1],
             "occurDate": occur_date,
             "sourceType": SOURCE_PAY,
-            "dedupFingerprint": _fingerprint(
-                "salary-pay", sheet["id"], _generation(sheet, "payment_generation")
-            ),
+            "dedupFingerprint": fp,
             "payer": "company_account",
             # 发放只结清应付职工薪酬-工资。个人社保公积金（221104）与个税（2221012）
             # 已在计提时单独挂账，分别由缴社保公积金、缴个税凭证清偿。
             "voucherLines": {
-                "debit": [_line(ACCT_PAYROLL_SALARY, net_salary_total)],
-                "credit": [_line(ACCT_BANK, net_salary_total)],
+                "debit": [_line(ACCT_PAYROLL_SALARY, pay_amount)],
+                "credit": [_line(ACCT_BANK, pay_amount)],
             },
             "voucherStatus": "confirmed",
         }
@@ -3750,27 +4022,36 @@ async def pay_salary_sheet(company_id: str, user_id: str, month: str, *, pay_dat
 
             if not (isinstance(exc, AccountingError) and getattr(exc, "code", "") == "DUPLICATE_SOURCE"):
                 raise
-            recovered = await _find_entry_by_source(
-                company_id,
-                SOURCE_PAY,
-                _fingerprint(
-                    "salary-pay", sheet["id"], _generation(sheet, "payment_generation")
-                ),
-            )
+            recovered = await _find_entry_by_source(company_id, SOURCE_PAY, fp)
             if not recovered:
                 raise
             posted_entry = {"id": recovered["id"], "voucherStatus": recovered["status"]}
-        
+
         if posted_entry["voucherStatus"] not in ACTIVE_VOUCHER_STATUSES:
             raise ValueError("工资发放凭证未进入已过账/待复核状态，请重试")
         now = _now_iso()
+        if is_remaining:
+            for r in unpaid_recs:
+                existing_vids = rec_states[str(r["id"])][0]
+                next_single, next_multi = _format_record_payment_vids([*existing_vids, posted_entry["id"]])
+                await conn.execute(
+                    "UPDATE salary_records SET payment_voucher_id = ?, payment_voucher_ids = ?, updated_at = ? WHERE id = ?",
+                    (next_single, next_multi, now, r["id"]),
+                )
+                r["payment_voucher_id"] = next_single
+                r["payment_voucher_ids"] = next_multi
+            await conn.commit()
+            sheet["records"] = [_serialize_money_fields(r) for r in records]
+            sheet = await _sync_sheet_lifecycle(conn, sheet)
+            return await _enrich_salary_sheet(conn, sheet)
+
         next_status = "paid" if posted_entry["voucherStatus"] == "posted" else "accrued"
         await conn.execute(
             "UPDATE salary_sheets SET status = ?, payment_voucher_id = ?, updated_at = ? WHERE id = ?",
             (next_status, posted_entry["id"], now, sheet["id"]),
         )
         await conn.commit()
-        
+
         sheet["status"] = next_status
         sheet["payment_voucher_id"] = posted_entry["id"]
         sheet["records"] = [_serialize_money_fields(r) for r in records]
@@ -3779,7 +4060,283 @@ async def pay_salary_sheet(company_id: str, user_id: str, month: str, *, pay_dat
     finally:
         await conn.close()
 
+
+async def pay_salary_record(
+    company_id: str,
+    user_id: str,
+    month: str,
+    record_id: str,
+    *,
+    pay_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """按单个员工工资记录生成发放凭证，支持分笔转账逐人核销同一张工资表。"""
+    await _ensure_db_ready()
+    pay_occur_date = (pay_date or "").strip() or datetime.now(timezone.utc).date().isoformat()
+    try:
+        datetime.strptime(pay_occur_date, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("pay_date 格式应为 YYYY-MM-DD") from exc
+
+    conn = await get_conn()
+    try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
+        cursor = await conn.execute(
+            "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
+            (company_id, month),
+        )
+        sheet_row = await cursor.fetchone()
+        if not sheet_row:
+            raise ValueError("工资表不存在")
+        sheet = await _sync_sheet_lifecycle(conn, dict(sheet_row))
+        if sheet["status"] != "accrued":
+            raise ValueError("工资表必须处于已计提未全部发放状态")
+        if sheet.get("payment_voucher_id"):
+            raise ValueError("本月工资已整表发放或发放凭证待复核，请勿重复操作")
+
+        rec_row = await (
+            await conn.execute(
+                "SELECT * FROM salary_records WHERE id = ? AND sheet_id = ?",
+                (record_id, sheet["id"]),
+            )
+        ).fetchone()
+        if not rec_row:
+            raise ValueError("工资记录不存在")
+        rec = dict(rec_row)
+        voucher_statuses = sheet.get("voucherStatuses") or {}
+        existing_vid = str(rec.get("payment_voucher_id") or "")
+        if existing_vid and voucher_statuses.get(existing_vid) in ACTIVE_VOUCHER_STATUSES:
+            raise ValueError(f"员工「{rec['employee_name']}」本月工资已发放或待复核，请勿重复操作")
+
+        rec_net = money(rec["net_salary"])
+        if rec_net <= ZERO:
+            raise ValueError("该员工实发工资金额不大于 0，无需发放")
+
+        fp = _fingerprint(
+            "salary-pay-rec",
+            f"{sheet['id']}-{rec['id']}",
+            int(rec.get("payment_generation") or 0),
+        )
+        voucher_payload = {
+            "direction": "expense",
+            "amount": rec_net,
+            "title": f"发放{month}月工资（{rec['employee_name']}）",
+            "category": "人力成本",
+            "accountCode": ACCT_PAYROLL_SALARY[0],
+            "accountName": ACCT_PAYROLL_SALARY[1],
+            "occurDate": pay_occur_date,
+            "sourceType": SOURCE_PAY,
+            "dedupFingerprint": fp,
+            "payer": "company_account",
+            "voucherLines": {
+                "debit": [_line(ACCT_PAYROLL_SALARY, rec_net)],
+                "credit": [_line(ACCT_BANK, rec_net)],
+            },
+            "voucherStatus": "confirmed",
+        }
+
+        try:
+            posted_entry = await save_entry(
+                voucher_payload,
+                user_id=user_id,
+                company_id=company_id,
+                confirm=True,
+                trusted_voucher=True,
+            )
+        except Exception as exc:
+            from core.errors import AccountingError
+
+            if not (isinstance(exc, AccountingError) and getattr(exc, "code", "") == "DUPLICATE_SOURCE"):
+                raise
+            recovered = await _find_entry_by_source(company_id, SOURCE_PAY, fp)
+            if not recovered:
+                raise
+            posted_entry = {"id": recovered["id"], "voucherStatus": recovered["status"]}
+
+        if posted_entry["voucherStatus"] not in ACTIVE_VOUCHER_STATUSES:
+            raise ValueError("工资发放凭证未进入已过账/待复核状态，请重试")
+
+        now = _now_iso()
+        await conn.execute(
+            "UPDATE salary_records SET payment_voucher_id = ?, updated_at = ? WHERE id = ?",
+            (posted_entry["id"], now, rec["id"]),
+        )
+        await conn.commit()
+
+        reloaded_row = await (
+            await conn.execute("SELECT * FROM salary_sheets WHERE id = ?", (sheet["id"],))
+        ).fetchone()
+        loaded = await _load_existing_sheet_dict(conn, reloaded_row)
+        loaded = await _sync_sheet_lifecycle(conn, loaded)
+        enriched = await _enrich_salary_sheet(conn, loaded)
+        enriched["paymentVoucherId"] = posted_entry["id"]
+        enriched["recordId"] = str(rec["id"])
+        enriched["employeeName"] = str(rec["employee_name"])
+        return enriched
+    finally:
+        await conn.close()
+
+
+async def pay_salary_record_statements(
+    company_id: str,
+    user_id: str,
+    month: str,
+    record_id: str,
+    statements: list[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """按单个员工多笔银行付款流水（如工资 + 提成分两笔转账）逐笔生成发放凭证并合并核销该员工记录。"""
+    await _ensure_db_ready()
+    if not statements:
+        raise ValueError("至少需要一笔银行流水")
+
+    conn = await get_conn()
+    try:
+        await _assert_salary_month_in_book_range(conn, company_id, month)
+        sheet_row = await (
+            await conn.execute(
+                "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
+                (company_id, month),
+            )
+        ).fetchone()
+        if not sheet_row:
+            raise ValueError("工资表不存在")
+        sheet = await _sync_sheet_lifecycle(conn, dict(sheet_row))
+        if sheet["status"] != "accrued":
+            raise ValueError("工资表必须处于已计提未全部发放状态")
+        if sheet.get("payment_voucher_id"):
+            raise ValueError("本月工资已整表发放或发放凭证待复核，请勿重复操作")
+
+        rec_row = await (
+            await conn.execute(
+                "SELECT * FROM salary_records WHERE id = ? AND sheet_id = ?",
+                (record_id, sheet["id"]),
+            )
+        ).fetchone()
+        if not rec_row:
+            raise ValueError("工资记录不存在")
+        rec = dict(rec_row)
+        voucher_statuses = sheet.get("voucherStatuses") or {}
+        existing_vids = _record_payment_vids(rec)
+        debit_totals = await _entry_payroll_debit_totals(company_id, existing_vids)
+        active_vids, _, remaining_net, is_full = _compute_record_payment_state(
+            rec, voucher_statuses, debit_totals
+        )
+        if is_full or remaining_net <= ZERO:
+            raise ValueError(f"员工「{rec['employee_name']}」本月工资已发放或实发不大于 0，请勿重复操作")
+
+        total_abs = money(sum((abs(money(s["amount"])) for s in statements), ZERO))
+        if total_abs != remaining_net:
+            raise ValueError(
+                f"合并流水金额 {money_text(total_abs)} 与员工「{rec['employee_name']}」"
+                f"待发金额 {money_text(remaining_net)} 不一致"
+            )
+
+        gen = int(rec.get("payment_generation") or 0)
+        total_cnt = len(statements)
+        created_pairs: list[tuple[str, str]] = []
+        for idx, stmt in enumerate(statements, 1):
+            stmt_id = str(stmt["id"])
+            stmt_amt = money(abs(money(stmt["amount"])))
+            stmt_date = str(stmt["transaction_date"])[:10]
+            datetime.strptime(stmt_date, "%Y-%m-%d")
+            fp = _fingerprint("salary-pay-rec", f"{sheet['id']}-{rec['id']}-s-{stmt_id}", gen)
+            title = (
+                f"发放{month}月工资（{rec['employee_name']}·{idx}/{total_cnt}）"
+                if total_cnt > 1
+                else f"发放{month}月工资（{rec['employee_name']}）"
+            )
+            ba_id = str(stmt.get("bank_account_id") or "").strip()
+            voucher_payload = {
+                "direction": "expense",
+                "amount": stmt_amt,
+                "title": title,
+                "category": "人力成本",
+                "accountCode": ACCT_PAYROLL_SALARY[0],
+                "accountName": ACCT_PAYROLL_SALARY[1],
+                "occurDate": stmt_date,
+                "sourceType": SOURCE_PAY,
+                "dedupFingerprint": fp,
+                "payer": "company_account",
+                **({"bankAccountId": ba_id} if ba_id else {}),
+                "voucherLines": {
+                    "debit": [_line(ACCT_PAYROLL_SALARY, stmt_amt)],
+                    "credit": [_line(ACCT_BANK, stmt_amt)],
+                },
+                "voucherStatus": "confirmed",
+            }
+            try:
+                posted_entry = await save_entry(
+                    voucher_payload,
+                    user_id=user_id,
+                    company_id=company_id,
+                    confirm=True,
+                    trusted_voucher=True,
+                )
+            except Exception as exc:
+                from core.errors import AccountingError
+
+                if not (isinstance(exc, AccountingError) and getattr(exc, "code", "") == "DUPLICATE_SOURCE"):
+                    raise
+                recovered = await _find_entry_by_source(company_id, SOURCE_PAY, fp)
+                if not recovered:
+                    raise
+                posted_entry = {"id": recovered["id"], "voucherStatus": recovered["status"]}
+
+            if posted_entry["voucherStatus"] not in ACTIVE_VOUCHER_STATUSES:
+                raise ValueError("工资发放凭证未进入已过账/待复核状态，请重试")
+            created_pairs.append((stmt_id, str(posted_entry["id"])))
+
+        all_vids = [*active_vids, *(vid for _, vid in created_pairs)]
+        next_single, next_multi = _format_record_payment_vids(all_vids)
+        now = _now_iso()
+        await conn.execute(
+            "UPDATE salary_records SET payment_voucher_id = ?, payment_voucher_ids = ?, updated_at = ? WHERE id = ?",
+            (next_single, next_multi, now, rec["id"]),
+        )
+        await conn.commit()
+
+        reloaded_row = await (
+            await conn.execute("SELECT * FROM salary_sheets WHERE id = ?", (sheet["id"],))
+        ).fetchone()
+        loaded = await _load_existing_sheet_dict(conn, reloaded_row)
+        loaded = await _sync_sheet_lifecycle(conn, loaded)
+        enriched = await _enrich_salary_sheet(conn, loaded)
+        enriched["paymentVoucherId"] = next_single
+        enriched["paymentVoucherIds"] = list(dict.fromkeys(all_vids))
+        enriched["statementVoucherPairs"] = created_pairs
+        enriched["recordId"] = str(rec["id"])
+        enriched["employeeName"] = str(rec["employee_name"])
+        return enriched
+    finally:
+        await conn.close()
+
 SALARY_PAYMENT_KEYWORDS = ("工资", "薪资", "薪酬", "薪金", "代发", "奖金")
+SALARY_COMPENSATION_KEYWORDS = ("提成", "绩效", "业绩奖", "全勤奖", "补贴", "津贴", "补助", "加班费")
+_ALL_SALARY_DESC_KEYWORDS = SALARY_PAYMENT_KEYWORDS + SALARY_COMPENSATION_KEYWORDS
+_NON_SALARY_MEMO_RE = re.compile(
+    r"报销|垫付|借款|还款|押金|保证金|退款|分红|股利|退回|货款|采购"
+)
+
+
+def _strip_counterparty_from_description(description: str) -> str:
+    text_val = re.sub(r"[(（]对方\s*[:：].*?[)）]\s*$", "", str(description or ""), flags=re.I)
+    return re.sub(r"对方户名\s*[:：]\s*[^\s|｜,，;；)）]+", "", text_val)
+
+
+def _description_matches_employee(description: str, employee_name: str) -> bool:
+    """判断银行流水对手方或摘要是否明确指向指定员工。"""
+    clean_name = re.sub(r"\s+", "", str(employee_name or ""))
+    if not clean_name:
+        return False
+    from services.bank_service import extract_statement_counterparty
+
+    counterparty = re.sub(r"\s+", "", extract_statement_counterparty(str(description or "")))
+    if counterparty and counterparty == clean_name:
+        return True
+    if len(clean_name) >= 2:
+        clean_desc = re.sub(r"\s+", "", str(description or ""))
+        if clean_name in clean_desc:
+            return True
+    return False
 
 
 def _salary_payment_window(month: str) -> tuple[str, str]:
@@ -3796,10 +4353,11 @@ def _salary_payment_window(month: str) -> tuple[str, str]:
 
 
 async def list_salary_payment_suggestions(company_id: str) -> Dict[str, Any]:
-    """把已计提未发放的工资表与银行付款流水做候选匹配。
+    """把已计提未发放的工资表与银行付款流水做候选匹配（支持整表与按员工分笔匹配）。
 
-    只给建议，不自动入账。高置信需同时满足：金额精确到分、摘要含工资类
-    关键词、窗口内同金额候选唯一；其余精确金额候选降为 medium，交人工确认。
+    只给建议，不自动入账。
+    - 整表未曾分笔发放时优先按全表实发总额匹配；
+    - 无整表匹配或已存在分笔发放时，按未发员工实发金额 + 姓名/工资关键词逐人匹配。
     """
     await _ensure_db_ready()
     from services.bank_service import _ensure_schema as _ensure_bank_schema
@@ -3812,14 +4370,13 @@ async def list_salary_payment_suggestions(company_id: str) -> Dict[str, Any]:
             dict(row)
             for row in await (
                 await conn.execute(
-                    "SELECT ss.id, ss.month, COALESCE(SUM(sr.net_salary), 0) AS net_salary "
+                    "SELECT ss.id, ss.month "
                     "FROM salary_sheets ss "
-                    "LEFT JOIN salary_records sr ON sr.sheet_id = ss.id "
                     "JOIN journal_entries acc ON acc.id = ss.accrual_voucher_id "
                     "  AND acc.company_id = ss.company_id AND acc.status = 'posted' "
                     "WHERE ss.company_id = ? "
                     "AND (ss.payment_voucher_id IS NULL OR ss.payment_voucher_id = '') "
-                    "GROUP BY ss.id, ss.month ORDER BY ss.month ASC",
+                    "ORDER BY ss.month ASC",
                     (company_id,),
                 )
             ).fetchall()
@@ -3828,9 +4385,38 @@ async def list_salary_payment_suggestions(company_id: str) -> Dict[str, Any]:
         used_statement_ids: set[str] = set()
         for sheet in sheets:
             month = str(sheet["month"])
-            net_salary = money(sheet["net_salary"])
-            if net_salary <= ZERO:
+            all_recs = [
+                dict(row)
+                for row in await (
+                    await conn.execute(
+                        "SELECT id, employee_id, employee_name, net_salary, payment_voucher_id, payment_voucher_ids "
+                        "FROM salary_records WHERE sheet_id = ? "
+                        "ORDER BY net_salary DESC, id ASC",
+                        (sheet["id"],),
+                    )
+                ).fetchall()
+            ]
+            pos_recs = [r for r in all_recs if money(r["net_salary"]) > ZERO]
+            if not pos_recs:
                 continue
+            all_rec_vids = [vid for r in pos_recs for vid in _record_payment_vids(r)]
+            rec_statuses = await _entry_statuses(company_id, all_rec_vids)
+            active_rec_vids = [v for v in all_rec_vids if rec_statuses.get(v) in ACTIVE_VOUCHER_STATUSES]
+            debit_totals = await _entry_payroll_debit_totals(company_id, active_rec_vids)
+            paid_recs: list[Dict[str, Any]] = []
+            unpaid_recs: list[tuple[Dict[str, Any], Decimal, Decimal]] = []
+            for r in pos_recs:
+                r_active, r_paid, r_remaining, _ = _compute_record_payment_state(
+                    r, rec_statuses, debit_totals
+                )
+                if r_active and r_paid > ZERO:
+                    paid_recs.append(r)
+                if r_remaining > ZERO:
+                    unpaid_recs.append((r, r_paid, r_remaining))
+            if not unpaid_recs:
+                continue
+
+            net_salary = money(sum((money(r["net_salary"]) for r in pos_recs), ZERO))
             start, end = _salary_payment_window(month)
             # 窗口边界是纯日期，流水文本可能带时分秒：直接文本比较时
             # '2026-06-30 14:22:01' <= '2026-06-30' 为假，月末当天付款的工资流水
@@ -3851,56 +4437,239 @@ async def list_salary_payment_suggestions(company_id: str) -> Dict[str, Any]:
                 ).fetchall()
                 if str(row["id"]) not in used_statement_ids
             ]
-            exact = [
-                row for row in statements
-                if money(abs(money(row["amount"]))) == net_salary
-            ]
-            if not exact:
-                continue
-            keyword_matches = [
-                row for row in exact
-                if any(keyword in str(row["description"] or "") for keyword in SALARY_PAYMENT_KEYWORDS)
-            ]
-            pool = keyword_matches or exact
-            candidate = sorted(
-                pool,
-                key=lambda row: (
-                    0 if str(row["transaction_date"])[:7] == _next_month(month) else 1,
-                    str(row["transaction_date"]),
-                ),
-            )[0]
-            has_keyword = candidate in keyword_matches
-            unique = len(exact) == 1
-            confidence = "high" if has_keyword and unique else "medium"
-            transaction_month = str(candidate["transaction_date"])[:7]
-            reasons = ["金额精确匹配"]
-            if transaction_month != month:
-                reasons.append(f"流水在 {transaction_month}，按 {month} 工资核销")
-            if has_keyword:
-                reasons.append("摘要含工资关键词")
-            else:
-                reasons.append("摘要未识别到工资关键词")
-            if unique:
-                reasons.append("窗口内同金额流水唯一")
-            else:
-                reasons.append(f"窗口内有 {len(exact)} 笔同金额流水，需人工确认")
-            used_statement_ids.add(str(candidate["id"]))
-            suggestions.append(
-                {
-                    "sheetId": str(sheet["id"]),
-                    "month": month,
-                    "netSalary": money_text(net_salary),
-                    "payDate": str(candidate["transaction_date"])[:10],
-                    "confidence": confidence,
-                    "reason": "；".join(reasons),
-                    "statement": {
-                        "id": str(candidate["id"]),
-                        "date": str(candidate["transaction_date"])[:10],
-                        "description": str(candidate["description"] or ""),
-                        "amount": money_text(money(candidate["amount"])),
-                    },
-                }
-            )
+
+            if not paid_recs:
+                exact = [
+                    row for row in statements
+                    if money(abs(money(row["amount"]))) == net_salary
+                ]
+                if exact:
+                    keyword_matches = [
+                        row for row in exact
+                        if any(keyword in str(row["description"] or "") for keyword in SALARY_PAYMENT_KEYWORDS)
+                    ]
+                    pool = keyword_matches or exact
+                    candidate = sorted(
+                        pool,
+                        key=lambda row: (
+                            0 if str(row["transaction_date"])[:7] == _next_month(month) else 1,
+                            str(row["transaction_date"]),
+                        ),
+                    )[0]
+                    has_keyword = candidate in keyword_matches
+                    unique = len(exact) == 1
+                    confidence = "high" if has_keyword and unique else "medium"
+                    transaction_month = str(candidate["transaction_date"])[:7]
+                    reasons = ["金额精确匹配"]
+                    if transaction_month != month:
+                        reasons.append(f"流水在 {transaction_month}，按 {month} 工资核销")
+                    if has_keyword:
+                        reasons.append("摘要含工资关键词")
+                    else:
+                        reasons.append("摘要未识别到工资关键词")
+                    if unique:
+                        reasons.append("窗口内同金额流水唯一")
+                    else:
+                        reasons.append(f"窗口内有 {len(exact)} 笔同金额流水，需人工确认")
+                    used_statement_ids.add(str(candidate["id"]))
+                    suggestions.append(
+                        {
+                            "sheetId": str(sheet["id"]),
+                            "recordId": None,
+                            "employeeId": None,
+                            "employeeName": None,
+                            "scope": "sheet",
+                            "month": month,
+                            "netSalary": money_text(net_salary),
+                            "payDate": str(candidate["transaction_date"])[:10],
+                            "confidence": confidence,
+                            "reason": "；".join(reasons),
+                            "statement": {
+                                "id": str(candidate["id"]),
+                                "date": str(candidate["transaction_date"])[:10],
+                                "description": str(candidate["description"] or ""),
+                                "amount": money_text(money(candidate["amount"])),
+                            },
+                        }
+                    )
+                    continue
+
+            # 第一轮：按员工单笔发薪匹配（金额与待发实发额精确一致，且对方命中员工姓名或单名未发员工含工资关键词）
+            unmatched_after_single: list[tuple[Dict[str, Any], Decimal, Decimal]] = []
+            for rec, rec_paid, remaining_net in unpaid_recs:
+                emp_name = str(rec.get("employee_name") or "").strip()
+                amount_matches = [
+                    row for row in statements
+                    if str(row["id"]) not in used_statement_ids
+                    and money(abs(money(row["amount"]))) == remaining_net
+                ]
+                eligible_rows: list[tuple[Dict[str, Any], bool, bool]] = []
+                for row in amount_matches:
+                    desc = str(row["description"] or "")
+                    name_hit = _description_matches_employee(desc, emp_name)
+                    kw_hit = any(keyword in desc for keyword in _ALL_SALARY_DESC_KEYWORDS)
+                    memo_text = _strip_counterparty_from_description(desc)
+                    if _NON_SALARY_MEMO_RE.search(memo_text) and not kw_hit:
+                        continue
+                    if name_hit or (
+                        any(keyword in desc for keyword in SALARY_PAYMENT_KEYWORDS)
+                        and len(unpaid_recs) == 1
+                    ):
+                        eligible_rows.append((row, name_hit, kw_hit))
+                if not eligible_rows:
+                    unmatched_after_single.append((rec, rec_paid, remaining_net))
+                    continue
+
+                candidate, best_name_hit, best_kw_hit = sorted(
+                    eligible_rows,
+                    key=lambda item: (
+                        0 if item[1] else 1,
+                        0 if item[2] else 1,
+                        0 if str(item[0]["transaction_date"])[:7] == _next_month(month) else 1,
+                        str(item[0]["transaction_date"]),
+                    ),
+                )[0]
+                unique = len(eligible_rows) == 1
+                confidence = "high" if best_name_hit and best_kw_hit and unique else "medium"
+                transaction_month = str(candidate["transaction_date"])[:7]
+                reasons = [f"金额与员工「{emp_name}」{'剩余未发' if rec_paid > ZERO else '实发'}精确匹配"]
+                if transaction_month != month:
+                    reasons.append(f"流水在 {transaction_month}，按 {month} 工资核销")
+                if best_kw_hit:
+                    reasons.append("摘要含工资/薪酬关键词")
+                else:
+                    reasons.append("摘要未识别到工资关键词")
+                if not unique:
+                    reasons.append(f"窗口内有 {len(eligible_rows)} 笔候选流水，需人工确认")
+                used_statement_ids.add(str(candidate["id"]))
+                suggestions.append(
+                    {
+                        "sheetId": str(sheet["id"]),
+                        "recordId": str(rec["id"]),
+                        "employeeId": str(rec.get("employee_id") or ""),
+                        "employeeName": emp_name,
+                        "scope": "employee",
+                        "month": month,
+                        "netSalary": money_text(remaining_net),
+                        "payDate": str(candidate["transaction_date"])[:10],
+                        "confidence": confidence,
+                        "reason": "；".join(reasons),
+                        "statement": {
+                            "id": str(candidate["id"]),
+                            "date": str(candidate["transaction_date"])[:10],
+                            "description": str(candidate["description"] or ""),
+                            "amount": money_text(money(candidate["amount"])),
+                        },
+                    }
+                )
+
+            # 第二轮：同员工多笔转账组合匹配（如底薪工资 + 提成拆两笔打款，合计精确等于待发实发额）
+            for rec, _, remaining_net in unmatched_after_single:
+                emp_name = str(rec.get("employee_name") or "").strip()
+                if not emp_name:
+                    continue
+                emp_pool: list[Dict[str, Any]] = []
+                for row in statements:
+                    if str(row["id"]) in used_statement_ids:
+                        continue
+                    amt_abs = money(abs(money(row["amount"])))
+                    if not (ZERO < amt_abs < remaining_net):
+                        continue
+                    desc = str(row["description"] or "")
+                    if not _description_matches_employee(desc, emp_name):
+                        continue
+                    kw_hit = any(keyword in desc for keyword in _ALL_SALARY_DESC_KEYWORDS)
+                    memo_text = _strip_counterparty_from_description(desc)
+                    if _NON_SALARY_MEMO_RE.search(memo_text) and not kw_hit:
+                        continue
+                    emp_pool.append(row)
+                if len(emp_pool) < 2:
+                    continue
+                emp_pool.sort(
+                    key=lambda row: (
+                        0 if str(row["transaction_date"])[:7] == _next_month(month) else 1,
+                        str(row["transaction_date"]),
+                        str(row["id"]),
+                    )
+                )
+                # ponytail: 组合穷举上限 12 笔流水、最多 4 笔合并，避免高并发/大流水量组合爆炸
+                capped_pool = emp_pool[:12]
+                matched_combo: Optional[tuple[Dict[str, Any], ...]] = None
+                for k in range(2, min(4, len(capped_pool)) + 1):
+                    hits = [
+                        combo
+                        for combo in itertools.combinations(capped_pool, k)
+                        if money(sum((abs(money(s["amount"])) for s in combo), ZERO)) == remaining_net
+                    ]
+                    if hits:
+                        matched_combo = min(
+                            hits,
+                            key=lambda combo: (
+                                0
+                                if any(
+                                    any(kw in str(s["description"] or "") for kw in _ALL_SALARY_DESC_KEYWORDS)
+                                    for s in combo
+                                )
+                                else 1,
+                                tuple(str(s["transaction_date"]) for s in combo),
+                            ),
+                        )
+                        break
+                if not matched_combo:
+                    continue
+
+                combo_list = list(matched_combo)
+                for s in combo_list:
+                    used_statement_ids.add(str(s["id"]))
+                primary_stmt = sorted(
+                    combo_list,
+                    key=lambda s: (
+                        0 if any(kw in str(s["description"] or "") for kw in SALARY_PAYMENT_KEYWORDS) else 1,
+                        -abs(money(s["amount"])),
+                        str(s["transaction_date"]),
+                    ),
+                )[0]
+                has_any_kw = any(
+                    any(kw in str(s["description"] or "") for kw in _ALL_SALARY_DESC_KEYWORDS)
+                    for s in combo_list
+                )
+                amount_parts = " + ".join(
+                    f"¥{money_text(abs(money(s['amount'])))}" for s in combo_list
+                )
+                stmt_items = [
+                    {
+                        "id": str(s["id"]),
+                        "date": str(s["transaction_date"])[:10],
+                        "description": str(s["description"] or ""),
+                        "amount": money_text(money(s["amount"])),
+                    }
+                    for s in combo_list
+                ]
+                suggestions.append(
+                    {
+                        "sheetId": str(sheet["id"]),
+                        "recordId": str(rec["id"]),
+                        "employeeId": str(rec.get("employee_id") or ""),
+                        "employeeName": emp_name,
+                        "scope": "employee",
+                        "month": month,
+                        "netSalary": money_text(remaining_net),
+                        "payDate": min(str(s["transaction_date"])[:10] for s in combo_list),
+                        "confidence": "high" if has_any_kw else "medium",
+                        "reason": (
+                            f"合并 {len(combo_list)} 笔流水（{amount_parts}）"
+                            f"与员工「{emp_name}」实发 ¥{money_text(remaining_net)} 精确匹配，可一并核销"
+                        ),
+                        "statement": {
+                            "id": str(primary_stmt["id"]),
+                            "date": str(primary_stmt["transaction_date"])[:10],
+                            "description": str(primary_stmt["description"] or ""),
+                            "amount": money_text(money(primary_stmt["amount"])),
+                        },
+                        "statements": stmt_items,
+                        "statementIds": [str(s["id"]) for s in combo_list],
+                    }
+                )
         return {"total": len(suggestions), "suggestions": suggestions}
     finally:
         await conn.close()
@@ -3912,14 +4681,34 @@ def _next_month(month: str) -> str:
 
 
 async def apply_salary_payment_from_statement(
-    company_id: str, user_id: str, month: str, statement_id: str, request_id: str
+    company_id: str,
+    user_id: str,
+    month: str,
+    statement_id: str,
+    request_id: str,
+    *,
+    record_id: Optional[str] = None,
+    statement_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """确认某笔银行付款流水就是工资发放：生成发放凭证并按流水日期核销。
+    """确认银行付款流水就是工资发放：生成发放凭证并按流水日期核销（支持整表、按员工分笔、同员工多笔合并）。
 
     发放凭证生成后若银行核销失败，工资仍保持已发放，返回 linked=false 和原因，
     由用户在流水页手工关联，避免重复发放。
     """
     await _ensure_db_ready()
+    from services.bank_service import _ensure_schema as _ensure_bank_schema
+
+    await _ensure_bank_schema()
+    target_stmt_ids = list(
+        dict.fromkeys(
+            str(sid).strip()
+            for sid in [*(statement_ids or []), statement_id]
+            if str(sid or "").strip()
+        )
+    )
+    if not target_stmt_ids:
+        raise ValueError("银行流水不存在")
+
     conn = await get_conn()
     try:
         await _assert_salary_month_in_book_range(conn, company_id, month)
@@ -3933,58 +4722,155 @@ async def apply_salary_payment_from_statement(
             raise ValueError("工资表不存在")
         sheet = await _sync_sheet_lifecycle(conn, dict(sheet_row))
         if sheet["status"] != "accrued" or sheet.get("payment_voucher_id"):
-            raise ValueError("工资表必须处于已计提未发放状态")
-        statement_row = await (
-            await conn.execute(
-                "SELECT id, transaction_date, description, amount, matched_entry_id "
-                "FROM bank_statements WHERE company_id = ? AND id = ?",
-                (company_id, statement_id),
-            )
-        ).fetchone()
-        if not statement_row:
+            raise ValueError("工资表必须处于已计提未全部发放状态")
+
+        placeholders = ", ".join("?" for _ in target_stmt_ids)
+        stmt_rows = [
+            dict(row)
+            for row in await (
+                await conn.execute(
+                    "SELECT id, transaction_date, description, amount, matched_entry_id, bank_account_id "
+                    f"FROM bank_statements WHERE company_id = ? AND id IN ({placeholders})",
+                    (company_id, *target_stmt_ids),
+                )
+            ).fetchall()
+        ]
+        stmt_by_id = {str(r["id"]): r for r in stmt_rows}
+        if len(stmt_by_id) != len(target_stmt_ids):
             raise ValueError("银行流水不存在")
-        statement = dict(statement_row)
-        if statement.get("matched_entry_id"):
-            raise ValueError("该银行流水已匹配其他账目")
+        matched_rows = [
+            str(r["statement_id"])
+            for r in await (
+                await conn.execute(
+                    f"SELECT statement_id FROM bank_statement_matches WHERE company_id = ? AND statement_id IN ({placeholders})",
+                    (company_id, *target_stmt_ids),
+                )
+            ).fetchall()
+        ]
+        target_stmts: list[Dict[str, Any]] = []
+        window_start, window_end = _salary_payment_window(month)
+        for sid in target_stmt_ids:
+            st_row = stmt_by_id[sid]
+            if st_row.get("matched_entry_id") or sid in matched_rows:
+                raise ValueError("该银行流水已匹配其他账目")
+            stmt_amt = money(st_row["amount"])
+            if stmt_amt >= ZERO:
+                raise ValueError("工资发放只能匹配银行付款流水（金额为负）")
+            tx_date = str(st_row["transaction_date"])[:10]
+            if not (window_start <= tx_date <= window_end):
+                raise ValueError(
+                    f"流水日期 {tx_date} 不在 {month} 工资发放窗口 "
+                    f"{window_start} 至 {window_end} 内"
+                )
+            target_stmts.append(st_row)
+
+        voucher_statuses = sheet.get("voucherStatuses") or {}
         records = [
             dict(row)
             for row in await (
                 await conn.execute(
-                    "SELECT net_salary FROM salary_records WHERE sheet_id = ?", (sheet["id"],)
+                    "SELECT id, employee_name, net_salary, payment_voucher_id, payment_voucher_ids "
+                    "FROM salary_records WHERE sheet_id = ?",
+                    (sheet["id"],),
                 )
             ).fetchall()
         ]
-        net_salary = money(sum((money(row["net_salary"]) for row in records), ZERO))
-        if net_salary <= ZERO:
-            raise ValueError("工资金额不大于 0，无需发放")
-        statement_amount = money(statement["amount"])
-        if statement_amount >= ZERO:
-            raise ValueError("工资发放只能匹配银行付款流水（金额为负）")
-        if money(abs(statement_amount)) != net_salary:
-            raise ValueError(
-                f"流水金额 {money_text(abs(statement_amount))} "
-                f"与实发工资 {money_text(net_salary)} 不一致"
-            )
-        transaction_date = str(statement["transaction_date"])[:10]
-        window_start, window_end = _salary_payment_window(month)
-        if not (window_start <= transaction_date <= window_end):
-            raise ValueError(
-                f"流水日期 {transaction_date} 不在 {month} 工资发放窗口 "
-                f"{window_start} 至 {window_end} 内"
-            )
+        pos_recs = [row for row in records if money(row["net_salary"]) > ZERO]
+        all_pos_vids = [vid for row in pos_recs for vid in _record_payment_vids(row)]
+        debit_totals = await _entry_payroll_debit_totals(company_id, all_pos_vids)
+        rec_states: dict[str, tuple[list[str], Decimal, Decimal, bool]] = {}
+        paid_recs: list[Dict[str, Any]] = []
+        unpaid_recs: list[Dict[str, Any]] = []
+        for row in pos_recs:
+            st = _compute_record_payment_state(row, voucher_statuses, debit_totals)
+            rec_states[str(row["id"])] = st
+            if st[0] and st[1] > ZERO:
+                paid_recs.append(row)
+            if st[2] > ZERO:
+                unpaid_recs.append(row)
+        net_salary = money(sum((money(row["net_salary"]) for row in pos_recs), ZERO))
+        if net_salary <= ZERO or not unpaid_recs:
+            raise ValueError("工资金额不大于 0 或已全部发放，无需发放")
+
+        abs_amount = money(sum((abs(money(s["amount"])) for s in target_stmts), ZERO))
+        transaction_date = str(target_stmts[0]["transaction_date"])[:10]
+
+        target_record_id: Optional[str] = None
+        if record_id:
+            target = next((r for r in unpaid_recs if str(r["id"]) == str(record_id)), None)
+            if not target:
+                raise ValueError("指定的员工工资记录不存在或已发放")
+            rec_remaining = rec_states[str(target["id"])][2]
+            if rec_remaining != abs_amount:
+                raise ValueError(
+                    f"流水金额 {money_text(abs_amount)} 与员工「{target['employee_name']}」"
+                    f"待发工资 {money_text(rec_remaining)} 不一致"
+                )
+            target_record_id = str(target["id"])
+        elif len(target_stmts) == 1 and not paid_recs and abs_amount == net_salary:
+            target_record_id = None
+        else:
+            amt_matches = [
+                r for r in unpaid_recs if rec_states[str(r["id"])][2] == abs_amount
+            ]
+            if len(amt_matches) > 1:
+                name_matches = [
+                    r for r in amt_matches
+                    if all(
+                        _description_matches_employee(
+                            str(s.get("description") or ""), str(r.get("employee_name") or "")
+                        )
+                        for s in target_stmts
+                    )
+                ]
+                if len(name_matches) == 1:
+                    amt_matches = name_matches
+            if len(amt_matches) == 1:
+                target_record_id = str(amt_matches[0]["id"])
+            elif len(amt_matches) > 1:
+                raise ValueError("有多个未发员工实发工资金额与该流水一致，请指定具体员工后再核销")
+            elif len(target_stmts) > 1:
+                raise ValueError(
+                    f"合并流水金额 {money_text(abs_amount)} 与任何未发员工待发金额不一致"
+                )
+            else:
+                raise ValueError(
+                    f"流水金额 {money_text(abs_amount)} "
+                    f"与实发工资 {money_text(net_salary)} 不一致"
+                )
     finally:
         await conn.close()
 
-    paid = await pay_salary_sheet(
-        company_id, user_id, month, pay_date=transaction_date
+    use_multi = bool(
+        target_record_id
+        and (len(target_stmts) > 1 or rec_states[target_record_id][1] > ZERO)
     )
-    payment_entry_id = str(paid.get("payment_voucher_id") or "")
+    if target_record_id and use_multi:
+        paid = await pay_salary_record_statements(
+            company_id, user_id, month, target_record_id, target_stmts
+        )
+        pairs: list[tuple[str, str]] = list(paid.pop("statementVoucherPairs", []) or [])
+        payment_entry_id = str(paid.get("paymentVoucherId") or "")
+    elif target_record_id:
+        paid = await pay_salary_record(
+            company_id, user_id, month, target_record_id, pay_date=transaction_date
+        )
+        payment_entry_id = str(paid.get("paymentVoucherId") or "")
+        pairs = [(str(target_stmts[0]["id"]), payment_entry_id)] if payment_entry_id else []
+    else:
+        paid = await pay_salary_sheet(
+            company_id, user_id, month, pay_date=transaction_date
+        )
+        payment_entry_id = str(paid.get("payment_voucher_id") or "")
+        pairs = [(str(target_stmts[0]["id"]), payment_entry_id)] if payment_entry_id else []
     result = {
         **paid,
         "statementId": statement_id,
+        "statementIds": target_stmt_ids,
+        "paymentVoucherIds": [vid for _, vid in pairs],
         "linked": False,
     }
-    if not payment_entry_id:
+    if not payment_entry_id or not pairs:
         return {**result, "linkError": "发放凭证未返回凭证 ID"}
 
     from db.session import session_scope
@@ -3992,17 +4878,482 @@ async def apply_salary_payment_from_statement(
 
     try:
         async with session_scope() as session:
-            await confirm_statement_match(
-                session,
-                company_id=company_id,
-                user_id=user_id,
-                statement_id=statement_id,
-                entry_ids=[payment_entry_id],
-                request_id=request_id,
-            )
+            for idx, (sid, vid) in enumerate(pairs):
+                await confirm_statement_match(
+                    session,
+                    company_id=company_id,
+                    user_id=user_id,
+                    statement_id=sid,
+                    entry_ids=[vid],
+                    request_id=f"{request_id}-{idx}" if len(pairs) > 1 else request_id,
+                )
     except Exception as exc:  # 发放已完成，核销失败留给用户手工处理
         return {**result, "linkError": str(exc)}
     return {**result, "linked": True}
+
+
+async def diagnose_unmatched_salary_statements(
+    company_id: str,
+    items: list[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """批量只读诊断未能匹配工资表的发薪/提成流水，返回查账结论与推荐处理出口。"""
+    await _ensure_db_ready()
+    if not items:
+        return {}
+
+    from datetime import date as _date
+    from sqlalchemy import select
+    from db.models import AccountingPeriod
+    from db.session import session_scope
+
+    months: set[str] = set()
+    for item in items:
+        for key in ("targetMonth", "statementMonth"):
+            m = str(item.get(key) or "").strip()
+            if len(m) == 7 and "-" in m:
+                months.add(m)
+
+    period_dates: list[_date] = []
+    for m in sorted(months):
+        try:
+            y, mo = map(int, m.split("-"))
+            period_dates.append(_date(y, mo, 1))
+        except ValueError:
+            continue
+
+    period_status_map: Dict[str, str] = {}
+    if period_dates:
+        async with session_scope() as session:
+            rows = (
+                await session.execute(
+                    select(AccountingPeriod.period_start, AccountingPeriod.status).where(
+                        AccountingPeriod.company_id == company_id,
+                        AccountingPeriod.period_start.in_(period_dates),
+                    )
+                )
+            ).all()
+            for p_start, p_status in rows:
+                period_status_map[p_start.strftime("%Y-%m")] = str(p_status or "open")
+
+    sheets_by_month: Dict[str, Dict[str, Any]] = {}
+    recs_by_sheet: Dict[str, list[Dict[str, Any]]] = defaultdict(list)
+    if months:
+        conn = await get_conn()
+        try:
+            placeholders = ", ".join("?" for _ in months)
+            sheet_rows = [
+                dict(r)
+                for r in await (
+                    await conn.execute(
+                        f"SELECT id, month, status, accrual_voucher_id, payment_voucher_id "
+                        f"FROM salary_sheets WHERE company_id = ? AND month IN ({placeholders})",
+                        (company_id, *sorted(months)),
+                    )
+                ).fetchall()
+            ]
+            for s in sheet_rows:
+                sheets_by_month[str(s["month"])] = s
+            if sheet_rows:
+                s_ids = [str(s["id"]) for s in sheet_rows]
+                s_ph = ", ".join("?" for _ in s_ids)
+                rec_rows = [
+                    dict(r)
+                    for r in await (
+                        await conn.execute(
+                            f"SELECT id, sheet_id, employee_id, employee_name, net_salary, payment_voucher_id, payment_voucher_ids "
+                            f"FROM salary_records WHERE sheet_id IN ({s_ph})",
+                            tuple(s_ids),
+                        )
+                    ).fetchall()
+                ]
+                for r in rec_rows:
+                    recs_by_sheet[str(r["sheet_id"])].append(r)
+        finally:
+            await conn.close()
+
+    all_vids: list[Optional[str]] = []
+    for s in sheets_by_month.values():
+        all_vids.append(s.get("accrual_voucher_id"))
+        all_vids.append(s.get("payment_voucher_id"))
+    for recs in recs_by_sheet.values():
+        for r in recs:
+            all_vids.extend(_record_payment_vids(r))
+    statuses = await _entry_statuses(company_id, all_vids)
+    active_rec_vids = [
+        vid
+        for recs in recs_by_sheet.values()
+        for r in recs
+        for vid in _record_payment_vids(r)
+        if statuses.get(vid) in ACTIVE_VOUCHER_STATUSES
+    ]
+    debit_totals = await _entry_payroll_debit_totals(company_id, active_rec_vids)
+
+    sheet_status_map: Dict[str, Optional[str]] = {}
+    rec_states_by_month: Dict[str, list[tuple[Dict[str, Any], Decimal, Decimal, bool]]] = {}
+    for m, s in sheets_by_month.items():
+        acc_vid = str(s.get("accrual_voucher_id") or "")
+        acc_st = statuses.get(acc_vid) if acc_vid else None
+        pay_vid = str(s.get("payment_voucher_id") or "")
+        pay_st = statuses.get(pay_vid) if pay_vid else None
+        recs = recs_by_sheet.get(str(s["id"]), [])
+        pos_recs = [r for r in recs if money(r.get("net_salary") or ZERO) > ZERO]
+        rec_states: list[tuple[Dict[str, Any], Decimal, Decimal, bool]] = []
+        for r in recs:
+            _, r_paid, r_rem, r_full = _compute_record_payment_state(r, statuses, debit_totals)
+            rec_states.append((r, r_paid, r_rem, r_full))
+        rec_states_by_month[m] = rec_states
+        if acc_st == "posted":
+            all_pos_paid = bool(pos_recs) and all(
+                _compute_record_payment_state(r, statuses, debit_totals)[3]
+                and bool(_compute_record_payment_state(r, statuses, debit_totals)[0])
+                for r in pos_recs
+            )
+            if pay_st == "posted" or all_pos_paid:
+                sheet_status_map[m] = "paid"
+            else:
+                sheet_status_map[m] = "accrued"
+        elif acc_st == "pending_review":
+            sheet_status_map[m] = "pending_review"
+        else:
+            sheet_status_map[m] = "draft"
+
+    def _norm_name(val: Any) -> str:
+        return re.sub(r"\s+", "", str(val or "")).lower()
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for item in items:
+        sid = str(item.get("statementId") or "")
+        if not sid:
+            continue
+        target_month = str(item.get("targetMonth") or "").strip()
+        stmt_month = str(item.get("statementMonth") or target_month).strip()
+        emp_name = str(item.get("employeeName") or "").strip()
+        amt = abs(money(item.get("amount") or ZERO))
+
+        target_closed = period_status_map.get(target_month) in ("closed", "closing")
+        stmt_closed = period_status_map.get(stmt_month) in ("closed", "closing")
+        target_sheet_status = sheet_status_map.get(target_month)
+        stmt_sheet_status = sheet_status_map.get(stmt_month)
+
+        emp_net: Optional[Decimal] = None
+        emp_paid_amt: Optional[Decimal] = None
+        emp_remaining: Optional[Decimal] = None
+        emp_fully_paid = False
+        if emp_name and target_month in rec_states_by_month:
+            target_key = _norm_name(emp_name)
+            for r, r_paid, r_rem, r_full in rec_states_by_month[target_month]:
+                if _norm_name(r.get("employee_name")) == target_key:
+                    emp_net = money(r.get("net_salary") or ZERO)
+                    emp_paid_amt = r_paid
+                    emp_remaining = r_rem
+                    emp_fully_paid = bool(r_full and (r_paid > ZERO or target_sheet_status == "paid"))
+                    break
+
+        if target_sheet_status == "paid" and emp_net is not None:
+            emp_paid_amt = emp_net
+            emp_remaining = ZERO
+            emp_fully_paid = True
+
+        can_supplement = (not stmt_closed) and bool(
+            target_closed or emp_fully_paid or target_sheet_status == "paid"
+        )
+        recommended_month = (
+            stmt_month
+            if (target_closed or emp_fully_paid or target_sheet_status == "paid")
+            else target_month
+        )
+
+        if stmt_closed:
+            summary = (
+                f"{target_month} 与流水所在月 {stmt_month} 均已关账，请先反结账或前往工资表核对处理"
+            )
+        elif target_closed:
+            if emp_name and emp_net is not None:
+                if emp_fully_paid:
+                    summary = (
+                        f"{target_month} 已关账，该月工资表「{emp_name}」实发 ¥{money_text(emp_net)} 已核销完毕"
+                        f"（未含本笔 ¥{money_text(amt)}）。若属漏计提，可在 {stmt_month} 当月补提并发放"
+                    )
+                else:
+                    summary = (
+                        f"{target_month} 已关账，该月工资表「{emp_name}」实发 ¥{money_text(emp_net)} "
+                        f"未包含本笔 ¥{money_text(amt)}。若属漏计提，可在 {stmt_month} 当月补提并发放"
+                    )
+            else:
+                summary = (
+                    f"{target_month} 已关账，该月工资表未包含本笔 ¥{money_text(amt)}。"
+                    f"若属漏计提，可在 {stmt_month} 当月补提并发放"
+                )
+        elif emp_name and emp_net is not None and emp_fully_paid:
+            summary = (
+                f"{target_month} 工资表「{emp_name}」实发 ¥{money_text(emp_net)} 已核销完毕"
+                f"（未含本笔 ¥{money_text(amt)}），可在 {stmt_month} 当月补提并发放，或去 {target_month} 工资表撤销计提后补录"
+            )
+        elif (
+            emp_name
+            and emp_remaining is not None
+            and emp_remaining > ZERO
+            and target_sheet_status in ("accrued", "pending_review")
+        ):
+            summary = (
+                f"{target_month} 工资表「{emp_name}」待发实发为 ¥{money_text(emp_remaining)}，"
+                f"与本笔 ¥{money_text(amt)} 不一致（如拆多笔打款请确认其余流水是否已导入，或核对工资表金额）"
+            )
+        elif target_sheet_status == "paid":
+            summary = (
+                f"{target_month} 工资表已全额核销完毕（未含本笔 ¥{money_text(amt)}），"
+                f"可在 {stmt_month} 当月补提并发放，或去 {target_month} 工资表撤销计提后补录"
+            )
+        else:
+            summary = (
+                f"{target_month} 工资表尚未计提或未匹配到本笔 ¥{money_text(amt)}，"
+                f"请前往 {target_month} 工资表核对并计提后再核销"
+            )
+
+        results[sid] = {
+            "targetMonth": target_month,
+            "targetPeriodClosed": target_closed,
+            "targetSheetStatus": target_sheet_status,
+            "employeeName": emp_name or None,
+            "employeeNetSalary": money_text(emp_net) if emp_net is not None else None,
+            "employeePaid": emp_fully_paid,
+            "statementMonth": stmt_month,
+            "statementPeriodClosed": stmt_closed,
+            "statementSheetStatus": stmt_sheet_status,
+            "canSupplementCurrentPeriod": can_supplement,
+            "recommendedMonth": recommended_month,
+            "summary": summary,
+        }
+    return results
+
+
+async def supplement_salary_from_statement(
+    company_id: str,
+    user_id: str,
+    statement_id: str,
+    request_id: str,
+    *,
+    employee_name: Optional[str] = None,
+    reason: Optional[str] = None,
+    allow_backfill: bool = False,
+) -> Dict[str, Any]:
+    """针对前期已关账/已核销完的漏计提薪酬流水，在流水当期成对生成「补计提 + 发放核销」两张凭证并 1:1 关联流水。
+
+    不改动已关账期历史工资表；撤销银行对账时由 bank_settlement_service 联动冲销配套补提凭证。
+    """
+    await _ensure_db_ready()
+    from services.bank_service import _ensure_schema as _ensure_bank_schema, extract_statement_counterparty
+
+    await _ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        stmt_row = await (
+            await conn.execute(
+                "SELECT id, transaction_date, description, amount, matched_entry_id, bank_account_id "
+                "FROM bank_statements WHERE company_id = ? AND id = ?",
+                (company_id, statement_id),
+            )
+        ).fetchone()
+        if not stmt_row:
+            raise ValueError("银行流水不存在")
+        stmt = dict(stmt_row)
+        stmt_amount = money(stmt["amount"])
+        if stmt_amount >= ZERO:
+            raise ValueError("补计提发放只能匹配银行付款流水（金额为负）")
+        abs_amount = money(abs(stmt_amount))
+        stmt_date = str(stmt["transaction_date"])[:10]
+        try:
+            datetime.strptime(stmt_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("银行流水日期格式非法") from exc
+        stmt_month = stmt_date[:7]
+        await _assert_salary_month_in_book_range(conn, company_id, stmt_month)
+
+        match_row = await (
+            await conn.execute(
+                "SELECT entry_id FROM bank_statement_matches WHERE company_id = ? AND statement_id = ? LIMIT 1",
+                (company_id, statement_id),
+            )
+        ).fetchone()
+        already_matched_eid = str(stmt.get("matched_entry_id") or (match_row["entry_id"] if match_row else "") or "")
+    finally:
+        await conn.close()
+
+    from sqlalchemy import select
+    from db.models import JournalEntry, SourceTransaction
+    from db.session import session_scope
+    from services.bank_settlement_service import confirm_statement_match
+
+    # 幂等与撤销后重算代数：统计同流水的历史补提发放凭证
+    prefix = f"salary-sup-pay:{statement_id}:"
+    active_pay_entry: Optional[tuple[str, str, Optional[str]]] = None
+    reversed_count = 0
+    async with session_scope() as session:
+        existing_rows = (
+            await session.execute(
+                select(JournalEntry.id, JournalEntry.status, JournalEntry.metadata_json)
+                .join(SourceTransaction, JournalEntry.source_transaction_id == SourceTransaction.id)
+                .where(
+                    JournalEntry.company_id == company_id,
+                    SourceTransaction.company_id == company_id,
+                    SourceTransaction.source_type == "salary_supplement_pay",
+                    SourceTransaction.external_key.like(f"{prefix}%"),
+                )
+                .order_by(JournalEntry.created_at.desc())
+            )
+        ).all()
+        for eid, st, meta in existing_rows:
+            if st in {"draft", "pending_review", "posted"} and active_pay_entry is None:
+                linked_acc = (meta or {}).get("linkedAccrualVoucherId") if isinstance(meta, dict) else None
+                active_pay_entry = (str(eid), str(st), str(linked_acc) if linked_acc else None)
+            elif st == "reversed":
+                reversed_count += 1
+
+    if active_pay_entry is not None:
+        pay_eid, _, acc_eid = active_pay_entry
+        if not already_matched_eid:
+            async with session_scope() as session:
+                await confirm_statement_match(
+                    session,
+                    company_id=company_id,
+                    user_id=user_id,
+                    statement_id=statement_id,
+                    entry_ids=[pay_eid],
+                    request_id=request_id,
+                )
+        elif already_matched_eid != pay_eid:
+            raise ValueError("该银行流水已匹配其他账目")
+        return {
+            "accrualVoucherId": acc_eid,
+            "paymentVoucherId": pay_eid,
+            "statementId": statement_id,
+            "amount": money_text(abs_amount),
+            "occurDate": stmt_date,
+            "linked": True,
+        }
+
+    if already_matched_eid:
+        raise ValueError("该银行流水已匹配其他账目")
+
+    # 防止与未发工资表重复计提
+    sugs = (await list_salary_payment_suggestions(company_id)).get("suggestions") or []
+    for item in sugs:
+        item_sids = [str(x) for x in (item.get("statementIds") or []) if x]
+        primary_sid = str((item.get("statement") or {}).get("id") or "")
+        if primary_sid:
+            item_sids.append(primary_sid)
+        if statement_id in item_sids:
+            raise ValueError("该流水已匹配到未发放的工资表，请直接按工资表核销，避免重复计提")
+
+    desc = str(stmt.get("description") or "")
+    emp_label = str(employee_name or "").strip() or extract_statement_counterparty(desc) or "员工"
+    clean_reason = str(reason or "").strip()
+    gen = reversed_count
+    accrual_fp = f"salary-sup-acc:{statement_id}:g{gen}"
+    pay_fp = f"salary-sup-pay:{statement_id}:g{gen}"
+
+    accrual_payload = {
+        "direction": "expense",
+        "amount": abs_amount,
+        "title": f"补计提薪酬（{emp_label}）",
+        "category": "人力成本",
+        "accountCode": ACCT_ADMIN_SALARY[0],
+        "accountName": ACCT_ADMIN_SALARY[1],
+        "occurDate": stmt_date,
+        "sourceType": "salary_supplement_accrual",
+        "dedupFingerprint": accrual_fp,
+        "payer": "company_account",
+        "remark": clean_reason or f"流水 {stmt_date} 漏计提薪酬当期补提（{desc[:60]}）",
+        "voucherLines": {
+            "debit": [_line(ACCT_ADMIN_SALARY, abs_amount)],
+            "credit": [_line(ACCT_PAYROLL_SALARY, abs_amount)],
+        },
+        "voucherStatus": "confirmed",
+        "allowBackfill": bool(allow_backfill),
+    }
+    try:
+        accrual_entry = await save_entry(
+            accrual_payload,
+            user_id=user_id,
+            company_id=company_id,
+            confirm=True,
+            trusted_voucher=True,
+            allow_backfill=bool(allow_backfill),
+        )
+    except Exception as exc:
+        from core.errors import AccountingError
+
+        if not (isinstance(exc, AccountingError) and getattr(exc, "code", "") == "DUPLICATE_SOURCE"):
+            raise
+        recovered = await _find_entry_by_source(company_id, "salary_supplement_accrual", accrual_fp)
+        if not recovered:
+            raise
+        accrual_entry = {"id": recovered["id"], "voucherStatus": recovered["status"]}
+
+    accrual_id = str(accrual_entry["id"])
+    ba_id = str(stmt.get("bank_account_id") or "").strip()
+    pay_payload = {
+        "direction": "expense",
+        "amount": abs_amount,
+        "title": f"发放补计提薪酬（{emp_label}）",
+        "category": "工资发放",
+        "accountCode": ACCT_PAYROLL_SALARY[0],
+        "accountName": ACCT_PAYROLL_SALARY[1],
+        "occurDate": stmt_date,
+        "paymentDate": stmt_date,
+        "source": "salary_supplement_pay",
+        "sourceType": "salary_supplement_pay",
+        "dedupFingerprint": pay_fp,
+        "payer": "company_account",
+        "linkedStatementId": statement_id,
+        "linkedAccrualVoucherId": accrual_id,
+        **({"bankAccountId": ba_id} if ba_id else {}),
+        "remark": clean_reason or f"核销 {stmt_date} 补计提薪酬流水",
+        "voucherLines": {
+            "debit": [_line(ACCT_PAYROLL_SALARY, abs_amount)],
+            "credit": [_line(ACCT_BANK, abs_amount)],
+        },
+        "voucherStatus": "confirmed",
+        "allowBackfill": bool(allow_backfill),
+    }
+    try:
+        pay_entry = await save_entry(
+            pay_payload,
+            user_id=user_id,
+            company_id=company_id,
+            confirm=True,
+            trusted_voucher=True,
+            allow_backfill=bool(allow_backfill),
+        )
+    except Exception as exc:
+        from core.errors import AccountingError
+
+        if not (isinstance(exc, AccountingError) and getattr(exc, "code", "") == "DUPLICATE_SOURCE"):
+            raise
+        recovered = await _find_entry_by_source(company_id, "salary_supplement_pay", pay_fp)
+        if not recovered:
+            raise
+        pay_entry = {"id": recovered["id"], "voucherStatus": recovered["status"]}
+
+    pay_id = str(pay_entry["id"])
+    async with session_scope() as session:
+        await confirm_statement_match(
+            session,
+            company_id=company_id,
+            user_id=user_id,
+            statement_id=statement_id,
+            entry_ids=[pay_id],
+            request_id=request_id,
+            allow_backfill=bool(allow_backfill),
+        )
+    return {
+        "accrualVoucherId": accrual_id,
+        "paymentVoucherId": pay_id,
+        "statementId": statement_id,
+        "amount": money_text(abs_amount),
+        "occurDate": stmt_date,
+        "linked": True,
+    }
 
 
 async def pay_payroll_liability(

@@ -81,6 +81,7 @@ const categoryMeta: Record<string, { label: string; icon: string }> = {
 // 旧后端未下发 category 字段时按 ruleId 兜底，保证分组不退化
 const ruleIdCategory: Record<string, string> = {
   opening_balance_required: 'setup',
+  tax_registration_unsynced: 'setup',
   filing_deadline: 'filing',
   unmatched_statement: 'match',
   missing_document: 'receipt',
@@ -99,24 +100,29 @@ function todoCategory(todo: TodoItem): string {
 
 // 跨 tab 紧急可见性与全局看板统计（与侧栏角标共用同一份 summarizeTodoCounts 口径）
 const todoCounts = computed(() => summarizeTodoCounts(todos.value))
-const highCount = computed(() => todoCounts.value.highCount)
 const pendingCount = computed(() => todoCounts.value.pendingCount)
 const doneCount = computed(() => todoCounts.value.doneCount)
-const totalPendingAmount = computed(() =>
-  todos.value.filter((t) => !t.done && !t.dismissed).reduce((sum, t) => sum + (Number(t.amount) || 0), 0),
-)
 
-// 事项 tab：全部打头 + 有内容的分类（根据当前 statusFilter 统计，零计数隐藏）
+// 事项 tab：全部打头 + 紧急快筛（有高优项时展示）+ 有内容的分类（零计数隐藏）
 const categoryTabs = computed(() => {
   const counts = new Map<string, number>()
+  let urgentCount = 0
   for (const todo of todos.value) {
     if (todo.dismissed) continue
     const matchesStatus = statusFilter.value === 'pending' ? !todo.done : todo.done
     if (!matchesStatus) continue
+    if (statusFilter.value === 'pending' && todo.priority === 'high') {
+      urgentCount += 1
+    }
     const cat = todoCategory(todo)
     counts.set(cat, (counts.get(cat) || 0) + 1)
   }
-  const tabs = [{ key: 'all', label: '全部', count: [...counts.values()].reduce((sum, n) => sum + n, 0) }]
+  const tabs: Array<{ key: string; label: string; count: number; urgent?: boolean }> = [
+    { key: 'all', label: '全部', count: [...counts.values()].reduce((sum, n) => sum + n, 0) },
+  ]
+  if (statusFilter.value === 'pending' && urgentCount > 0) {
+    tabs.push({ key: 'urgent', label: '紧急与必办', count: urgentCount, urgent: true })
+  }
   for (const cat of CATEGORY_ORDER) {
     const count = counts.get(cat) || 0
     if (count > 0) tabs.push({ key: cat, label: categoryMeta[cat]?.label || '其他待办', count })
@@ -133,7 +139,9 @@ const filteredTodos = computed(() => {
     list = list.filter((t) => t.done)
   }
   // 2. 分类筛选
-  if (filterTab.value !== 'all') {
+  if (filterTab.value === 'urgent') {
+    list = list.filter((t) => t.priority === 'high')
+  } else if (filterTab.value !== 'all') {
     list = list.filter((t) => todoCategory(t) === filterTab.value)
   }
   // 3. 关键字搜索
@@ -514,9 +522,22 @@ function handleOtherInvoiceAction(todo: TodoItem, key: string) {
   }
 }
 
-function filterUrgent() {
-  statusFilter.value = 'pending'
-  filterTab.value = 'all'
+const BOILERPLATE_DESC_RULES = new Set([
+  'missing_document',
+  'income_invoice',
+  'owner_transfer_nature',
+])
+
+/** 常规模板说明与下方建议高度重复时省略模板句，压缩单卡纵向高度 */
+function shouldShowCardDesc(todo: TodoItem): boolean {
+  const desc = formatTodoCardDesc(todo)
+  if (!desc) return false
+  const hasAdvice = Boolean(todo.meta?.aiSuggestion?.reason)
+  if (!hasAdvice) return true
+  const ruleId = String(todo.meta?.ruleId || '')
+  if (BOILERPLATE_DESC_RULES.has(ruleId)) return false
+  if (ruleId === 'invoice_unpaid' && !todo.meta?.candidateExpenseId) return false
+  return true
 }
 
 async function dismissSelected() {
@@ -582,7 +603,7 @@ function shouldShowTodoItem(groupCategory: string, todo: TodoItem): boolean {
 onMounted(() => {
   // 从 URL 恢复 tab（旧状态值/非法值一律回落全部）
   const tab = String(route.query.tab || '')
-  if (tab === 'all' || CATEGORY_ORDER.includes(tab)) {
+  if (tab === 'all' || tab === 'urgent' || CATEGORY_ORDER.includes(tab)) {
     filterTab.value = tab
   }
   load()
@@ -617,7 +638,7 @@ usePageRefresh(load)
             </button>
           </div>
         </div>
-        <p class="subtitle">智能识别票据缺失、流水未配、税务合规及折旧等关键待办</p>
+        <p class="subtitle">聚焦税务申报、票据核验与挂账确认，按优先级逐项清零</p>
       </div>
       <div class="header-right">
         <NInput
@@ -646,7 +667,7 @@ usePageRefresh(load)
           @click="triggerAiAdvice"
         >
           <template #icon><i class="ri-search-eye-line" /></template>
-          AI 分析
+          AI 深度核查
         </NButton>
         <NButton secondary size="small" :loading="loading" @click="() => load(false)">
           <template #icon><i class="ri-refresh-line" /></template>
@@ -655,56 +676,34 @@ usePageRefresh(load)
       </div>
     </div>
 
-    <!-- 顶部 4 格待办态势看板 -->
-    <div class="stats-grid">
-      <div class="stat-card clickable" :class="{ 'has-urgent': highCount > 0 }" @click="filterUrgent">
-        <div class="stat-card-head">
-          <span class="stat-label">紧急与临期</span>
-          <span class="stat-badge urgent" v-if="highCount > 0">{{ highCount }} 项需优先处理</span>
-          <span class="stat-badge safe" v-else>无紧急项</span>
-        </div>
-        <div class="stat-value" :class="{ 'urgent-text': highCount > 0 }">{{ highCount }}</div>
-        <div class="stat-desc">申报截止日或需优先核验的事项</div>
+    <!-- 分类与快捷筛选栏（合并紧急快筛与静默核验入口，首屏直达待办列表） -->
+    <div class="filter-bar">
+      <div class="tabs-scroller">
+        <button
+          v-for="tab in categoryTabs"
+          :key="tab.key"
+          type="button"
+          class="category-tab-btn"
+          :class="{ 'is-active': filterTab === tab.key, 'is-urgent-tab': tab.urgent }"
+          @click="filterTab = tab.key"
+        >
+          <span class="tab-label">{{ tab.label }}</span>
+          <span class="tab-counter">{{ tab.count }}</span>
+        </button>
       </div>
-      <div class="stat-card clickable" @click="statusFilter = 'pending'">
-        <div class="stat-card-head">
-          <span class="stat-label">待处理事项</span>
-          <span class="stat-badge default">{{ pendingCount }} 项</span>
-        </div>
-        <div class="stat-value">{{ pendingCount }}</div>
-        <div class="stat-desc">日常记账、对账与开票待跟进事项</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-card-head">
-          <span class="stat-label">涉及金额</span>
-          <span class="stat-badge info">待办总额</span>
-        </div>
-        <div class="stat-value">{{ formatMoney(totalPendingAmount) }}</div>
-        <div class="stat-desc">{{ totalPendingAmount === 0 ? '当前待办无资金挂账' : '待处理流水与待确认单据总金额' }}</div>
-      </div>
-      <div class="stat-card clickable" @click="statusFilter = 'done'">
-        <div class="stat-card-head">
-          <span class="stat-label">已办结事项</span>
-          <span class="stat-badge success">已完成</span>
-        </div>
-        <div class="stat-value text-success">{{ doneCount }}</div>
-        <div class="stat-desc">本期已处理并归档的待办条目</div>
-      </div>
-    </div>
-
-    <!-- 🤖 系统静默处理完成留痕横幅（给老板定心丸） -->
-    <div v-if="autoResolved.length > 0" class="auto-resolved-banner">
-      <div class="banner-left">
-        <i class="ri-shield-check-fill banner-icon" />
-        <span>系统已自动为您静默核验 <strong>{{ autoResolved.length }}</strong> 笔免开票/免补票事项（如内部划转、结息、税费回单等），账目合规清楚。</span>
-      </div>
-      <button type="button" class="banner-btn" @click="showSilentModal = !showSilentModal">
-        {{ showSilentModal ? '收起明细' : '查看明细' }}
+      <button
+        v-if="autoResolved.length > 0"
+        type="button"
+        class="silent-inline-trigger"
+        @click="showSilentModal = !showSilentModal"
+      >
+        <i class="ri-shield-check-line" />
+        <span>已静默核验 {{ autoResolved.length }} 笔</span>
         <i :class="showSilentModal ? 'ri-arrow-up-s-line' : 'ri-arrow-down-s-line'" />
       </button>
     </div>
 
-    <!-- 静默处理事项抽屉/列表 -->
+    <!-- 静默处理事项展开明细 -->
     <div v-if="showSilentModal && autoResolved.length > 0" class="silent-items-wrapper">
       <div v-for="item in autoResolved" :key="item.id" class="silent-item-row">
         <div class="silent-item-info">
@@ -716,23 +715,6 @@ usePageRefresh(load)
         <div class="silent-item-amt">
           {{ formatMoney(item.amount) }}
         </div>
-      </div>
-    </div>
-
-    <!-- 分类与快捷筛选栏 -->
-    <div class="filter-bar">
-      <div class="tabs-scroller">
-        <button
-          v-for="tab in categoryTabs"
-          :key="tab.key"
-          type="button"
-          class="category-tab-btn"
-          :class="{ 'is-active': filterTab === tab.key }"
-          @click="filterTab = tab.key"
-        >
-          <span class="tab-label">{{ tab.label }}</span>
-          <span class="tab-counter">{{ tab.count }}</span>
-        </button>
       </div>
     </div>
 
@@ -760,16 +742,22 @@ usePageRefresh(load)
             v-show="filterTab !== 'all' || !collapsedCats.has(group.category)"
             class="todo-list"
           >
-            <!-- 建账前置必办提示条（不可忽略） -->
+            <!-- 建账与税种前置配置条（期初建账为必办红标，税种同步为可忽略轻提示） -->
             <template v-if="group.category === 'setup' && statusFilter === 'pending'">
               <div
                 v-for="setupTodo in group.items"
                 :key="setupTodo.key"
-                class="filing-setup-banner setup-required-banner"
+                class="filing-setup-banner"
+                :class="{ 'setup-required-banner': setupTodo.meta?.ruleId === 'opening_balance_required' }"
               >
                 <div class="filing-setup-main">
                   <div class="filing-setup-head">
-                    <span class="priority-pill urgent">前置必办</span>
+                    <span
+                      class="priority-pill"
+                      :class="setupTodo.meta?.ruleId === 'opening_balance_required' ? 'urgent' : 'info'"
+                    >
+                      {{ setupTodo.meta?.ruleId === 'opening_balance_required' ? '前置必办' : '前置配置' }}
+                    </span>
                     <strong class="filing-setup-title">{{ formatTodoCardTitle(setupTodo) }}</strong>
                   </div>
                   <p v-if="formatTodoCardDesc(setupTodo)" class="filing-setup-desc">
@@ -781,6 +769,7 @@ usePageRefresh(load)
                     v-if="getActionRoute(setupTodo)"
                     size="small"
                     type="primary"
+                    :secondary="setupTodo.meta?.ruleId !== 'opening_balance_required'"
                     @click="router.push(getActionRoute(setupTodo)!)"
                   >
                     {{ getActionLabel(setupTodo) }}
@@ -791,7 +780,7 @@ usePageRefresh(load)
                         忽略
                       </NButton>
                     </template>
-                    确认忽略该配置提示？
+                    确认忽略该配置提示？忽略后仍可在系统设置中同步。
                   </NPopconfirm>
                 </div>
               </div>
@@ -940,7 +929,7 @@ usePageRefresh(load)
                     </template>
                   </div>
 
-                  <div v-if="formatTodoCardDesc(todo)" class="todo-desc-text">
+                  <div v-if="shouldShowCardDesc(todo)" class="todo-desc-text">
                     {{ formatTodoCardDesc(todo) }}
                     <GuideTrigger
                       v-if="isIitWithholdingTodo(todo)"
@@ -950,11 +939,15 @@ usePageRefresh(load)
                     />
                   </div>
 
-                  <!-- 💡 单行轻量 AI 建议提示条（取消嵌套外框） -->
-                  <div v-if="todo.meta?.aiSuggestion?.reason" class="todo-ai-inline">
+                  <!-- 轻量内联处理建议（默认规则建议为中性样式，仅 LLM 深度核查结果高亮） -->
+                  <div
+                    v-if="todo.meta?.aiSuggestion?.reason"
+                    class="todo-ai-inline"
+                    :class="{ 'is-llm': todo.meta.aiSuggestion.source === 'llm' }"
+                  >
                     <span class="ai-inline-label">
-                      <i class="ri-lightbulb-line" />
-                      <span>{{ todo.meta.aiSuggestion.source === 'llm' ? 'AI 建议' : '智能建议' }}：</span>
+                      <i v-if="todo.meta.aiSuggestion.source !== 'llm'" class="ri-lightbulb-line" />
+                      <span>{{ todo.meta.aiSuggestion.source === 'llm' ? 'AI 复核' : '建议' }}：</span>
                     </span>
                     <span class="ai-inline-text">{{ todo.meta.aiSuggestion.reason }}</span>
                   </div>
@@ -993,7 +986,7 @@ usePageRefresh(load)
                           </NDropdown>
                         </template>
                         <template v-else>
-                          <NButton size="small" type="primary" :loading="actingKeys.has(todo.key)" @click="handleSetPayer(todo, 'boss_personal', '老板垫付')">
+                          <NButton size="small" type="primary" secondary :loading="actingKeys.has(todo.key)" @click="handleSetPayer(todo, 'boss_personal', '老板垫付')">
                             <template #icon><i class="ri-user-star-line" /></template>
                             记为老板垫付
                           </NButton>
@@ -1017,7 +1010,7 @@ usePageRefresh(load)
 
                       <!-- 2. 待补票据（独立无票支出） -->
                       <template v-else-if="todo.meta?.ruleId === 'missing_document'">
-                        <NButton size="small" type="primary" :loading="actingKeys.has(todo.key)" @click="setBillingStatus(todo, '无票支出', 'no_invoice')">
+                        <NButton size="small" type="primary" secondary :loading="actingKeys.has(todo.key)" @click="setBillingStatus(todo, '无票支出', 'no_invoice')">
                           <template #icon><i class="ri-file-text-line" /></template>
                           按无票支出入账
                         </NButton>
@@ -1038,7 +1031,7 @@ usePageRefresh(load)
                       <template v-else-if="todo.meta?.ruleId === 'income_invoice'">
                         <NTooltip trigger="hover" placement="top">
                           <template #trigger>
-                            <NButton size="small" type="primary" :loading="actingKeys.has(todo.key)" @click="setBillingStatus(todo, '未开票收入', 'no_invoice')">
+                            <NButton size="small" type="primary" secondary :loading="actingKeys.has(todo.key)" @click="setBillingStatus(todo, '未开票收入', 'no_invoice')">
                               <template #icon><i class="ri-receipt-line" /></template>
                               按未开票收入申报
                             </NButton>
@@ -1443,17 +1436,21 @@ usePageRefresh(load)
   color: var(--solo-income, #0f7354);
 }
 
-/* 💡 轻量内联 AI 建议条（左竖线替代嵌套大框） */
+/* 轻量内联建议条：默认规则建议用中性灰底，仅 LLM 深度复核高亮主色 */
 .todo-ai-inline {
   display: flex;
   align-items: baseline;
-  gap: 6px;
-  padding: 5px 10px;
-  border-left: 2px solid var(--solo-primary);
+  gap: 5px;
+  padding: 4px 10px;
+  border-left: 2px solid var(--solo-border);
   border-radius: 0 6px 6px 0;
-  background: var(--solo-bg-blue-soft);
+  background: var(--solo-bg-page);
   font-size: 12px;
   line-height: 1.45;
+}
+.todo-ai-inline.is-llm {
+  border-left-color: var(--solo-primary);
+  background: var(--solo-bg-blue-soft);
 }
 .ai-inline-label {
   display: inline-flex;
@@ -1461,6 +1458,9 @@ usePageRefresh(load)
   gap: 3px;
   flex-shrink: 0;
   font-weight: 600;
+  color: var(--solo-text-secondary);
+}
+.todo-ai-inline.is-llm .ai-inline-label {
   color: var(--solo-primary);
 }
 .ai-inline-text {
@@ -1556,18 +1556,23 @@ usePageRefresh(load)
   text-overflow: ellipsis;
 }
 
-/* 分类 Tab 栏 */
+/* 分类 Tab 栏（右侧挂接静默核验轻量入口） */
 .filter-bar {
-  margin-bottom: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
   border-bottom: 1px solid var(--solo-border, #dde3ea);
   padding-bottom: 8px;
 }
 .tabs-scroller {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  padding-bottom: 2px;
 }
 .category-tab-btn {
   appearance: none;
@@ -1589,10 +1594,21 @@ usePageRefresh(load)
   background: rgba(0, 0, 0, 0.04);
   color: var(--solo-text-primary, #182230);
 }
+.category-tab-btn.is-urgent-tab:not(.is-active) {
+  color: var(--solo-expense);
+  background: var(--solo-expense-bg);
+}
+.category-tab-btn.is-urgent-tab:not(.is-active) .tab-counter {
+  background: rgba(220, 38, 38, 0.14);
+  color: var(--solo-expense);
+}
 .category-tab-btn.is-active {
   background: var(--solo-primary, #1747b0);
   color: #ffffff;
   font-weight: 600;
+}
+.category-tab-btn.is-urgent-tab.is-active {
+  background: var(--solo-expense);
 }
 .tab-counter {
   font-size: 11px;
@@ -1605,6 +1621,24 @@ usePageRefresh(load)
 .category-tab-btn.is-active .tab-counter {
   background: rgba(255, 255, 255, 0.24);
   color: #ffffff;
+}
+.silent-inline-trigger {
+  appearance: none;
+  border: none;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--solo-income);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease;
+}
+.silent-inline-trigger:hover {
+  background: var(--solo-income-bg);
 }
 
 /* 待办分组 */

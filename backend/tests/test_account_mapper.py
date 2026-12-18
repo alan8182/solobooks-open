@@ -51,7 +51,8 @@ class TestLookup:
             ("房租物业", "5602013", "管理费用-租赁费"),
             ("员工福利", "5602014", "管理费用-职工福利费"),
             ("通讯费", "5602004", "管理费用-办公费"),
-            ("服务外包成本", "5401002", "主营业务成本-生产"),
+            ("主营业务成本", "5401003", "主营业务成本-服务交付"),
+            ("服务外包成本", "5401003", "主营业务成本-服务交付"),
         ],
     )
     def test_ui_category_aliases_return_specific_accounts(self, category, account_code, account_name):
@@ -79,7 +80,7 @@ class TestLookup:
                  "其他支出", "股东投入", "资本公积", "股东取现", "股东垫付", "设备采购",
                  "信息技术服务费", "运费及物流", "水电通讯费", "银行及金融手续费",
                  "生产成本", "研发支出-费用化支出", "税费缴纳", "预付账款", "营业外收入", "其他业务收入", "利息收入",
-                 "股东垫付报销", "员工垫付报销", "服务外包成本"}
+                 "股东垫付报销", "员工垫付报销", "主营业务成本", "服务外包成本"}
         defined = set(CATEGORY_TO_ACCOUNT.keys())
         missing = known - defined
         assert not missing, f"Missing category mappings: {missing}"

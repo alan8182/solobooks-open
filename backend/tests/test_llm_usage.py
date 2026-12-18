@@ -198,6 +198,60 @@ def test_retry_backoff_is_exponential_and_capped(monkeypatch):
     assert sleeps == [8.0, 8.0, 8.0]
 
 
+def test_chat_text_retries_empty_content_with_retry_budget(monkeypatch):
+    """空回复在 max_retries>1 时必须走 _retry 重试成功，而不是直接让 AI 建议降级。"""
+    from types import SimpleNamespace
+
+    from services import llm
+
+    calls = {"n": 0}
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            calls["n"] += 1
+            content = None if calls["n"] == 1 else '{"ok": true}'
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=content),
+                    finish_reason="stop",
+                )]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr(llm, "_oai", lambda: fake_client)
+    monkeypatch.setattr(llm, "time", SimpleNamespace(monotonic=llm.time.monotonic, sleep=lambda s: None))
+    monkeypatch.setattr(llm, "_record_usage", lambda **kwargs: None)
+
+    assert llm.chat_text("系统提示", "用户消息", max_retries=2) == '{"ok": true}'
+    assert calls["n"] == 2
+
+
+def test_chat_text_logs_truncation_when_finish_reason_length(monkeypatch, caplog):
+    """输出被 max_tokens 截断时留下明确告警，避免只看到含糊的 JSON 解析失败。"""
+    import logging
+    from types import SimpleNamespace
+
+    from services import llm
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content='{"entry:a": {"action": "mat'),
+                    finish_reason="length",
+                )]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr(llm, "_oai", lambda: fake_client)
+    monkeypatch.setattr(llm, "_record_usage", lambda **kwargs: None)
+
+    with caplog.at_level(logging.WARNING, logger="services.llm"):
+        llm.chat_text("系统提示", "用户消息", max_tokens=4096, scene="todo_advice")
+
+    assert any("max_tokens=4096" in r.getMessage() and "截断" in r.getMessage() for r in caplog.records)
+
+
 def test_chat_text_failure_logs_warning_with_message(monkeypatch, caplog):
     """失败留可见日志（含异常消息与 scene）：llm_usage 只存异常类型，
     容器日志是排查供应商故障的唯一现场（2026-11-18 事件的盲点）。"""

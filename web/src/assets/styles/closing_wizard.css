@@ -352,6 +352,22 @@
   flex: 0 0 auto;
 }
 
+.prior-paid-suggestion.is-warn {
+  border-color: color-mix(in srgb, var(--solo-warning) 28%, transparent);
+  background: var(--solo-warning-bg);
+}
+
+.prior-paid-suggestion.is-warn > i {
+  color: var(--solo-warning);
+}
+
+.prior-paid-suggestion.is-warn > span,
+.statement-match-suggestion.same-counterparty-hint > span {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: unset;
+}
+
 .prior-paid-panel {
   padding: 8px 10px;
   border-radius: 8px;

@@ -28,6 +28,7 @@ from services.bank_service import (
     import_statements, import_statements_json, get_statements, auto_match,
     get_difference_report, get_statement_ids, ai_suggest_matches,
     classify_single_statement, _direction_matches_statement,
+    preview_bank_manual_classify,
     build_group_reconciliation_check, ensure_bank_schema, get_reconciliation_health,
     _bank_effect_from_voucher, repair_matched_statement_effect,
     import_statements_core, delete_statements,
@@ -488,6 +489,7 @@ async def parse_bank_columns(req: ParseColumnsRequest, ctx: AuthContext = Depend
 
 class AiSuggestRequest(BaseModel):
     month: Optional[str] = None  # 账期 YYYY-MM；不传则按最近的未匹配流水兜底
+    forceRefresh: bool = False
 
 
 @router.post("/ai-suggest")
@@ -502,7 +504,12 @@ async def ai_suggest(payload: AiSuggestRequest, ctx: AuthContext = Depends(requi
         except ValueError:
             raise HTTPException(status_code=422, detail="month 不是有效账期")
     # 必须带账期：不传时服务层只取全库最近 20 条未匹配流水，历史账期会全部落空
-    suggestions = await ai_suggest_matches(ctx.company_id, month=month, user_id=ctx.user_id)
+    suggestions = await ai_suggest_matches(
+        ctx.company_id,
+        month=month,
+        user_id=ctx.user_id,
+        force_refresh=bool(payload.forceRefresh),
+    )
     return {"suggestions": suggestions, "total": len(suggestions)}
 
 
@@ -529,6 +536,8 @@ class ConfirmSuggestionRequest(BaseModel):
     rememberRule: bool = False
     # 账套启用前遗留期初应付工资/社保公积金的显式冲销确认
     settleOpeningPayroll: bool = False
+    # 跨月人工显式确认归属建账前遗留应付时允许冲销期初余额（默认 False，防自动抢单）
+    confirmHistoricalOpeningPayroll: bool = False
     # 当月发票草稿按个人垫付报销两步核销时由前端显式传入（boss_personal / employee_personal[:姓名]）
     reimbursementPayer: Optional[str] = None
     # 撤销已过账的对账认领时，在同一事务内解绑并红字冲销对应入账/结算/报销凭证
@@ -828,6 +837,36 @@ async def classify_statement(req: ClassifyStatementRequest, ctx: AuthContext = D
     if not res:
         raise HTTPException(status_code=404, detail="流水不存在")
     return {"suggestedEntry": res}
+
+
+class ManualClassifyPreviewRequest(BaseModel):
+    statement_id: str
+    direction: str
+    category: str
+    account_code: str = ""
+    account_name: str = ""
+    partner_id: Optional[str] = None
+    period: Optional[str] = None
+
+
+@router.post("/manual-classify-preview")
+async def manual_classify_preview(
+    req: ManualClassifyPreviewRequest,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """「修改分类与记账明细」弹窗只读预览：往来客商、余额变化与借贷分录。"""
+    return await preview_bank_manual_classify(
+        session,
+        company_id=ctx.company_id,
+        statement_id=req.statement_id,
+        direction=req.direction,
+        category=req.category,
+        account_code=req.account_code,
+        account_name=req.account_name,
+        partner_id=req.partner_id,
+        period=req.period,
+    )
 
 
 @router.delete("/statements/{id}")

@@ -48,6 +48,13 @@ export interface InvoicePreviewSource {
   is_pre_opening?: unknown
   pre_opening_reason?: 'pre_opening' | 'before_start_date' | null
   pre_opening_days_before?: number | null
+  is_closed_period?: unknown
+  closed_period?: string | null
+  backfill_target_period?: string | null
+  backfill_cross_quarter?: unknown
+  backfill_cross_year?: unknown
+  closed_period_blocked?: unknown
+  closed_period_block_reason?: string | null
   [key: string]: unknown
 }
 
@@ -125,10 +132,40 @@ export function isInvoiceRowImportable(row: {
   is_duplicate?: unknown
   is_pre_opening?: unknown
   _backfillPriorPeriod?: unknown
+  closed_period_blocked?: unknown
 }): boolean {
   if (row.is_duplicate) return false
   if (row.is_pre_opening && !row._backfillPriorPeriod) return false
+  if (row.closed_period_blocked) return false
   return true
+}
+
+export function formatClosedPeriodBackfillNotice(opts: {
+  count: number
+  fromMonths?: string[]
+  toMonths?: string[]
+}): string {
+  if (!opts.count || opts.count <= 0) return ''
+  const from = opts.fromMonths && opts.fromMonths.length > 0 ? opts.fromMonths.join('、') : '已关账期间'
+  const to = opts.toMonths && opts.toMonths.length > 0 ? opts.toMonths.join('、') : '当前开放期'
+  return `其中 ${opts.count} 张原属已关账期间（${from}）的发票，已保留原开票日期并自动补记至开放期 ${to}`
+}
+
+export function formatClosedPeriodVatWarning(opts: {
+  incomeCount: number
+  crossQuarterCount?: number
+  fromMonths?: string[]
+}): string {
+  if (!opts.incomeCount || opts.incomeCount <= 0) return ''
+  const from = opts.fromMonths && opts.fromMonths.length > 0 ? opts.fromMonths.join('、') : '原开票期间'
+  const quarterTip =
+    opts.crossQuarterCount && opts.crossQuarterCount > 0
+      ? '其中含跨季度销项，可能影响小规模纳税人按季 30 万免税起征点判断，'
+      : ''
+  return (
+    `提示：本次补记含 ${opts.incomeCount} 张销项发票，增值税纳税义务仍属于原开票期（${from}）。` +
+    `${quarterTip}请在结账前核对「跨期补记台账 / 增值税申报所属期差异」清单。`
+  )
 }
 
 /**

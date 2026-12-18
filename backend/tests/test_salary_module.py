@@ -4199,3 +4199,685 @@ async def test_non_ltd_owner_salary_and_bonus_reject_nonzero_withheld_tax_on_sav
             ab_sheet["id"],
             records=[{**ab_by_emp[owner["id"]], "bonus_amount": "20000.00", "personal_tax": "300.00"}],
         )
+
+
+@pytest.mark.asyncio
+async def test_per_employee_salary_payment_suggestions_and_split_apply():
+    """按员工分笔发薪（唐秀娟 300 + 吴华 1839.48）正确匹配 10 月工资表并逐人核销，冲销一条后可自愈重配。"""
+    cid = "c-sal-split-emp"
+    await _setup_company(cid)
+
+    from sqlalchemy import select
+    from db.models import Company, JournalLine
+    from db.session import session_scope
+    from services.accounting_core_service import (
+        issue_step_up_token,
+        period_close_checks,
+        reverse_journal,
+    )
+    from services.bank_service import ai_suggest_matches, ensure_bank_schema
+    from services.bank_settlement_service import confirm_statement_match
+    from services.database import get_conn
+    from services.opening_balance_service import save_opening_balances
+    from services.rd_allocation_service import replace_salary_allocations
+    from services.salary_service import (
+        accrue_salary_sheet,
+        apply_salary_payment_from_statement,
+        create_employee,
+        get_or_create_salary_sheet,
+        list_salary_payment_suggestions,
+        update_salary_records,
+    )
+
+    async with session_scope() as session:
+        company = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+        company.payload = {**(company.payload or {}), "startDate": "2026-10-01"}
+        token = await issue_step_up_token(
+            session, company_id=cid, user_id="owner-1", action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid,
+            2026,
+            [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "50000.00", "credit_balance": "0.00"},
+                {"account_code": "221101", "account_name": "应付职工薪酬-工资", "debit_balance": "0.00", "credit_balance": "2043.00"},
+                {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "47957.00"},
+            ],
+            user_id="owner-1",
+            step_up_token=token,
+            request_id="req-open-split",
+            start_period="2026-10",
+            session=session,
+        )
+
+    emp_tang = await create_employee(cid, "唐秀娟", "销售部", 100, 0, hire_date="2025-12-01")
+    emp_wu = await create_employee(cid, "吴华", "行政部", 1500, 0, hire_date="2024-11-01")
+    sheet = await get_or_create_salary_sheet(cid, "2026-10")
+    rec_by_emp = {r["employee_id"]: r for r in sheet["records"]}
+    await update_salary_records(
+        cid,
+        "2026-10",
+        [
+            {**rec_by_emp[emp_tang["id"]], "bonus": "200.00"},
+            {
+                **rec_by_emp[emp_wu["id"]],
+                "bonus": "862.69",
+                "personal_social_security": "523.21",
+                "company_social_security": "1137.31",
+            },
+        ],
+    )
+    await replace_salary_allocations(cid, "owner-1", "2026-10", [])
+    accrued = await accrue_salary_sheet(cid, "owner-1", "2026-10")
+    assert accrued["status"] == "accrued"
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        for sid, dt, desc, amt in (
+            ("stmt-tang-sal", "2026-11-17", "转账支出 | 附言: 工资 (对方: 唐秀娟)", "-300.00"),
+            ("stmt-wu-sal", "2026-11-17", "转账支出 | 附言: 工资 (对方: 吴华)", "-1839.48"),
+            ("stmt-decoy-vendor", "2026-11-17", "转账支出 | 附言: 办公用品 (对方: 海口办公公司)", "-300.00"),
+            ("stmt-decoy-reim", "2026-11-17", "转账支出 | 附言: 报销 (对方: 唐秀娟)", "-300.00"),
+        ):
+            await conn.execute(
+                "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                (sid, cid, dt, desc, amt, sid, f"{dt}T00:00:00+00:00"),
+            )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    # 1) 工资模块候选与 AI 建议均准确命中两位员工的工资流水，排除同额报销与无关供应商
+    sugs = await list_salary_payment_suggestions(cid)
+    assert sugs["total"] == 2
+    by_stmt = {item["statement"]["id"]: item for item in sugs["suggestions"]}
+    assert set(by_stmt.keys()) == {"stmt-tang-sal", "stmt-wu-sal"}
+    assert by_stmt["stmt-tang-sal"]["employeeName"] == "唐秀娟"
+    assert by_stmt["stmt-wu-sal"]["employeeName"] == "吴华"
+    tang_rec_id = by_stmt["stmt-tang-sal"]["recordId"]
+    wu_rec_id = by_stmt["stmt-wu-sal"]["recordId"]
+    assert tang_rec_id and wu_rec_id and tang_rec_id != wu_rec_id
+
+    ai_sugs = {s["statementId"]: s for s in await ai_suggest_matches(cid, month="2026-11")}
+    assert ai_sugs["stmt-tang-sal"]["payrollSettlement"]["mode"] == "salary_sheet"
+    assert ai_sugs["stmt-tang-sal"]["payrollSettlement"]["month"] == "2026-10"
+    assert ai_sugs["stmt-tang-sal"]["payrollSettlement"]["recordId"] == tang_rec_id
+    assert ai_sugs["stmt-tang-sal"]["payrollSettlement"]["label"] == "工资发放（唐秀娟）"
+    assert ai_sugs["stmt-wu-sal"]["payrollSettlement"]["mode"] == "salary_sheet"
+    assert ai_sugs["stmt-wu-sal"]["payrollSettlement"]["recordId"] == wu_rec_id
+
+    # 2) 先核销唐秀娟 300.00 -> 部分发放状态
+    res_tang = await apply_salary_payment_from_statement(
+        cid, "owner-1", "2026-10", "stmt-tang-sal", "req-split-tang", record_id=tang_rec_id
+    )
+    assert res_tang["linked"] is True
+    assert res_tang["status"] == "accrued"
+    assert res_tang["paymentStatus"] == "partial"
+    assert res_tang["paidSalaryTotal"] == "300.00"
+    assert res_tang["unpaidSalaryTotal"] == "1839.48"
+    tang_vid = res_tang["paymentVoucherId"]
+
+    async with session_scope() as session:
+        lines = (
+            await session.execute(select(JournalLine).where(JournalLine.journal_entry_id == tang_vid))
+        ).scalars().all()
+        assert {(l.account_code, Decimal(l.amount)) for l in lines if l.direction == "debit"} == {("221101", Decimal("300.00"))}
+        assert {(l.account_code, Decimal(l.amount)) for l in lines if l.direction == "credit"} == {("1002", Decimal("300.00"))}
+
+    # 部分发放时，逾期未发提示仅统计剩余未发的 1839.48
+    async with session_scope() as session:
+        partial_checks = await period_close_checks(session, cid, "2026-12")
+    partial_notice = next(i for i in partial_checks["notices"] if i["code"] == "SALARY_PAYABLE_OUTSTANDING")
+    assert partial_notice["amount"] == "1839.48"
+
+    # 3) 再核销吴华 1839.48 -> 整表自动转为 paid/posted，超期提示消失
+    res_wu = await apply_salary_payment_from_statement(
+        cid, "owner-1", "2026-10", "stmt-wu-sal", "req-split-wu", record_id=wu_rec_id
+    )
+    assert res_wu["linked"] is True
+    assert res_wu["status"] == "paid"
+    assert res_wu["paymentStatus"] == "posted"
+    assert res_wu["unpaidSalaryTotal"] == "0.00"
+    assert len(res_wu["recordPaymentVouchers"]) == 2
+
+    async with session_scope() as session:
+        full_checks = await period_close_checks(session, cid, "2026-12")
+    assert "SALARY_PAYABLE_OUTSTANDING" not in {i["code"] for i in full_checks["notices"]}
+
+    # 4) 解绑并冲销唐秀娟单笔发放凭证 -> 懒同步恢复为 partial，仅唐秀娟重新出现建议
+    async with session_scope() as session:
+        await confirm_statement_match(
+            session,
+            company_id=cid,
+            user_id="owner-1",
+            statement_id="stmt-tang-sal",
+            entry_ids=[],
+            request_id="req-unmatch-tang",
+        )
+        await reverse_journal(
+            session,
+            tang_vid,
+            company_id=cid,
+            user_id="owner-1",
+            request_id="req-rev-tang",
+            reason="测试单笔发放冲销自愈",
+        )
+    healed = await get_or_create_salary_sheet(cid, "2026-10")
+    assert healed["status"] == "accrued"
+    assert healed["paymentStatus"] == "partial"
+    assert healed["unpaidSalaryTotal"] == "300.00"
+
+    sugs_after = await list_salary_payment_suggestions(cid)
+    assert sugs_after["total"] == 1
+    assert sugs_after["suggestions"][0]["employeeName"] == "唐秀娟"
+    assert sugs_after["suggestions"][0]["statement"]["id"] == "stmt-tang-sal"
+
+
+@pytest.mark.asyncio
+async def test_opening_payroll_does_not_hijack_subsequent_month_statements():
+    """次月及以后无建账前归属月标识的工资/提成流水，不被期初 221101 残留余额抢单为「结清建账前工资」。"""
+    cid = "c-sal-no-cross-hijack"
+    await _setup_company(cid)
+
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+    from services.accounting_core_service import issue_step_up_token
+    from services.bank_service import ai_suggest_matches, ensure_bank_schema
+    from services.database import get_conn
+    from services.opening_balance_service import save_opening_balances
+    from services.salary_service import create_employee
+
+    async with session_scope() as session:
+        company = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+        company.payload = {**(company.payload or {}), "startDate": "2026-10-01"}
+        token = await issue_step_up_token(
+            session, company_id=cid, user_id="owner-1", action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid,
+            2026,
+            [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "50000.00", "credit_balance": "0.00"},
+                {"account_code": "221101", "account_name": "应付职工薪酬-工资", "debit_balance": "0.00", "credit_balance": "2043.00"},
+                {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "47957.00"},
+            ],
+            user_id="owner-1",
+            step_up_token=token,
+            request_id="req-open-no-hijack",
+            start_period="2026-10",
+            session=session,
+        )
+
+    await create_employee(cid, "吴华", "行政部", 1500, 0, hire_date="2024-11-01")
+    await create_employee(cid, "唐秀娟", "销售部", 100, 0, hire_date="2025-12-01")
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        for sid, dt, desc, amt in (
+            ("stmt-nov-comm", "2026-11-17", "转账支出 | 附言: 提成 (对方: 吴华)", "-1000.00"),
+            ("stmt-nov-sal", "2026-11-17", "转账支出 | 附言: 工资 (对方: 唐秀娟)", "-300.00"),
+            ("stmt-nov-preopen", "2026-11-18", "转账支出 | 附言: 补发26年9月工资 (对方: 唐秀娟)", "-500.00"),
+        ):
+            await conn.execute(
+                "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                (sid, cid, dt, desc, amt, sid, f"{dt}T00:00:00+00:00"),
+            )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    sugs = {s["statementId"]: s for s in await ai_suggest_matches(cid, month="2026-11")}
+    assert sugs["stmt-nov-comm"]["payrollSettlement"]["mode"] == "salary_module_required"
+    assert sugs["stmt-nov-sal"]["payrollSettlement"]["mode"] == "salary_module_required"
+    # 明确写明建账前归属月（26年9月）的补发仍允许走期初冲销
+    assert sugs["stmt-nov-preopen"]["payrollSettlement"]["mode"] == "opening_balance"
+
+    async with session_scope() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await confirm_suggestion(
+                ConfirmSuggestionRequest(
+                    statement_id="stmt-nov-sal",
+                    type="new",
+                    settleOpeningPayroll=True,
+                    new_entry={
+                        "direction": "expense",
+                        "amount": 300,
+                        "category": "工资发放",
+                        "title": "唐秀娟 · 工资",
+                    },
+                ),
+                ctx=AuthContext(user_id="owner-1", company_id=cid),
+                request=None,
+                session=session,
+                idempotency_key=None,
+            )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["openingPayroll"]["reason"] == "outside_opening_period"
+
+
+@pytest.mark.asyncio
+async def test_unaccrue_salary_sheet_reverses_per_employee_payment_vouchers():
+    """按员工分笔核销后撤回工资计提：未勾选连带冲销时阻断，勾选后解绑流水并清空记录级发放凭证。"""
+    cid = "c-sal-unaccrue-split"
+    await _setup_company(cid)
+
+    from services.bank_service import ensure_bank_schema
+    from services.database import get_conn
+    from services.rd_allocation_service import replace_salary_allocations
+    from services.salary_service import (
+        accrue_salary_sheet,
+        apply_salary_payment_from_statement,
+        create_employee,
+        get_or_create_salary_sheet,
+        unaccrue_salary_sheet,
+    )
+
+    emp1 = await create_employee(cid, "员工甲", "行政部", 3000, 0)
+    await create_employee(cid, "员工乙", "行政部", 5000, 0)
+    sheet = await get_or_create_salary_sheet(cid, "2027-06")
+    await replace_salary_allocations(cid, "owner-1", "2027-06", [])
+    await accrue_salary_sheet(cid, "owner-1", "2027-06")
+    rec1_id = next(r["id"] for r in sheet["records"] if r["employee_id"] == emp1["id"])
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            ("stmt-unaccrue-1", cid, "2027-07-05", "转账支出 | 附言: 工资 (对方: 员工甲)", "-3000.00", "stmt-unaccrue-1", "2027-07-05T00:00:00+00:00"),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    await apply_salary_payment_from_statement(
+        cid, "owner-1", "2027-06", "stmt-unaccrue-1", "req-unacc-pay1", record_id=rec1_id
+    )
+
+    with pytest.raises(ValueError, match="工资发放"):
+        await unaccrue_salary_sheet(cid, "owner-1", "2027-06", reason="核对有误", include_payments=False)
+
+    reverted = await unaccrue_salary_sheet(cid, "owner-1", "2027-06", reason="核对有误", include_payments=True)
+    assert reverted["status"] == "draft"
+    assert reverted["paymentStatus"] == "unpaid"
+    assert reverted["unmatchedStatementCount"] == 1
+    assert all(r.get("payment_voucher_id") is None for r in reverted["records"])
+
+
+@pytest.mark.asyncio
+async def test_salary_multi_statement_combo_match_and_apply_and_unaccrue():
+    """同员工工资 + 提成拆两笔银行流水发放：自动合并匹配工资表并逐笔核销，撤回时一并冲销解绑。"""
+    cid = "c-sal-multi-combo"
+    await _setup_company(cid)
+
+    from sqlalchemy import select
+    from db.models import JournalEntry
+    from db.session import session_scope
+    from services.bank_service import ai_suggest_matches, ensure_bank_schema
+    from services.database import get_conn
+    from services.rd_allocation_service import replace_salary_allocations
+    from services.salary_service import (
+        accrue_salary_sheet,
+        apply_salary_payment_from_statement,
+        create_employee,
+        get_or_create_salary_sheet,
+        list_salary_payment_suggestions,
+        unaccrue_salary_sheet,
+        update_salary_records,
+    )
+
+    emp = await create_employee(cid, "吴华", "行政部", 1500, 0, hire_date="2024-11-01")
+    sheet = await get_or_create_salary_sheet(cid, "2027-07")
+    await update_salary_records(
+        cid,
+        "2027-07",
+        [
+            {
+                "id": sheet["records"][0]["id"],
+                "employee_id": emp["id"],
+                "employee_name": "吴华",
+                "base_salary": 1500,
+                "bonus": 1339.48,
+                "allowance": 0,
+                "deduction": 0,
+                "personal_social_security": 0,
+                "personal_tax": 0,
+                "company_social_security": 0,
+            }
+        ],
+    )
+    await replace_salary_allocations(cid, "owner-1", "2027-07", [])
+    await accrue_salary_sheet(cid, "owner-1", "2027-07")
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        for sid, dt, desc, amt in (
+            ("stmt-combo-sal", "2027-08-15", "转账支出 | 附言: 工资 (对方: 吴华)", "-1839.48"),
+            ("stmt-combo-comm", "2027-08-15", "转账支出 | 附言: 提成 (对方: 吴华)", "-1000.00"),
+        ):
+            await conn.execute(
+                "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                (sid, cid, dt, desc, amt, sid, f"{dt}T00:00:00+00:00"),
+            )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    sal_sugs = await list_salary_payment_suggestions(cid)
+    assert sal_sugs["total"] == 1
+    combo_sug = sal_sugs["suggestions"][0]
+    assert set(combo_sug["statementIds"]) == {"stmt-combo-sal", "stmt-combo-comm"}
+    assert combo_sug["netSalary"] == "2839.48"
+
+    ai_sugs = {s["statementId"]: s for s in await ai_suggest_matches(cid, month="2027-08")}
+    for sid in ("stmt-combo-sal", "stmt-combo-comm"):
+        assert ai_sugs[sid]["payrollSettlement"]["mode"] == "salary_sheet"
+        assert set(ai_sugs[sid]["payrollSettlement"]["statementIds"]) == {"stmt-combo-sal", "stmt-combo-comm"}
+
+    applied = await apply_salary_payment_from_statement(
+        cid,
+        "owner-1",
+        "2027-07",
+        "stmt-combo-sal",
+        "req-combo-apply",
+        record_id=combo_sug["recordId"],
+        statement_ids=combo_sug["statementIds"],
+    )
+    assert applied["linked"] is True
+    assert applied["status"] == "paid"
+    assert applied["paymentStatus"] == "posted"
+    assert len(applied["paymentVoucherIds"]) == 2
+
+    async with session_scope() as session:
+        entries = (
+            await session.execute(
+                select(JournalEntry).where(
+                    JournalEntry.company_id == cid,
+                    JournalEntry.id.in_(applied["paymentVoucherIds"]),
+                )
+            )
+        ).scalars().all()
+        assert len(entries) == 2
+        assert all(e.status == "posted" for e in entries)
+
+    reverted = await unaccrue_salary_sheet(cid, "owner-1", "2027-07", reason="测试多笔撤回", include_payments=True)
+    assert reverted["status"] == "draft"
+    assert reverted["paymentStatus"] == "unpaid"
+    assert reverted["unmatchedStatementCount"] == 2
+    assert all(r.get("payment_voucher_id") is None for r in reverted["records"])
+
+
+@pytest.mark.asyncio
+async def test_opening_payroll_credit_deducts_manual_221101_debit_and_supports_explicit_historical_confirm():
+    """期初 221101 可用额扣除手工调账借方；次月默认仍保持引导态，仅双显式确认才允许跨期冲销期初。"""
+    cid = "c-sal-open-hist"
+    await _setup_company(cid)
+
+    from datetime import date
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+    from services.accounting_core_service import create_entry, issue_step_up_token
+    from services.bank_service import _evaluate_opening_payroll_settlement, ai_suggest_matches, ensure_bank_schema
+    from services.database import get_conn
+    from services.opening_balance_service import save_opening_balances
+    from services.salary_service import create_employee
+
+    async with session_scope() as session:
+        company = (await session.execute(select(Company).where(Company.company_id == cid))).scalar_one()
+        company.payload = {**(company.payload or {}), "startDate": "2026-10-01"}
+        token = await issue_step_up_token(
+            session, company_id=cid, user_id="owner-1", action="adjust_opening_balance"
+        )
+        await save_opening_balances(
+            cid,
+            2026,
+            [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "50000.00", "credit_balance": "0.00"},
+                {"account_code": "221101", "account_name": "应付职工薪酬-工资", "debit_balance": "0.00", "credit_balance": "5155.69"},
+                {"account_code": "2241", "account_name": "其他应付款", "debit_balance": "523.21", "credit_balance": "0.00"},
+                {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "45367.52"},
+            ],
+            user_id="owner-1",
+            step_up_token=token,
+            request_id="req-open-hist-bal",
+            start_period="2026-10",
+            session=session,
+        )
+        # 首月已有两笔期初发放 + 一笔手工调账借记 221101（523.21）→ 剩余可用期初应恰好为 2043.00
+        for idx, (amt, src_type, title) in enumerate([
+            ("480.00", "opening_payroll_settlement", "9月工资-唐"),
+            ("2109.48", "opening_payroll_settlement", "9月工资-吴"),
+            ("523.21", "agent_manual_adjustment", "冲平期初2241其他应付款借方余额"),
+        ]):
+            await create_entry(
+                session,
+                {
+                    "direction": "expense",
+                    "amount": amt,
+                    "title": title,
+                    "category": "工资发放" if idx < 2 else "往来调整",
+                    "occurDate": "2026-10-20",
+                    "sourceType": src_type,
+                    "dedupFingerprint": f"hist-prep-{idx}",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "221101", "accountName": "应付职工薪酬-工资", "amount": amt}],
+                        "credit": [
+                            {"accountCode": "1002" if idx < 2 else "2241", "amount": amt}
+                        ],
+                    },
+                },
+                company_id=cid,
+                user_id="owner-1",
+                request_id=f"req-hist-prep-{idx}",
+                confirm=True,
+            )
+
+    await create_employee(cid, "吴华", "行政部", 1500, 0, hire_date="2024-11-01")
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            ("stmt-hist-comm", cid, "2026-11-17", "转账支出 | 附言: 提成 (对方: 吴华)", "-1000.00", "stmt-hist-comm", "2026-11-17T00:00:00+00:00"),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    async with session_scope() as session:
+        ctx = await _evaluate_opening_payroll_settlement(
+            session,
+            cid,
+            {"transaction_date": "2026-11-17", "description": "转账支出 | 附言: 提成 (对方: 吴华)", "amount": "-1000.00"},
+            "salary",
+        )
+        assert ctx["availableOpeningCredit"] == "2043.00"
+        assert ctx["canSettle"] is False
+        assert ctx["canSettleHistorical"] is True
+
+    sugs = {s["statementId"]: s for s in await ai_suggest_matches(cid, month="2026-11")}
+    settlement = sugs["stmt-hist-comm"]["payrollSettlement"]
+    assert settlement["mode"] == "salary_module_required"
+    assert settlement["historicalOpening"]["availableCredit"] == "2043.00"
+
+    # 不传 confirmHistoricalOpeningPayroll 仍报 409
+    async with session_scope() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await confirm_suggestion(
+                ConfirmSuggestionRequest(
+                    statement_id="stmt-hist-comm",
+                    type="new",
+                    settleOpeningPayroll=True,
+                    new_entry={"direction": "expense", "amount": 1000, "category": "工资发放", "title": "吴华 · 提成"},
+                ),
+                ctx=AuthContext(user_id="owner-1", company_id=cid),
+                request=None,
+                session=session,
+                idempotency_key=None,
+            )
+        assert exc_info.value.status_code == 409
+
+    # 显式传入 confirmHistoricalOpeningPayroll=True 才允许跨期冲销期初 221101
+    async with session_scope() as session:
+        res = await confirm_suggestion(
+            ConfirmSuggestionRequest(
+                statement_id="stmt-hist-comm",
+                type="new",
+                settleOpeningPayroll=True,
+                confirmHistoricalOpeningPayroll=True,
+                new_entry={"direction": "expense", "amount": 1000, "category": "工资发放", "title": "吴华 · 提成"},
+            ),
+            ctx=AuthContext(user_id="owner-1", company_id=cid),
+            request=None,
+            session=session,
+            idempotency_key=None,
+        )
+        assert res["settledOpeningPayroll"] is True
+
+
+@pytest.mark.asyncio
+async def test_salary_supplement_from_statement_creates_paired_vouchers_and_reverses_both_on_unmatch():
+    """10 月已关账且工资已发完，11 月漏计提提成带出诊断结论；当月补提并发放成对过账，撤销对账同步红冲两张凭证且可重试。"""
+    cid = "c-sal-supplement"
+    await _setup_company(cid)
+
+    from datetime import date
+    from sqlalchemy import select
+    from db.models import AccountingPeriod, JournalEntry, JournalLine
+    from db.session import session_scope
+    from services.bank_service import ai_suggest_matches, ensure_bank_schema
+    from services.bank_settlement_service import confirm_statement_match
+    from services.database import get_conn
+    from services.rd_allocation_service import replace_salary_allocations
+    from services.salary_service import (
+        accrue_salary_sheet,
+        apply_salary_payment_from_statement,
+        create_employee,
+        get_or_create_salary_sheet,
+        supplement_salary_from_statement,
+    )
+
+    emp = await create_employee(cid, "吴华", "行政部", 1500, 0, hire_date="2024-11-01")
+    sheet = await get_or_create_salary_sheet(cid, "2026-10")
+    await replace_salary_allocations(cid, "owner-1", "2026-10", [])
+    await accrue_salary_sheet(cid, "owner-1", "2026-10")
+    rec_id = next(r["id"] for r in sheet["records"] if r["employee_id"] == emp["id"])
+
+    await ensure_bank_schema()
+    conn = await get_conn()
+    try:
+        for sid, dt, desc, amt in (
+            ("stmt-sup-oct-sal", "2026-11-17", "转账支出 | 附言: 工资 (对方: 吴华)", "-1500.00"),
+            ("stmt-sup-nov-comm", "2026-11-17", "转账支出 | 附言: 提成 (对方: 吴华)", "-1000.00"),
+        ):
+            await conn.execute(
+                "INSERT INTO bank_statements (id, company_id, transaction_date, description, amount, balance, statement_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                (sid, cid, dt, desc, amt, sid, f"{dt}T00:00:00+00:00"),
+            )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    await apply_salary_payment_from_statement(
+        cid, "owner-1", "2026-10", "stmt-sup-oct-sal", "req-sup-oct-pay", record_id=rec_id
+    )
+
+    # 关账 2026-10
+    async with session_scope() as session:
+        existing_period = (
+            await session.execute(
+                select(AccountingPeriod).where(
+                    AccountingPeriod.company_id == cid,
+                    AccountingPeriod.period_start == date(2026, 10, 1),
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_period is not None:
+            existing_period.status = "closed"
+        else:
+            session.add(AccountingPeriod(company_id=cid, period_start=date(2026, 10, 1), status="closed", version=1))
+
+    sugs = {s["statementId"]: s for s in await ai_suggest_matches(cid, month="2026-11")}
+    comm_sug = sugs["stmt-sup-nov-comm"]
+    assert comm_sug["payrollSettlement"]["mode"] == "salary_module_required"
+    diag = comm_sug["payrollSettlement"]["diagnosis"]
+    assert diag["targetPeriodClosed"] is True
+    assert diag["employeePaid"] is True
+    assert diag["canSupplementCurrentPeriod"] is True
+    assert "已关账" in diag["summary"]
+
+    sup = await supplement_salary_from_statement(
+        cid, "owner-1", "stmt-sup-nov-comm", "req-sup-1", employee_name="吴华"
+    )
+    assert sup["linked"] is True
+    assert sup["accrualVoucherId"]
+    assert sup["paymentVoucherId"]
+
+    # 验证 221101 在 2026-11 净额为 0（补计提贷 1000 + 发放借 1000）
+    async with session_scope() as session:
+        acc_e = await session.get(JournalEntry, sup["accrualVoucherId"])
+        pay_e = await session.get(JournalEntry, sup["paymentVoucherId"])
+        assert acc_e is not None and acc_e.status == "posted" and acc_e.period_start == date(2026, 11, 1)
+        assert pay_e is not None and pay_e.status == "posted" and pay_e.period_start == date(2026, 11, 1)
+        lines = (
+            await session.execute(
+                select(JournalLine.account_code, JournalLine.direction, JournalLine.amount).where(
+                    JournalLine.journal_entry_id.in_([sup["accrualVoucherId"], sup["paymentVoucherId"]])
+                )
+            )
+        ).all()
+        assert ("5602001", "debit", 1000) in [(c, d, float(a)) for c, d, a in lines]
+        assert ("221101", "credit", 1000) in [(c, d, float(a)) for c, d, a in lines]
+        assert ("221101", "debit", 1000) in [(c, d, float(a)) for c, d, a in lines]
+        assert ("1002", "credit", 1000) in [(c, d, float(a)) for c, d, a in lines]
+
+    # 幂等重试不重复建凭证
+    sup_again = await supplement_salary_from_statement(
+        cid, "owner-1", "stmt-sup-nov-comm", "req-sup-1-dup", employee_name="吴华"
+    )
+    assert sup_again["paymentVoucherId"] == sup["paymentVoucherId"]
+
+    # 撤销对账联动红冲两张凭证并解绑流水
+    async with session_scope() as session:
+        unmatched = await confirm_statement_match(
+            session,
+            company_id=cid,
+            user_id="owner-1",
+            statement_id="stmt-sup-nov-comm",
+            entry_ids=[],
+            request_id="req-sup-unmatch",
+            reverse_posted_bank_entries=True,
+        )
+        assert set(unmatched["handledEntryIds"]) == {sup["accrualVoucherId"], sup["paymentVoucherId"]}
+
+    async with session_scope() as session:
+        acc_e = await session.get(JournalEntry, sup["accrualVoucherId"])
+        pay_e = await session.get(JournalEntry, sup["paymentVoucherId"])
+        assert acc_e.status == "reversed"
+        assert pay_e.status == "reversed"
+
+    # 撤销后重新补提不撞 DUPLICATE_SOURCE
+    sup_retry = await supplement_salary_from_statement(
+        cid, "owner-1", "stmt-sup-nov-comm", "req-sup-2", employee_name="吴华"
+    )
+    assert sup_retry["linked"] is True
+    assert sup_retry["paymentVoucherId"] != sup["paymentVoucherId"]
+
+

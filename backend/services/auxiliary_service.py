@@ -12,8 +12,10 @@
 """
 from __future__ import annotations
 
+import calendar
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Any, Sequence
 
 from sqlalchemy import func, inspect, select, text
@@ -21,7 +23,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.chart_policy import auxiliary_kinds_for_account
 from core.errors import AccountingError
-from db.models import BankAccount, Department, Employee, JournalEntry, JournalLine, Partner, Project, RdSalaryAllocation
+from core.money import ZERO, money, money_text
+from db.models import (
+    AccountingPeriod,
+    BankAccount,
+    ChartAccount,
+    Department,
+    Employee,
+    Invoice,
+    JournalEntry,
+    JournalLine,
+    Partner,
+    Project,
+    RdSalaryAllocation,
+    Shareholder,
+)
 from db.session import session_scope
 from services.account_mapper import (
     EMPLOYEE_PAYER_PREFIX,
@@ -1054,3 +1070,461 @@ async def partner_reference_map(company_id: str) -> dict[str, str]:
             )
         ).all()
     return {str(item_id): str(name) for item_id, name in rows}
+
+
+def _period_end(period_start: date) -> date:
+    last_day = calendar.monthrange(period_start.year, period_start.month)[1]
+    return date(period_start.year, period_start.month, last_day)
+
+
+async def _inspect_partner_merge_state(
+    session: AsyncSession,
+    company_id: str,
+    source_id: str,
+) -> dict[str, Any]:
+    source = (
+        await session.execute(
+            select(Partner).where(Partner.company_id == company_id, Partner.id == source_id)
+        )
+    ).scalar_one_or_none()
+    if source is None:
+        raise AccountingError("AUXILIARY_NOT_FOUND", "辅助核算档案不存在", 404)
+
+    bound_shareholder = (
+        await session.execute(
+            select(Shareholder.name).where(
+                Shareholder.company_id == company_id,
+                Shareholder.partner_id == source_id,
+                Shareholder.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+
+    chart_names = {
+        str(code): str(name)
+        for code, name in (
+            await session.execute(
+                select(ChartAccount.code, ChartAccount.name).where(ChartAccount.company_id == company_id)
+            )
+        ).all()
+    }
+
+    posted_rows = (
+        await session.execute(
+            select(JournalEntry, JournalLine)
+            .join(JournalLine, JournalLine.journal_entry_id == JournalEntry.id)
+            .where(
+                JournalEntry.company_id == company_id,
+                JournalEntry.status.in_(POSTED_STATUSES),
+                JournalLine.company_id == company_id,
+            )
+            .order_by(JournalEntry.occurred_on, JournalEntry.id, JournalLine.line_no)
+        )
+    ).all()
+
+    net_by_account: dict[str, Decimal] = {}
+    fallback_account_names: dict[str, str] = {}
+    latest_posted_date: date | None = None
+    for entry, line in posted_rows:
+        aux = line.auxiliary if isinstance(line.auxiliary, dict) else {}
+        if str(aux.get("partner_id") or "").strip() != source_id:
+            continue
+        code = str(line.account_code or "").strip()
+        if not code:
+            continue
+        amt = money(line.amount)
+        delta = amt if line.direction == "debit" else -amt
+        net_by_account[code] = money(net_by_account.get(code, ZERO) + delta)
+        fallback_account_names.setdefault(code, str(line.account_name or code))
+        if latest_posted_date is None or entry.occurred_on > latest_posted_date:
+            latest_posted_date = entry.occurred_on
+
+    balances: list[dict[str, Any]] = []
+    has_aging_reset_warning = False
+    for code in sorted(net_by_account):
+        net = net_by_account[code]
+        if net == ZERO:
+            continue
+        direction = "debit" if net > ZERO else "credit"
+        balances.append(
+            {
+                "accountCode": code,
+                "accountName": chart_names.get(code) or fallback_account_names.get(code) or code,
+                "direction": direction,
+                "amount": money_text(abs(net)),
+            }
+        )
+        if (code.startswith("1122") and direction == "debit") or (
+            code.startswith("2202") and direction == "credit"
+        ):
+            has_aging_reset_warning = True
+
+    draft_rows = (
+        await session.execute(
+            select(JournalEntry, JournalLine)
+            .join(JournalLine, JournalLine.journal_entry_id == JournalEntry.id)
+            .where(
+                JournalEntry.company_id == company_id,
+                JournalEntry.status.in_(("draft", "pending_review")),
+                JournalLine.company_id == company_id,
+            )
+            .order_by(JournalEntry.occurred_on, JournalEntry.id, JournalLine.line_no)
+        )
+    ).all()
+
+    draft_map: dict[str, dict[str, Any]] = {}
+    for entry, line in draft_rows:
+        aux = line.auxiliary if isinstance(line.auxiliary, dict) else {}
+        if str(aux.get("partner_id") or "").strip() != source_id:
+            continue
+        if entry.id not in draft_map:
+            draft_map[entry.id] = {
+                "id": entry.id,
+                "occurredOn": entry.occurred_on.isoformat(),
+                "summary": entry.summary,
+                "status": entry.status,
+            }
+    drafts = list(draft_map.values())
+
+    open_periods = sorted(
+        (
+            await session.execute(
+                select(AccountingPeriod.period_start).where(
+                    AccountingPeriod.company_id == company_id,
+                    AccountingPeriod.status == "open",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    today = _now().date()
+    today_period = today.replace(day=1)
+    if today_period in open_periods and (latest_posted_date is None or today >= latest_posted_date):
+        default_occur_date = today
+    else:
+        eligible = [
+            p_start
+            for p_start in open_periods
+            if latest_posted_date is None or _period_end(p_start) >= latest_posted_date
+        ]
+        if eligible:
+            chosen = eligible[0]
+            default_occur_date = (
+                today
+                if chosen == today_period and (latest_posted_date is None or today >= latest_posted_date)
+                else _period_end(chosen)
+            )
+        elif open_periods:
+            default_occur_date = max(_period_end(open_periods[-1]), latest_posted_date or today)
+        else:
+            default_occur_date = max(today, latest_posted_date) if latest_posted_date else today
+
+    return {
+        "source": source,
+        "balances": balances,
+        "drafts": drafts,
+        "draft_entry_ids": list(draft_map.keys()),
+        "latest_posted_date": latest_posted_date,
+        "default_occur_date": default_occur_date,
+        "bound_shareholder_name": str(bound_shareholder) if bound_shareholder else None,
+        "aging_reset_warning": has_aging_reset_warning,
+    }
+
+
+async def preview_partner_merge(
+    company_id: str,
+    source_id: str,
+    *,
+    target_id: str | None = None,
+) -> dict[str, Any]:
+    """预览往来客商合并：待结转科目净余额、未过账草稿数、推荐结转日期及限制校验。"""
+    clean_target_id = str(target_id or "").strip() or None
+    if clean_target_id and clean_target_id == source_id:
+        raise AccountingError("PARTNER_MERGE_SAME", "不能合并到当前往来单位自身", 422)
+
+    async with session_scope() as session:
+        state = await _inspect_partner_merge_state(session, company_id, source_id)
+        target: Partner | None = None
+        if clean_target_id:
+            target = (
+                await session.execute(
+                    select(Partner).where(
+                        Partner.company_id == company_id,
+                        Partner.id == clean_target_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if target is None:
+                raise AccountingError("AUXILIARY_NOT_FOUND", "目标往来单位不存在", 404)
+            if not target.is_active:
+                raise AccountingError(
+                    "PARTNER_MERGE_TARGET_INACTIVE", "目标往来单位已停用，请先启用或选择其他往来单位", 422
+                )
+
+    return {
+        "source": _serialize(state["source"]),
+        "target": _serialize(target) if target else None,
+        "balances": state["balances"],
+        "draftCount": len(state["drafts"]),
+        "drafts": state["drafts"][:20],
+        "latestPostedDate": (
+            state["latest_posted_date"].isoformat() if state["latest_posted_date"] else None
+        ),
+        "defaultOccurDate": state["default_occur_date"].isoformat(),
+        "boundShareholderName": state["bound_shareholder_name"],
+        "agingResetWarning": state["aging_reset_warning"],
+    }
+
+
+async def merge_partner(
+    company_id: str,
+    source_id: str,
+    payload: dict[str, Any],
+    *,
+    user_id: str,
+    request_id: str = "",
+    session: AsyncSession | None = None,
+) -> dict[str, Any]:
+    """合并往来客商：生成结转凭证清零旧客商余额、可选改绑草稿，并停用旧客商。"""
+    target_id = str(payload.get("targetPartnerId") or "").strip()
+    if not target_id:
+        raise AccountingError("PARTNER_MERGE_TARGET_REQUIRED", "请选择合并到的目标往来单位", 422)
+    if target_id == source_id:
+        raise AccountingError("PARTNER_MERGE_SAME", "不能合并到当前往来单位自身", 422)
+
+    rebind_drafts = bool(payload.get("rebindDrafts", True))
+    deactivate_source = bool(payload.get("deactivateSource", True))
+    reason = str(payload.get("reason") or "").strip()
+    occur_date_raw = str(payload.get("occurDate") or "").strip()
+
+    async def _run(active_session: AsyncSession) -> dict[str, Any]:
+        from services.accounting_core_service import (
+            _parse_date,
+            _sync_projection,
+            create_entry,
+            record_audit,
+            serialize_journal,
+        )
+
+        state = await _inspect_partner_merge_state(active_session, company_id, source_id)
+        source: Partner = state["source"]
+        if state["bound_shareholder_name"]:
+            raise AccountingError(
+                "PARTNER_BOUND_TO_SHAREHOLDER",
+                f"该往来单位已绑定在册股东「{state['bound_shareholder_name']}」，请在薪酬/股东名册中调整后再合并",
+                409,
+            )
+
+        target = (
+            await active_session.execute(
+                select(Partner).where(Partner.company_id == company_id, Partner.id == target_id)
+            )
+        ).scalar_one_or_none()
+        if target is None:
+            raise AccountingError("AUXILIARY_NOT_FOUND", "目标往来单位不存在", 404)
+        if not target.is_active:
+            raise AccountingError(
+                "PARTNER_MERGE_TARGET_INACTIVE", "目标往来单位已停用，请先启用或选择其他往来单位", 422
+            )
+
+        balances: list[dict[str, Any]] = state["balances"]
+        draft_entry_ids: list[str] = state["draft_entry_ids"]
+        has_draft_work = bool(rebind_drafts and draft_entry_ids)
+        has_deactivate_work = bool(deactivate_source and source.is_active)
+        if not balances and not has_draft_work and not has_deactivate_work:
+            raise AccountingError(
+                "PARTNER_MERGE_NOOP", "该客商余额已为零且无待处理草稿或已停用，无需重复合并", 422
+            )
+
+        created_entry_payload: dict[str, Any] | None = None
+        created_entry_id: str | None = None
+        if balances:
+            if occur_date_raw:
+                try:
+                    occur_date = _parse_date(occur_date_raw)
+                except ValueError as exc:
+                    raise AccountingError("INVALID_DATE", "结转日期格式不正确", 422) from exc
+            else:
+                occur_date = state["default_occur_date"]
+
+            latest_posted_date: date | None = state["latest_posted_date"]
+            if latest_posted_date is not None and occur_date < latest_posted_date:
+                raise AccountingError(
+                    "MERGE_DATE_BEFORE_LATEST_POSTED",
+                    f"结转日期不能早于该客商最晚已过账凭证日期（{latest_posted_date.isoformat()}）",
+                    422,
+                )
+
+            debit_lines: list[dict[str, Any]] = []
+            credit_lines: list[dict[str, Any]] = []
+            total_amount = ZERO
+            for item in balances:
+                code = item["accountCode"]
+                if "partner" not in auxiliary_kinds_for_account(code):
+                    raise AccountingError(
+                        "PARTNER_MERGE_UNSUPPORTED_ACCOUNT",
+                        f"科目 {code}（{item['accountName']}）不支持往来客商辅助核算，无法自动结转",
+                        422,
+                    )
+                amt = money(item["amount"])
+                total_amount = money(total_amount + amt)
+                amt_text = money_text(amt)
+                target_line = {
+                    "accountCode": code,
+                    "accountName": item["accountName"],
+                    "amount": amt_text,
+                    "auxiliary": {"partner_id": target.id},
+                }
+                source_line = {
+                    "accountCode": code,
+                    "accountName": item["accountName"],
+                    "amount": amt_text,
+                    "auxiliary": {"partner_id": source.id},
+                }
+                if item["direction"] == "debit":
+                    debit_lines.append(target_line)
+                    credit_lines.append(source_line)
+                else:
+                    debit_lines.append(source_line)
+                    credit_lines.append(target_line)
+
+            was_inactive = not source.is_active
+            if was_inactive:
+                # 兼容已停用但仍有历史余额的客商：允许在本事务内临时启用以完成结转分录，结束后再保持停用。
+                source.is_active = True
+                await active_session.flush()
+
+            title = f"客商合并结转：{source.name} → {target.name}"
+            if reason:
+                title = f"{title}（{reason}）"
+            entry = await create_entry(
+                active_session,
+                {
+                    "direction": "expense",
+                    "payer": "",
+                    "amount": money_text(total_amount),
+                    "title": title,
+                    "category": "往来客商合并结转",
+                    "occurDate": occur_date.isoformat(),
+                    "sourceType": "reclassification",
+                    "entryType": "standard",
+                    "reclassification": {
+                        "kind": "partner_merge",
+                        "sourcePartnerId": source.id,
+                        "sourcePartnerName": source.name,
+                        "targetPartnerId": target.id,
+                        "targetPartnerName": target.name,
+                        "reason": reason,
+                    },
+                    "voucherLines": {
+                        "debit": debit_lines,
+                        "credit": credit_lines,
+                    },
+                },
+                company_id=company_id,
+                user_id=user_id,
+                request_id=request_id or f"partner-merge-{source.id}-{target.id}",
+                confirm=True,
+            )
+            created_entry_id = entry.id
+            created_entry_payload = await serialize_journal(active_session, entry)
+            if was_inactive and not deactivate_source:
+                source.is_active = False
+
+        rebound_draft_count = 0
+        rebound_invoice_count = 0
+        if rebind_drafts and draft_entry_ids:
+            draft_entries = (
+                await active_session.execute(
+                    select(JournalEntry).where(
+                        JournalEntry.company_id == company_id,
+                        JournalEntry.id.in_(draft_entry_ids),
+                    )
+                )
+            ).scalars().all()
+            draft_lines = (
+                await active_session.execute(
+                    select(JournalLine).where(
+                        JournalLine.company_id == company_id,
+                        JournalLine.journal_entry_id.in_(draft_entry_ids),
+                    )
+                )
+            ).scalars().all()
+            touched_entry_ids: set[str] = set()
+            for line in draft_lines:
+                current = dict(line.auxiliary or {})
+                if str(current.get("partner_id") or "").strip() != source_id:
+                    continue
+                current["partner_id"] = target.id
+                current["partner_name"] = target.name
+                line.auxiliary = current
+                touched_entry_ids.add(line.journal_entry_id)
+
+            now_ts = _now()
+            for draft_entry in draft_entries:
+                if draft_entry.id not in touched_entry_ids:
+                    continue
+                draft_entry.version += 1
+                draft_entry.updated_at = now_ts
+                await active_session.flush()
+                await _sync_projection(active_session, draft_entry)
+                rebound_draft_count += 1
+
+            invoices = (
+                await active_session.execute(
+                    select(Invoice).where(
+                        Invoice.company_id == company_id,
+                        Invoice.partner_id == source_id,
+                    )
+                )
+            ).scalars().all()
+            draft_id_set = set(draft_entry_ids)
+            for inv in invoices:
+                if inv.entry_id is None or inv.entry_id in draft_id_set:
+                    inv.partner_id = target.id
+                    inv.updated_at = now_ts
+                    rebound_invoice_count += 1
+
+        if deactivate_source:
+            source.is_active = False
+            source.updated_at = _now()
+        elif not source.is_active:
+            source.updated_at = _now()
+        await active_session.flush()
+
+        await record_audit(
+            active_session,
+            company_id=company_id,
+            user_id=user_id,
+            action="merge_partner",
+            entity_type="auxiliary_partner",
+            entity_id=source.id,
+            request_id=request_id or f"partner-merge-{source.id}",
+            after={
+                "sourceId": source.id,
+                "sourceName": source.name,
+                "targetId": target.id,
+                "targetName": target.name,
+                "voucherId": created_entry_id,
+                "balances": balances,
+                "reboundDrafts": rebound_draft_count,
+                "reboundInvoices": rebound_invoice_count,
+                "deactivated": bool(deactivate_source),
+            },
+        )
+        return {
+            "ok": True,
+            "source": _serialize(source),
+            "target": _serialize(target),
+            "entry": created_entry_payload,
+            "transferredBalances": balances,
+            "reboundDraftCount": rebound_draft_count,
+            "reboundInvoiceCount": rebound_invoice_count,
+            "deactivated": bool(deactivate_source),
+        }
+
+    if session is not None:
+        return await _run(session)
+    async with session_scope() as scoped_session:
+        return await _run(scoped_session)

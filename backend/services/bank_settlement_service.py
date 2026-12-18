@@ -445,7 +445,7 @@ async def confirm_statement_match(
                     continue
                 meta = bank_entry.metadata_json or {}
                 src = str(meta.get("source") or meta.get("sourceType") or "")
-                if src not in {"bank_import", "opening_payroll_settlement"}:
+                if src not in {"bank_import", "opening_payroll_settlement", "salary_supplement_pay"}:
                     continue
                 if bank_entry.status in {"draft", "pending_review"}:
                     await _delete_draft_entry(
@@ -459,6 +459,30 @@ async def confirm_statement_match(
                         reason="对账撤销原入账凭证",
                     )
                     handled_ids.append(eid)
+                if src == "salary_supplement_pay":
+                    linked_acc_id = str(meta.get("linkedAccrualVoucherId") or "").strip()
+                    if linked_acc_id and linked_acc_id not in handled_ids:
+                        acc_entry = await session.get(JournalEntry, linked_acc_id)
+                        if acc_entry and acc_entry.company_id == company_id:
+                            if acc_entry.status in {"draft", "pending_review"}:
+                                await _delete_draft_entry(
+                                    session,
+                                    linked_acc_id,
+                                    company_id=company_id,
+                                    user_id=user_id,
+                                    request_id=f"{request_id}:del-sup-acc:{linked_acc_id}",
+                                )
+                                handled_ids.append(linked_acc_id)
+                            elif acc_entry.status == "posted":
+                                await reverse_journal(
+                                    session,
+                                    linked_acc_id,
+                                    company_id=company_id,
+                                    user_id=user_id,
+                                    request_id=f"{request_id}:rev-sup-acc:{linked_acc_id}",
+                                    reason="对账撤销同步冲销配套补提薪酬凭证",
+                                )
+                                handled_ids.append(linked_acc_id)
         await session.flush()
         return {"status": "unmatched", "entryId": None, "entryIds": existing, "handledEntryIds": handled_ids}
 

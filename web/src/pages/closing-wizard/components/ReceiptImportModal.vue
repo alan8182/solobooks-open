@@ -13,6 +13,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import {
+  buildReceiptUploadBatches,
   confirmReceiptImport,
   previewReceiptFiles,
   type ReceiptConfirmItem,
@@ -34,6 +35,13 @@ const message = useMessage()
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const uploading = ref(false)
 const confirming = ref(false)
+const uploadSessionId = ref(0)
+const uploadProgress = ref({
+  doneFiles: 0,
+  totalFiles: 0,
+  currentBatch: 0,
+  totalBatches: 0,
+})
 
 interface EditableReceiptRow extends ReceiptPreviewItem {
   selected: boolean
@@ -54,9 +62,11 @@ watch(
   () => props.show,
   (visible) => {
     if (!visible) {
+      uploadSessionId.value += 1
       rows.value = []
       uploading.value = false
       confirming.value = false
+      uploadProgress.value = { doneFiles: 0, totalFiles: 0, currentBatch: 0, totalBatches: 0 }
     }
   },
 )
@@ -68,30 +78,133 @@ const vatRejectedCount = computed(
 const selectedRows = computed(() => rows.value.filter((r) => !r.rejected && r.selected))
 
 function openFilePicker() {
+  if (uploading.value || confirming.value) return
   fileInputRef.value?.click()
+}
+
+function normalizeDupText(value: string): string {
+  return String(value || '')
+    .replace(/[\s（）()\-_—·.,，。]+/g, '')
+    .toLowerCase()
+}
+
+function parsePositiveAmount(val: string | number | undefined): number {
+  const num = Number(String(val ?? '').replace(/,/g, '').trim())
+  return Number.isFinite(num) && num > 0 ? num : 0
+}
+
+function buildDupSets(list: EditableReceiptRow[]) {
+  const receiptKeys = new Set<string>()
+  const businessKeys = new Set<string>()
+  for (const r of list) {
+    if (r.rejected) continue
+    const rCode = String(r.receiptCode || '').trim()
+    const rNo = String(r.receiptNumber || '').trim()
+    const rKey = rCode && rNo ? `${rCode}:${rNo}` : rNo
+    if (rKey) receiptKeys.add(rKey)
+    const amt = parsePositiveAmount(r.amount)
+    const occurDate = String(r.occurDate || '').trim()
+    const payee = normalizeDupText(r.payeeName || '')
+    if (occurDate && payee && amt > 0) {
+      businessKeys.add(`${occurDate}:${payee}:${amt.toFixed(2)}`)
+    }
+  }
+  return { receiptKeys, businessKeys }
 }
 
 async function handleFilesSelected(fileList: FileList | File[]) {
   const files = Array.from(fileList || [])
   if (files.length === 0) return
+  if (files.length > 50) {
+    message.warning('单次最多选择 50 份文件，请分批上传')
+    if (fileInputRef.value) fileInputRef.value.value = ''
+    return
+  }
+
+  const batches = buildReceiptUploadBatches(files)
+  const sessionId = uploadSessionId.value
   uploading.value = true
+  uploadProgress.value = {
+    doneFiles: 0,
+    totalFiles: files.length,
+    currentBatch: 0,
+    totalBatches: batches.length,
+  }
+
+  let totalValid = 0
+  let totalVatRejected = 0
+  let hadError = false
+
   try {
-    const res = await previewReceiptFiles(files)
-    const nextRows: EditableReceiptRow[] = (res.items || []).map((item) => ({
-      ...item,
-      selected: !item.rejected && !item.isDuplicate,
-      remark: '',
-    }))
-    rows.value = [...rows.value, ...nextRows]
-    if (res.vatRejectedCount > 0) {
-      message.warning(`已拦截 ${res.vatRejectedCount} 张增值税发票，请使用上方「导入发票」批量导入税局 Excel`)
-    } else if (res.validCount > 0) {
-      message.success(`识别完成：${res.validCount} 份有效凭证，请核对后确认导入`)
+    for (let i = 0; i < batches.length; i += 1) {
+      if (sessionId !== uploadSessionId.value) return
+      const batch = batches[i]
+      uploadProgress.value.currentBatch = i + 1
+      try {
+        const res = await previewReceiptFiles(batch)
+        if (sessionId !== uploadSessionId.value) return
+
+        const { receiptKeys, businessKeys } = buildDupSets(rows.value)
+        const nextRows: EditableReceiptRow[] = (res.items || []).map((item) => {
+          let isDuplicate = Boolean(item.isDuplicate)
+          let duplicateType = item.duplicateType || ''
+          const warnings = [...(item.warnings || [])]
+          const amt = parsePositiveAmount(item.amount)
+
+          if (!item.rejected) {
+            const rCode = String(item.receiptCode || '').trim()
+            const rNo = String(item.receiptNumber || '').trim()
+            const rKey = rCode && rNo ? `${rCode}:${rNo}` : rNo
+            const occurDate = String(item.occurDate || '').trim()
+            const payee = normalizeDupText(item.payeeName || '')
+            const bKey = occurDate && payee && amt > 0 ? `${occurDate}:${payee}:${amt.toFixed(2)}` : ''
+
+            if (!isDuplicate && ((rKey && receiptKeys.has(rKey)) || (bKey && businessKeys.has(bKey)))) {
+              isDuplicate = true
+              duplicateType = 'batch'
+              warnings.push('本次上传列表中已存在同号或同日期金额的重复凭证，请核对是否重复')
+            }
+            if (rKey) receiptKeys.add(rKey)
+            if (bKey) businessKeys.add(bKey)
+          }
+
+          return {
+            ...item,
+            isDuplicate,
+            duplicateType,
+            warnings,
+            selected: !item.rejected && !isDuplicate && !item.closedPeriodBlocked && amt > 0,
+            remark: '',
+          }
+        })
+
+        rows.value = [...rows.value, ...nextRows]
+        totalValid += Number(res.validCount || 0)
+        totalVatRejected += Number(res.vatRejectedCount || 0)
+      } catch (err) {
+        if (sessionId !== uploadSessionId.value) return
+        hadError = true
+        message.error(accountingErrorText(err, '凭证识别失败，请稍后重试'))
+      } finally {
+        if (sessionId === uploadSessionId.value) {
+          uploadProgress.value.doneFiles += batch.length
+        }
+      }
     }
-  } catch (err) {
-    message.error(accountingErrorText(err, '凭证识别失败，请稍后重试'))
+
+    if (sessionId !== uploadSessionId.value) return
+    if (totalVatRejected > 0) {
+      message.warning(`已拦截 ${totalVatRejected} 张增值税发票，请使用上方「导入发票」批量导入税局 Excel`)
+    } else if (totalValid > 0 && !hadError) {
+      message.success(`识别完成：${totalValid} 份有效凭证，请核对后确认导入`)
+    } else if (totalValid > 0) {
+      message.info(`部分识别完成：${totalValid} 份有效凭证，请核对后确认导入`)
+    }
   } finally {
-    uploading.value = false
+    if (sessionId === uploadSessionId.value) {
+      uploading.value = false
+      uploadProgress.value = { doneFiles: 0, totalFiles: 0, currentBatch: 0, totalBatches: 0 }
+    }
     if (fileInputRef.value) fileInputRef.value.value = ''
   }
 }
@@ -105,6 +218,7 @@ function onInputChange(event: Event) {
 
 function onDrop(event: DragEvent) {
   event.preventDefault()
+  if (uploading.value) return
   const files = event.dataTransfer?.files
   if (files && files.length > 0) {
     void handleFilesSelected(files)
@@ -115,6 +229,14 @@ function onDocumentKindChange(row: EditableReceiptRow, val: ReceiptDocumentKind)
   row.documentKind = val
   row.citDeductible = val !== 'informal_receipt'
   row.billingStatus = val === 'informal_receipt' ? 'no_invoice' : 'has_receipt'
+}
+
+function onOccurDateChange(row: EditableReceiptRow, val: string) {
+  row.occurDate = val
+  row.closedPeriodBlocked = false
+  row.closedPeriodBlockReason = ''
+  row.isClosedPeriod = false
+  row.crossYear = false
 }
 
 function removeRow(idx: number) {
@@ -162,10 +284,22 @@ async function handleConfirm() {
   try {
     const res = await confirmReceiptImport(payload)
     if (res.imported > 0) {
-      const backfillNote =
-        res.backfilledCount && res.backfilledCount > 0
-          ? `（其中 ${res.backfilledCount} 笔早于启用/期初日，已自动补记入当前开放期）`
-          : ''
+      const notes: string[] = []
+      if (res.backfilledCount && res.backfilledCount > 0) {
+        notes.push(`其中 ${res.backfilledCount} 笔早于启用/期初日，已自动补记入当前开放期`)
+      }
+      if (res.closedPeriodBackfilledCount && res.closedPeriodBackfilledCount > 0) {
+        const from =
+          res.closedPeriodFromMonths && res.closedPeriodFromMonths.length > 0
+            ? res.closedPeriodFromMonths.join('、')
+            : '已关账期间'
+        const to =
+          res.closedPeriodToMonths && res.closedPeriodToMonths.length > 0
+            ? res.closedPeriodToMonths.join('、')
+            : '当前开放期'
+        notes.push(`其中 ${res.closedPeriodBackfilledCount} 笔原属已关账期间 ${from}，已补记入 ${to} 并保留原单据日期`)
+      }
+      const backfillNote = notes.length > 0 ? `（${notes.join('；')}）` : ''
       message.success(`成功导入 ${res.imported} 笔其他入账凭证，已加入第二步待核对单据${backfillNote}`)
       emit('imported', res.imported)
       emit('update:show', false)
@@ -194,7 +328,7 @@ async function handleConfirm() {
       ref="fileInputRef"
       type="file"
       multiple
-      accept=".pdf,.png,.jpg,.jpeg,.webp,.heic,.heif"
+      accept=".pdf,.zip,.png,.jpg,.jpeg,.webp,.heic,.heif"
       style="display: none"
       @change="onInputChange"
     />
@@ -213,20 +347,45 @@ async function handleConfirm() {
       已自动拦截 {{ vatRejectedCount }} 张增值税发票：此处仅支持非税票据、境外账单、收据等其他入账凭证，增值税发票请返回「1. 导入发票」批量上传税局 Excel。
     </NAlert>
 
-    <NSpin :show="uploading" description="正在识别凭证内容，请稍候…">
-      <div
-        v-if="rows.length === 0"
-        class="receipt-dropzone"
-        @click="openFilePicker"
-        @dragover.prevent
-        @drop="onDrop"
-      >
+    <div
+      v-if="rows.length === 0"
+      class="receipt-dropzone"
+      :class="{ 'is-uploading': uploading }"
+      :aria-busy="uploading"
+      @click="openFilePicker"
+      @dragover.prevent
+      @drop="onDrop"
+    >
+      <template v-if="uploading">
+        <div class="receipt-dropzone-loading">
+          <NSpin size="medium" />
+        </div>
+        <div class="receipt-dropzone-title">正在识别凭证内容，请稍候…</div>
+        <div class="receipt-dropzone-sub">
+          <template v-if="uploadProgress.totalBatches > 1">
+            正在识别第 {{ uploadProgress.currentBatch }} / {{ uploadProgress.totalBatches }} 批（共 {{ uploadProgress.totalFiles }} 份文件），多页 PDF 将自动逐页拆分
+          </template>
+          <template v-else>
+            正在上传并解析文件，识别完成后将自动进入核对列表
+          </template>
+        </div>
+      </template>
+      <template v-else>
         <i class="ri-file-upload-line receipt-dropzone-icon" aria-hidden="true" />
         <div class="receipt-dropzone-title">点击选择或拖拽凭证图片 / PDF 到此处</div>
-        <div class="receipt-dropzone-sub">支持 PDF、PNG、JPG、WEBP、HEIC，单文件不超过 20MB，最多 20 份</div>
-      </div>
+        <div class="receipt-dropzone-sub">支持多选图片、多页 PDF（自动逐页拆分）或 ZIP 压缩包；单文件不超过 20MB（ZIP 不超过 50MB）</div>
+      </template>
+    </div>
 
-      <div v-else class="receipt-list">
+    <div v-else class="receipt-list-wrap">
+      <div v-if="uploading" class="receipt-list-loading" role="status">
+        <NSpin size="small" />
+        <span v-if="uploadProgress.totalFiles > 0">
+          正在识别新添加的凭证内容（已处理 {{ uploadProgress.doneFiles }} / {{ uploadProgress.totalFiles }} 份文件），请稍候…
+        </span>
+        <span v-else>正在识别新添加的凭证内容，请稍候…</span>
+      </div>
+      <div class="receipt-list">
         <div
           v-for="(row, idx) in rows"
           :key="`${row.fileName}-${idx}`"
@@ -238,8 +397,20 @@ async function handleConfirm() {
               <NCheckbox
                 v-if="!row.rejected"
                 v-model:checked="row.selected"
+                :disabled="Boolean(row.closedPeriodBlocked)"
               />
-              <span class="receipt-filename">{{ row.fileName }}</span>
+              <span class="receipt-filename">{{ row.sourceFileName || row.fileName }}</span>
+              <NTag
+                v-if="row.pageNumber && row.pageCount && row.pageCount > 1"
+                size="small"
+                type="info"
+                :bordered="false"
+              >
+                第 {{ row.pageNumber }}/{{ row.pageCount }} 页
+              </NTag>
+              <NTag v-if="row.sourceArchiveName" size="small" :bordered="false">
+                {{ row.sourceArchiveName }}
+              </NTag>
               <NTag v-if="row.rejected" size="small" type="error" :bordered="false">
                 已拦截
               </NTag>
@@ -251,8 +422,17 @@ async function handleConfirm() {
                 >
                   {{ row.citDeductible ? '合规扣除凭证' : '无合规票据（汇算调增）' }}
                 </NTag>
+                <NTag v-if="parsePositiveAmount(row.amount) <= 0" size="small" type="warning" :bordered="false">
+                  未识别金额
+                </NTag>
                 <NTag v-if="row.isPreOpening" size="small" type="warning" :bordered="false">
                   早于启用/期初日 · 将补记当期
+                </NTag>
+                <NTag v-if="row.closedPeriodBlocked" size="small" type="error" :bordered="false">
+                  {{ row.crossYear ? '跨年不可补记' : '无可用开放期' }}
+                </NTag>
+                <NTag v-else-if="row.isClosedPeriod" size="small" type="warning" :bordered="false">
+                  已关账 · 将补记至 {{ row.backfillTargetPeriod }}
                 </NTag>
                 <NTag v-if="row.isDuplicate" size="small" type="warning" :bordered="false">
                   疑似重复
@@ -297,7 +477,12 @@ async function handleConfirm() {
               </label>
               <label class="receipt-field">
                 <span>日期</span>
-                <NInput v-model:value="row.occurDate" size="small" placeholder="YYYY-MM-DD" />
+                <NInput
+                  :value="row.occurDate"
+                  size="small"
+                  placeholder="YYYY-MM-DD"
+                  @update:value="(v) => onOccurDateChange(row, v)"
+                />
               </label>
               <label class="receipt-field">
                 <span>票据号码（选填）</span>
@@ -311,7 +496,7 @@ async function handleConfirm() {
           </template>
         </div>
       </div>
-    </NSpin>
+    </div>
 
     <template #footer>
       <div class="receipt-modal-footer">
@@ -325,6 +510,7 @@ async function handleConfirm() {
           >
             继续添加文件
           </NButton>
+          <span v-if="rows.length > 0" class="receipt-total-count">共 {{ rows.length }} 条</span>
         </div>
         <div class="receipt-modal-footer-right">
           <NButton size="small" :disabled="confirming" @click="emit('update:show', false)">
@@ -357,6 +543,34 @@ async function handleConfirm() {
 .receipt-dropzone:hover {
   border-color: var(--n-primary-color, #18a058);
   background-color: rgba(24, 160, 88, 0.03);
+}
+.receipt-dropzone.is-uploading,
+.receipt-dropzone.is-uploading:hover {
+  border-color: var(--n-border-color, #d9d9d9);
+  background-color: var(--solo-bg-soft, #f1f4f8);
+  cursor: progress;
+}
+.receipt-dropzone-loading {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+.receipt-list-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.receipt-list-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--solo-border-light, #edf0f4);
+  border-radius: var(--solo-radius, 8px);
+  background-color: var(--solo-bg-soft, #f1f4f8);
+  color: var(--solo-text-secondary, #586474);
+  font-size: 13px;
 }
 .receipt-dropzone-icon {
   font-size: 32px;
@@ -450,6 +664,15 @@ async function handleConfirm() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.receipt-modal-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.receipt-total-count {
+  font-size: 12px;
+  color: var(--solo-text-secondary);
 }
 .receipt-modal-footer-right {
   display: flex;

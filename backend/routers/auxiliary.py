@@ -9,20 +9,85 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Header, Query, Request
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.session import get_db_session
 from deps.auth import AuthContext, require_auth, require_write_role
+from services.accounting_core_service import get_idempotent_response, save_idempotent_response
 from services.auxiliary_service import (
     create_master,
     deactivate_master,
     delete_master,
     list_master,
+    merge_partner,
+    preview_partner_merge,
     resolve_auxiliary_options,
     update_master,
 )
 
 router = APIRouter(prefix="/api", tags=["auxiliary"], dependencies=[Depends(require_auth)])
+
+
+class PartnerMergeRequest(BaseModel):
+    targetPartnerId: str
+    occurDate: str | None = None
+    reason: str = ""
+    rebindDrafts: bool = True
+    deactivateSource: bool = True
+
+
+@router.get("/partners/{item_id}/merge-preview", summary="辅助核算-往来单位合并预览")
+async def preview_partner_merge_route(
+    item_id: str,
+    target_partner_id: str | None = Query(None, alias="targetPartnerId"),
+    ctx: AuthContext = Depends(require_auth),
+) -> dict[str, Any]:
+    return await preview_partner_merge(ctx.company_id, item_id, target_id=target_partner_id)
+
+
+@router.post("/partners/{item_id}/merge", summary="辅助核算-往来单位合并结转")
+async def merge_partner_route(
+    item_id: str,
+    body: PartnerMergeRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_write_role),
+    session: AsyncSession = Depends(get_db_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    payload = body.model_dump()
+    operation = f"merge_partner:{item_id}"
+    cached = await get_idempotent_response(
+        session,
+        company_id=ctx.company_id,
+        key=idempotency_key,
+        operation=operation,
+        payload=payload,
+    )
+    if cached is not None:
+        return cached
+    req_id = request.headers.get("X-Request-ID") or str(uuid4())
+    response = await merge_partner(
+        ctx.company_id,
+        item_id,
+        payload,
+        user_id=ctx.user_id,
+        request_id=req_id,
+        session=session,
+    )
+    await save_idempotent_response(
+        session,
+        company_id=ctx.company_id,
+        key=idempotency_key,
+        operation=operation,
+        payload=payload,
+        status=200,
+        response=response,
+    )
+    return response
 
 # kind → 路由前缀；与 auxiliary_service.KINDS 保持一致
 _ROUTES = (

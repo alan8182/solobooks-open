@@ -101,7 +101,8 @@ import {
   NTag,
   useMessage,
 } from 'naive-ui'
-import { saveWorkpaperImage } from '@/utils/workpaperImage'
+import { saveWorkpaperPdf } from '@/utils/workpaperImage'
+import type { OpeningBaselineExportFormat } from '@/utils/openingView'
 
 const props = withDefaults(
   defineProps<{
@@ -112,6 +113,11 @@ const props = withDefaults(
     aiLoading?: boolean
     companyName?: string
     voucherNo?: string
+    exportRequired?: boolean
+    exportedFormat?: OpeningBaselineExportFormat | null
+    showLockAction?: boolean
+    lockActionLabel?: string
+    lockActionLoading?: boolean
   }>(),
   {
     isBoss: false,
@@ -119,17 +125,26 @@ const props = withDefaults(
     aiLoading: false,
     companyName: '',
     voucherNo: '',
+    exportRequired: false,
+    exportedFormat: null,
+    showLockAction: false,
+    lockActionLabel: '下一步：确认并锁定期初',
+    lockActionLoading: false,
   },
 )
 
 const emit = defineEmits<{
   (e: 'update:show', value: boolean): void
+  (e: 'exported', format: OpeningBaselineExportFormat): void
+  (e: 'proceed-lock'): void
 }>()
 
 const router = useRouter()
 const message = useMessage()
 const workpaperRef = ref<HTMLElement | null>(null)
-const exportingImage = ref(false)
+const exportingPdf = ref(false)
+
+const exportSatisfied = computed(() => !props.exportRequired || Boolean(props.exportedFormat))
 
 const visible = computed({
   get: () => props.show,
@@ -212,19 +227,24 @@ function handleNavigate(item: OpeningHealthBaselineItem) {
   void router.push(target)
 }
 
-async function handleExportImage() {
-  if (!workpaperRef.value || !props.baseline || exportingImage.value) return
-  exportingImage.value = true
+function buildExportSerial(): string {
+  if (!props.baseline) return ''
+  const periodPart = (props.baseline.startPeriod || String(props.baseline.fiscalYear)).replace(/[^0-9A-Za-z-]/g, '')
+  const genPart = props.baseline.generation > 1 ? `_g${props.baseline.generation}` : ''
+  return `${periodPart}${genPart}`
+}
+
+async function handleExportPdf() {
+  if (!workpaperRef.value || !props.baseline || exportingPdf.value) return
+  exportingPdf.value = true
   try {
-    const periodPart = (props.baseline.startPeriod || String(props.baseline.fiscalYear)).replace(/[^0-9A-Za-z-]/g, '')
-    const genPart = props.baseline.generation > 1 ? `_g${props.baseline.generation}` : ''
-    const serial = `${periodPart}${genPart}`
-    await saveWorkpaperImage(workpaperRef.value, serial, 2, 'SoloBooks期初健康基线')
-    message.success('已保存期初健康基线底稿图片')
+    await saveWorkpaperPdf(workpaperRef.value, buildExportSerial(), 2, 'SoloBooks期初健康基线')
+    emit('exported', 'pdf')
+    message.success('已导出期初余额排查底稿 PDF')
   } catch {
-    message.error('保存底稿图片失败，请稍后重试')
+    message.error('导出底稿 PDF 失败，请稍后重试')
   } finally {
-    exportingImage.value = false
+    exportingPdf.value = false
   }
 }
 </script>
@@ -255,17 +275,6 @@ async function handleExportImage() {
               第 {{ baseline.generation }} 版
             </span>
           </div>
-          <NButton
-            v-if="baseline"
-            size="small"
-            secondary
-            type="primary"
-            :loading="exportingImage"
-            @click="handleExportImage"
-          >
-            <template #icon><i class="ri-image-download-line" /></template>
-            保存为图片
-          </NButton>
         </div>
       </template>
 
@@ -462,7 +471,7 @@ async function handleExportImage() {
               <span class="section-sub">基于客商明细识别串户、错挂与潜藏风险 · 不改动确定性评分</span>
             </div>
 
-            <div v-if="aiLoading && !baseline.aiReview" class="ai-loading-card">
+            <div v-if="aiLoading && !baseline.aiReview" data-export-exclude="true" class="ai-loading-card">
               <NSpin size="small" />
               <span>正在结合客商明细与行业习惯进行语义深度复核...</span>
             </div>
@@ -598,6 +607,47 @@ async function handleExportImage() {
           <span>{{ isPreview ? '当前为锁账前实时预览，确认锁定期初后将随期初凭证永久留痕归档' : '本底稿随期初凭证永久留痕归档，可随时回溯对照' }}</span>
         </div>
       </div>
+
+      <template v-if="baseline" #footer>
+        <div class="drawer-lock-footer">
+          <div
+            v-if="isPreview && showLockAction"
+            class="drawer-lock-status"
+            :class="{ 'is-blocked': !exportSatisfied, 'is-done': Boolean(exportedFormat) }"
+          >
+            <i
+              :class="!exportSatisfied ? 'ri-lock-line' : (exportedFormat ? 'ri-checkbox-circle-line' : 'ri-shield-check-line')"
+              aria-hidden="true"
+            />
+            <span v-if="!exportSatisfied">请先导出 PDF 底稿后锁定期初</span>
+            <span v-else-if="exportedFormat">已导出 PDF 底稿，可锁定期初</span>
+            <span v-else>无重点阻断项，可直接锁定期初</span>
+          </div>
+          <span v-else class="drawer-lock-status">支持导出 PDF 底稿留档</span>
+          <div class="drawer-footer-actions">
+            <NButton
+              size="small"
+              :type="!exportSatisfied || !(isPreview && showLockAction) ? 'primary' : 'default'"
+              :secondary="exportSatisfied && isPreview && showLockAction"
+              :loading="exportingPdf"
+              @click="handleExportPdf"
+            >
+              <template #icon><i class="ri-file-pdf-2-line" /></template>
+              导出 PDF
+            </NButton>
+            <NButton
+              v-if="isPreview && showLockAction"
+              :type="exportSatisfied ? 'primary' : 'default'"
+              size="small"
+              :disabled="!exportSatisfied || exportingPdf"
+              :loading="lockActionLoading"
+              @click="emit('proceed-lock')"
+            >
+              {{ lockActionLabel }}
+            </NButton>
+          </div>
+        </div>
+      </template>
     </NDrawerContent>
   </NDrawer>
 </template>
@@ -610,6 +660,40 @@ async function handleExportImage() {
   gap: 12px;
   width: 100%;
   padding-right: 8px;
+}
+
+.drawer-lock-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.drawer-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.drawer-lock-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--solo-text-secondary);
+}
+
+.drawer-lock-status.is-blocked {
+  color: var(--solo-warning);
+  font-weight: 500;
+}
+
+.drawer-lock-status.is-done {
+  color: var(--solo-income);
+  font-weight: 500;
 }
 
 .drawer-header-left {

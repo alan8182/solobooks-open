@@ -51,10 +51,17 @@ import {
   formatMatchAccountLabel,
   formatMatchCategoryBasis,
   formatMatchExplanation,
+  formatMatchedEntryChipLabel,
   categoryPlainHint,
   parseBankStatementDisplay,
   openingPayrollActionLabel,
   displayEntryTitle,
+  isReceiptImportEntry,
+  isVatInvoiceEntry,
+  receiptKindTagLabel,
+  step1DocumentTypeBadge,
+  formatOffsetSuggestionNotice,
+  formatPreviewWarningMessage,
 } from '@/utils/closingWizard'
 import {
   buildClosingImportChecklist,
@@ -357,7 +364,7 @@ const monthStatements = computed(() =>
   filterStatementsInMonth(rawStatements.value, targetMonth.value)
 )
 const monthInvoices = computed(() =>
-  invoicesList.value.filter(inv => inv.date?.startsWith(targetMonth.value))
+  invoicesList.value.filter(inv => (inv.period || String(inv.date || '').slice(0, 7)) === targetMonth.value)
 )
 const isZeroRecordMonth = computed(() =>
   monthEntries.value.length === 0 &&
@@ -656,7 +663,12 @@ const {
   askAiStmt,
   askAiPrompt,
   askAiCandidateLines,
+  askAiMode,
+  askAiStatementIds,
+  triageTargetStatements,
   openAskAi,
+  openReconciliationTriage,
+  handleTriageBundleResolved,
   handleAskAiAccept,
   openManualClassify,
   openPairCategoryDialog,
@@ -667,7 +679,14 @@ const {
   saveEditVoucher,
   refreshManualAiSuggestion,
   handleManualCategoryChange,
+  handleManualPartnerChange,
   handleManualClassify,
+  manualPartnerPreview,
+  manualPartnerPreviewLoading,
+  manualPartnerNotesOpen,
+  manualPartnerSelectOptions,
+  isManualPartnerCategory,
+  formatBankManualBalanceSummary,
   statementTierFilter,
   selectedStatementIds,
   rememberRuleOnConfirm,
@@ -676,8 +695,12 @@ const {
   undoLastConfirmed,
   dismissLastConfirmed,
   getPayrollSettlement,
+  payrollDiagnosisOf,
+  payrollHistoricalOpeningOf,
   advancePayableOf,
   advancePayableSourceText,
+  receivableSettlementOf,
+  handleReceivableAsNewIncome,
   invoiceReimbursementOf,
   statementPlatformFeeHintOf,
   fallbackMatchedEntriesOf,
@@ -699,10 +722,13 @@ const {
   handleBatchConfirmRules,
   quickSubmittingId,
   handlePayrollSettlementAction,
+  handlePayrollSupplementAction,
+  handleHistoricalOpeningPayrollAction,
   handleAcceptSuggested,
   handleQuickSelectCategory,
   findMatchingInvoiceForStatement,
   findStatementCandidateForEntry,
+  sameCounterpartyStatementsOf,
   statementCandidateText,
   handleEntryPaid,
   beginDisposition,
@@ -739,6 +765,7 @@ const {
   redOffsetInvoicePairs,
   isRedInvoiceEntry,
   bankMatchedPendingEntriesCount,
+  inTransitPlatformBills,
   entryIsOutflow,
   confirmedExceptionEntries,
   unreimbursedAdvanceEntries,
@@ -759,10 +786,16 @@ const {
   loadPriorPaymentCandidates,
   priorPaidSuggestionOf,
   dispositionOffsetAccount,
+  dispositionOffsetPartner,
   prepaidOffsetSuggestionOf,
   prepaidOffsetOptionsFor,
+  advanceOffsetSuggestionOf,
+  advanceOffsetOptionsFor,
+  advanceOffsetPartnerOptionsFor,
   setDispositionOffsetAccount,
+  setDispositionOffsetPartner,
   beginPrepaidOffset,
+  beginAdvanceOffset,
   priorPaidListFor,
   priorPaidCandidateTitle,
   linkToPriorPayment,
@@ -798,19 +831,19 @@ const {
 // 供单测断言全量常见分类清单
 void CATEGORY_OPTIONS
 
-const editVoucherAiOpen = ref(false)
+const editVoucherAiOpen = ref(true)
 const editVoucherTitleOpen = ref(false)
 watch(showEditVoucherDialog, (open) => {
   if (open) {
-    editVoucherAiOpen.value = false
+    editVoucherAiOpen.value = true
     editVoucherTitleOpen.value = false
   }
 })
 
-const manualAiOpen = ref(false)
+const manualAiOpen = ref(true)
 watch(showManualDialog, (open) => {
   if (open) {
-    manualAiOpen.value = false
+    manualAiOpen.value = true
   }
 })
 
@@ -867,12 +900,18 @@ async function handleConfirmMultiMatch(entryIds: string[]) {
 }
 
 const monthSalesInvoiceCount = computed(() =>
-  monthInvoiceRows.value.filter((inv) => inv.direction === 'income').length,
+  monthInvoiceRows.value.filter((inv) => isVatInvoiceEntry(inv) && inv.direction === 'income').length,
 )
 const monthPurchaseInvoiceCount = computed(() =>
-  monthInvoiceRows.value.filter((inv) => inv.direction === 'expense').length,
+  monthInvoiceRows.value.filter((inv) => isVatInvoiceEntry(inv) && inv.direction === 'expense').length,
+)
+const monthVatInvoiceCount = computed(() =>
+  monthSalesInvoiceCount.value + monthPurchaseInvoiceCount.value,
 )
 const invoiceContinueUploadLabel = computed(() => {
+  if (monthVatInvoiceCount.value === 0) {
+    return '+ 上传发票'
+  }
   if (monthSalesInvoiceCount.value > 0 && monthPurchaseInvoiceCount.value === 0) {
     return '+ 上传收票表（进项）'
   }
@@ -882,7 +921,7 @@ const invoiceContinueUploadLabel = computed(() => {
   return '+ 继续上传发票'
 })
 const invoiceDropzoneTitle = computed(() => {
-  if (monthInvoiceRows.value.length === 0) {
+  if (monthVatInvoiceCount.value === 0) {
     return '点击或拖拽开票表 / 收票表上传'
   }
   if (monthSalesInvoiceCount.value > 0 && monthPurchaseInvoiceCount.value === 0) {
@@ -954,7 +993,7 @@ const editVoucherPayerNeedsReimbursement = computed(() => {
 // 派生逻辑收敛在 utils/closingImportGaps，状态条、卡片标签与跳转确认共用同一份结论。
 const missingImportGaps = computed(() =>
   deriveMissingClosingImports({
-    invoiceCount: monthInvoiceRows.value.length,
+    invoiceCount: monthVatInvoiceCount.value,
     wechatBillCount: wechatBillRecordsSummary.value.total || wechatBillRecords.value.length,
     bankStatementCount: monthStatements.value.length,
   })
@@ -966,7 +1005,8 @@ const showImportGapWarning = computed(() =>
 const importGapWarningText = computed(() => {
   const wechatCount = wechatBillRecordsSummary.value.total || wechatBillRecords.value.length
   const imported: string[] = []
-  if (monthInvoiceRows.value.length > 0) imported.push(`发票 ${monthInvoiceRows.value.length} 张`)
+  if (monthVatInvoiceCount.value > 0) imported.push(`发票 ${monthVatInvoiceCount.value} 张`)
+  if (monthReceiptImportCount.value > 0) imported.push(`其他凭证 ${monthReceiptImportCount.value} 张`)
   if (wechatCount > 0) imported.push(`平台账单 ${wechatCount} 笔`)
   if (monthStatements.value.length > 0) imported.push(`银行流水 ${monthStatements.value.length} 笔`)
   const importedPart = imported.length > 0 ? `已导入：${imported.join(' · ')}；` : ''
@@ -985,19 +1025,8 @@ function importCardTagType(
 // ── 其他入账凭证（财政非税票据 / 完税证明 / 境外账单 / 收据） ──
 const showReceiptImportModal = ref(false)
 const monthReceiptImportCount = computed(() =>
-  entryStore.activeEntries.filter((e: any) => {
-    const m = e.occurDate ? String(e.occurDate).substring(0, 7) : ''
-    return e.source === 'receipt_import' && m === targetMonth.value
-  }).length,
+  monthInvoiceRows.value.filter((inv) => isReceiptImportEntry(inv)).length,
 )
-
-function receiptKindTagLabel(entry: any): string {
-  const kind = String(entry?.documentKind || '')
-  if (kind === 'fiscal_receipt') return '财政票据'
-  if (kind === 'tax_payment_cert') return '完税证明'
-  if (kind === 'foreign_invoice') return '境外账单'
-  return '其他凭证'
-}
 
 async function handleReceiptImported() {
   await loadAllData()
@@ -1534,6 +1563,12 @@ async function loadAllData() {
     if (!closed.value && !queryStep && closingReady.value && currentStep.value === 1 && hasImportedMaterial.value) {
       currentStep.value = 3
     }
+
+    // 第二步首屏/重载时同步等待 AI 建议与挂账候选就绪再释放 loading，避免先渲染空建议态再异步跨组跳动
+    if (currentStep.value === 2 && !closed.value) {
+      await loadAiSuggestions()
+      await loadPriorPaymentCandidates()
+    }
   } catch (err: any) {
     console.error('[loadAllData] Core error occurred:', err)
     message.error(`加载核心账目数据失败: ${err.message || err}`)
@@ -1555,9 +1590,15 @@ async function loadAllData() {
   } else {
     cfoDiagnosis.value = null
   }
-  loadAiSuggestions()
-  // 先付款后收票检测：发票在当月公户找不到扣款时，跨期找已入账的付款凭证
-  loadPriorPaymentCandidates()
+  if (currentStep.value !== 2 || closed.value) {
+    loadAiSuggestions().then(() => loadPriorPaymentCandidates())
+  }
+}
+
+async function handleRefreshAiSuggestions() {
+  await loadAiSuggestions({ forceRefresh: true })
+  await loadPriorPaymentCandidates()
+  message.success('已重新识别本月银行流水')
 }
 
 
@@ -1698,7 +1739,7 @@ function goStep(target: number) {
       ]),
       content: () => {
         const items = buildClosingImportChecklist({
-          invoiceCount: monthInvoiceRows.value.length,
+          invoiceCount: monthVatInvoiceCount.value,
           wechatBillCount: wechatBillRecordsSummary.value.total || wechatBillRecords.value.length,
           bankStatementCount: monthStatements.value.length,
         })
@@ -1851,7 +1892,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         <span class="step-status-text">
           <template v-if="showImportGapWarning">{{ importGapWarningText }}</template>
           <template v-else-if="monthStatements.length || pendingInvoiceList.length || wechatBillRows.length">
-            银行流水 {{ monthStatements.length }} 笔 · 待确认发票 {{ pendingInvoiceList.length }} 张{{ unpaidInvoiceCount > 0 ? `（另有 ${unpaidInvoiceCount} 张已确认去向）` : '' }} · 平台账单 {{ wechatBillRecordsSummary.total || wechatBillRecords.length }} 笔
+            银行流水 {{ monthStatements.length }} 笔 · 待确认凭证 {{ pendingInvoiceList.length }} 张{{ unpaidInvoiceCount > 0 ? `（另有 ${unpaidInvoiceCount} 张已确认去向）` : '' }} · 平台账单 {{ wechatBillRecordsSummary.total || wechatBillRecords.length }} 笔
           </template>
           <template v-else>
             上传本月发票与银行流水后进入下一步
@@ -1897,7 +1938,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <NTag size="small" :type="importCardTagType(monthInvoiceRows.length > 0, unmatchedInvoices.length > 0 ? 'info' : 'default')" :bordered="false">
                 {{ monthInvoiceRows.length === 0
                   ? '未导入'
-                  : `销项 ${monthSalesInvoiceCount} · 进项 ${monthPurchaseInvoiceCount}${unmatchedInvoices.length > 0 ? `（待核对 ${unmatchedInvoices.length}）` : ''}` }}
+                  : `销项 ${monthSalesInvoiceCount} · 进项 ${monthPurchaseInvoiceCount}${monthReceiptImportCount > 0 ? ` · 其他凭证 ${monthReceiptImportCount}` : ''}${unmatchedInvoices.length > 0 ? `（待核对 ${unmatchedInvoices.length}）` : ''}` }}
               </NTag>
             </div>
           </div>
@@ -1955,10 +1996,9 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <thead>
                 <tr>
                   <th>日期</th>
-                  <th>发票名称</th>
+                  <th>凭证名称</th>
                   <th>记账分类</th>
-                  <th v-if="showInvoiceDetails" style="text-align: center; width: 100px;">发票类型</th>
-                  <th style="text-align: right;">发票金额</th>
+                  <th style="text-align: right;">金额</th>
                   <th v-if="showInvoiceDetails" style="text-align: center; width: 130px;">入账模式</th>
                   <th style="text-align: center; width: 120px;">状态</th>
                   <th v-if="showInvoiceDetails" style="text-align: center; width: 80px;">冲销 / 删除</th>
@@ -1967,7 +2007,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <tbody>
                 <tr v-for="inv in monthInvoiceRows" :key="inv.id" :style="inv.is_archive_only ? 'opacity: 0.7;' : ''">
                   <td>{{ inv.date }}</td>
-                  <td>{{ displayEntryTitle(inv) }}</td>
+                  <td>
+                    <div class="step1-doc-title-cell">
+                      <NTag
+                        size="tiny"
+                        :type="step1DocumentTypeBadge(inv).tagType"
+                        :bordered="false"
+                        class="step1-doc-type-tag"
+                      >{{ step1DocumentTypeBadge(inv).label }}</NTag>
+                      <span>{{ displayEntryTitle(inv) }}</span>
+                    </div>
+                  </td>
                   <td>
                     <span>{{ inv.category || '系统未分类' }}</span>
                     <small
@@ -1975,16 +2025,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       class="invoice-candidate-hint"
                     >{{ statementCandidateText(findStatementCandidateForEntry(inv)) }}</small>
                   </td>
-                  <td v-if="showInvoiceDetails" style="text-align: center;">
-                    <NTag v-if="inv.direction === 'income'" size="small" type="info" :bordered="false">销项发票</NTag>
-                    <NTag v-else-if="inv.direction === 'expense'" size="small" type="warning" :bordered="false">进项发票</NTag>
-                    <NTag v-else size="small" type="default" :bordered="false">其他发票</NTag>
-                  </td>
                   <td class="amount-cell" :class="amountClassForDirection(inv.direction, inv.amount)">
                     {{ formatMoney(invoiceDisplayAmount(inv)) }}
                   </td>
                   <td v-if="showInvoiceDetails" style="text-align: center;">
+                    <span
+                      v-if="isReceiptImportEntry(inv)"
+                      class="receipt-archive-na"
+                      title="其他入账凭证固定参与记账，不需要入账可直接删除草稿"
+                    >—</span>
                     <NCheckbox
+                      v-else
                       :checked="!inv.is_archive_only"
                       @update:checked="toggleArchiveMode(inv.id, !$event)"
                     >
@@ -2012,8 +2063,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       type="error"
                       ghost
                       @click="confirmDelete({
-                        content: `确定删除发票“${displayEntryTitle(inv) || '未命名发票'}”吗？此操作不可撤销。`,
-                        onConfirm: () => handleDeleteInvoice(inv.id),
+                        content: isReceiptImportEntry(inv)
+                          ? `确定删除凭证“${displayEntryTitle(inv) || '未命名凭证'}”吗？对应的未过账草稿将一并删除，此操作不可撤销。`
+                          : `确定删除发票“${displayEntryTitle(inv) || '未命名发票'}”吗？此操作不可撤销。`,
+                        onConfirm: () => handleDeleteInvoice(inv.id, isReceiptImportEntry(inv)),
                       })"
                     >
                       删除
@@ -2717,6 +2770,32 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 </template>
                 勾选后，确认或调整某笔流水的入账科目时，系统会自动记住该对方户名或摘要特征；后续导入同类流水将直接按 98% 记忆规则自动归类。
               </NTooltip>
+              <NButton
+                v-if="triageTargetStatements.length > 0"
+                size="tiny"
+                type="primary"
+                secondary
+                :disabled="loading || batchConfirming"
+                @click="openReconciliationTriage"
+              >
+                <template #icon><i class="ri-sparkling-2-line" /></template>
+                AI 帮我对这 {{ triageTargetStatements.length }} 笔疑难项
+              </NButton>
+              <NTooltip trigger="hover" placement="top">
+                <template #trigger>
+                  <NButton
+                    size="tiny"
+                    quaternary
+                    :loading="aiSuggestionsLoading"
+                    :disabled="loading || batchConfirming"
+                    @click="handleRefreshAiSuggestions"
+                  >
+                    <template #icon><i class="ri-refresh-line" /></template>
+                    重新识别
+                  </NButton>
+                </template>
+                清除本月 AI 分类缓存并重新识别
+              </NTooltip>
             </div>
           </div>
         </div>
@@ -2877,7 +2956,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               class="feed-card reconcile-row"
               :class="{
                 'high-conf': (getAiSuggestion(stmt.id)?.confidence || 0) >= 0.95 && !isNeedsAttentionStatement(stmt) && !ambiguityGroupOf(stmt).length,
-                'needs-attention': isNeedsAttentionStatement(stmt),
+                'needs-attention': isNeedsAttentionStatement(stmt) && !rowCategoryChoice[stmt.id],
               }"
             >
             <!-- 事实区：批量勾选 + 方向Tag + 对手方/事由 + 通道/日期/金额 -->
@@ -2937,7 +3016,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                       class="feed-rec-link"
                       @click="openVoucherModal(item.id)"
                     >
-                      <strong>{{ item.title || item.id }}</strong>
+                      <strong>{{ formatMatchedEntryChipLabel(item) }}</strong>
                     </NButton>
                     <span
                       v-if="(getAiSuggestion(stmt.id)?.matchedEntryIds?.length || 0) > 3"
@@ -3135,6 +3214,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   <i class="ri-chat-sm-2-line" style="font-size: 12px;"></i> 问 AI
                 </button>
               </div>
+              <!-- 未匹配工资表的薪酬/提成流水：直接展示后端查账结论与历史期初可用提示 -->
+              <div
+                v-if="payrollDiagnosisOf(stmt)?.summary"
+                class="plan-plain-hint"
+                style="margin-top: 4px;"
+              >
+                {{ payrollDiagnosisOf(stmt)!.summary }}
+                <template v-if="payrollHistoricalOpeningOf(stmt)">
+                  （若本笔确属建账前遗留应付，期初 {{ payrollHistoricalOpeningOf(stmt)!.accountCode }} 尚余 ¥{{ payrollHistoricalOpeningOf(stmt)!.availableCredit }} 可冲销）
+                </template>
+              </div>
               <!-- 匹配单据的一句话来源与确认后果说明（避免只有「确认配对」按钮显得突兀） -->
               <div
                 v-if="getAiSuggestion(stmt.id)?.type === 'match' && !invoiceReimbursementOf(stmt) && matchExplanationOf(stmt)"
@@ -3152,6 +3242,34 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   <strong>¥{{ advancePayableOf(stmt).available }}</strong>
                   <template v-if="advancePayableSourceText(stmt)">（{{ advancePayableSourceText(stmt) }}）</template>。
                   这笔是还他的垫付款吗？
+                </span>
+              </div>
+              <!-- 收回客户欠款：检测到该客户账上有 1122 应收余额/待核销发票，提醒勿重复记收入 -->
+              <div v-if="receivableSettlementOf(stmt)" class="plan-advance-payable is-warn">
+                <i class="ri-error-warning-line" aria-hidden="true"></i>
+                <span>
+                  客户「{{ receivableSettlementOf(stmt).counterparty }}」账上有
+                  <template v-if="Number(receivableSettlementOf(stmt).postedBalance) > 0">
+                    {{ receivableSettlementOf(stmt).hasOpening ? '期初/前期' : '已入账' }}应收欠款 <strong>¥{{ receivableSettlementOf(stmt).postedBalance }}</strong>
+                  </template>
+                  <template v-if="Number(receivableSettlementOf(stmt).postedBalance) > 0 && Number(receivableSettlementOf(stmt).draftInvoiceTotal) > 0">、</template>
+                  <template v-if="Number(receivableSettlementOf(stmt).draftInvoiceTotal) > 0">
+                    待核销销项发票 <strong>¥{{ receivableSettlementOf(stmt).draftInvoiceTotal }}</strong>
+                    <template v-if="Number(receivableSettlementOf(stmt).postedBalance) < 0">
+                      ，抵扣前期预收 <strong>¥{{ Math.abs(Number(receivableSettlementOf(stmt).postedBalance)).toFixed(2) }}</strong> 后净应收 <strong>¥{{ receivableSettlementOf(stmt).totalReceivable }}</strong>
+                    </template>
+                  </template>。
+                  这笔是收回客户欠款/部分回款吗？（避免重复记收入）
+                </span>
+              </div>
+              <!-- 非应收场景的差额候选单据线索：有相近单据但金额不一致，不自动配对，提醒核实 -->
+              <div
+                v-if="getAiSuggestion(stmt.id)?.type === 'difference' && getAiSuggestion(stmt.id)?.matchedEntry && !receivableSettlementOf(stmt)"
+                class="plan-advance-payable is-warn"
+              >
+                <i class="ri-error-warning-line" aria-hidden="true"></i>
+                <span>
+                  疑似关联单据「{{ getAiSuggestion(stmt.id).matchedEntry.title }}」（¥{{ Number(getAiSuggestion(stmt.id).matchedEntry.amount || 0).toFixed(2) }}，与本笔流水差额 ¥{{ Number(getAiSuggestion(stmt.id).amountDifference || 0).toFixed(2) }}），因金额不一致未自动配对；请核实是部分收付款还是按上述分类入账。
                 </span>
               </div>
               <!-- 发票疑似个人垫付报销：引导先在下方「待确认单据」按统一流程确认垫付人与分类 -->
@@ -3175,7 +3293,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 class="plan-advance-payable is-warn"
               >
                 <i class="ri-error-warning-line" aria-hidden="true"></i>
-                <span v-if="(getAiSuggestion(stmt.id)?.matchedEntryIds?.length || 0) > 1">
+                <span v-if="suggestedSubAccountOf(stmt)">
+                  建议新建科目：<strong>{{ suggestedSubAccountOf(stmt)!.name }}</strong>（{{ suggestedSubAccountOf(stmt)!.parentCode }} 下新建二级），点「建科并配对」将自动建科并归入该科目；也可点「修改单据」手动指定。
+                </span>
+                <span v-else-if="(getAiSuggestion(stmt.id)?.matchedEntryIds?.length || 0) > 1">
                   合并单据中有 {{ fallbackMatchedEntriesOf(stmt).length || (getAiSuggestion(stmt.id)?.matchedEntryIds?.length || 0) }} 笔仍归在兜底科目「其他支出」，请先点「修改待定单据」确认具体用途科目，再确认配对。
                 </span>
                 <span v-else>这张发票目前归在兜底科目「其他支出」，建议先点「修改单据」确认具体用途科目，再确认配对。</span>
@@ -3226,6 +3347,17 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 >
                   <template #icon><i class="ri-add-line" /></template>
                   不是，新支出
+                </NButton>
+                <NButton
+                  v-if="receivableSettlementOf(stmt)"
+                  size="small"
+                  tertiary
+                  class="reconcile-new-expense-btn"
+                  :disabled="quickSubmittingId === stmt.id"
+                  @click="handleReceivableAsNewIncome(stmt)"
+                >
+                  <template #icon><i class="ri-add-line" /></template>
+                  不是，新收入
                 </NButton>
                 <NButton
                   v-if="!hasExistingEntrySuggestion(stmt)"
@@ -3333,12 +3465,13 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   v-else-if="getAiSuggestion(stmt.id)?.type === 'match'"
                   size="small"
                   type="primary"
-                  secondary
+                  :secondary="!suggestedSubAccountOf(stmt)"
                   class="reconcile-primary-btn"
                   :loading="quickSubmittingId === stmt.id"
                   @click="handleAcceptSuggested(stmt)"
                 >
-                  确认配对
+                  <template v-if="suggestedSubAccountOf(stmt)" #icon><i class="ri-add-circle-line" /></template>
+                  {{ suggestedSubAccountOf(stmt) ? '建科并配对' : '确认配对' }}
                 </NButton>
                 <NButton
                   v-else-if="findMatchingInvoiceForStatement(stmt)"
@@ -3351,31 +3484,54 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                 >
                   关联发票
                 </NButton>
-                <NButton
-                  v-else-if="getPayrollSettlement(stmt)"
-                  size="small"
-                  :type="['salary_sheet', 'opening_balance'].includes(getPayrollSettlement(stmt).mode) ? 'primary' : 'warning'"
-                  :secondary="!['salary_sheet', 'opening_balance'].includes(getPayrollSettlement(stmt).mode)"
-                  class="reconcile-primary-btn"
-                  :loading="quickSubmittingId === stmt.id"
-                  @click="handlePayrollSettlementAction(stmt)"
-                >
-                  <template #icon>
-                    <i :class="['salary_sheet', 'opening_balance'].includes(getPayrollSettlement(stmt).mode) ? 'ri-check-line' : 'ri-arrow-right-up-line'" />
-                  </template>
-                  <template v-if="getPayrollSettlement(stmt).mode === 'salary_sheet'">
-                    核销 {{ getPayrollSettlement(stmt).month }} {{ getPayrollSettlement(stmt).label }}
-                  </template>
-                  <template v-else-if="getPayrollSettlement(stmt).mode === 'opening_balance'">
-                    {{ openingPayrollActionLabel(getPayrollSettlement(stmt), viewStore.isBoss) }}
-                  </template>
-                  <template v-else-if="getPayrollSettlement(stmt).mode === 'opening_balance_missing'">
-                    去期初设置补录
-                  </template>
-                  <template v-else>
-                    去工资表核对
-                  </template>
-                </NButton>
+                <template v-else-if="getPayrollSettlement(stmt)">
+                  <NButton
+                    v-if="getPayrollSettlement(stmt).mode === 'salary_module_required' && payrollDiagnosisOf(stmt)?.canSupplementCurrentPeriod"
+                    size="small"
+                    type="primary"
+                    class="reconcile-primary-btn"
+                    :loading="quickSubmittingId === stmt.id"
+                    @click="handlePayrollSupplementAction(stmt)"
+                  >
+                    <template #icon><i class="ri-add-circle-line" /></template>
+                    当月补提并发放
+                  </NButton>
+                  <NButton
+                    v-if="getPayrollSettlement(stmt).mode === 'salary_module_required' && payrollHistoricalOpeningOf(stmt)"
+                    size="small"
+                    type="default"
+                    secondary
+                    :loading="quickSubmittingId === stmt.id"
+                    @click="handleHistoricalOpeningPayrollAction(stmt)"
+                  >
+                    冲销前期应付
+                  </NButton>
+                  <NButton
+                    size="small"
+                    :type="['salary_sheet', 'opening_balance'].includes(getPayrollSettlement(stmt).mode) ? 'primary' : (payrollDiagnosisOf(stmt)?.canSupplementCurrentPeriod ? 'default' : 'warning')"
+                    :tertiary="getPayrollSettlement(stmt).mode === 'salary_module_required' && Boolean(payrollDiagnosisOf(stmt)?.canSupplementCurrentPeriod)"
+                    :secondary="!(getPayrollSettlement(stmt).mode === 'salary_module_required' && Boolean(payrollDiagnosisOf(stmt)?.canSupplementCurrentPeriod)) && !['salary_sheet', 'opening_balance'].includes(getPayrollSettlement(stmt).mode)"
+                    :class="!(getPayrollSettlement(stmt).mode === 'salary_module_required' && Boolean(payrollDiagnosisOf(stmt)?.canSupplementCurrentPeriod)) ? 'reconcile-primary-btn' : ''"
+                    :loading="quickSubmittingId === stmt.id"
+                    @click="handlePayrollSettlementAction(stmt)"
+                  >
+                    <template #icon>
+                      <i :class="['salary_sheet', 'opening_balance'].includes(getPayrollSettlement(stmt).mode) ? 'ri-check-line' : 'ri-arrow-right-up-line'" />
+                    </template>
+                    <template v-if="getPayrollSettlement(stmt).mode === 'salary_sheet'">
+                      核销 {{ getPayrollSettlement(stmt).month }} {{ getPayrollSettlement(stmt).label }}
+                    </template>
+                    <template v-else-if="getPayrollSettlement(stmt).mode === 'opening_balance'">
+                      {{ openingPayrollActionLabel(getPayrollSettlement(stmt), viewStore.isBoss) }}
+                    </template>
+                    <template v-else-if="getPayrollSettlement(stmt).mode === 'opening_balance_missing'">
+                      去期初设置补录
+                    </template>
+                    <template v-else>
+                      去工资表核对
+                    </template>
+                  </NButton>
+                </template>
                 <NButton
                   v-else-if="getAiSuggestion(stmt.id)?.suggestedEntry?.category"
                   size="small"
@@ -3388,13 +3544,15 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   {{
                     advancePayableOf(stmt)
                       ? '是，还他垫付款'
-                      : findRefundPairPartner(stmt)
-                        ? '一并冲抵入账'
-                        : suggestedSubAccountOf(stmt)
-                          ? '建科并入账'
-                          : isFallbackSuggestion(stmt)
-                            ? '按此入账'
-                            : '认可入账'
+                      : receivableSettlementOf(stmt)
+                        ? '是，收回欠款'
+                        : findRefundPairPartner(stmt)
+                          ? '一并冲抵入账'
+                          : suggestedSubAccountOf(stmt)
+                            ? '建科并入账'
+                            : isFallbackSuggestion(stmt)
+                              ? '按此入账'
+                              : '认可入账'
                   }}
                 </NButton>
               </div>
@@ -3633,6 +3791,18 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
           <span>另有 {{ bankMatchedPendingEntriesCount }} 笔发票/单据已在上方银行流水中自动匹配，确认流水即可一并核销。</span>
         </div>
 
+        <!-- 已挂 1012 平台待结算、尚未在当月银行流水到账的逐笔平台订单（如月底跨月 T+1 结算） -->
+        <div
+          v-if="inTransitPlatformBills"
+          class="matched-pending-hint"
+          data-testid="in-transit-platform-bills-hint"
+        >
+          <i class="ri-time-line" aria-hidden="true"></i>
+          <span>
+            另有 {{ inTransitPlatformBills.count }} 笔{{ inTransitPlatformBills.platformLabels.join(' / ') || '平台' }}收款已入账（<template v-if="inTransitPlatformBills.dates.length === 1">{{ inTransitPlatformBills.dates[0].slice(5) }}，</template>净额 {{ formatMoney(inTransitPlatformBills.netAmount) }}），挂在平台待结算科目（1012），待银行结算到账后自动核销，无需在此重复操作。
+          </span>
+        </div>
+
         <!-- 待确认的发票与日常收支：仅列在上方公户流水尚未对上的孤儿单据，兜底确认垫付/挂账去向 -->
         <template v-if="pendingEntryList.length > 0">
           <div id="closing-pending-entries" class="feed-section-header" style="margin-top: 20px;">
@@ -3848,6 +4018,22 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   @click="handleEntryPaid(entry)"
                 >关联疑似流水</NButton>
               </div>
+              <!-- 无精确等额流水时：若本月公户查到同客商同方向流水（如分笔回款/已错配），提醒核对 -->
+              <div
+                v-else-if="sameCounterpartyStatementsOf(entry)"
+                class="statement-match-suggestion same-counterparty-hint"
+              >
+                <i class="ri-information-line" aria-hidden="true"></i>
+                <span class="pending-entry-hint">
+                  本月公户查到该客商 {{ sameCounterpartyStatementsOf(entry)!.count }} 笔{{ entry.direction === 'income' ? '收款' : '付款' }}共 {{ formatMoney(sameCounterpartyStatementsOf(entry)!.totalAmount) }}（{{ sameCounterpartyStatementsOf(entry)!.items.map((item) => `${item.date.slice(5)} ${formatMoney(item.amount)} ${item.matched ? '已入账' : '待处理'}`).join('、') }}），可能为部分回款或已关联其他单据
+                  <button
+                    v-if="sameCounterpartyStatementsOf(entry)!.items.some((item) => !item.matched && item.id)"
+                    type="button"
+                    class="plan-inline-link"
+                    @click="scrollIntoBank(sameCounterpartyStatementsOf(entry)!.items.find((item) => !item.matched && item.id)!.id)"
+                  >定位到上方流水</button>
+                </span>
+              </div>
 
               <!-- 先付款后收票：检测到前期已入账的付款凭证，整行建议挂接（本月不重复入账） -->
               <div v-if="priorPaidSuggestionOf(entry)" class="prior-paid-suggestion">
@@ -3869,19 +4055,34 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               <div
                 v-if="expandedDispositionEntryId !== entry.id && prepaidOffsetSuggestionOf(entry)"
                 class="prior-paid-suggestion prepaid-offset-suggestion"
+                :class="{ 'is-warn': !prepaidOffsetSuggestionOf(entry)?.coversFullAmount || prepaidOffsetSuggestionOf(entry)?.fuzzyPartnerMatch }"
               >
                 <i class="ri-wallet-3-line" aria-hidden="true"></i>
-                <span>
-                  检测到 {{ prepaidOffsetSuggestionOf(entry)?.accountCode }}
-                  {{ prepaidOffsetSuggestionOf(entry)?.accountName }}（{{ prepaidOffsetSuggestionOf(entry)?.partnerName }}）有前期借方挂账
-                  {{ formatMoney(Number(prepaidOffsetSuggestionOf(entry)?.availableBalance) || 0) }}
-                </span>
+                <span>{{ formatOffsetSuggestionNotice('prepaid', prepaidOffsetSuggestionOf(entry)!, entry.amount, viewStore.isBoss).text }}</span>
                 <NButton
+                  v-if="prepaidOffsetSuggestionOf(entry)?.coversFullAmount"
                   size="tiny"
                   round
                   type="primary"
                   @click="beginPrepaidOffset(entry, prepaidOffsetSuggestionOf(entry)!)"
-                >冲抵该预付挂账</NButton>
+                >{{ formatOffsetSuggestionNotice('prepaid', prepaidOffsetSuggestionOf(entry)!, entry.amount, viewStore.isBoss).buttonLabel }}</NButton>
+              </div>
+
+              <!-- 期初/前期预收或应收贷方挂账建议：点击一键以「冲前期预收」冲抵该往来科目 -->
+              <div
+                v-if="expandedDispositionEntryId !== entry.id && advanceOffsetSuggestionOf(entry)"
+                class="prior-paid-suggestion prepaid-offset-suggestion advance-offset-suggestion"
+                :class="{ 'is-warn': !advanceOffsetSuggestionOf(entry)?.coversFullAmount || advanceOffsetSuggestionOf(entry)?.fuzzyPartnerMatch }"
+              >
+                <i class="ri-wallet-3-line" aria-hidden="true"></i>
+                <span>{{ formatOffsetSuggestionNotice('advance', advanceOffsetSuggestionOf(entry)!, entry.amount, viewStore.isBoss).text }}</span>
+                <NButton
+                  v-if="advanceOffsetSuggestionOf(entry)?.coversFullAmount"
+                  size="tiny"
+                  round
+                  type="primary"
+                  @click="beginAdvanceOffset(entry, advanceOffsetSuggestionOf(entry)!)"
+                >{{ formatOffsetSuggestionNotice('advance', advanceOffsetSuggestionOf(entry)!, entry.amount, viewStore.isBoss).buttonLabel }}</NButton>
               </div>
 
               <div
@@ -3904,7 +4105,9 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     {{
                       findStatementCandidateForEntry(entry) || priorPaidSuggestionOf(entry)
                         ? '不是这笔？选其他去向：'
-                        : (entry.direction === 'income' ? '公户未查到该笔收款，请确认款项去向：' : '公户未查到该笔扣款，请确认谁付的钱：')
+                        : sameCounterpartyStatementsOf(entry)
+                          ? '已核对？选择该单据去向：'
+                          : (entry.direction === 'income' ? '公户未查到该笔收款，请确认款项去向：' : '公户未查到该笔扣款，请确认谁付的钱：')
                     }}
                   </span>
 
@@ -4080,16 +4283,30 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     <NButton text size="tiny" type="primary" @click="cancelDisposition(entry)">更改付款人</NButton>
                   </div>
                   <div
-                    v-if="dispositionChoice[entry.id]?.payer === 'prepaid_deduct'"
+                    v-if="dispositionChoice[entry.id]?.payer === 'prepaid_deduct' || dispositionChoice[entry.id]?.payer === 'advance_offset'"
                     class="pending-entry-plan-category pending-entry-plan-offset"
                   >
                     <span class="plan-label">冲减科目</span>
                     <NSelect
-                      :value="dispositionOffsetAccount[entry.id] || '1123'"
-                      :options="prepaidOffsetOptionsFor(entry)"
+                      :value="dispositionOffsetAccount[entry.id] || (dispositionChoice[entry.id]?.payer === 'advance_offset' ? '2203' : '1123')"
+                      :options="dispositionChoice[entry.id]?.payer === 'advance_offset' ? advanceOffsetOptionsFor(entry) : prepaidOffsetOptionsFor(entry)"
                       size="small"
                       class="plan-category-select"
                       @update:value="(value: string) => setDispositionOffsetAccount(entry, value)"
+                    />
+                  </div>
+                  <div
+                    v-if="dispositionChoice[entry.id]?.payer === 'advance_offset' && advanceOffsetPartnerOptionsFor(entry).length > 1"
+                    class="pending-entry-plan-category pending-entry-plan-offset"
+                  >
+                    <span class="plan-label">冲减客商</span>
+                    <NSelect
+                      :value="dispositionOffsetPartner[entry.id] || ''"
+                      :options="advanceOffsetPartnerOptionsFor(entry)"
+                      filterable
+                      size="small"
+                      class="plan-category-select"
+                      @update:value="(value: string) => setDispositionOffsetPartner(entry, value)"
                     />
                   </div>
                   <div class="pending-entry-plan-category">
@@ -4125,7 +4342,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   v-for="warning in dispositionPreview[entry.id]?.preview?.warnings || []"
                   :key="warning.code"
                   class="plan-note warning"
-                >{{ warning.message }}</div>
+                >{{ formatPreviewWarningMessage(warning, viewStore.isBoss) }}</div>
                 <div class="pending-entry-plan-controls">
                   <div class="pending-entry-plan-lines">
                     <NSpin v-if="dispositionPreview[entry.id]?.loading" size="small" />
@@ -5213,6 +5430,96 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </div>
           </div>
 
+          <div v-if="isManualPartnerCategory" class="manual-partner-box">
+            <div class="manual-partner-head">
+              <label class="manual-form-label" style="margin: 0;">往来客商</label>
+              <NTag
+                v-if="manualPartnerPreview?.resolutionSource === 'explicit'"
+                size="tiny"
+                type="info"
+                :bordered="false"
+              >已手动指定</NTag>
+              <NTag
+                v-else-if="manualPartnerPreview?.resolvedPartner?.isNew"
+                size="tiny"
+                type="warning"
+                :bordered="false"
+              >将新建客商</NTag>
+            </div>
+            <NSelect
+              size="small"
+              filterable
+              clearable
+              :value="manualForm.partnerId"
+              :options="manualPartnerSelectOptions"
+              placeholder="默认按流水对方自动匹配，也可搜索切换客商"
+              @update:value="handleManualPartnerChange"
+            />
+
+            <div v-if="manualPartnerPreviewLoading" class="manual-partner-loading">
+              <NSpin size="small" />
+              <span>正在核算往来余额...</span>
+            </div>
+            <template v-else-if="manualPartnerPreview?.showPartnerPreview">
+              <div
+                class="manual-partner-summary-line"
+                :class="{ 'is-warning': formatBankManualBalanceSummary(manualPartnerPreview).isWarning }"
+              >
+                <i
+                  v-if="formatBankManualBalanceSummary(manualPartnerPreview).isWarning"
+                  class="ri-error-warning-line"
+                  aria-hidden="true"
+                />
+                <span>{{ formatBankManualBalanceSummary(manualPartnerPreview).text }}</span>
+              </div>
+
+              <div v-if="manualPartnerPreview.overrideNote" class="plan-note">
+                {{ manualPartnerPreview.overrideNote }}
+              </div>
+
+              <template v-if="(manualPartnerPreview.fuzzyMatches?.length || 0) > 0 || manualPartnerPreview.futureNote">
+                <button
+                  v-if="!formatBankManualBalanceSummary(manualPartnerPreview).isWarning"
+                  type="button"
+                  class="manual-advanced-toggle"
+                  @click="manualPartnerNotesOpen = !manualPartnerNotesOpen"
+                >
+                  <i :class="manualPartnerNotesOpen ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'" />
+                  <span>另有相近客商 / 跨期变动说明</span>
+                </button>
+                <div
+                  v-if="formatBankManualBalanceSummary(manualPartnerPreview).isWarning || manualPartnerNotesOpen"
+                  class="manual-partner-extra-notes"
+                >
+                  <div
+                    v-for="fm in manualPartnerPreview.fuzzyMatches || []"
+                    :key="fm.partnerId || fm.partnerName"
+                    class="plan-note"
+                  >
+                    相近客商「{{ fm.partnerName }}」当前另有 {{ fm.balanceSide }} {{ formatMoney(Number(fm.balanceAbs) || 0) }}
+                  </div>
+                  <div v-if="manualPartnerPreview.futureNote" class="plan-note">
+                    {{ manualPartnerPreview.futureNote }}
+                  </div>
+                </div>
+              </template>
+
+              <div v-if="manualPartnerPreview.voucherLines?.length" class="manual-partner-lines">
+                <div
+                  v-for="(line, idx) in manualPartnerPreview.voucherLines"
+                  :key="`${line.direction}-${line.accountCode}-${idx}`"
+                  class="plan-line"
+                >
+                  <span class="plan-side" :class="line.direction">{{ line.direction === 'debit' ? '借' : '贷' }}</span>
+                  <span class="plan-code">{{ line.accountCode }}</span>
+                  <span class="plan-name">{{ line.accountName }}</span>
+                  <span v-if="line.partnerName" class="plan-partner">· {{ line.partnerName }}</span>
+                  <span class="plan-amount">{{ formatMoney(Number(line.amount) || 0) }}</span>
+                </div>
+              </div>
+            </template>
+          </div>
+
           <div v-if="isRdCategoryValue(manualForm.categoryValue)" class="manual-form-item">
             <label class="manual-form-label">研发归集 <span style="color: var(--solo-expense);">*</span></label>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
@@ -5250,18 +5557,18 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </NCheckbox>
           </div>
 
-          <!-- Layer 3: 低频项默认折叠（业务说明 AI 重判 / 凭证摘要与备注） -->
+          <!-- Layer 3: 业务说明 AI 重判默认展开，凭证摘要与备注默认折叠 -->
           <div class="manual-advanced-box">
             <button
               type="button"
               class="manual-advanced-toggle"
               @click="manualAiOpen = !manualAiOpen"
             >
-              <i :class="manualAiOpen || !!manualForm.businessContext || !!manualSuggestionMeta.reason ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
+              <i :class="manualAiOpen ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
               <span>不确定分类？写业务说明让 AI 帮判</span>
             </button>
             <div
-              v-if="manualAiOpen || !!manualForm.businessContext || !!manualSuggestionMeta.reason"
+              v-if="manualAiOpen"
               class="manual-advanced-panel"
             >
               <div class="manual-form-item">
@@ -5849,7 +6156,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   v-for="warning in editVoucherPreview.preview.warnings"
                   :key="warning.code"
                   class="plan-note warning"
-                >{{ warning.message }}</div>
+                >{{ formatPreviewWarningMessage(warning, viewStore.isBoss) }}</div>
               </div>
               <div v-else class="plan-error">
                 {{ editVoucherPreview.error || '保存前会按所选分类生成分录' }}
@@ -5857,18 +6164,18 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </div>
           </div>
 
-          <!-- Layer 3: 低频项默认折叠（业务说明 AI 重判 / 修改账目标题） -->
+          <!-- Layer 3: 业务说明 AI 重判默认展开，修改账目标题默认折叠 -->
           <div class="manual-advanced-box">
             <button
               type="button"
               class="manual-advanced-toggle"
               @click="editVoucherAiOpen = !editVoucherAiOpen"
             >
-              <i :class="editVoucherAiOpen || !!editVoucherBusinessContext || !!editVoucherAiSuggestion?.category ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
+              <i :class="editVoucherAiOpen ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'"></i>
               <span>不确定分类？写业务说明让 AI 帮判</span>
             </button>
             <div
-              v-if="editVoucherAiOpen || !!editVoucherBusinessContext || !!editVoucherAiSuggestion?.category"
+              v-if="editVoucherAiOpen"
               class="manual-advanced-panel"
             >
               <div class="manual-form-item">
@@ -5956,6 +6263,9 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
     <!-- 行内问 AI（已拆入 AskAiPanel.vue）：上下文由父页组装，结论落地走 handleAskAiAccept -->
     <AskAiPanel
       v-model:show="askAiVisible"
+      :mode="askAiMode"
+      :month="targetMonth"
+      :statement-ids="askAiStatementIds"
       :stmt="askAiStmt"
       :stmt-title="askAiStmt ? cleanStatementTitle(askAiStmt) : ''"
       :prompt="askAiPrompt"
@@ -5963,6 +6273,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
       :fallback-category="askAiStmt ? (effectiveSuggestion(askAiStmt)?.suggestedEntry?.category || '') : ''"
       :confirming="!!askAiStmt && quickSubmittingId === askAiStmt.id"
       @accept="handleAskAiAccept"
+      @bundle-resolved="handleTriageBundleResolved"
     />
 
     <!-- 关账前本月账目封存确认单：安全边界 + 大数预览 + 系统核验背书 + 分层明细 -->
@@ -7442,6 +7753,53 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
 .manual-advanced-box {
   border-top: 1px solid var(--solo-border-light);
   padding-top: 8px;
+}
+.manual-partner-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+}
+.manual-partner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.manual-partner-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--solo-text-muted);
+}
+.manual-partner-summary-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--solo-text-primary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.manual-partner-summary-line.is-warning {
+  color: var(--solo-warning);
+}
+.manual-partner-extra-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.manual-partner-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--solo-border-light);
 }
 .manual-advanced-toggle {
   display: inline-flex;
@@ -9793,6 +10151,22 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   font-size: 12px;
   color: var(--solo-text-secondary);
   font-variant-numeric: tabular-nums;
+}
+
+.step1-doc-title-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.step1-doc-type-tag {
+  flex-shrink: 0;
+}
+
+.receipt-archive-na {
+  color: var(--solo-text-muted);
+  font-size: 12px;
 }
 
 </style>

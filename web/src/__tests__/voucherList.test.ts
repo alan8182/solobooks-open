@@ -277,11 +277,20 @@ describe('voucherList utilities', () => {
         voucherStatus: 'posted',
         voucherRef: 'VOU-202612-000002',
       }),
+      makeEntry({
+        id: 'adj-partner-merge',
+        category: '往来客商合并结转',
+        billingStatus: undefined,
+        voucherStatus: 'posted',
+        voucherRef: 'VOU-202612-000003',
+      }),
     ]
     expect(isAdjustmentVoucher(entries[0]!)).toBe(true)
     expect(isAdjustmentVoucher(entries[1]!)).toBe(true)
+    expect(isAdjustmentVoucher(entries[2]!)).toBe(true)
     expect(voucherDocumentStatusLabel(entries[0]!)).toBe('内部调账')
     expect(voucherDocumentStatusLabel(entries[1]!)).toBe('内部调账')
+    expect(voucherDocumentStatusLabel(entries[2]!)).toBe('内部调账')
 
     const map = buildLinesMap(entries)
     const summary = summarizeVouchers(entries, map)

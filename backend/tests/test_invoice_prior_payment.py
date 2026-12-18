@@ -22,19 +22,23 @@ from sqlalchemy.pool import StaticPool
 import db.models  # noqa: F401
 from core.errors import AccountingError
 from db.base import Base
-from db.models import AuditEvent, Invoice, JournalEntry, JournalLine, LegacyEntryProjection, Partner
+from db.models import AuditEvent, ChartAccount, Invoice, JournalEntry, JournalLine, LegacyEntryProjection, Partner
 from services.accounting_core_service import (
+    _partner_account_debit_balance,
     create_entry,
     ensure_tenant,
     period_close_checks,
+    post_journal,
     preview_voucher_lines,
     update_draft,
 )
 from services.invoice_prior_payment_service import (
+    find_advance_offset_candidates,
     find_duplicate_prior_payment_invoices,
     find_prepaid_offset_candidates,
     find_prior_payment_candidates,
     link_prior_payment,
+    list_company_advance_offset_pool,
 )
 
 COMPANY = "c-prior"
@@ -861,3 +865,786 @@ async def test_prepaid_deduct_offset_account_preview_and_update_attaches_partner
             reposted_credit = next(l for l in reposted_lines if l.direction == "credit")
             assert reposted_credit.account_code == "2203"
             assert (reposted_credit.auxiliary or {}).get("partner_id") == supplier.id
+
+
+@pytest.mark.asyncio
+async def test_advance_offset_detects_negative_receivable_subaccount_and_offsets_with_partner(sessions):
+    """期初 112201 应收账款贷方余额（-5900）应被销项探测识别，并在预览/落账/重记中冲减 112201 且挂客户 partner_id 归零。"""
+    customer_name = "海南宏翔金属处理材料有限公司"
+    async with sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, COMPANY, "owner")
+            # 1) 建账科目表新增 112201 子科目（期初导入保留的应收子目）
+            session.add(
+                ChartAccount(
+                    id=f"acct-{COMPANY}-112201",
+                    company_id=COMPANY,
+                    code="112201",
+                    name="应收账款",
+                    parent_code="1122",
+                    level=2,
+                    category="资产",
+                    type="资产",
+                    normal_side="debit",
+                    is_leaf=True,
+                    is_system=False,
+                    is_active=True,
+                    created_at="2026-10-01T00:00:00+00:00",
+                    updated_at="2026-10-01T00:00:00+00:00",
+                )
+            )
+            customer = Partner(
+                id="partner-hongxiang",
+                company_id=COMPANY,
+                code="C-HX",
+                name=customer_name,
+                type="customer",
+                is_active=True,
+            )
+            session.add(customer)
+            opening = JournalEntry(
+                id="opening-hx-2026-10",
+                company_id=COMPANY,
+                entry_type="opening",
+                status="posted",
+                occurred_on=date(2026, 10, 1),
+                period_start=date(2026, 10, 1),
+                summary="期初余额",
+                created_by="owner",
+                metadata_json={"source": "opening_balance"},
+            )
+            session.add(opening)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    id="op-hx-l1",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=1,
+                    direction="credit",
+                    account_id=f"acct-{COMPANY}-112201",
+                    account_code="112201",
+                    account_name="应收账款",
+                    amount=Decimal("5900.00"),
+                    auxiliary={"partner_id": customer.id, "partner_name": customer_name},
+                ),
+                JournalLine(
+                    id="op-hx-l2",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=2,
+                    direction="debit",
+                    account_id=f"acct-{COMPANY}-1002",
+                    account_code="1002",
+                    account_name="银行存款",
+                    amount=Decimal("5900.00"),
+                    auxiliary={},
+                ),
+            ])
+
+            # 2) 创建 10 月销项发票草稿（¥5,900）
+            sale_payload = {
+                "id": "invoice-hx-1",
+                "direction": "income",
+                "amount": "5900.00",
+                "vatRate": "0.01",
+                "title": f"发票-{customer_name}",
+                "merchant": customer_name,
+                "category": "主营业务收入",
+                "occurDate": "2026-10-28",
+                "sourceType": "invoice_import",
+                "source": "invoice_import",
+                "invoiceNumber": "26462000000012345678",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款-发票待收", "amount": "5900.00"}],
+                    "credit": [
+                        {"accountCode": "5001", "accountName": "主营业务收入", "amount": "5841.58"},
+                        {"accountCode": "2221026", "accountName": "应交增值税（小规模纳税人专用）", "amount": "58.42"},
+                    ],
+                },
+            }
+            await create_entry(
+                session, sale_payload, company_id=COMPANY, user_id="owner", request_id="req-hx-1", confirm=False,
+            )
+            session.add(
+                Invoice(
+                    id="inv-hx-1",
+                    company_id=COMPANY,
+                    entry_id="invoice-hx-1",
+                    direction="income",
+                    invoice_number="26462000000012345678",
+                    invoice_date=date(2026, 10, 28),
+                    seller_name="测试开票方",
+                    buyer_name=customer_name,
+                    partner_id=customer.id,
+                    amount_excl_tax=Decimal("5841.58"),
+                    tax_amount=Decimal("58.42"),
+                    amount_incl_tax=Decimal("5900.00"),
+                    dedup_fingerprint="fp-inv-hx-1",
+                )
+            )
+            await session.flush()
+
+            # 3) 探测：应命中 112201 贷方 ¥5,900.00
+            candidates = await find_advance_offset_candidates(
+                session, company_id=COMPANY, invoice_entry_id="invoice-hx-1",
+            )
+            assert len(candidates) == 1
+            assert candidates[0]["accountCode"] == "112201"
+            assert candidates[0]["availableBalance"] == "5900.00"
+            assert candidates[0]["coversFullAmount"] is True
+            assert candidates[0]["exactAmountMatch"] is True
+            assert candidates[0]["isMisclassified"] is True
+
+            # 4) 预览：冲 112201 无余额不足警告，且带出客商名
+            prev_112201 = await preview_voucher_lines(
+                session,
+                "invoice-hx-1",
+                company_id=COMPANY,
+                payer="advance_offset",
+                category="主营业务收入",
+                offset_account_code="112201",
+            )
+            assert prev_112201["debit"][0]["accountCode"] == "112201"
+            assert prev_112201["debit"][0]["partnerName"] == customer_name
+            assert not any(w["code"] == "ADVANCE_BALANCE_INSUFFICIENT" for w in prev_112201["warnings"])
+
+            # 5) 预览：选 2203 余额为 0，应提示 ADVANCE_BALANCE_INSUFFICIENT
+            prev_2203 = await preview_voucher_lines(
+                session,
+                "invoice-hx-1",
+                company_id=COMPANY,
+                payer="advance_offset",
+                category="主营业务收入",
+                offset_account_code="2203",
+            )
+            assert any(w["code"] == "ADVANCE_BALANCE_INSUFFICIENT" for w in prev_2203["warnings"])
+
+            # 6) 预览：白名单外科目 422 拒绝
+            with pytest.raises(AccountingError) as exc_info:
+                await preview_voucher_lines(
+                    session,
+                    "invoice-hx-1",
+                    company_id=COMPANY,
+                    payer="advance_offset",
+                    category="主营业务收入",
+                    offset_account_code="9999",
+                )
+            assert exc_info.value.status_code == 422
+            assert exc_info.value.code == "INVALID_OFFSET_ACCOUNT"
+
+            # 7) 确认草稿落账 + 过账：借 112201 且挂客户 partner_id，112201 净余额精确归零
+            updated = await update_draft(
+                session,
+                "invoice-hx-1",
+                {"payer": "advance_offset", "offsetAccountCode": "112201", "category": "主营业务收入"},
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-hx-upd",
+            )
+            await post_journal(session, updated.id, company_id=COMPANY, user_id="owner", request_id="req-hx-post")
+            lines = (
+                await session.execute(
+                    select(JournalLine).where(JournalLine.journal_entry_id == updated.id)
+                )
+            ).scalars().all()
+            debit_line = next(l for l in lines if l.direction == "debit")
+            assert debit_line.account_code == "112201"
+            assert (debit_line.auxiliary or {}).get("partner_id") == customer.id
+            assert (debit_line.auxiliary or {}).get("partner_name") == customer_name
+            net_bal = await _partner_account_debit_balance(
+                session, COMPANY, "112201", customer.id, customer_name,
+            )
+            assert net_bal == Decimal("0.00")
+
+            # 8) 已过账后从 2203 改冲 112201（autoReverseRepost）仍保留客户 partner_id
+            sale_posted = dict(sale_payload)
+            sale_posted["id"] = "invoice-hx-posted"
+            sale_posted["invoiceNumber"] = "26462000000012345679"
+            sale_posted["payer"] = "advance_offset"
+            sale_posted["offsetAccountCode"] = "2203"
+            await create_entry(
+                session, sale_posted, company_id=COMPANY, user_id="owner", request_id="req-hx-p2", confirm=True,
+            )
+            session.add(
+                Invoice(
+                    id="inv-hx-posted",
+                    company_id=COMPANY,
+                    entry_id="invoice-hx-posted",
+                    direction="income",
+                    invoice_number="26462000000012345679",
+                    invoice_date=date(2026, 10, 28),
+                    seller_name="测试开票方",
+                    buyer_name=customer_name,
+                    partner_id=customer.id,
+                    amount_excl_tax=Decimal("5841.58"),
+                    tax_amount=Decimal("58.42"),
+                    amount_incl_tax=Decimal("5900.00"),
+                    dedup_fingerprint="fp-inv-hx-posted",
+                )
+            )
+            await session.flush()
+            reposted = await update_draft(
+                session,
+                "invoice-hx-posted",
+                {
+                    "payer": "advance_offset",
+                    "offsetAccountCode": "112201",
+                    "category": "主营业务收入",
+                    "autoReverseRepost": True,
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-hx-repost",
+            )
+            reposted_lines = (
+                await session.execute(
+                    select(JournalLine).where(JournalLine.journal_entry_id == reposted.id)
+                )
+            ).scalars().all()
+            reposted_debit = next(l for l in reposted_lines if l.direction == "debit")
+            assert reposted_debit.account_code == "112201"
+            assert (reposted_debit.auxiliary or {}).get("partner_id") == customer.id
+
+
+@pytest.mark.asyncio
+async def test_advance_offset_matches_fuzzy_legal_suffix_and_marks_partial_balance(sessions):
+    """期初客商名带「股份有限公司」而本月销项发票写「有限公司」时，仍应检出挂账并标记 fuzzyPartnerMatch 与 partial coversFullAmount=False。"""
+    opening_name = "海南广联达通科技股份有限公司"
+    invoice_name = "海南广联达通科技有限公司"
+    async with sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, COMPANY, "owner")
+            p_opening = Partner(
+                id="partner-gldt-opening",
+                company_id=COMPANY,
+                code="C-GLDT-1",
+                name=opening_name,
+                type="customer",
+                is_active=True,
+            )
+            p_invoice = Partner(
+                id="partner-gldt-inv",
+                company_id=COMPANY,
+                code="C-GLDT-2",
+                name=invoice_name,
+                type="customer",
+                is_active=True,
+            )
+            session.add_all([p_opening, p_invoice])
+            opening = JournalEntry(
+                id="opening-gldt-2026-10",
+                company_id=COMPANY,
+                entry_type="opening",
+                status="posted",
+                occurred_on=date(2026, 10, 1),
+                period_start=date(2026, 10, 1),
+                summary="期初余额",
+                created_by="owner",
+                metadata_json={"source": "opening_balance"},
+            )
+            session.add(opening)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    id="op-gldt-l1",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=1,
+                    direction="credit",
+                    account_id=f"acct-{COMPANY}-1122",
+                    account_code="1122",
+                    account_name="应收账款",
+                    amount=Decimal("450.00"),
+                    auxiliary={"partner_id": p_opening.id, "partner_name": opening_name},
+                ),
+                JournalLine(
+                    id="op-gldt-l2",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=2,
+                    direction="debit",
+                    account_id=f"acct-{COMPANY}-1002",
+                    account_code="1002",
+                    account_name="银行存款",
+                    amount=Decimal("450.00"),
+                    auxiliary={},
+                ),
+            ])
+
+            sale_payload = {
+                "id": "invoice-gldt-1",
+                "direction": "income",
+                "amount": "2450.00",
+                "vatRate": "0.01",
+                "title": f"发票-{invoice_name}",
+                "merchant": invoice_name,
+                "category": "主营业务收入",
+                "occurDate": "2026-11-25",
+                "sourceType": "invoice_import",
+                "source": "invoice_import",
+                "invoiceNumber": "26462000000099887766",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "2450.00"}],
+                    "credit": [
+                        {"accountCode": "5001", "accountName": "主营业务收入", "amount": "2425.74"},
+                        {"accountCode": "2221026", "accountName": "应交增值税（小规模纳税人专用）", "amount": "24.26"},
+                    ],
+                },
+            }
+            await create_entry(
+                session, sale_payload, company_id=COMPANY, user_id="owner", request_id="req-gldt-1", confirm=False,
+            )
+            session.add(
+                Invoice(
+                    id="inv-gldt-1",
+                    company_id=COMPANY,
+                    entry_id="invoice-gldt-1",
+                    direction="income",
+                    invoice_number="26462000000099887766",
+                    invoice_date=date(2026, 11, 25),
+                    seller_name="测试开票方",
+                    buyer_name=invoice_name,
+                    partner_id=p_invoice.id,
+                    amount_excl_tax=Decimal("2425.74"),
+                    tax_amount=Decimal("24.26"),
+                    amount_incl_tax=Decimal("2450.00"),
+                    dedup_fingerprint="fp-inv-gldt-1",
+                )
+            )
+            await session.flush()
+
+            candidates = await find_advance_offset_candidates(
+                session, company_id=COMPANY, invoice_entry_id="invoice-gldt-1",
+            )
+            assert len(candidates) == 1
+            assert candidates[0]["accountCode"] == "1122"
+            assert candidates[0]["partnerName"] == opening_name
+            assert candidates[0]["availableBalance"] == "450.00"
+            assert candidates[0]["coversFullAmount"] is False
+            assert candidates[0]["fuzzyPartnerMatch"] is True
+
+
+@pytest.mark.asyncio
+async def test_advance_offset_cross_partner_pool_preview_draft_and_repost(sessions):
+    """「冲前期预收」指定跨客商公共预收池（如广州合利宝 2203）：预览、草稿、重记、清零重置与越权校验。"""
+    async with sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, COMPANY, "owner")
+            helipay = Partner(
+                id="p-helipay",
+                company_id=COMPANY,
+                code="C-HLP",
+                name="广州合利宝支付科技有限公司",
+                type="customer",
+                is_active=True,
+            )
+            buyer = Partner(
+                id="p-zg",
+                company_id=COMPANY,
+                code="C-ZG",
+                name="海南止观山芝健康产业有限公司",
+                type="customer",
+                is_active=True,
+            )
+            other_tenant_partner = Partner(
+                id="p-other-co",
+                company_id="other-co",
+                code="C-OT",
+                name="其他租户客商",
+                type="customer",
+                is_active=True,
+            )
+            session.add_all([helipay, buyer, other_tenant_partner])
+            await session.flush()
+
+            # 期初 2203 广州合利宝贷余 16176.67；1122 止观山芝借余 2200.00
+            opening = JournalEntry(
+                id="open-pool-1",
+                company_id=COMPANY,
+                entry_type="opening",
+                status="posted",
+                occurred_on=date(2026, 10, 1),
+                period_start=date(2026, 10, 1),
+                summary="期初余额",
+                created_by="owner",
+                metadata_json={"source": "opening_balance"},
+            )
+            session.add(opening)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    id="open-pool-l1",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=1,
+                    direction="debit",
+                    account_id=f"acct-{COMPANY}-1122",
+                    account_code="1122",
+                    account_name="应收账款",
+                    amount=Decimal("2200.00"),
+                    auxiliary={"partner_id": buyer.id, "partner_name": buyer.name},
+                ),
+                JournalLine(
+                    id="open-pool-l2",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=2,
+                    direction="debit",
+                    account_id=f"acct-{COMPANY}-1002",
+                    account_code="1002",
+                    account_name="银行存款",
+                    amount=Decimal("16176.67"),
+                    auxiliary={},
+                ),
+                JournalLine(
+                    id="open-pool-l3",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=3,
+                    direction="credit",
+                    account_id=f"acct-{COMPANY}-2203",
+                    account_code="2203",
+                    account_name="预收账款",
+                    amount=Decimal("16176.67"),
+                    auxiliary={"partner_id": helipay.id, "partner_name": helipay.name},
+                ),
+                JournalLine(
+                    id="open-pool-l4",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=4,
+                    direction="credit",
+                    account_id=f"acct-{COMPANY}-3001",
+                    account_code="3001",
+                    account_name="实收资本",
+                    amount=Decimal("2200.00"),
+                    auxiliary={},
+                ),
+            ])
+
+            # 11 月开给止观山芝的销项发票草稿 1260.00
+            await create_entry(
+                session,
+                {
+                    "id": "inv-zg-entry",
+                    "direction": "income",
+                    "amount": "1260.00",
+                    "title": f"发票-{buyer.name}",
+                    "merchant": buyer.name,
+                    "category": "主营业务收入",
+                    "occurDate": "2026-11-25",
+                    "sourceType": "invoice_import",
+                    "source": "invoice_import",
+                    "invoiceNumber": "26462000000870538591",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "1260.00"}],
+                        "credit": [
+                            {"accountCode": "5001", "accountName": "主营业务收入", "amount": "1247.52"},
+                            {"accountCode": "2221026", "accountName": "应交增值税（小规模纳税人专用）", "amount": "12.48"},
+                        ],
+                    },
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-inv-zg",
+                confirm=False,
+            )
+            session.add(
+                Invoice(
+                    id="inv-zg-row",
+                    company_id=COMPANY,
+                    entry_id="inv-zg-entry",
+                    direction="income",
+                    invoice_number="26462000000870538591",
+                    invoice_date=date(2026, 11, 25),
+                    seller_name="测试开票方",
+                    buyer_name=buyer.name,
+                    partner_id=buyer.id,
+                    amount_excl_tax=Decimal("1247.52"),
+                    tax_amount=Decimal("12.48"),
+                    amount_incl_tax=Decimal("1260.00"),
+                    dedup_fingerprint="fp-inv-zg",
+                )
+            )
+            await session.flush()
+
+            pool = await list_company_advance_offset_pool(
+                session, company_id=COMPANY, as_of_period=date(2026, 11, 1)
+            )
+            assert any(
+                item["accountCode"] == "2203"
+                and item["partnerId"] == helipay.id
+                and item["availableBalance"] == "16176.67"
+                for item in pool
+            )
+
+            # 预览指定合利宝：借方 2203 带出合利宝往来，且无余额不足警告
+            prev = await preview_voucher_lines(
+                session,
+                "inv-zg-entry",
+                company_id=COMPANY,
+                payer="advance_offset",
+                category="主营业务收入",
+                offset_account_code="2203",
+                offset_partner_id=helipay.id,
+            )
+            assert prev["debit"][0]["accountCode"] == "2203"
+            assert prev["debit"][0]["partnerName"] == helipay.name
+            assert not any(w["code"] == "ADVANCE_BALANCE_INSUFFICIENT" for w in prev["warnings"])
+
+            # 越权/不存在客商 422 拦截
+            with pytest.raises(AccountingError) as exc_info:
+                await preview_voucher_lines(
+                    session,
+                    "inv-zg-entry",
+                    company_id=COMPANY,
+                    payer="advance_offset",
+                    category="主营业务收入",
+                    offset_account_code="2203",
+                    offset_partner_id="p-other-co",
+                )
+            assert exc_info.value.status_code == 422
+            assert exc_info.value.code == "INVALID_OFFSET_PARTNER"
+
+            # 草稿落账 + 过账：借方 2203 挂合利宝，合利宝贷余减少 1260.00，止观山芝 2203 仍为 0
+            updated = await update_draft(
+                session,
+                "inv-zg-entry",
+                {
+                    "payer": "advance_offset",
+                    "offsetAccountCode": "2203",
+                    "offsetPartnerId": helipay.id,
+                    "category": "主营业务收入",
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-zg-upd",
+            )
+            assert updated.metadata_json.get("offsetPartnerId") == helipay.id
+            assert updated.metadata_json.get("offsetPartnerName") == helipay.name
+            await post_journal(session, updated.id, company_id=COMPANY, user_id="owner", request_id="req-zg-post")
+            lines = (
+                await session.execute(select(JournalLine).where(JournalLine.journal_entry_id == updated.id))
+            ).scalars().all()
+            debit_line = next(l for l in lines if l.direction == "debit")
+            assert debit_line.account_code == "2203"
+            assert (debit_line.auxiliary or {}).get("partner_id") == helipay.id
+            assert (debit_line.auxiliary or {}).get("partner_name") == helipay.name
+            helipay_bal = -(await _partner_account_debit_balance(session, COMPANY, "2203", helipay.id, helipay.name))
+            assert helipay_bal == Decimal("14916.67")
+            buyer_adv_bal = -(await _partner_account_debit_balance(session, COMPANY, "2203", buyer.id, buyer.name))
+            assert buyer_adv_bal == Decimal("0.00")
+
+            # 已过账后清除 offsetPartnerId（autoReverseRepost）会红冲重记并恢复到发票购方止观山芝
+            reposted = await update_draft(
+                session,
+                updated.id,
+                {
+                    "payer": "advance_offset",
+                    "offsetAccountCode": "2203",
+                    "offsetPartnerId": "",
+                    "category": "主营业务收入",
+                    "autoReverseRepost": True,
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-zg-repost",
+            )
+            assert reposted.id != updated.id
+            assert not reposted.metadata_json.get("offsetPartnerId")
+            repost_lines = (
+                await session.execute(select(JournalLine).where(JournalLine.journal_entry_id == reposted.id))
+            ).scalars().all()
+            repost_debit = next(l for l in repost_lines if l.direction == "debit")
+            assert (repost_debit.auxiliary or {}).get("partner_id") == buyer.id
+            assert (repost_debit.auxiliary or {}).get("partner_name") == buyer.name
+
+
+@pytest.mark.asyncio
+async def test_advance_offset_includes_same_period_draft_bank_receipt_in_candidates_and_preview(sessions):
+    """第 2 步刚确认的银行收款草稿（贷 1122 ¥2,000）必须计入当期「冲前期预收」可用余额与预览校验，不被未确认发票草稿干扰。"""
+    customer_name = "海南广联达通科技有限公司"
+    async with sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, COMPANY, "owner")
+            customer = Partner(
+                id="pt-gldt-draft-offset",
+                company_id=COMPANY,
+                code="C-GLDT-DRAFT",
+                name=customer_name,
+                type="customer",
+                is_active=True,
+            )
+            session.add(customer)
+            acct_1122 = (
+                await session.execute(
+                    select(ChartAccount).where(ChartAccount.company_id == COMPANY, ChartAccount.code == "1122")
+                )
+            ).scalar_one()
+            acct_1002 = (
+                await session.execute(
+                    select(ChartAccount).where(ChartAccount.company_id == COMPANY, ChartAccount.code == "1002")
+                )
+            ).scalar_one()
+
+            # 1) 期初已过账 1122 贷方预收 ¥450
+            opening = JournalEntry(
+                id="opening-gldt-450",
+                company_id=COMPANY,
+                entry_type="opening",
+                status="posted",
+                occurred_on=date(2026, 10, 1),
+                period_start=date(2026, 10, 1),
+                summary="期初余额",
+                created_by="owner",
+                metadata_json={"source": "opening_balance"},
+            )
+            session.add(opening)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    id="op-gldt-c1",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=1,
+                    direction="credit",
+                    account_id=acct_1122.id,
+                    account_code="1122",
+                    account_name="应收账款",
+                    amount=Decimal("450.00"),
+                    auxiliary={"partner_id": customer.id, "partner_name": customer.name},
+                ),
+                JournalLine(
+                    id="op-gldt-d1",
+                    company_id=COMPANY,
+                    journal_entry_id=opening.id,
+                    line_no=2,
+                    direction="debit",
+                    account_id=acct_1002.id,
+                    account_code="1002",
+                    account_name="银行存款",
+                    amount=Decimal("450.00"),
+                    auxiliary={},
+                ),
+            ])
+
+            # 2) 当月 11-06 银行收款确认草稿（贷 1122 ¥2,000）
+            await create_entry(
+                session,
+                {
+                    "id": "bank-receipt-gldt-2000",
+                    "direction": "income",
+                    "amount": "2000.00",
+                    "title": f"{customer_name} · 收回客户欠款",
+                    "category": "收回客户欠款",
+                    "counterparty": customer_name,
+                    "occurDate": "2026-11-06",
+                    "source": "bank_import",
+                    "sourceType": "bank_import",
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-bank-gldt-2000",
+                confirm=False,
+            )
+
+            # 3) 同月另一张尚未确认去向的待核销销项发票草稿（借 1122 ¥800，不得抵扣可用预收）
+            await create_entry(
+                session,
+                {
+                    "id": "inv-gldt-unconfirmed-800",
+                    "direction": "income",
+                    "amount": "800.00",
+                    "title": f"发票-{customer_name}",
+                    "buyerName": customer_name,
+                    "category": "主营业务收入",
+                    "occurDate": "2026-11-18",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "billingStatus": "has_invoice",
+                    "payer": "company_account",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "800.00"}],
+                        "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "800.00"}],
+                    },
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-inv-gldt-800",
+                confirm=False,
+            )
+
+            # 4) 当前待冲销项发票草稿（¥2,450）
+            await create_entry(
+                session,
+                {
+                    "id": "inv-gldt-target-2450",
+                    "direction": "income",
+                    "amount": "2450.00",
+                    "title": f"发票-{customer_name}",
+                    "buyerName": customer_name,
+                    "category": "主营业务收入",
+                    "occurDate": "2026-11-25",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "billingStatus": "has_invoice",
+                    "payer": "company_account",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "2450.00"}],
+                        "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "2450.00"}],
+                    },
+                },
+                company_id=COMPANY,
+                user_id="owner",
+                request_id="req-inv-gldt-2450",
+                confirm=False,
+            )
+            session.add(
+                Invoice(
+                    id="inv-row-gldt-target",
+                    company_id=COMPANY,
+                    entry_id="inv-gldt-target-2450",
+                    direction="income",
+                    invoice_number="26462000000870538291",
+                    invoice_date=date(2026, 11, 25),
+                    buyer_name=customer_name,
+                    seller_name="测试公司",
+                    amount_excl_tax=Decimal("2425.74"),
+                    tax_amount=Decimal("24.26"),
+                    amount_incl_tax=Decimal("2450.00"),
+                    dedup_fingerprint="fp-inv-gldt-2450",
+                )
+            )
+            await session.flush()
+
+            candidates = await find_advance_offset_candidates(
+                session, company_id=COMPANY, invoice_entry_id="inv-gldt-target-2450"
+            )
+            assert any(
+                item["accountCode"] == "1122"
+                and item["partnerId"] == customer.id
+                and item["availableBalance"] == "2450.00"
+                and item["coversFullAmount"] is True
+                for item in candidates
+            )
+
+            pool = await list_company_advance_offset_pool(
+                session, company_id=COMPANY, as_of_period=date(2026, 11, 1)
+            )
+            assert any(
+                item["accountCode"] == "1122"
+                and item["partnerId"] == customer.id
+                and item["availableBalance"] == "2450.00"
+                for item in pool
+            )
+
+            prev = await preview_voucher_lines(
+                session,
+                "inv-gldt-target-2450",
+                company_id=COMPANY,
+                payer="advance_offset",
+                category="主营业务收入",
+                offset_account_code="1122",
+            )
+            assert not any(w["code"] == "ADVANCE_BALANCE_INSUFFICIENT" for w in prev["warnings"])

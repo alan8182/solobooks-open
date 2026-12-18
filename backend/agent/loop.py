@@ -47,6 +47,7 @@ VIEWER_BLOCKED_TOOLS = frozenset({
     "propose_vouchers",
     "propose_manual_voucher",
     "propose_statement_vouchers",
+    "propose_closing_bundle",
     "propose_company_setup",
 })
 
@@ -331,7 +332,7 @@ async def run_agent_stream(
             ]})
 
             batch_queries_bank = any(
-                tc["name"] in ("list_unmatched", "list_bank_statements")
+                tc["name"] in ("list_unmatched", "list_bank_statements", "inspect_reconciliation_exceptions")
                 for tc in tool_calls
             )
             for tc in tool_calls:
@@ -377,7 +378,7 @@ async def run_agent_stream(
                     result = {"error": f"工具执行失败：{exc}"}
                     ok = False
 
-                if ok and name in ("list_unmatched", "list_bank_statements"):
+                if ok and name in ("list_unmatched", "list_bank_statements", "inspect_reconciliation_exceptions"):
                     bank_statement_context = True
 
                 summary = _summarize_result(result)
@@ -417,6 +418,7 @@ async def run_agent_stream(
                         "propose_statement_vouchers",
                         "propose_match",
                         "propose_accrual",
+                        "propose_closing_bundle",
                         "propose_company_setup",
                     )
                     and isinstance(result, dict)

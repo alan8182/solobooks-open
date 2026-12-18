@@ -271,3 +271,145 @@ export function buildAgencyRequestCopy(
   }
   return `老师你好，麻烦帮忙导一份${namePart} ${periodPart} 的科目余额表（Excel 版，带明细科目的），我这边内部核对一下今年的账目和往来，辛苦啦！`
 }
+
+export type OpeningBaselineExportFormat = 'image' | 'pdf'
+
+export interface OpeningBaselineExportReceipt {
+  format: OpeningBaselineExportFormat
+  exportedAt: string
+  fingerprint: string
+  focusCount: number
+}
+
+/**
+ * 判断锁定期初前是否必须先导出期初余额排查底稿：
+ * - 仅在存在重点关注项（status === 'ready' 且 counts.focus > 0）时强制要求导出；
+ * - 纯净开账（skipped）或无重点问题（focus === 0）时仅推荐导出，不阻断锁账。
+ */
+export function requiresOpeningBaselineExport(
+  baseline: { status?: string | null; counts?: { focus?: number | null } | null } | null | undefined,
+): boolean {
+  if (!baseline || baseline.status !== 'ready') return false
+  return Number(baseline.counts?.focus || 0) > 0
+}
+
+/**
+ * 基于当前待锁定的期初期间、资产负债明细与年中损益累计生成稳定指纹。
+ * 用于绑定排查底稿的导出状态：只要用户修改了任意金额、客商或启用期间，指纹即变化，
+ * 先前的导出回执自动失效，避免拿着旧底稿锁定新数据。
+ */
+export function buildOpeningBaselineFingerprint(params: {
+  fiscalYear: number
+  startPeriod: string
+  items: Array<{
+    account_code: string
+    debit_balance?: number | string | null
+    credit_balance?: number | string | null
+    partner_name?: string | null
+  }>
+  ytdItems?: Array<{
+    account_code: string
+    debit_balance?: number | string | null
+    credit_balance?: number | string | null
+  }>
+}): string {
+  const normAmt = (v: number | string | null | undefined): string => {
+    const n = Number(v) || 0
+    return Math.abs(n) < 0.005 ? '0.00' : n.toFixed(2)
+  }
+
+  const balanceParts = (params.items || [])
+    .map((item) => {
+      const code = String(item.account_code || '').trim()
+      const d = normAmt(item.debit_balance)
+      const c = normAmt(item.credit_balance)
+      if (!code || (d === '0.00' && c === '0.00')) return ''
+      const partner = String(item.partner_name || '').trim()
+      return `${code}|${partner}|${d}|${c}`
+    })
+    .filter(Boolean)
+    .sort()
+
+  const ytdParts = (params.ytdItems || [])
+    .map((item) => {
+      const code = String(item.account_code || '').trim()
+      const d = normAmt(item.debit_balance)
+      const c = normAmt(item.credit_balance)
+      if (!code || (d === '0.00' && c === '0.00')) return ''
+      return `${code}|${d}|${c}`
+    })
+    .filter(Boolean)
+    .sort()
+
+  const canonical = `${params.fiscalYear}@${params.startPeriod}#B:${balanceParts.join(';')}#Y:${ytdParts.join(';')}`
+  let hash = 0x811c9dc5
+  for (let i = 0; i < canonical.length; i += 1) {
+    hash ^= canonical.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `ob_${(hash >>> 0).toString(16).padStart(8, '0')}_${balanceParts.length}_${ytdParts.length}`
+}
+
+function baselineExportStorageKey(companyId: string, fiscalYear: number, startPeriod: string): string {
+  return `solobooks:opening_baseline_export:${companyId}:${fiscalYear}:${startPeriod}`
+}
+
+export function loadOpeningBaselineExportReceipt(
+  companyId: string | null | undefined,
+  fiscalYear: number,
+  startPeriod: string,
+  expectedFingerprint: string,
+): OpeningBaselineExportReceipt | null {
+  if (!companyId || !expectedFingerprint || typeof sessionStorage === 'undefined') return null
+  try {
+    const raw = sessionStorage.getItem(baselineExportStorageKey(companyId, fiscalYear, startPeriod))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<OpeningBaselineExportReceipt>
+    if (
+      !parsed ||
+      parsed.fingerprint !== expectedFingerprint ||
+      (parsed.format !== 'image' && parsed.format !== 'pdf') ||
+      typeof parsed.exportedAt !== 'string'
+    ) {
+      return null
+    }
+    return {
+      format: parsed.format,
+      exportedAt: parsed.exportedAt,
+      fingerprint: parsed.fingerprint,
+      focusCount: Number(parsed.focusCount) || 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function saveOpeningBaselineExportReceipt(
+  companyId: string | null | undefined,
+  fiscalYear: number,
+  startPeriod: string,
+  receipt: OpeningBaselineExportReceipt,
+): void {
+  if (!companyId || typeof sessionStorage === 'undefined') return
+  try {
+    sessionStorage.setItem(
+      baselineExportStorageKey(companyId, fiscalYear, startPeriod),
+      JSON.stringify(receipt),
+    )
+  } catch {
+    // 隐私模式或存储满时静默降级为内存态
+  }
+}
+
+export function clearOpeningBaselineExportReceipt(
+  companyId: string | null | undefined,
+  fiscalYear: number,
+  startPeriod: string,
+): void {
+  if (!companyId || typeof sessionStorage === 'undefined') return
+  try {
+    sessionStorage.removeItem(baselineExportStorageKey(companyId, fiscalYear, startPeriod))
+  } catch {
+    // ignore
+  }
+}

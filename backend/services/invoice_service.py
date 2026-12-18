@@ -25,6 +25,7 @@ from services.account_mapper import (
 )
 from services.invoice_llm_prompts import INVOICE_CLASSIFY_PROMPT
 from services.llm import safe_chat_text_json
+from core.errors import AccountingError
 from core.money import ZERO, money, money_text, rate
 from services.account_service import _json_object, get_company
 from services.vat_service import get_vat_config, is_vat_sales_entry, split_income_vat
@@ -437,6 +438,13 @@ async def parse_invoice_rows(rows: List[Dict[str, Any]], company_id: str = "") -
             "suggestedCategoryReason": (
                 f"按发票品名「{item_name}」建议" if suggested_category else ""
             ),
+            "is_closed_period": False,
+            "closed_period": "",
+            "backfill_target_period": None,
+            "backfill_cross_quarter": False,
+            "backfill_cross_year": False,
+            "closed_period_blocked": False,
+            "closed_period_block_reason": "",
             **{
                 k: v
                 for k, v in row.items()
@@ -451,6 +459,13 @@ async def parse_invoice_rows(rows: List[Dict[str, Any]], company_id: str = "") -
                     "is_pre_opening",
                     "pre_opening_reason",
                     "pre_opening_days_before",
+                    "is_closed_period",
+                    "closed_period",
+                    "backfill_target_period",
+                    "backfill_cross_quarter",
+                    "backfill_cross_year",
+                    "closed_period_blocked",
+                    "closed_period_block_reason",
                 )
             },
         }
@@ -512,6 +527,79 @@ async def parse_invoice_rows(rows: List[Dict[str, Any]], company_id: str = "") -
 
     pre_opening_summary = _summarize_pre_opening_rows(pre_opening_rows)
 
+    closed_period_count = 0
+    closed_period_income_count = 0
+    closed_period_cross_quarter_income_count = 0
+    closed_period_blocked_count = 0
+    closed_from_months: set[str] = set()
+    closed_to_months: set[str] = set()
+    if company_id and any(
+        not item.get("is_duplicate") and not item.get("is_pre_opening") for item in valid
+    ):
+        try:
+            from db.session import session_scope
+            from services.period_resolution_service import preview_closed_period_backfill
+
+            month_cache: dict[str, dict[str, Any]] = {}
+            async with session_scope() as session:
+                for item in valid:
+                    if item.get("is_duplicate") or item.get("is_pre_opening"):
+                        continue
+                    raw_date = str(item.get("invoice_date") or "").strip()[:10]
+                    if not _is_iso_date(raw_date):
+                        continue
+                    month_key = raw_date[:7]
+                    info = month_cache.get(month_key)
+                    if info is None:
+                        info = await preview_closed_period_backfill(session, company_id, raw_date)
+                        month_cache[month_key] = info
+                    if not info.get("is_closed_period"):
+                        continue
+                    closed_period = str(info.get("closed_period") or month_key)
+                    target_period = info.get("target_period")
+                    cross_quarter = bool(info.get("cross_quarter"))
+                    cross_year = bool(info.get("cross_year"))
+                    blocked = bool(info.get("blocked"))
+                    block_reason = str(info.get("block_reason") or "")
+                    item["is_closed_period"] = True
+                    item["closed_period"] = closed_period
+                    item["backfill_target_period"] = target_period
+                    item["backfill_cross_quarter"] = cross_quarter
+                    item["backfill_cross_year"] = cross_year
+                    item["closed_period_blocked"] = blocked
+                    item["closed_period_block_reason"] = block_reason
+                    if blocked:
+                        closed_period_blocked_count += 1
+                    else:
+                        closed_period_count += 1
+                        closed_from_months.add(closed_period)
+                        if target_period:
+                            closed_to_months.add(str(target_period))
+                        if item.get("direction") == "income":
+                            closed_period_income_count += 1
+                            if cross_quarter:
+                                closed_period_cross_quarter_income_count += 1
+        except Exception:
+            pass
+
+    closed_period_hint = ""
+    if closed_period_count > 0:
+        from_text = "、".join(sorted(closed_from_months))
+        to_text = "、".join(sorted(closed_to_months))
+        closed_period_hint = (
+            f"检测到 {closed_period_count} 张发票原属已关账期间（{from_text}），"
+            f"确认导入后将保留原开票日期并自动补记至开放期（{to_text}）"
+        )
+        if closed_period_income_count > 0:
+            vat_tail = (
+                "（含跨季度销项，可能影响按季 30 万免税起征点判断）"
+                if closed_period_cross_quarter_income_count > 0
+                else ""
+            )
+            closed_period_hint += (
+                f"；其中 {closed_period_income_count} 张销项发票增值税纳税义务仍属原开票期{vat_tail}"
+            )
+
     return {
         "valid": valid,
         "errors": errors,
@@ -525,6 +613,13 @@ async def parse_invoice_rows(rows: List[Dict[str, Any]], company_id: str = "") -
         "pre_opening_count": pre_opening_count,
         "pre_opening_hint": pre_opening_hint,
         "pre_opening_summary": pre_opening_summary,
+        "closed_period_count": closed_period_count,
+        "closed_period_income_count": closed_period_income_count,
+        "closed_period_cross_quarter_income_count": closed_period_cross_quarter_income_count,
+        "closed_period_blocked_count": closed_period_blocked_count,
+        "closed_period_from_months": sorted(closed_from_months),
+        "closed_period_to_months": sorted(closed_to_months),
+        "closed_period_hint": closed_period_hint,
     }
 
 
@@ -1481,9 +1576,15 @@ async def import_invoices(company_id: str, user_id: str, rows: List[Dict[str, An
                 entry_data["rdProjectId"] and entry_data["rdExpenseType"]
             ):
                 raise ValueError("研发费用必须选择研发项目和费用类别")
-            entry = await save_entry(
-                entry_data, user_id=user_id, company_id=company_id, trusted_voucher=True
-            )
+            save_kwargs: dict[str, Any] = {
+                "user_id": user_id,
+                "company_id": company_id,
+                "trusted_voucher": True,
+            }
+            if not is_backfill:
+                save_kwargs["allow_backfill"] = True
+                save_kwargs["backfill_reason"] = f"迟到发票跨期补记（原开票日期 {orig_invoice_date or str(occur_date)[:10]}）"
+            entry = await save_entry(entry_data, **save_kwargs)
             # 冲抵落账后给暂付款回写 linkedInvoiceEntryId（防二次冲抵的标记）。
             # draft 暂付款走 metadata，已过账走 POSTED_PROJECTION_FIELDS 投影，
             # update_draft 内部自动分流。标记失败不阻断导入——账务已正确，
@@ -1504,14 +1605,35 @@ async def import_invoices(company_id: str, user_id: str, rows: List[Dict[str, An
                         )
                 except Exception:
                     pass
+            entry_is_backfill = bool(entry.get("isBackfill"))
+            from_period = str(entry.get("backfillFromPeriod") or "")
+            posting_period = str(entry.get("period") or "")
+            closed_cross_quarter = False
+            if not is_backfill and entry_is_backfill and len(from_period) >= 7 and len(posting_period) >= 7:
+                try:
+                    from services.period_resolution_service import quarter_of
+
+                    from_d = date.fromisoformat(f"{from_period[:7]}-01")
+                    post_d = date.fromisoformat(f"{posting_period[:7]}-01")
+                    closed_cross_quarter = (
+                        from_d.year != post_d.year or quarter_of(from_d) != quarter_of(post_d)
+                    )
+                except ValueError:
+                    closed_cross_quarter = False
             return {
                 "id": entry.get("id", ""),
                 "title": entry.get("title", ""),
                 "success": True,
+                "isBackfill": entry_is_backfill,
+                "backfillFromPeriod": from_period,
+                "postingPeriod": posting_period,
                 # 发票主数据双写用的快照（返回前剔除，不进 API 响应）
                 "_invoicePayload": entry_data,
                 "_partnerId": (partner or {}).get("id"),
                 "_isBackfill": is_backfill,
+                "_closedPeriodBackfill": bool(not is_backfill and entry_is_backfill),
+                "_closedPeriodDirection": suggestion["direction"],
+                "_closedPeriodCrossQuarter": closed_cross_quarter,
                 "_offset": {
                     "invoiceEntryId": entry.get("id", ""),
                     "offsetEntryId": offset_wanglai["id"],
@@ -1519,6 +1641,13 @@ async def import_invoices(company_id: str, user_id: str, rows: List[Dict[str, An
                     "amount": money_text(safe_money(row.get("amount", 0))),
                     "occurredOn": offset_wanglai.get("occurredOn", ""),
                 } if offset_wanglai else None,
+            }
+        except AccountingError as e:
+            return {
+                "title": entry_data["title"],
+                "success": False,
+                "error": str(e),
+                "errorCode": e.code,
             }
         except Exception as e:
             return {"title": entry_data["title"], "success": False, "error": str(e)}
@@ -1536,15 +1665,33 @@ async def import_invoices(company_id: str, user_id: str, rows: List[Dict[str, An
     invoice_records: list[tuple[str | None, dict[str, Any], str | None]] = []
     offsets: list[Dict[str, Any]] = []
     backfilled_prior_period = 0
+    closed_period_backfilled = 0
+    closed_period_income_backfilled = 0
+    closed_period_cross_quarter_income = 0
+    closed_period_from_months: set[str] = set()
+    closed_period_to_months: set[str] = set()
     for result in results:
         payload = result.pop("_invoicePayload", None)
         partner_id = result.pop("_partnerId", None)
         is_bf = bool(result.pop("_isBackfill", False))
+        is_closed_bf = bool(result.pop("_closedPeriodBackfill", False))
+        closed_dir = str(result.pop("_closedPeriodDirection", ""))
+        closed_cq = bool(result.pop("_closedPeriodCrossQuarter", False))
         offset_info = result.pop("_offset", None)
         if offset_info:
             offsets.append(offset_info)
         if result.get("success") and is_bf:
             backfilled_prior_period += 1
+        if result.get("success") and is_closed_bf:
+            closed_period_backfilled += 1
+            if closed_dir == "income":
+                closed_period_income_backfilled += 1
+                if closed_cq:
+                    closed_period_cross_quarter_income += 1
+            if result.get("backfillFromPeriod"):
+                closed_period_from_months.add(str(result["backfillFromPeriod"]))
+            if result.get("postingPeriod"):
+                closed_period_to_months.add(str(result["postingPeriod"]))
         if result.get("success") and result.get("id") and isinstance(payload, dict):
             invoice_records.append((str(result["id"]), payload, partner_id))
     invoice_written = 0
@@ -1565,6 +1712,11 @@ async def import_invoices(company_id: str, user_id: str, rows: List[Dict[str, An
         "ignored_duplicates": ignored_duplicates,
         "skipped_pre_opening": skipped_pre_opening,
         "backfilled_prior_period": backfilled_prior_period,
+        "closed_period_backfilled": closed_period_backfilled,
+        "closed_period_income_backfilled": closed_period_income_backfilled,
+        "closed_period_cross_quarter_income": closed_period_cross_quarter_income,
+        "closed_period_from_months": sorted(closed_period_from_months),
+        "closed_period_to_months": sorted(closed_period_to_months),
         "opening_date": opening_date_str,
         "book_start_date": book_start_date_str,
         "cutoff_date": cutoff_date_str,

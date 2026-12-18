@@ -919,6 +919,428 @@ async def _list_unmatched(
     }
 
 
+def _signed_to_debit_credit(signed_val: Any, normal_side: str, account_code: str) -> Dict[str, str]:
+    val = Decimal(str(signed_val or "0"))
+    if normal_side == "debit":
+        debit_val = val if val > Decimal("0") else Decimal("0")
+        credit_val = -val if val < Decimal("0") else Decimal("0")
+    else:
+        credit_val = val if val > Decimal("0") else Decimal("0")
+        debit_val = -val if val < Decimal("0") else Decimal("0")
+    return {
+        "accountCode": account_code,
+        "debit": f"{debit_val.quantize(Decimal('0.01')):.2f}",
+        "credit": f"{credit_val.quantize(Decimal('0.01')):.2f}",
+    }
+
+
+def _is_exception_suggestion(sug: Dict[str, Any]) -> bool:
+    payroll_mode = str(((sug.get("payrollSettlement") or {}).get("mode")) or "")
+    return bool(
+        sug.get("requiresReview")
+        or sug.get("type") == "difference"
+        or sug.get("counterpartyMismatch")
+        or payroll_mode in ("salary_module_required", "opening_balance_missing")
+        or sug.get("differenceMatch")
+        or sug.get("receivableSettlement")
+    )
+
+
+def _norm_emp_name(name: Any) -> str:
+    return re.sub(r"\s+", "", str(name or "")).lower()
+
+
+async def _inspect_reconciliation_exceptions(
+    ctx: ToolContext,
+    month: str,
+    statement_ids: Optional[List[str]] = None,
+    snapshotHash: Optional[str] = None,
+    limit: int = 10,
+) -> Any:
+    """一次性拼装疑难未平流水的跨表会诊档案（只读 · 确定性）。"""
+    from datetime import date
+    from sqlalchemy import select
+    from db.models import Employee
+    from db.session import session_scope
+    from services.accounting_core_service import period_start_for
+    from services.bank_service import (
+        ai_suggest_matches,
+        extract_statement_counterparty,
+        preview_bank_manual_classify,
+    )
+    from services.closing_workflow_service import get_closing_snapshot, validate_snapshot_hash
+    from services.invoice_prior_payment_service import list_company_advance_offset_pool
+    from services.salary_service import diagnose_unmatched_salary_statements
+
+    canonical_month = period_start_for(str(month)).strftime("%Y-%m")
+    as_of_period = date(int(canonical_month[:4]), int(canonical_month[5:7]), 1)
+    safe_limit = max(1, min(int(limit or 10), 15))
+    requested_ids = list(
+        dict.fromkeys(str(s or "").strip() for s in (statement_ids or []) if str(s or "").strip())
+    )[:15]
+
+    async with session_scope() as session:
+        if snapshotHash:
+            snapshot = await validate_snapshot_hash(
+                session, ctx.company_id, canonical_month, snapshotHash, user_id=ctx.user_id
+            )
+        else:
+            snapshot = await get_closing_snapshot(
+                session, ctx.company_id, canonical_month, user_id=ctx.user_id
+            )
+
+    book_findings = [
+        item
+        for item in (snapshot.get("findings") or [])
+        if item.get("checkCode") == "BOOK_TO_ACTUAL"
+        and (set(item.get("allowedRepairs") or []) & {"match", "statement_voucher"})
+    ]
+    summary_finding = next(
+        (item for item in book_findings if item.get("kind") == "unreconciled_summary"),
+        book_findings[0] if book_findings else None,
+    )
+    finding_id = summary_finding.get("findingId") if summary_finding else None
+
+    raw_suggestions = await ai_suggest_matches(
+        ctx.company_id, limit=200, month=canonical_month, user_id=ctx.user_id
+    )
+    suggestions = [s for s in raw_suggestions if isinstance(s, dict) and s.get("statementId")]
+    sug_by_id = {str(s["statementId"]): s for s in suggestions}
+    total_unmatched = len(suggestions)
+    all_exceptions = [s for s in suggestions if _is_exception_suggestion(s)]
+    auto_ready_count = max(0, total_unmatched - len(all_exceptions))
+
+    if requested_ids:
+        selected = [sug_by_id[sid] for sid in requested_ids if sid in sug_by_id][:15]
+        truncated = False
+    else:
+        selected = all_exceptions[:safe_limit]
+        truncated = len(all_exceptions) > len(selected)
+
+    # 批量只读诊断漏计提/异常薪酬流水（优先复用 ai_suggest_matches 已附带的 diagnosis）
+    diag_map: Dict[str, Dict[str, Any]] = {}
+    diag_inputs: List[Dict[str, Any]] = []
+    for sug in selected:
+        sid = str(sug["statementId"])
+        ps = sug.get("payrollSettlement") or {}
+        if ps.get("mode") == "salary_module_required":
+            if isinstance(ps.get("diagnosis"), dict):
+                diag_map[sid] = dict(ps["diagnosis"])
+                continue
+            stmt_meta = sug.get("statement") or {}
+            stmt_date = str(stmt_meta.get("date") or "")
+            stmt_month = stmt_date[:7] if len(stmt_date) >= 7 else canonical_month
+            matched_emp = sug.get("matchedEmployee") or {}
+            diag_inputs.append(
+                {
+                    "statementId": sid,
+                    "targetMonth": str(ps.get("suggestedMonth") or stmt_month),
+                    "statementMonth": stmt_month,
+                    "employeeName": str(matched_emp.get("name") or ""),
+                    "amount": stmt_meta.get("amount") or 0,
+                }
+            )
+    if diag_inputs:
+        try:
+            diag_map.update(await diagnose_unmatched_salary_statements(ctx.company_id, diag_inputs))
+        except Exception:
+            logger.exception("diagnose_unmatched_salary_statements failed in inspect_reconciliation_exceptions")
+
+    exceptions_out: List[Dict[str, Any]] = []
+    async with session_scope() as session:
+        emp_rows = (
+            await session.execute(
+                select(Employee.id, Employee.name, Employee.department).where(
+                    Employee.company_id == ctx.company_id,
+                    Employee.is_active == 1,
+                )
+            )
+        ).all()
+        emp_by_norm = {
+            _norm_emp_name(name): {"employeeId": str(eid), "name": str(name), "department": str(dept or "")}
+            for eid, name, dept in emp_rows
+            if str(name or "").strip()
+        }
+
+        raw_pools = await list_company_advance_offset_pool(
+            session, company_id=ctx.company_id, as_of_period=as_of_period
+        )
+        public_pools = [
+            {
+                "partnerId": str(pool.get("partnerId") or ""),
+                "name": str(pool.get("partnerName") or ""),
+                "accountCode": str(pool.get("accountCode") or ""),
+                "availableCredit": str(pool.get("availableBalance") or "0.00"),
+            }
+            for pool in raw_pools[:10]
+        ]
+
+        for sug in selected:
+            sid = str(sug["statementId"])
+            stmt_meta = sug.get("statement") or {}
+            stmt_date = str(stmt_meta.get("date") or "")[:10]
+            stmt_desc = str(stmt_meta.get("description") or "")
+            raw_amt = float(stmt_meta.get("amount") or 0)
+            direction = "income" if raw_amt >= 0 else "expense"
+            counterparty = extract_statement_counterparty(stmt_desc)
+            entry_sug = sug.get("suggestedEntry") or {}
+            receivable_s = sug.get("receivableSettlement") or {}
+            payroll_s = sug.get("payrollSettlement") or {}
+
+            preview_dir = str(entry_sug.get("direction") or direction)
+            preview_cat = str(entry_sug.get("category") or "").strip()
+            if not preview_cat:
+                preview_cat = "收回客户欠款" if direction == "income" else "往来款"
+            preview_code = str(entry_sug.get("accountCode") or "").strip()
+            preview_pid = str(receivable_s.get("partnerId") or "").strip() or None
+
+            preview: Dict[str, Any] = {}
+            try:
+                preview = await preview_bank_manual_classify(
+                    session,
+                    company_id=ctx.company_id,
+                    statement_id=sid,
+                    direction=preview_dir,
+                    category=preview_cat,
+                    account_code=preview_code,
+                    partner_id=preview_pid,
+                    period=canonical_month,
+                )
+            except Exception:
+                logger.debug("preview_bank_manual_classify skipped for %s (%s)", sid, preview_cat, exc_info=True)
+
+            # 候选凭证摘要（兼容 matchedEntries / matchedEntry）
+            cand_raw: List[Dict[str, Any]] = []
+            if isinstance(sug.get("matchedEntries"), list):
+                cand_raw.extend(e for e in sug["matchedEntries"] if isinstance(e, dict))
+            if isinstance(sug.get("matchedEntry"), dict):
+                cand_raw.append(sug["matchedEntry"])
+            seen_cids: set[str] = set()
+            candidate_entries: List[Dict[str, Any]] = []
+            for cand in cand_raw:
+                cid = str(cand.get("id") or cand.get("entryId") or "").strip()
+                if not cid or cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                cand_item: Dict[str, Any] = {
+                    "entryId": cid,
+                    "occurDate": str(cand.get("occurDate") or "")[:10],
+                    "title": cand.get("title") or "",
+                    "amount": cand.get("amount"),
+                    "status": cand.get("status") or "draft",
+                    "counterpartyMismatch": bool(sug.get("counterpartyMismatch")),
+                }
+                if cand.get("buyerName"):
+                    cand_item["buyerName"] = cand["buyerName"]
+                if cand.get("sellerName"):
+                    cand_item["sellerName"] = cand["sellerName"]
+                candidate_entries.append(cand_item)
+
+            # 往来客商上下文
+            partner_ctx: Optional[Dict[str, Any]] = None
+            if preview.get("showPartnerPreview") or (direction == "income" and public_pools):
+                acct_code = str(preview.get("accountCode") or receivable_s.get("accountCode") or "1122")
+                normal_side = str(preview.get("normalSide") or "debit")
+                resolved_p = preview.get("resolvedPartner")
+                if not resolved_p and receivable_s.get("partnerId"):
+                    resolved_p = {
+                        "id": receivable_s.get("partnerId"),
+                        "name": receivable_s.get("counterparty") or "",
+                    }
+                similar_partners = [
+                    {
+                        "partnerId": m.get("partnerId") or None,
+                        "name": m.get("partnerName") or "",
+                        "accountCode": acct_code,
+                        "balanceSide": m.get("balanceSide") or "",
+                        "balanceAbs": m.get("balanceAbs") or "0.00",
+                    }
+                    for m in (preview.get("fuzzyMatches") or [])
+                ]
+                partner_ctx = {
+                    "resolvedPartner": resolved_p,
+                    "postedBalance": (
+                        _signed_to_debit_credit(preview.get("postedSigned"), normal_side, acct_code)
+                        if preview.get("showPartnerPreview")
+                        else None
+                    ),
+                    "draftBalance": (
+                        _signed_to_debit_credit(preview.get("draftSigned"), normal_side, acct_code)
+                        if preview.get("showPartnerPreview")
+                        else None
+                    ),
+                    "similarPartners": similar_partners,
+                    "publicPrepaymentPools": public_pools if direction == "income" else [],
+                }
+                if preview.get("futureNote"):
+                    partner_ctx["futureNote"] = preview["futureNote"]
+                if preview.get("warning"):
+                    partner_ctx["warning"] = preview["warning"]
+
+            # 薪酬诊断上下文
+            payroll_ctx: Optional[Dict[str, Any]] = None
+            payroll_mode = str(payroll_s.get("mode") or "")
+            raw_matched_emp = sug.get("matchedEmployee") or {}
+            emp_name_hint = str(
+                raw_matched_emp.get("name") or payroll_s.get("employeeName") or ""
+            ).strip()
+            if payroll_mode or emp_name_hint:
+                emp_info = emp_by_norm.get(_norm_emp_name(emp_name_hint)) if emp_name_hint else None
+                if not emp_info and emp_name_hint:
+                    emp_info = {
+                        "employeeId": None,
+                        "name": emp_name_hint,
+                        "department": str(raw_matched_emp.get("department") or ""),
+                    }
+                if payroll_mode == "salary_sheet":
+                    rec_id = payroll_s.get("recordId")
+                    payroll_ctx = {
+                        "matchedEmployee": emp_info,
+                        "sheetExists": True,
+                        "recordId": rec_id,
+                        "salaryMonth": payroll_s.get("month") or canonical_month,
+                        "statementIds": payroll_s.get("statementIds") or [sid],
+                        "diagnosis": "salary_sheet_match",
+                        "summary": str(sug.get("reason") or payroll_s.get("label") or ""),
+                        "availableActions": ["payroll_settle_record"] if rec_id else [],
+                    }
+                elif payroll_mode == "salary_module_required":
+                    diag = diag_map.get(sid) or {}
+                    can_supp = bool(diag.get("canSupplementCurrentPeriod"))
+                    sheet_exists = bool(diag.get("statementSheetStatus") or diag.get("targetSheetStatus"))
+                    diag_code = (
+                        "active_employee_missing_accrual"
+                        if (emp_info and can_supp)
+                        else ("missing_payroll_accrual" if not sheet_exists else "payroll_amount_mismatch")
+                    )
+                    payroll_ctx = {
+                        "matchedEmployee": emp_info,
+                        "sheetExists": sheet_exists,
+                        "recordId": None,
+                        "salaryMonth": diag.get("recommendedMonth") or diag.get("targetMonth") or canonical_month,
+                        "diagnosis": diag_code,
+                        "summary": str(diag.get("summary") or sug.get("reason") or ""),
+                        "availableActions": ["payroll_supplement_and_pay"] if can_supp else [],
+                    }
+                elif payroll_mode == "opening_balance_missing":
+                    payroll_ctx = {
+                        "matchedEmployee": emp_info,
+                        "sheetExists": False,
+                        "recordId": None,
+                        "salaryMonth": canonical_month,
+                        "diagnosis": "opening_balance_missing",
+                        "summary": str(sug.get("reason") or ""),
+                        "availableActions": [],
+                    }
+
+            # 归集异常标签
+            exception_types: List[str] = []
+            amt_diff = sug.get("amountDifference")
+            has_diff = sug.get("type") == "difference" or (
+                amt_diff not in (None, 0, "0", "0.00", Decimal("0"))
+            )
+            if has_diff:
+                exception_types.append("difference_match")
+            if sug.get("counterpartyMismatch"):
+                exception_types.append("counterparty_mismatch")
+            if (
+                (partner_ctx and (partner_ctx.get("similarPartners") or partner_ctx.get("futureNote") or partner_ctx.get("warning")))
+                or receivable_s.get("fuzzyPartnerMatch")
+            ):
+                exception_types.append("partner_ambiguity")
+            if partner_ctx and partner_ctx.get("publicPrepaymentPools"):
+                exception_types.append("cross_partner_prepayment_pool")
+            if payroll_mode == "salary_module_required":
+                exception_types.append("missing_payroll_accrual")
+            elif payroll_mode == "opening_balance_missing":
+                exception_types.append("opening_payroll_missing")
+            elif payroll_mode == "salary_sheet":
+                exception_types.append("payroll_sheet_match")
+            if sug.get("requiresReview") and not exception_types:
+                exception_types.append("needs_review")
+
+            # 合成反问老板的业务问题（白话、不抛会计术语）
+            questions: List[str] = []
+            abs_text = f"{abs(raw_amt):,.2f}"
+            if has_diff and candidate_entries:
+                cand0 = candidate_entries[0]
+                diff_val = abs(float(amt_diff or 0))
+                questions.append(
+                    f"这笔 {abs_text} 元{'收款' if direction == 'income' else '付款'}是否对应 {cand0['occurDate']} 的「{cand0['title']}」（{cand0['amount']} 元，差额 {diff_val:,.2f} 元）？差额是部分结清还是手续费/扣款？"
+                )
+            if sug.get("counterpartyMismatch"):
+                questions.append(
+                    f"流水对方「{counterparty or '未知'}」与单据记录不一致，这笔是否确实由第三方代付/代收、实际归属同一业务往来？"
+                )
+            if partner_ctx and (partner_ctx.get("similarPartners") or partner_ctx.get("futureNote")):
+                p_name = ((partner_ctx.get("resolvedPartner") or {}).get("name")) or counterparty or "当前客商"
+                questions.append(f"客商名称存在相近历史记录或跨期合并，确认是否统一归入「{p_name}」名下？")
+            if direction == "income" and public_pools and not receivable_s:
+                top_pool = public_pools[0]
+                questions.append(
+                    f"账上存在预收/代收余额（如「{top_pool['name']}」{top_pool['availableCredit']} 元），本笔收款是否需要指定挂账客户或冲抵其预收？"
+                )
+            if payroll_ctx and payroll_mode == "salary_module_required":
+                emp_label = ((payroll_ctx.get("matchedEmployee") or {}).get("name")) or counterparty or "该员工"
+                questions.append(
+                    f"这笔 {abs_text} 元付款对方是在职员工「{emp_label}」，但工资表未包含该笔——是本月漏算的提成/奖金需要当月补发，还是另有原因？"
+                )
+            if not questions:
+                questions.append(
+                    f"请确认 {stmt_date} 这笔 {abs_text} 元（{stmt_desc[:40]}）的具体业务内容与对应往来方。"
+                )
+
+            current_sug: Dict[str, Any] = {
+                "type": sug.get("type"),
+                "category": entry_sug.get("category") or "",
+                "reason": sug.get("reason") or "",
+                "requiresReview": bool(sug.get("requiresReview")),
+            }
+            if amt_diff not in (None, ""):
+                current_sug["amountDifference"] = float(amt_diff)
+
+            exc_record: Dict[str, Any] = {
+                "statementId": sid,
+                "date": stmt_date,
+                "amount": round(abs(raw_amt), 2),
+                "signedAmount": round(raw_amt, 2),
+                "direction": direction,
+                "description": stmt_desc,
+                "counterparty": counterparty,
+                "exceptionTypes": exception_types,
+                "currentSuggestion": current_sug,
+                "candidateEntries": candidate_entries,
+                "questionsToClarify": questions[:2],
+            }
+            if partner_ctx is not None:
+                exc_record["partnerContext"] = partner_ctx
+            if payroll_ctx is not None:
+                exc_record["payrollContext"] = payroll_ctx
+            exceptions_out.append(exc_record)
+
+        await validate_snapshot_hash(
+            session, ctx.company_id, canonical_month, snapshot.get("snapshotHash"), user_id=ctx.user_id
+        )
+
+    return {
+        "month": canonical_month,
+        "snapshotHash": snapshot.get("snapshotHash"),
+        "periodVersion": snapshot.get("periodVersion"),
+        "findingId": finding_id,
+        "summary": {
+            "totalUnmatched": total_unmatched,
+            "autoReadyCount": auto_ready_count,
+            "exceptionCount": len(all_exceptions) if not requested_ids else len(exceptions_out),
+            "truncated": truncated,
+        },
+        "exceptions": exceptions_out,
+        "usage": (
+            "逐项用白话向老板确认业务事实（不要抛会计科目术语）；拿到明确答复后，"
+            "一次性调用 propose_closing_bundle 打包生成待确认卡片。"
+        ),
+    }
+
+
 async def _preview_accruals(
     ctx: ToolContext,
     month: str,
@@ -1687,6 +2109,22 @@ async def _propose_vouchers(ctx: ToolContext, proposals: List[dict], note: Optio
     }
 
 
+def _extract_statement_title(statement: Dict[str, Any], normalize_fn: Callable[[str], str]) -> str:
+    """从银行流水摘要提取展示标题（供流水批量记账与结账修复包共用）。"""
+    normalized = normalize_fn(str(statement.get("description") or ""))
+    title_parts = [part.strip() for part in normalized.split("|") if part.strip()]
+    remarks = [
+        re.sub(r"^(?:附言|备注|用途)\s*[:：]\s*", "", part)
+        for part in title_parts
+        if re.match(r"^(?:附言|备注|用途)\s*[:：]", part)
+    ]
+    title = (remarks[-1] if remarks else (title_parts[0] if title_parts else normalized)).strip()
+    title = re.sub(r"\s*\(对方\s*[:：].*\)\s*$", "", title).strip()
+    if not title or title == "-":
+        title = f"银行流水 {str(statement.get('transaction_date') or '')[:10]}"
+    return title[:120]
+
+
 async def _propose_statement_vouchers(
     ctx: ToolContext,
     proposals: List[dict],
@@ -1757,17 +2195,7 @@ async def _propose_statement_vouchers(
         if direction == "expense" and signed_amount >= 0:
             raise ValueError(f"流水 {statement_id} 是收入，不能使用支出分类 {category!r}")
 
-        normalized = normalize_statement_description(str(statement.get("description") or ""))
-        title_parts = [part.strip() for part in normalized.split("|") if part.strip()]
-        remarks = [
-            re.sub(r"^(?:附言|备注|用途)\s*[:：]\s*", "", part)
-            for part in title_parts
-            if re.match(r"^(?:附言|备注|用途)\s*[:：]", part)
-        ]
-        title = (remarks[-1] if remarks else (title_parts[0] if title_parts else normalized)).strip()
-        title = re.sub(r"\s*\(对方\s*[:：].*\)\s*$", "", title).strip()
-        if not title or title == "-":
-            title = f"银行流水 {str(statement.get('transaction_date') or '')[:10]}"
+        title = _extract_statement_title(statement, normalize_statement_description)
         merchant = extract_statement_counterparty(str(statement.get("description") or ""))
         occur_date = str(statement.get("transaction_date") or "")[:10]
 
@@ -1775,7 +2203,7 @@ async def _propose_statement_vouchers(
         item: Dict[str, Any] = {
             "direction": direction,
             "amount": float(amount),
-            "title": title[:120],
+            "title": title,
             "category": category,
             "payer": "company_account",
             "occurDate": occur_date,
@@ -1887,6 +2315,444 @@ async def _propose_statement_vouchers(
         "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
         "message": "待确认清单已创建，尚未生成凭证，也未入账",
         "onApproval": "仅在用户确认后生成凭证，并同步匹配清单内对应的银行流水；放弃则不生成凭证，流水保持未匹配",
+    }
+
+
+_BUNDLE_OPS = (
+    "match_statement",
+    "classify_statement_with_partner",
+    "payroll_supplement_and_pay",
+    "payroll_settle_record",
+)
+
+
+async def _propose_closing_bundle(
+    ctx: ToolContext,
+    month: str,
+    snapshotHash: str,
+    findingId: str,
+    operations: List[dict],
+    note: Optional[str] = None,
+) -> Any:
+    """将老板确认后的多笔不同类型修复动作打包成一张分节待确认卡片。"""
+    from sqlalchemy import select
+    from core.money import ZERO, money, money_text
+    from db.models import Employee, JournalEntry
+    from db.session import session_scope
+    from services.account_mapper import _CATEGORY_DIRECTION_OVERRIDES
+    from services.accounting_core_service import (
+        _resolve_explicit_offset_partner,
+        period_start_for,
+    )
+    from services.bank_service import (
+        _direction_matches_statement,
+        extract_statement_counterparty,
+        get_statements,
+        normalize_statement_description,
+        preview_bank_manual_classify,
+    )
+    from services.category_service import list_categories
+    from services.closing_workflow_service import (
+        closing_action_binding,
+        validate_closing_action_binding,
+        validate_snapshot_hash,
+    )
+    from services.database import get_conn
+    import services.salary_service as salary_service
+
+    canonical_month = period_start_for(str(month)).strftime("%Y-%m")
+    if not isinstance(operations, list) or not operations:
+        raise ValueError("operations 不能为空")
+    if len(operations) > 50:
+        raise ValueError("单次修复包最多包含 50 项操作")
+
+    statement_rows = await get_statements(ctx.company_id)
+    statements = {str(row.get("id") or ""): row for row in statement_rows}
+    categories = {str(row.get("name") or ""): row for row in await list_categories(ctx.company_id)}
+
+    def _require_unmatched_statement(sid: str) -> Dict[str, Any]:
+        clean_sid = str(sid or "").strip()
+        if not clean_sid:
+            raise ValueError("缺少 statementId")
+        stmt = statements.get(clean_sid)
+        if stmt is None:
+            raise ValueError(f"银行流水 {clean_sid} 不存在或不属于当前账套")
+        if stmt.get("matched_entry_ids") or stmt.get("matched_entry_id"):
+            raise ValueError(f"银行流水 {clean_sid} 已完成对账，不能重复纳入修复包")
+        if money(stmt.get("amount") or ZERO) == ZERO:
+            raise ValueError(f"银行流水 {clean_sid} 金额为 0，不能生成修复动作")
+        return stmt
+
+    seen_statement_ids: set[str] = set()
+
+    def _claim_statement_id(sid: str) -> None:
+        if sid in seen_statement_ids:
+            raise ValueError(f"银行流水 {sid} 在同一修复包中重复出现")
+        seen_statement_ids.add(sid)
+
+    # 先拉取未发放工资表建议（供 payroll_supplement_and_pay 预检防重复计提）
+    has_supplement = any(
+        isinstance(op, dict) and op.get("op") == "payroll_supplement_and_pay" for op in operations
+    )
+    unpaid_salary_stmt_ids: set[str] = set()
+    if has_supplement:
+        sugs = (await salary_service.list_salary_payment_suggestions(ctx.company_id)).get("suggestions") or []
+        for s_item in sugs:
+            for x in s_item.get("statementIds") or []:
+                if x:
+                    unpaid_salary_stmt_ids.add(str(x))
+            primary_sid = str((s_item.get("statement") or {}).get("id") or "")
+            if primary_sid:
+                unpaid_salary_stmt_ids.add(primary_sid)
+
+    items: List[Dict[str, Any]] = []
+    section_counts: Dict[str, int] = {}
+
+    async with session_scope() as session:
+        active_emp_rows = (
+            await session.execute(
+                select(Employee.id, Employee.name).where(
+                    Employee.company_id == ctx.company_id,
+                    Employee.is_active == 1,
+                )
+            )
+        ).all()
+        active_emp_map = {
+            _norm_emp_name(name): str(name)
+            for _, name in active_emp_rows
+            if str(name or "").strip()
+        }
+
+        for idx, raw_op in enumerate(operations):
+            if not isinstance(raw_op, dict):
+                raise ValueError(f"operations[{idx}] 应为对象")
+            op_name = str(raw_op.get("op") or "").strip()
+            if op_name not in _BUNDLE_OPS:
+                raise ValueError(f"operations[{idx}].op 不支持：{op_name!r}")
+            reason = str(raw_op.get("reason") or "").strip()
+            if not reason:
+                raise ValueError(f"operations[{idx}] 缺少 reason")
+
+            if op_name == "match_statement":
+                sid = str(raw_op.get("statementId") or "").strip()
+                stmt = _require_unmatched_statement(sid)
+                _claim_statement_id(sid)
+                entry_ids = list(
+                    dict.fromkeys(str(e or "").strip() for e in (raw_op.get("entryIds") or []) if str(e or "").strip())
+                )
+                if not entry_ids:
+                    raise ValueError(f"operations[{idx}] (match_statement) 需要非空 entryIds")
+                je_rows = (
+                    await session.execute(
+                        select(JournalEntry).where(
+                            JournalEntry.company_id == ctx.company_id,
+                            JournalEntry.id.in_(entry_ids),
+                            JournalEntry.status.in_(("draft", "pending_review", "posted")),
+                        )
+                    )
+                ).scalars().all()
+                je_by_id = {str(r.id): r for r in je_rows}
+                missing_eids = [eid for eid in entry_ids if eid not in je_by_id]
+                if missing_eids:
+                    raise ValueError(
+                        f"operations[{idx}] 引用的凭证不存在、已冲销或不属于当前账套：{', '.join(missing_eids)}"
+                    )
+                signed_amt = money(stmt.get("amount") or ZERO)
+                entries_view = [
+                    {
+                        "id": eid,
+                        "title": je_by_id[eid].summary,
+                        "occurDate": je_by_id[eid].occurred_on.isoformat(),
+                        "status": je_by_id[eid].status,
+                        "voucherNo": je_by_id[eid].voucher_no or "",
+                        "amount": (je_by_id[eid].metadata_json or {}).get("amount"),
+                    }
+                    for eid in entry_ids
+                ]
+                built = {
+                    "op": op_name,
+                    "statementId": sid,
+                    "date": str(stmt.get("transaction_date") or "")[:10],
+                    "amount": float(abs(signed_amt)),
+                    "statementAmount": float(signed_amt),
+                    "direction": "income" if signed_amt >= ZERO else "expense",
+                    "description": str(stmt.get("description") or ""),
+                    "counterparty": extract_statement_counterparty(str(stmt.get("description") or "")),
+                    "entryIds": entry_ids,
+                    "entries": entries_view,
+                    "previewLines": [],
+                    "reason": reason,
+                }
+
+            elif op_name == "classify_statement_with_partner":
+                sid = str(raw_op.get("statementId") or "").strip()
+                stmt = _require_unmatched_statement(sid)
+                _claim_statement_id(sid)
+                category = str(raw_op.get("category") or "").strip()
+                cat_row = categories.get(category)
+                if cat_row is None:
+                    raise ValueError(f"operations[{idx}] 分类 {category!r} 不在当前账套有效分类中")
+                resolved_direction = (
+                    _CATEGORY_DIRECTION_OVERRIDES.get(category)
+                    or str(cat_row.get("direction") or "").strip()
+                )
+                if resolved_direction == "expense" and category in ("股东垫付报销", "员工垫付报销"):
+                    resolved_direction = "owner_transfer"
+                if resolved_direction not in ("income", "expense", "owner_transfer"):
+                    raise ValueError(f"operations[{idx}] 分类 {category!r} 缺少有效方向")
+
+                signed_amt = money(stmt.get("amount") or ZERO)
+                if not _direction_matches_statement(signed_amt, resolved_direction):
+                    raise ValueError(
+                        f"operations[{idx}] 流水 {sid} 方向与分类 {category!r}（{resolved_direction}）不匹配"
+                    )
+
+                clean_pid = str(raw_op.get("partnerId") or "").strip()
+                clean_offset_pid = str(raw_op.get("offsetPartnerId") or "").strip()
+                clean_acct_code = str(raw_op.get("accountCode") or "").strip()
+                if clean_pid:
+                    await _resolve_explicit_offset_partner(session, ctx.company_id, clean_pid)
+                if clean_offset_pid:
+                    await _resolve_explicit_offset_partner(session, ctx.company_id, clean_offset_pid)
+                effective_pid = clean_pid or clean_offset_pid or None
+
+                preview = await preview_bank_manual_classify(
+                    session,
+                    company_id=ctx.company_id,
+                    statement_id=sid,
+                    direction=resolved_direction,
+                    category=category,
+                    account_code=clean_acct_code,
+                    partner_id=effective_pid,
+                    period=canonical_month,
+                )
+                title = _extract_statement_title(stmt, normalize_statement_description)
+                counterparty = extract_statement_counterparty(str(stmt.get("description") or ""))
+                occur_date = str(stmt.get("transaction_date") or "")[:10]
+                voucher_amt = signed_amt if resolved_direction == "owner_transfer" else abs(signed_amt)
+                stmt_ba_id = str(stmt.get("bank_account_id") or "").strip()
+                built = {
+                    "op": op_name,
+                    "statementId": sid,
+                    "date": occur_date,
+                    "amount": float(voucher_amt),
+                    "statementAmount": float(signed_amt),
+                    "direction": resolved_direction,
+                    "title": title,
+                    "category": category,
+                    "accountCode": clean_acct_code or str(preview.get("accountCode") or ""),
+                    "partnerId": clean_pid or None,
+                    "offsetPartnerId": clean_offset_pid or None,
+                    "partnerName": str(((preview.get("resolvedPartner") or {}).get("name")) or counterparty or ""),
+                    "counterparty": counterparty,
+                    "bankAccountId": stmt_ba_id or None,
+                    "statementDescription": str(stmt.get("description") or "")[:240],
+                    "previewLines": list(preview.get("voucherLines") or []),
+                    "balanceWarning": str(preview.get("warning") or ""),
+                    "afterSigned": preview.get("afterSigned"),
+                    "futureNote": str(preview.get("futureNote") or ""),
+                    "reason": reason,
+                }
+
+            elif op_name == "payroll_supplement_and_pay":
+                sid = str(raw_op.get("statementId") or "").strip()
+                stmt = _require_unmatched_statement(sid)
+                _claim_statement_id(sid)
+                signed_amt = money(stmt.get("amount") or ZERO)
+                if signed_amt >= ZERO:
+                    raise ValueError(f"operations[{idx}] 补计提发放只能用于银行付款流水（金额为负）")
+                raw_emp = str(raw_op.get("employeeName") or "").strip()
+                if not raw_emp:
+                    raise ValueError(f"operations[{idx}] (payroll_supplement_and_pay) 缺少 employeeName")
+                canonical_emp = active_emp_map.get(_norm_emp_name(raw_emp))
+                if not canonical_emp:
+                    raise ValueError(f"operations[{idx}] 员工 {raw_emp!r} 不在当前账套在职花名册中")
+                if sid in unpaid_salary_stmt_ids:
+                    raise ValueError(
+                        f"operations[{idx}] 流水 {sid} 已匹配到未发放工资表，请改用 payroll_settle_record 核销"
+                    )
+                abs_amt = abs(signed_amt)
+                amt_str = money_text(abs_amt)
+                built = {
+                    "op": op_name,
+                    "statementId": sid,
+                    "date": str(stmt.get("transaction_date") or "")[:10],
+                    "amount": float(abs_amt),
+                    "statementAmount": float(signed_amt),
+                    "direction": "expense",
+                    "employeeName": canonical_emp,
+                    "description": str(stmt.get("description") or ""),
+                    "previewLines": [
+                        {"direction": "debit", "accountCode": "560201", "accountName": "管理费用-职工薪酬", "amount": amt_str},
+                        {"direction": "credit", "accountCode": "221101", "accountName": "应付职工薪酬-工资", "amount": amt_str},
+                        {"direction": "debit", "accountCode": "221101", "accountName": "应付职工薪酬-工资", "amount": amt_str},
+                        {"direction": "credit", "accountCode": "1002", "accountName": "银行存款", "amount": amt_str},
+                    ],
+                    "reason": reason,
+                }
+
+            else:  # payroll_settle_record
+                salary_month = str(raw_op.get("salaryMonth") or "").strip()
+                record_id = str(raw_op.get("recordId") or "").strip()
+                if not re.fullmatch(MONTH_PATTERN, salary_month):
+                    raise ValueError(f"operations[{idx}] (payroll_settle_record) salaryMonth 格式应为 YYYY-MM")
+                if not record_id:
+                    raise ValueError(f"operations[{idx}] (payroll_settle_record) 缺少 recordId")
+                target_sids = list(
+                    dict.fromkeys(
+                        str(s or "").strip()
+                        for s in [*(raw_op.get("statementIds") or []), raw_op.get("statementId")]
+                        if str(s or "").strip()
+                    )
+                )
+                if not target_sids:
+                    raise ValueError(f"operations[{idx}] (payroll_settle_record) 缺少 statementId/statementIds")
+                win_start, win_end = salary_service._salary_payment_window(salary_month)
+                total_abs = ZERO
+                dates: List[str] = []
+                for sid in target_sids:
+                    stmt = _require_unmatched_statement(sid)
+                    _claim_statement_id(sid)
+                    signed_amt = money(stmt.get("amount") or ZERO)
+                    if signed_amt >= ZERO:
+                        raise ValueError(f"operations[{idx}] 工资发放只能匹配银行付款流水（{sid}）")
+                    tx_date = str(stmt.get("transaction_date") or "")[:10]
+                    if not (win_start <= tx_date <= win_end):
+                        raise ValueError(
+                            f"operations[{idx}] 流水 {sid} 日期 {tx_date} 不在 {salary_month} 工资发放窗口 {win_start} 至 {win_end} 内"
+                        )
+                    total_abs = money(total_abs + abs(signed_amt))
+                    dates.append(tx_date)
+
+                conn = await get_conn()
+                try:
+                    sheet_row = await (
+                        await conn.execute(
+                            "SELECT * FROM salary_sheets WHERE company_id = ? AND month = ?",
+                            (ctx.company_id, salary_month),
+                        )
+                    ).fetchone()
+                    if not sheet_row:
+                        raise ValueError(f"operations[{idx}] {salary_month} 工资表不存在")
+                    sheet = await salary_service._sync_sheet_lifecycle(conn, dict(sheet_row))
+                    if sheet["status"] != "accrued" or sheet.get("payment_voucher_id"):
+                        raise ValueError(f"operations[{idx}] {salary_month} 工资表必须处于已计提未全部发放状态")
+                    rec_row = await (
+                        await conn.execute(
+                            "SELECT * FROM salary_records WHERE id = ? AND sheet_id = ?",
+                            (record_id, sheet["id"]),
+                        )
+                    ).fetchone()
+                    if not rec_row:
+                        raise ValueError(f"operations[{idx}] 工资记录 {record_id} 不存在")
+                    rec = dict(rec_row)
+                    voucher_statuses = sheet.get("voucherStatuses") or {}
+                    existing_vids = salary_service._record_payment_vids(rec)
+                    debit_totals = await salary_service._entry_payroll_debit_totals(ctx.company_id, existing_vids)
+                    _, _, remaining_net, is_full = salary_service._compute_record_payment_state(
+                        rec, voucher_statuses, debit_totals
+                    )
+                    if is_full or remaining_net <= ZERO:
+                        raise ValueError(f"operations[{idx}] 员工「{rec['employee_name']}」本月工资已发完")
+                    if total_abs != remaining_net:
+                        raise ValueError(
+                            f"operations[{idx}] 流水合计 {money_text(total_abs)} 与员工「{rec['employee_name']}」"
+                            f"待发金额 {money_text(remaining_net)} 不一致"
+                        )
+                finally:
+                    await conn.close()
+
+                amt_str = money_text(total_abs)
+                built = {
+                    "op": op_name,
+                    "statementId": target_sids[0],
+                    "statementIds": target_sids,
+                    "date": dates[0],
+                    "amount": float(total_abs),
+                    "statementAmount": float(-total_abs),
+                    "direction": "expense",
+                    "salaryMonth": salary_month,
+                    "recordId": record_id,
+                    "employeeName": str(rec["employee_name"]),
+                    "previewLines": [
+                        {"direction": "debit", "accountCode": "221101", "accountName": "应付职工薪酬-工资", "amount": amt_str},
+                        {"direction": "credit", "accountCode": "1002", "accountName": "银行存款", "amount": amt_str},
+                    ],
+                    "reason": reason,
+                }
+
+            items.append(built)
+            section_counts[op_name] = section_counts.get(op_name, 0) + 1
+
+        payload: Dict[str, Any] = {"month": canonical_month, "items": items}
+        snap_check = await validate_snapshot_hash(
+            session,
+            ctx.company_id,
+            canonical_month,
+            str(snapshotHash),
+            user_id=ctx.user_id,
+        )
+        binding_request = {
+            "month": canonical_month,
+            "findingId": str(findingId),
+            "baseSnapshotHash": str(snapshotHash),
+            "periodVersion": snap_check.get("periodVersion"),
+            "surface": ctx.source,
+        }
+        snapshot, finding = await validate_closing_action_binding(
+            session,
+            ctx.company_id,
+            "propose_closing_bundle",
+            payload,
+            binding_request,
+            user_id=ctx.user_id,
+        )
+
+    closing_binding = closing_action_binding(snapshot, finding, surface=ctx.source)
+    action = await agent_actions.create_action(
+        company_id=ctx.company_id,
+        user_id=ctx.user_id,
+        action_type="propose_closing_bundle",
+        title=f"月度结账修复包（{canonical_month} · {len(items)} 项）",
+        payload=payload,
+        evidence={
+            "note": note or "",
+            "created_via": "agent_closing_bundle",
+            "closingBinding": closing_binding,
+            "actionVersion": 1,
+        },
+        conversation_id=ctx.conversation_id,
+    )
+    sections = [{"op": op_key, "count": cnt} for op_key, cnt in section_counts.items()]
+    items_summary = [
+        {
+            "index": index,
+            "op": item["op"],
+            "statementId": item.get("statementId"),
+            **({"statementIds": item["statementIds"]} if item.get("statementIds") else {}),
+            "date": item.get("date"),
+            "amount": item.get("amount"),
+            **({"category": item["category"]} if item.get("category") else {}),
+            **({"partnerName": item["partnerName"]} if item.get("partnerName") else {}),
+            **({"employeeName": item["employeeName"]} if item.get("employeeName") else {}),
+            **({"entryIds": item["entryIds"]} if item.get("entryIds") else {}),
+            "previewLines": item.get("previewLines") or [],
+            **({"balanceWarning": item["balanceWarning"]} if item.get("balanceWarning") else {}),
+            "reason": item.get("reason"),
+        }
+        for index, item in enumerate(items)
+    ]
+    return {
+        "actionId": action["id"],
+        "status": action["status"],
+        "actionType": "propose_closing_bundle",
+        "snapshotHash": snapshot.get("snapshotHash"),
+        "findingId": finding.get("findingId"),
+        "count": len(items),
+        "sections": sections,
+        "items": items_summary,
+        "confirmUrl": build_pending_actions_url(ctx.company_id, action["id"]),
+        "message": f"月度结账修复包已创建（共 {len(items)} 项），用户确认后将按同一账期快照一次性执行",
     }
 
 
@@ -2675,6 +3541,27 @@ TOOLS: List[Tool] = [
         handler=_list_unmatched,
     ),
     Tool(
+        name="inspect_reconciliation_exceptions",
+        description=(
+            "一次性把指定账期（或指定流水 ID）疑难未平流水的跨表线索（差额匹配、往来客商/相近名/后续合并余额、"
+            "跨客商公共预收池、花名册与工资表诊断）拼装成确定性会诊档案，用于直接向老板核实业务事实。"
+        ),
+        parameters=_obj(
+            {
+                "month": {"type": "string", "description": "结账月份 YYYY-MM", "pattern": MONTH_PATTERN},
+                "statement_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选；从 Step 2 现场拉起时传入待会诊的流水 ID（上限 15 笔）；不传则自动筛选当月需人工拍板的疑难项",
+                },
+                "snapshotHash": {"type": "string", "description": "可选；传入 run_close_checks 返回的 snapshotHash 校验一致性"},
+                "limit": {"type": "integer", "minimum": 1, "description": "最多返回疑难笔数，默认 10，服务端上限 15"},
+            },
+            ["month"],
+        ),
+        handler=_inspect_reconciliation_exceptions,
+    ),
+    Tool(
         name="preview_accruals",
         description="预览本月待计提事项：折旧（未计提的在用固定资产及金额）、摊销（未计提的在用无形资产及金额）与工资（工资表状态）。",
         parameters=_obj(
@@ -2947,6 +3834,95 @@ TOOLS: List[Tool] = [
             ["proposals"],
         ),
         handler=_propose_statement_vouchers,
+    ),
+    Tool(
+        name="propose_closing_bundle",
+        description=(
+            "把老板拍板后的多笔不同类型结账修复动作（流水匹配、带客商/预收池改挂的流水分类、"
+            "漏计提薪酬补提发放、员工工资分笔/合并核销）打包成一张分节待确认卡片。"
+            "创建期做确定性预检，用户点一次确认后按同一张账期快照一次性执行，避免连续确认导致快照过期。"
+        ),
+        parameters=_obj(
+            {
+                "month": {"type": "string", "description": "结账月份 YYYY-MM", "pattern": MONTH_PATTERN},
+                "snapshotHash": {"type": "string", "description": "inspect_reconciliation_exceptions 或 run_close_checks 返回的 snapshotHash"},
+                "findingId": {"type": "string", "description": "对应的结账问题 findingId"},
+                "note": {"type": "string", "description": "本次修复包的整体白话说明"},
+                "operations": {
+                    "type": "array",
+                    "description": "待打包执行的修复操作列表（同一 statementId 在包内不可重复）",
+                    "items": _obj(
+                        {
+                            "op": {
+                                "type": "string",
+                                "enum": [
+                                    "match_statement",
+                                    "classify_statement_with_partner",
+                                    "payroll_supplement_and_pay",
+                                    "payroll_settle_record",
+                                ],
+                                "description": (
+                                    "操作类型：match_statement=流水与已有凭证匹配；"
+                                    "classify_statement_with_partner=流水新建分类凭证（支持改挂客商/跨客商预收池冲抵）；"
+                                    "payroll_supplement_and_pay=员工漏计提薪酬补提并发放；"
+                                    "payroll_settle_record=按员工工资记录分笔/多笔合并核销"
+                                ),
+                            },
+                            "statementId": {
+                                "type": "string",
+                                "description": "权威银行流水 ID（payroll_settle_record 多笔合并时可改用 statementIds）",
+                            },
+                            "statementIds": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "仅 payroll_settle_record 合并多笔流水核销同一员工工资时使用",
+                            },
+                            "entryIds": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "op=match_statement 时必填：要匹配的账目/发票 ID 列表",
+                            },
+                            "category": {
+                                "type": "string",
+                                "description": "op=classify_statement_with_partner 时必填：有效系统分类（如 收回客户欠款、预收账款、往来款 等）",
+                            },
+                            "partnerId": {
+                                "type": "string",
+                                "description": "op=classify_statement_with_partner 时可选：明确挂账的往来客商 ID（用于第三方代付改挂客商）",
+                            },
+                            "offsetPartnerId": {
+                                "type": "string",
+                                "description": "op=classify_statement_with_partner 时可选：跨客商公共预收/预付池冲抵客商 ID（如广州合利宝）",
+                            },
+                            "accountCode": {
+                                "type": "string",
+                                "description": "op=classify_statement_with_partner 时可选：显式指定末级科目编码",
+                            },
+                            "employeeName": {
+                                "type": "string",
+                                "description": "op=payroll_supplement_and_pay 时必填：花名册在职员工姓名",
+                            },
+                            "salaryMonth": {
+                                "type": "string",
+                                "pattern": MONTH_PATTERN,
+                                "description": "op=payroll_settle_record 时必填：工资表归属月 YYYY-MM",
+                            },
+                            "recordId": {
+                                "type": "string",
+                                "description": "op=payroll_settle_record 时必填：员工工资记录 ID",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "给老板展示的本行白话依据（例如：按你的确认，广联达通 2 万冲抵 11 月发票应收）",
+                            },
+                        },
+                        ["op", "reason"],
+                    ),
+                },
+            },
+            ["month", "snapshotHash", "findingId", "operations"],
+        ),
+        handler=_propose_closing_bundle,
     ),
     Tool(
         name="propose_company_setup",

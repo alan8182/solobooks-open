@@ -96,6 +96,8 @@ class SaveOpeningRequest(BaseModel):
     bank_accounts: Optional[List[OpeningBankAccountItem]] = None
     # 锁账前预检缓存的 AI 语义复核结果（经服务端二次校验防伪造，不阻塞锁账）
     ai_review: Optional[dict[str, Any]] = None
+    # 锁账前期初余额排查底稿导出回执（图片/PDF，可选审计留痕）
+    baseline_export_receipt: Optional[dict[str, Any]] = None
 
 
 class PreviewOpeningBaselineRequest(BaseModel):
@@ -185,6 +187,7 @@ async def save_balances(
         trial_balance_columns=req.trial_balance_columns,
         bank_accounts=synced_bank_accounts,
         cached_ai_review=req.ai_review,
+        baseline_export_receipt=req.baseline_export_receipt,
         session=session,
     )
     response = {"ok": True, "entry": entry}

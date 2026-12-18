@@ -11,16 +11,20 @@ AccountingError 由 main.py 的全局异常处理器统一转 HTTP（code/status
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Header
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.models import JournalEntry
 from db.session import get_db_session
 from deps.auth import AuthContext, require_auth, require_write_role
 from models.schemas import StrictRequestModel
 from services.accounting_core_service import get_idempotent_response, save_idempotent_response
 from services.invoice_prior_payment_service import (
+    find_advance_offset_candidates,
     find_prepaid_offset_candidates,
     find_prior_payment_candidates,
     link_prior_payment,
+    list_company_advance_offset_pool,
 )
 
 router = APIRouter(prefix="/api/invoices/prior-payment", tags=["invoice-prior-payment"], dependencies=[Depends(require_auth)])
@@ -44,14 +48,34 @@ async def get_prior_payment_candidates(
     """批量检测发票挂账凭证可挂接的前期付款凭证（只读，不写库）。"""
     out: dict[str, list] = {}
     prepaid_out: dict[str, list] = {}
-    for entry_id in req.entryIds[:50]:
-        eid = str(entry_id)
+    advance_out: dict[str, list] = {}
+    entry_ids = [str(eid) for eid in req.entryIds[:50]]
+    for eid in entry_ids:
         result = await find_prior_payment_candidates(session, company_id=ctx.company_id, invoice_entry_id=eid)
         out[eid] = result["candidates"]
         prepaid_out[eid] = await find_prepaid_offset_candidates(
             session, company_id=ctx.company_id, invoice_entry_id=eid
         )
-    return {"candidates": out, "prepaidOffsets": prepaid_out}
+        advance_out[eid] = await find_advance_offset_candidates(
+            session, company_id=ctx.company_id, invoice_entry_id=eid
+        )
+    max_period = (
+        await session.execute(
+            select(func.max(JournalEntry.period_start)).where(
+                JournalEntry.company_id == ctx.company_id,
+                JournalEntry.id.in_(entry_ids),
+            )
+        )
+    ).scalar_one_or_none() if entry_ids else None
+    advance_pool = await list_company_advance_offset_pool(
+        session, company_id=ctx.company_id, as_of_period=max_period
+    )
+    return {
+        "candidates": out,
+        "prepaidOffsets": prepaid_out,
+        "advanceOffsets": advance_out,
+        "advanceOffsetPool": advance_pool,
+    }
 
 
 @router.post("/link")

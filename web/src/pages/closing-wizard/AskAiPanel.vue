@@ -10,29 +10,58 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NInput, NModal, useMessage } from 'naive-ui'
-import { chatAgentStream, type AgentStreamEvent, type QuotaExceededContext } from '@/api/agent'
+import {
+  chatAgentStream,
+  type AgentActionItem,
+  type AgentStreamEvent,
+  type QuotaExceededContext,
+} from '@/api/agent'
+import AgentActionCard, { type ResolvedActionEvent } from '@/components/business/AgentActionCard.vue'
 import QuotaExceededNotice from '@/components/business/QuotaExceededNotice.vue'
+import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { renderMarkdown } from '@/utils/markdown'
 import { isQuotaExceededCode } from '@/utils/quotaNotice'
 import { createMarkdownMemo, createStreamRenderThrottle } from '@/utils/streamRender'
 import { formatMoney } from '@/utils/format'
 
-const props = defineProps<{
-  stmt: any | null
-  /** 流水行的展示标题（父页 cleanStatementTitle 的结果） */
-  stmtTitle: string
-  /** 首条随问题发给 AI 的上下文（父页 buildAskAiContext 的结果） */
-  prompt: string
-  /** 候选分类与其对应科目（父页 ambiguityGroupOf + altAccountText 的结果） */
-  candidateLines: { category: string; account: string }[]
-  /** AI 未给结论时的兜底分类（当前建议），无则空串 */
-  fallbackCategory: string
-  /** 「按此入账」请求进行中（父页 quickSubmittingId === stmt.id） */
-  confirming: boolean
+const props = withDefaults(
+  defineProps<{
+    stmt: any | null
+    /** 流水行的展示标题（父页 cleanStatementTitle 的结果） */
+    stmtTitle: string
+    /** 首条随问题发给 AI 的上下文（父页 buildAskAiContext 的结果） */
+    prompt: string
+    /** 候选分类与其对应科目（父页 ambiguityGroupOf + altAccountText 的结果） */
+    candidateLines: { category: string; account: string }[]
+    /** AI 未给结论时的兜底分类（当前建议），无则空串 */
+    fallbackCategory: string
+    /** 「按此入账」请求进行中（父页 quickSubmittingId === stmt.id） */
+    confirming: boolean
+    mode?: 'single_statement' | 'reconciliation_triage'
+    month?: string
+    statementIds?: string[]
+  }>(),
+  {
+    mode: 'single_statement',
+    month: '',
+    statementIds: () => [],
+  },
+)
+const emit = defineEmits<{
+  accept: [category: string]
+  'bundle-resolved': [detail: ResolvedActionEvent]
 }>()
-const emit = defineEmits<{ accept: [category: string] }>()
 const show = defineModel<boolean>('show', { default: false })
 
+function resolveViewStore() {
+  try {
+    return useWorkspaceViewStore()
+  } catch {
+    return null
+  }
+}
+
+const viewStore = resolveViewStore()
 const message = useMessage()
 
 interface AskAiMessage {
@@ -42,6 +71,8 @@ interface AskAiMessage {
   streaming?: boolean
   /** 额度耗尽时展示明确提示，而不是 ⚠ 系统故障 */
   quotaExceeded?: QuotaExceededContext
+  /** 对话中产生的待确认卡片 */
+  actions?: AgentActionItem[]
 }
 
 // 首条为随问题发给 AI 的上下文（模板渲染成卡片，不显示为气泡）
@@ -81,6 +112,22 @@ const QUICK_QUESTIONS = [
   '这几类如果记错，各有什么后果？',
 ]
 
+const TRIAGE_QUICK_QUESTIONS = [
+  '逐笔给我讲清楚疑点',
+  '先把有把握的打包确认',
+  '这些款项都按实收/实付入账',
+]
+
+const TOOL_HINTS: Record<string, string> = {
+  inspect_reconciliation_exceptions: '正在整理本月疑难流水档案',
+  propose_closing_bundle: '正在生成月度结账修复确认包',
+}
+
+const isTriageMode = computed(() => props.mode === 'reconciliation_triage')
+const activeQuickQuestions = computed(() =>
+  isTriageMode.value ? TRIAGE_QUICK_QUESTIONS : QUICK_QUESTIONS,
+)
+
 const chatMessages = computed(() => messages.value.slice(1))
 
 // streaming 期间只要没有工具提示，就持续显示「思考中」——
@@ -114,11 +161,25 @@ function onEvent(ev: AgentStreamEvent) {
       }
       break
     }
-    case 'tool_call':
-      toolHint.value = `AI 正在查账：${ev.name || '…'}`
+    case 'tool_call': {
+      const name = String(ev.name || '')
+      toolHint.value = TOOL_HINTS[name] || `AI 正在查账：${name || '…'}`
       break
+    }
     case 'tool_result':
       toolHint.value = ''
+      break
+    case 'action':
+      if (ev.action) {
+        const target = streamMsg.value
+        if (target) {
+          if (!target.actions) target.actions = []
+          target.actions.push(ev.action)
+        } else {
+          messages.value.push({ role: 'assistant', content: '', actions: [ev.action] })
+        }
+        scrollBottom()
+      }
       break
     case 'final':
       toolHint.value = ''
@@ -154,7 +215,14 @@ async function runStream() {
   streamMsg.value = placeholder
   messages.value.push(placeholder)
   try {
-    await chatAgentStream(history, onEvent, controller.signal, undefined, false, 'accounting')
+    await chatAgentStream(
+      history,
+      onEvent,
+      controller.signal,
+      undefined,
+      false,
+      viewStore?.mode || 'accounting',
+    )
   } catch (err) {
     if ((err as Error)?.name !== 'AbortError') {
       const last = messages.value[messages.value.length - 1]
@@ -205,21 +273,34 @@ function accept() {
   }
   emit('accept', category)
 }
+
+function onActionResolved(detail?: ResolvedActionEvent) {
+  if (detail && isTriageMode.value) {
+    emit('bundle-resolved', detail)
+  }
+}
 </script>
 
 <template>
   <NModal
     v-model:show="show"
     :mask-closable="!streaming"
-    style="width: 560px; max-width: 96vw;"
+    :style="isTriageMode ? 'width: 680px; max-width: 96vw;' : 'width: 560px; max-width: 96vw;'"
     :auto-focus="false"
     @after-leave="close"
   >
-    <div class="ask-ai-dialog">
+    <div class="ask-ai-dialog" :class="{ 'is-triage': isTriageMode }">
       <div class="ask-ai-header">
         <div class="ask-ai-header-main">
-          <div class="ask-ai-title"><i class="ri-chat-sm-2-line"></i> 问 AI · 这笔流水该怎么记</div>
-          <div v-if="stmt" class="ask-ai-subtitle">
+          <div class="ask-ai-title">
+            <i :class="isTriageMode ? 'ri-sparkling-2-line' : 'ri-chat-sm-2-line'"></i>
+            {{
+              isTriageMode
+                ? `AI 疑难对账会诊（${month || ''} · ${statementIds.length} 笔）`
+                : '问 AI · 这笔流水该怎么记'
+            }}
+          </div>
+          <div v-if="!isTriageMode && stmt" class="ask-ai-subtitle">
             {{ stmt.transaction_date }} · {{ formatMoney(stmt.amount) }} · {{ stmtTitle }}
           </div>
         </div>
@@ -230,7 +311,7 @@ function accept() {
 
       <div ref="threadRef" class="ask-ai-thread">
         <!-- 上下文卡片：随首条问题一起发给 AI 的流水事实与候选，只读展示 -->
-        <div v-if="stmt" class="ask-ai-context">
+        <div v-if="!isTriageMode && stmt" class="ask-ai-context">
           <div class="ask-ai-context-row">
             <span class="ask-ai-context-label">流水</span>
             <span class="ask-ai-context-desc" :title="stmt.description">{{ stmt.description }}</span>
@@ -274,6 +355,14 @@ function accept() {
             class="ask-ai-bubble ask-ai-md"
             v-html="renderMessageMarkdown(msg)"
           ></div>
+          <div v-if="msg.role === 'assistant' && msg.actions?.length" class="ask-ai-actions">
+            <AgentActionCard
+              v-for="act in msg.actions"
+              :key="act.id"
+              :action="act"
+              @resolved="onActionResolved"
+            />
+          </div>
         </div>
 
         <div v-if="toolHint" class="ask-ai-hint">
@@ -287,7 +376,7 @@ function accept() {
       <div class="ask-ai-footer">
         <div v-if="!streaming && chatMessages.length <= 1" class="ask-ai-quick">
           <button
-            v-for="q in QUICK_QUESTIONS"
+            v-for="q in activeQuickQuestions"
             :key="q"
             type="button"
             class="ask-ai-quick-chip"
@@ -313,7 +402,7 @@ function accept() {
             停止
           </NButton>
         </div>
-        <div v-if="!streaming && chatMessages.length >= 1" class="ask-ai-confirm-row">
+        <div v-if="!isTriageMode && !streaming && chatMessages.length >= 1" class="ask-ai-confirm-row">
           <div class="ask-ai-confirm-conclusion">
             <i class="ri-check-double-line" style="color: var(--solo-primary); font-size: 15px;"></i>
             <span class="ask-ai-confirm-label">AI 结论</span>
@@ -329,7 +418,13 @@ function accept() {
             按此入账
           </NButton>
         </div>
-        <div v-else class="ask-ai-note">AI 仅分析建议，入账以你在流水行点选的分类为准</div>
+        <div v-else class="ask-ai-note">
+          {{
+            isTriageMode
+              ? '确认上方修复包后将按同一账期快照一次性执行，并自动刷新对账列表'
+              : 'AI 仅分析建议，入账以你在流水行点选的分类为准'
+          }}
+        </div>
       </div>
     </div>
   </NModal>
@@ -474,22 +569,34 @@ function accept() {
   min-height: 160px;
   max-height: 400px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 4px 2px;
 }
 
+.ask-ai-dialog.is-triage .ask-ai-thread {
+  max-height: 56vh;
+}
+
 .ask-ai-msg {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
 }
 
 .ask-ai-msg.user {
-  justify-content: flex-end;
+  align-items: flex-end;
 }
 
 .ask-ai-msg.assistant {
-  justify-content: flex-start;
+  align-items: flex-start;
+}
+
+.ask-ai-dialog.is-triage .ask-ai-msg.assistant .ask-ai-bubble {
+  max-width: 100%;
 }
 
 .ask-ai-bubble {
@@ -685,5 +792,15 @@ function accept() {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ask-ai-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 </style>

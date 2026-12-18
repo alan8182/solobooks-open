@@ -423,6 +423,7 @@ export interface EntryUpdateRequest {
   accountName?: string
   payer?: string
   offsetAccountCode?: string
+  offsetPartnerId?: string | null
   invoiceType?: string
   invoiceNumber?: string
   buyerTaxId?: string
@@ -459,6 +460,7 @@ export interface VoucherPreviewRequest {
   accountCode?: string
   accountName?: string
   offsetAccountCode?: string
+  offsetPartnerId?: string | null
   /** 研发归集明细：分类为「研发支出-费用化支出」时必须一并传入，预览才不会被后端拒绝。 */
   rdProjectId?: string
   rdExpenseType?: RdExpenseType

@@ -3,7 +3,7 @@
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import { computed, h, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NInput, NSelect, NTag, useMessage } from 'naive-ui'
+import { NButton, NInput, NSelect, NSpin, NTag, useMessage } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 import {
   backfillInvoices,
@@ -15,9 +15,18 @@ import {
 } from '@/api/invoices'
 import type { InvoiceImportRow, InvoiceLedgerItem, InvoiceSummaryResponse } from '@/api/invoices'
 import { deleteEntry } from '@/api/record'
+import { getReceivableInvoiceSummary } from '@/api/receivableInvoice'
+import { getPurchaseInvoiceSummary } from '@/api/purchaseInvoice'
+import { listReceiptImports } from '@/api/receiptImport'
 import { useDeleteConfirm } from '@/composables/useDeleteConfirm'
 import { SoloFieldHelp, SoloMonthPicker, SoloTable } from '@/components/ui'
 import { formatDate, formatMoney, getCurrentMonth } from '@/utils/format'
+import {
+  detectInvoicePreset,
+  getPresetRange,
+  resolveInvoiceDefaultPeriod,
+  type InvoicePeriodPreset,
+} from '@/utils/invoicePeriod'
 import { accountingErrorText } from '@/utils/errors'
 import { originalDocumentCellText } from '@/utils/invoiceAttachments'
 import {
@@ -26,14 +35,16 @@ import {
   canRebookInvoiceLedgerRow,
 } from '@/utils/invoiceImport'
 import InvoiceAttachmentDrawer from '@/components/business/InvoiceAttachmentDrawer.vue'
+import ReceiptImportModal from '@/pages/closing-wizard/components/ReceiptImportModal.vue'
 import InvoiceImportDrawer from './InvoiceImportDrawer.vue'
 import ReceivableWorkbench from './components/ReceivableWorkbench.vue'
 import PurchaseInvoiceWorkbench from './components/PurchaseInvoiceWorkbench.vue'
+import OtherReceiptsWorkbench from './components/OtherReceiptsWorkbench.vue'
 
-type InvoiceTab = 'ledger' | 'sales' | 'purchase'
+type InvoiceTab = 'ledger' | 'sales' | 'purchase' | 'receipts'
 
 function resolveTab(raw: unknown): InvoiceTab {
-  if (raw === 'sales' || raw === 'purchase') return raw
+  if (raw === 'sales' || raw === 'purchase' || raw === 'receipts') return raw
   return 'ledger'
 }
 
@@ -43,11 +54,20 @@ const message = useMessage()
 const { confirmDelete } = useDeleteConfirm()
 
 const currentMonth = getCurrentMonth()
-const initialMonth = typeof route.query.month === 'string' && route.query.month ? route.query.month : currentMonth
+// 显式传入 month（如从其他页深链跳转）时尊重入参，不做默认期间判定
+const explicitMonth =
+  typeof route.query.month === 'string' && route.query.month ? route.query.month : ''
 const activeTab = ref<InvoiceTab>(resolveTab(route.query.tab))
-const monthFrom = ref<string>(initialMonth)
-const monthTo = ref<string>(initialMonth)
+const initialRange = explicitMonth
+  ? { from: explicitMonth, to: explicitMonth }
+  : getPresetRange('thisQuarter', currentMonth)
+const monthFrom = ref<string>(initialRange.from)
+const monthTo = ref<string>(initialRange.to)
 const workbenchRefreshKey = ref(0)
+const periodReady = ref(Boolean(explicitMonth))
+const fallbackNotice = ref(false)
+// 仍处于「按当前页签数据自动判定默认期间」状态；用户手动改过期间后切换页签不再重算
+const periodAutoResolved = ref(!explicitMonth)
 
 const direction = ref<string>(typeof route.query.direction === 'string' ? route.query.direction : '')
 const posting = ref<string>('')
@@ -60,6 +80,7 @@ const pageSize = ref(20)
 const summary = ref<InvoiceSummaryResponse | null>(null)
 const backfilling = ref(false)
 const showImport = ref(false)
+const showReceiptImport = ref(false)
 
 // 原件归档：行级抽屉 + 未匹配原件抽屉
 const parkedCount = ref(0)
@@ -85,12 +106,14 @@ const subtitleText = computed(() => {
   if (activeTab.value === 'purchase') {
     return '按供应商归集缺票支出，支持快速关联进项发票或批量标记无票、已有收据。'
   }
+  if (activeTab.value === 'receipts') {
+    return '统一管理财政非税票据、完税证明、境外账单与普通收据，与增值税发票台账隔离，支持原件预览下载与税前扣除口径核对。'
+  }
   return '统一管理进项/销项已入账发票、电子原件与红冲重记，点击行直达对应记账凭证。'
 })
 
 function changeTab(tab: InvoiceTab) {
   if (activeTab.value === tab) return
-  activeTab.value = tab
   const nextQuery = { ...route.query }
   if (tab === 'ledger') {
     delete nextQuery.tab
@@ -98,51 +121,38 @@ function changeTab(tab: InvoiceTab) {
     nextQuery.tab = tab
   }
   void router.replace({ query: nextQuery })
+  void activateTab(tab)
 }
 
-function getPreviousMonth(ym: string): string {
-  const [yStr, mStr] = ym.split('-')
-  const year = Number(yStr)
-  const month = Number(mStr)
-  if (!year || !month) return ym
-  if (month === 1) return `${year - 1}-12`
-  return `${year}-${String(month - 1).padStart(2, '0')}`
-}
-
-function getCurrentQuarterRange(ym: string): [string, string] {
-  const [yStr, mStr] = ym.split('-')
-  const year = Number(yStr)
-  const month = Number(mStr)
-  if (!year || !month) return [ym, ym]
-  const startMonth = Math.floor((month - 1) / 3) * 3 + 1
-  const endMonth = startMonth + 2
-  return [
-    `${year}-${String(startMonth).padStart(2, '0')}`,
-    `${year}-${String(endMonth).padStart(2, '0')}`,
-  ]
-}
-
-const prevMonth = getPreviousMonth(currentMonth)
-const [quarterStart, quarterEnd] = getCurrentQuarterRange(currentMonth)
-
-const activePreset = computed<'thisMonth' | 'lastMonth' | 'thisQuarter' | 'custom'>(() => {
-  if (monthFrom.value === currentMonth && monthTo.value === currentMonth) return 'thisMonth'
-  if (monthFrom.value === prevMonth && monthTo.value === prevMonth) return 'lastMonth'
-  if (monthFrom.value === quarterStart && monthTo.value === quarterEnd) return 'thisQuarter'
-  return 'custom'
-})
-
-function applyPreset(preset: 'thisMonth' | 'lastMonth' | 'thisQuarter') {
-  if (preset === 'thisMonth') {
-    monthFrom.value = currentMonth
-    monthTo.value = currentMonth
-  } else if (preset === 'lastMonth') {
-    monthFrom.value = prevMonth
-    monthTo.value = prevMonth
+async function activateTab(tab: InvoiceTab) {
+  if (activeTab.value === tab) return
+  if (periodAutoResolved.value) {
+    periodReady.value = false
+    activeTab.value = tab
+    await resolveDefaultPeriodForTab(tab)
   } else {
-    monthFrom.value = quarterStart
-    monthTo.value = quarterEnd
+    activeTab.value = tab
   }
+  if (tab === 'ledger') {
+    page.value = 1
+    void load()
+  }
+}
+
+const activePreset = computed<InvoicePeriodPreset>(() =>
+  detectInvoicePreset(currentMonth, monthFrom.value, monthTo.value),
+)
+
+function markPeriodManual() {
+  periodAutoResolved.value = false
+  fallbackNotice.value = false
+}
+
+function applyPreset(preset: Exclude<InvoicePeriodPreset, 'custom'>) {
+  const range = getPresetRange(preset, currentMonth)
+  monthFrom.value = range.from
+  monthTo.value = range.to
+  markPeriodManual()
   if (activeTab.value === 'ledger') {
     page.value = 1
     void load()
@@ -151,6 +161,7 @@ function applyPreset(preset: 'thisMonth' | 'lastMonth' | 'thisQuarter') {
 
 function updateMonthFrom(val: string | null) {
   monthFrom.value = val || ''
+  markPeriodManual()
   if (activeTab.value === 'ledger') {
     page.value = 1
     void load()
@@ -159,10 +170,53 @@ function updateMonthFrom(val: string | null) {
 
 function updateMonthTo(val: string | null) {
   monthTo.value = val || ''
+  markPeriodManual()
   if (activeTab.value === 'ledger') {
     page.value = 1
     void load()
   }
+}
+
+/**
+ * 各页签按自己的数据口径判断当前季度是否已有数据：
+ * 台账看已入账发票、销项工作台看收款、进项工作台看待收票支出、其他票据看收据。
+ * 探测失败时保持本季，不擅自回退。
+ */
+async function tabHasCurrentQuarterData(tab: InvoiceTab, from: string, to: string): Promise<boolean> {
+  try {
+    if (tab === 'sales') {
+      const data = await getReceivableInvoiceSummary({ month_from: from, month_to: to })
+      return Number(data?.totals?.receiptCount || 0) + Number(data?.totals?.refundCount || 0) > 0
+    }
+    if (tab === 'purchase') {
+      const data = await getPurchaseInvoiceSummary({
+        month_from: from,
+        month_to: to,
+        status: 'pending',
+      })
+      return Number(data?.totals?.expenseCount || 0) > 0
+    }
+    if (tab === 'receipts') {
+      const data = await listReceiptImports({ month_from: from, month_to: to, page: 1, page_size: 1 })
+      return Number(data?.total || 0) > 0 || Number(data?.summary?.totalCount || 0) > 0
+    }
+    const data = await getInvoiceSummary({ month_from: from, month_to: to })
+    return Number(data?.totals?.incomeCount || 0) + Number(data?.totals?.expenseCount || 0) > 0
+  } catch {
+    return true
+  }
+}
+
+async function resolveDefaultPeriodForTab(tab: InvoiceTab) {
+  periodReady.value = false
+  const quarter = getPresetRange('thisQuarter', currentMonth)
+  const hasData = await tabHasCurrentQuarterData(tab, quarter.from, quarter.to)
+  const resolved = resolveInvoiceDefaultPeriod(currentMonth, hasData)
+  monthFrom.value = resolved.range.from
+  monthTo.value = resolved.range.to
+  fallbackNotice.value = resolved.fellBack
+  page.value = 1
+  periodReady.value = true
 }
 
 function refreshCurrent() {
@@ -193,6 +247,7 @@ const postingOptions = [
 const totals = computed(() => summary.value?.totals)
 
 async function load() {
+  if (!periodReady.value) return
   loading.value = true
   try {
     const [list, summaryData, rebookPending] = await Promise.all([
@@ -230,6 +285,7 @@ function showRebookPending() {
   posting.value = 'rebook'
   monthFrom.value = ''
   monthTo.value = ''
+  markPeriodManual()
   direction.value = ''
   keyword.value = ''
   page.value = 1
@@ -609,7 +665,10 @@ const pagination = computed(() => ({
   },
 }))
 
-onMounted(() => {
+onMounted(async () => {
+  if (!explicitMonth) {
+    await resolveDefaultPeriodForTab(activeTab.value)
+  }
   load()
   if (route.query.import === 'true' || route.query.import === '1') {
     showImport.value = true
@@ -617,7 +676,10 @@ onMounted(() => {
 })
 
 watch(() => route.query.tab, (val) => {
-  activeTab.value = resolveTab(val)
+  const tab = resolveTab(val)
+  if (tab !== activeTab.value) {
+    void activateTab(tab)
+  }
 })
 
 watch(() => route.query.import, (val) => {
@@ -630,12 +692,6 @@ watch(() => route.query.direction, (val) => {
   if (typeof val === 'string' && val !== direction.value) {
     direction.value = val
     page.value = 1
-    void load()
-  }
-})
-
-watch(activeTab, (tab) => {
-  if (tab === 'ledger') {
     void load()
   }
 })
@@ -655,23 +711,32 @@ usePageRefresh(refreshCurrent)
       </div>
       <div class="report-header-right">
         <NButton
-          v-if="activeTab === 'ledger' && selectedDeletableRows.length > 0"
-          type="error"
-          secondary
-          :loading="batchDeleting"
-          @click="confirmBatchDelete"
+          v-if="activeTab === 'receipts'"
+          type="primary"
+          @click="showReceiptImport = true"
         >
-          批量删除（{{ selectedDeletableRows.length }}）
+          上传其他凭证
         </NButton>
-        <NButton
-          v-if="activeTab === 'ledger'"
-          secondary
-          :loading="backfilling"
-          @click="runBackfill"
-        >
-          回填历史发票
-        </NButton>
-        <NButton type="primary" @click="openImport">导入发票</NButton>
+        <template v-else>
+          <NButton
+            v-if="activeTab === 'ledger' && selectedDeletableRows.length > 0"
+            type="error"
+            secondary
+            :loading="batchDeleting"
+            @click="confirmBatchDelete"
+          >
+            批量删除（{{ selectedDeletableRows.length }}）
+          </NButton>
+          <NButton
+            v-if="activeTab === 'ledger'"
+            secondary
+            :loading="backfilling"
+            @click="runBackfill"
+          >
+            回填历史发票
+          </NButton>
+          <NButton type="primary" @click="openImport">导入发票</NButton>
+        </template>
       </div>
     </div>
 
@@ -707,6 +772,16 @@ usePageRefresh(refreshCurrent)
         >
           进项 · 待收票
         </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'receipts'"
+          class="workbench-tab"
+          :class="{ 'is-active': activeTab === 'receipts' }"
+          @click="changeTab('receipts')"
+        >
+          其他票据
+        </button>
       </div>
 
       <div class="period-controls">
@@ -735,7 +810,18 @@ usePageRefresh(refreshCurrent)
           >
             本季
           </button>
+          <button
+            type="button"
+            class="preset-btn"
+            :class="{ 'is-active': activePreset === 'lastQuarter' }"
+            @click="applyPreset('lastQuarter')"
+          >
+            上季
+          </button>
         </div>
+        <span v-if="fallbackNotice" class="period-fallback-hint">
+          本季暂无数据，已自动显示上季
+        </span>
 
         <div class="period-range">
           <SoloMonthPicker
@@ -761,7 +847,11 @@ usePageRefresh(refreshCurrent)
       </div>
     </div>
 
-    <div v-if="activeTab === 'ledger'" class="ledger-body">
+    <div v-if="!periodReady" class="period-resolving">
+      <NSpin size="small" />
+    </div>
+
+    <div v-if="activeTab === 'ledger' && periodReady" class="ledger-body">
       <section class="kpi-strip" aria-label="发票台账汇总">
         <div class="kpi-cell">
           <span class="kpi-label">
@@ -854,14 +944,22 @@ usePageRefresh(refreshCurrent)
     </div>
 
     <ReceivableWorkbench
-      v-else-if="activeTab === 'sales'"
+      v-else-if="activeTab === 'sales' && periodReady"
       :month-from="monthFrom"
       :month-to="monthTo"
       :refresh-key="workbenchRefreshKey"
     />
 
+    <OtherReceiptsWorkbench
+      v-else-if="activeTab === 'receipts' && periodReady"
+      :month-from="monthFrom"
+      :month-to="monthTo"
+      :refresh-key="workbenchRefreshKey"
+      @upload="showReceiptImport = true"
+    />
+
     <PurchaseInvoiceWorkbench
-      v-else
+      v-else-if="activeTab === 'purchase' && periodReady"
       :month-from="monthFrom"
       :month-to="monthTo"
       :refresh-key="workbenchRefreshKey"
@@ -869,6 +967,9 @@ usePageRefresh(refreshCurrent)
 
     <!-- 发票导入抽屉：三个视角共享，原地导入不丢上下文 -->
     <InvoiceImportDrawer ref="importDrawerRef" v-model:show="showImport" @success="onChanged" />
+
+    <!-- 其他入账凭证上传弹窗 -->
+    <ReceiptImportModal v-model:show="showReceiptImport" @imported="onChanged" />
 
     <!-- 原件抽屉：行级管理 + 未匹配暂存 -->
     <InvoiceAttachmentDrawer
@@ -995,6 +1096,18 @@ usePageRefresh(refreshCurrent)
 .range-sep {
   font-size: 12px;
   color: var(--solo-text-muted);
+}
+
+.period-fallback-hint {
+  font-size: 12px;
+  color: var(--solo-text-muted);
+  white-space: nowrap;
+}
+
+.period-resolving {
+  display: flex;
+  justify-content: center;
+  padding: 48px 0;
 }
 
 .ledger-body {

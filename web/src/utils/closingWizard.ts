@@ -4,7 +4,7 @@
  */
 
 import { formatMoney } from './format'
-import { platformBillLabelBySource } from './platformBill'
+import { findPlatformBillMetaBySource, platformBillLabelBySource } from './platformBill'
 
 export interface ClosingWizardEntryLike {
   id?: string
@@ -17,13 +17,23 @@ export interface ClosingWizardEntryLike {
   payer?: string | null
   paymentStatus?: string | null
   source?: string | null
+  sourceType?: string | null
+  platform_status?: string | null
+  platform_order_no?: string | null
+  is_monthly_summary?: boolean | null
   status?: string | null
   voucherStatus?: string | null
   entryType?: string | null
   entry_type?: string | null
   reversalOf?: string | null
   invoiceNumber?: string | null
+  documentKind?: string | null
+  documentKindLabel?: string | null
+  receiptCode?: string | null
+  receiptNumber?: string | null
+  isRedInvoice?: boolean | null
   title?: string | null
+  date?: string | null
   occurDate?: string | null
   buyer_name?: string | null
   buyerName?: string | null
@@ -84,6 +94,8 @@ export interface BossLedgerSummary {
 }
 
 export interface ClosingWizardStatementLike {
+  id?: string | null
+  amount?: number | string | null
   matched_entry_id?: string | null
   matched_entry_ids?: string[] | null
   description?: string | null
@@ -218,8 +230,17 @@ export function getStatementMatchedEntryIds(statement?: ClosingWizardStatementLi
 // 与后端 services/bank_service.py 的 seller_affinity 同口径：金额+日期之外的
 // 第三道配对证据。「疑似对应」提示不能只靠金额巧合（社保金库 vs 科技公司发票）。
 
+const BANK_BRANCH_NOISE_RE = /[\u4e00-\u9fa5]{2,14}银行(?:股份有限公司)?(?:[\u4e00-\u9fa5]{0,16}(?:支行|分行|营业部|分理处))?/g
+const CORP_LEGAL_SUFFIX_RE = /(?:有限责任公司|股份有限公司|有限合伙企业|有限合伙|有限公司|股份公司|集团公司|分公司|公司|企业|集团)/g
+
 function affinityClean(text: string): string {
   return String(text || '').replace(/[^\w\u4e00-\u9fa5]/g, '')
+}
+
+function affinityCore(text: string, stripBankBranch = false): string {
+  let raw = String(text || '')
+  if (stripBankBranch) raw = raw.replace(BANK_BRANCH_NOISE_RE, '')
+  return affinityClean(raw).replace(CORP_LEGAL_SUFFIX_RE, '')
 }
 
 function hanSet(text: string): Set<string> {
@@ -278,17 +299,205 @@ export function statementSellerAffinity(
 ): boolean {
   const seller = affinityClean(entryInvoiceCounterpartyName(entry))
   if (!seller) return true
+  const sellerCore = affinityCore(seller)
   const desc = String(statement?.description || '')
   const counterparty = affinityClean(statementCounterpartyOf(desc))
   if (counterparty.length >= 2 && (
     counterparty === seller || counterparty.includes(seller) || seller.includes(counterparty)
   )) return true
-  const descBody = affinityClean(desc.replace(/[(（]对方[:：][^)）]+[)）]/g, ''))
+  const counterpartyCore = affinityCore(counterparty)
+  if (counterpartyCore.length >= 2 && sellerCore.length >= 2 && (
+    counterpartyCore === sellerCore || counterpartyCore.includes(sellerCore) || sellerCore.includes(counterpartyCore)
+  )) return true
+  if (!sellerCore) return false
+  const descRawBody = desc.replace(/[(（]对方[:：][^)）]+[)）]/g, '')
+  const descBody = affinityClean(descRawBody)
+  const descCore = affinityCore(descRawBody, true)
   const isReimbursement = descBody.includes('报销') || descBody.includes('垫付')
   const threshold = isReimbursement ? 2 : 3
-  const common = [...hanSet(descBody)].filter((ch) => hanSet(seller).has(ch)).length
+  const common = [...hanSet(descCore)].filter((ch) => hanSet(sellerCore).has(ch)).length
   if (common >= threshold) return true
-  return descBody.length >= 6 && (descBody.includes(seller) || seller.includes(descBody))
+  return descCore.length >= 6 && (descCore.includes(sellerCore) || sellerCore.includes(descCore))
+}
+
+/** 是否为微信/支付宝/汇来米等第三方平台待结算账单（此类单据只走平台汇总净额核销，不直配普通客户银行流水）。 */
+export function isPlatformBillEntry(entry?: ClosingWizardEntryLike | null): boolean {
+  const source = String(entry?.source || '').trim()
+  if (!source) return false
+  return Boolean(findPlatformBillMetaBySource(source)) || source.endsWith('_bill')
+}
+
+export interface InTransitPlatformBillsSummary {
+  count: number
+  netAmount: number
+  dates: string[]
+  platformLabels: string[]
+}
+
+/**
+ * 汇总当月已入账、挂在 1012*（平台待结算）且尚未被任何银行流水匹配/核销的逐笔平台订单。
+ * 用于第二步提示用户「月底跨月 T+1 在途平台收款已入账、待次月银行到账后自动核销」，避免误以为漏导。
+ */
+export function summarizeInTransitPlatformBills(
+  entries: ClosingWizardEntryLike[],
+  suggestedMatchedEntryIds: Set<string>,
+): InTransitPlatformBillsSummary | null {
+  let netCents = 0
+  const orderKeys = new Set<string>()
+  const dateSet = new Set<string>()
+  const labelSet = new Set<string>()
+
+  for (const entry of entries) {
+    if (!isPlatformBillEntry(entry)) continue
+    const id = String(entry.id || '')
+    if (!id || suggestedMatchedEntryIds.has(id)) continue
+    const platformStatus = String(entry.platform_status || '').trim().toUpperCase()
+    if (entry.is_monthly_summary || platformStatus === 'SUMMARY') continue
+
+    const voucher = entry.voucherLines as { debit?: any[]; credit?: any[] } | null | undefined
+    if (!voucher) continue
+    const debitLines = Array.isArray(voucher.debit) ? voucher.debit : []
+    const creditLines = Array.isArray(voucher.credit) ? voucher.credit : []
+
+    let has1012 = false
+    for (const line of debitLines) {
+      if (String(line?.accountCode || '').startsWith('1012')) {
+        has1012 = true
+        netCents += Math.round((Number(line?.amount) || 0) * 100)
+      }
+    }
+    for (const line of creditLines) {
+      if (String(line?.accountCode || '').startsWith('1012')) {
+        has1012 = true
+        netCents -= Math.round((Number(line?.amount) || 0) * 100)
+      }
+    }
+    if (!has1012) continue
+
+    const orderNo = String(entry.platform_order_no || '').trim()
+    if (orderNo) {
+      orderKeys.add(`${String(entry.source || '')}:${orderNo}`)
+    } else if (platformStatus !== 'FEE') {
+      orderKeys.add(id)
+    }
+
+    if (platformStatus !== 'FEE') {
+      const dateStr = String(entry.date || entry.occurDate || '').slice(0, 10)
+      if (dateStr) dateSet.add(dateStr)
+    }
+    const label = findPlatformBillMetaBySource(String(entry.source || ''))?.label
+    if (label) labelSet.add(label)
+  }
+
+  const count = orderKeys.size
+  if (count === 0 || netCents <= 0) return null
+  return {
+    count,
+    netAmount: netCents / 100,
+    dates: [...dateSet].sort(),
+    platformLabels: [...labelSet],
+  }
+}
+
+/**
+ * 流水与未关联单据是否满足「吻合发票」直配条件：
+ * 1) 排除第三方平台待结算账单（huilaimi_bill / wechat_bill / alipay_bill 等）；
+ * 2) 仅限发票/收据类单据（invoice_import / receipt_import / 含发票号 / 标题含「发票-」）；
+ * 3) 方向与金额精确匹配（差额 < 0.01）；
+ * 4) 双方均有有效日期时，日期差在 ±10 天以内；
+ * 5) 必须通过对手方亲和校验；若流水有明确对手方而单据缺少对手方名，不盲配。
+ */
+export function isDirectInvoiceMatchCandidate(
+  statement?: ClosingWizardStatementLike | null,
+  entry?: ClosingWizardEntryLike | null,
+): boolean {
+  if (!statement || !entry) return false
+  if (isPlatformBillEntry(entry)) return false
+  const source = String(entry.source || '').trim()
+  const isDocumentEntry =
+    source === 'invoice_import'
+    || source === 'receipt_import'
+    || Boolean(entry.invoiceNumber)
+    || String(entry.title || '').includes('发票-')
+  if (!isDocumentEntry) return false
+  const stmtAmount = Number(statement.amount) || 0
+  const entryAmount = Math.abs(Number(entry.amount) || 0)
+  if (Math.abs(Math.abs(stmtAmount) - entryAmount) >= 0.01) return false
+  if (!isDirectionCompatible(entry.direction, stmtAmount)) return false
+
+  const stmtDate = String(statement.transaction_date || '').slice(0, 10)
+  const entryDate = String(entry.date || entry.occurDate || '').slice(0, 10)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(stmtDate) && /^\d{4}-\d{2}-\d{2}$/.test(entryDate)) {
+    const dayDiff = Math.abs(Date.parse(entryDate) - Date.parse(stmtDate)) / 86400000
+    if (Number.isFinite(dayDiff) && dayDiff > 10) return false
+  }
+
+  const stmtCounterparty = affinityClean(statementCounterpartyOf(statement.description))
+  const entryCounterparty = affinityClean(entryInvoiceCounterpartyName(entry))
+  if (stmtCounterparty.length >= 2 && !entryCounterparty) return false
+
+  return statementSellerAffinity(statement, entry)
+}
+
+export interface SameCounterpartyMonthStatementsSummary {
+  count: number
+  totalAmount: number
+  items: Array<{
+    id: string
+    date: string
+    amount: number
+    matched: boolean
+    description: string
+  }>
+}
+
+function stripLegalSuffixForAffinity(name: string): string {
+  return affinityClean(name).replace(/(有限责任公司|股份有限公司|集团有限公司|有限公司|集团)$/, '')
+}
+
+/**
+ * 扫描当月全部公户流水（含已入账/已关联与待处理），找出同客商同方向流水，
+ * 用于在「无精确等额未匹配流水」时提示分笔回款或被错配的情况。
+ */
+export function findSameCounterpartyMonthStatements(
+  entry?: ClosingWizardEntryLike | null,
+  monthStatements: ClosingWizardStatementLike[] = [],
+): SameCounterpartyMonthStatementsSummary | null {
+  if (!entry || !monthStatements.length) return null
+  const rawParty = entryInvoiceCounterpartyName(entry)
+  const cleanParty = affinityClean(rawParty)
+  if (cleanParty.length < 2) return null
+  const coreParty = stripLegalSuffixForAffinity(rawParty)
+
+  const items: SameCounterpartyMonthStatementsSummary['items'] = []
+  let totalAmount = 0
+  for (const stmt of monthStatements) {
+    if (!stmt || !isDirectionCompatible(entry.direction, Number(stmt.amount) || 0)) continue
+    const stmtCounterparty = statementCounterpartyOf(stmt.description)
+    const stmtClean = affinityClean(stmtCounterparty)
+    const stmtCore = stripLegalSuffixForAffinity(stmtCounterparty)
+    const coreMatch =
+      coreParty.length >= 4 &&
+      stmtCore.length >= 4 &&
+      (stmtCore === coreParty || stmtCore.includes(coreParty) || coreParty.includes(stmtCore))
+    const exactOrContains =
+      stmtClean.length >= 2 &&
+      (stmtClean === cleanParty || stmtClean.includes(cleanParty) || cleanParty.includes(stmtClean))
+    if (!coreMatch && !exactOrContains) {
+      if (stmtClean.length >= 2 || !statementSellerAffinity(stmt, entry)) continue
+    }
+    const absAmt = Math.abs(Number(stmt.amount) || 0)
+    totalAmount = Number((totalAmount + absAmt).toFixed(2))
+    items.push({
+      id: String(stmt.id || ''),
+      date: String(stmt.transaction_date || '').slice(0, 10),
+      amount: absAmt,
+      matched: getStatementMatchedEntryIds(stmt).length > 0,
+      description: String(stmt.description || ''),
+    })
+  }
+  if (!items.length) return null
+  return { count: items.length, totalAmount, items }
 }
 
 export function amountClassForDirection(direction?: string, amount?: number | string | null): 'income' | 'expense' {
@@ -572,17 +781,76 @@ export function isInvoiceReimbursementPosted(sug?: unknown): boolean {
   return Boolean(payload?.entryPosted)
 }
 
+/** 是否为「上传其他凭证」导入的非增值税入账凭证（财政票据/完税证明/境外账单/普通收据）。 */
+export function isReceiptImportEntry(entry?: ClosingWizardEntryLike | null): boolean {
+  return String(entry?.source || '') === 'receipt_import'
+}
+
+/** 是否为增值税发票导入行（进项/销项 Excel 或带发票号的非 receipt_import 凭证）。 */
+export function isVatInvoiceEntry(entry?: ClosingWizardEntryLike | null): boolean {
+  if (!entry || isReceiptImportEntry(entry)) return false
+  return entry.source === 'invoice_import' || Boolean(String(entry.invoiceNumber || '').trim())
+}
+
+/** 第一步「导入发票」卡片明细表纳入的凭证集合（增值税发票 + 其他入账凭证）。 */
+export function isStep1DocumentEntry(entry?: ClosingWizardEntryLike | null): boolean {
+  return isVatInvoiceEntry(entry) || isReceiptImportEntry(entry)
+}
+
+/** 其他入账凭证的短类型标签（与第二步卡片、详情抽屉同口径）。 */
+export function receiptKindTagLabel(entry?: ClosingWizardEntryLike | null): string {
+  const kind = String(entry?.documentKind || '')
+  if (kind === 'fiscal_receipt') return '财政票据'
+  if (kind === 'tax_payment_cert') return '完税证明'
+  if (kind === 'foreign_invoice') return '境外账单'
+  return '其他凭证'
+}
+
+export interface Step1DocumentTypeBadge {
+  label: string
+  tagType: 'info' | 'warning' | 'error' | 'default'
+}
+
+/** 第一步明细表「凭证名称」前的内联类型标签。 */
+export function step1DocumentTypeBadge(entry?: ClosingWizardEntryLike | null): Step1DocumentTypeBadge {
+  if (isReceiptImportEntry(entry)) {
+    return {
+      label: receiptKindTagLabel(entry),
+      tagType: entry?.documentKind === 'informal_receipt' ? 'default' : 'warning',
+    }
+  }
+  if (isRedInvoiceEntry(entry)) {
+    return {
+      label: entry?.direction === 'income' ? '销项红字' : '进项红字',
+      tagType: 'error',
+    }
+  }
+  if (entry?.direction === 'income') return { label: '销项', tagType: 'info' }
+  if (entry?.direction === 'expense') return { label: '进项', tagType: 'warning' }
+  return { label: '其他', tagType: 'default' }
+}
+
 /** 冲销凭证与被冲销原凭证都不再是「活」的发票行，只在历史链路里展示。 */
 export function isLiveInvoiceEntry(entry?: ClosingWizardEntryLike | null): boolean {
   return !isReversalLikeEntry(entry)
 }
 
 /**
- * 发票去重键：优先发票号；重记凭证会丢失发票号，退化为 日期+对方+金额+方向，
- * 保证同一张发票重记前后仍收敛成一行。
+ * 发票/凭证去重键：
+ * - 其他凭证优先用 票据代码+票据号码；无票据号时按 id 独立保留，避免同日同额多张收据被误合并；
+ * - 增值税发票优先发票号；重记凭证会丢失发票号，退化为 日期+对方+金额+方向，
+ *   保证同一张发票重记前后仍收敛成一行。
  */
 export function invoiceDedupKey(entry?: ClosingWizardEntryLike | null): string {
   if (!entry) return ''
+  if (isReceiptImportEntry(entry)) {
+    const receiptNo = String(entry.receiptNumber || '').trim()
+    if (receiptNo) {
+      const receiptCode = String(entry.receiptCode || '').trim()
+      return receiptCode ? `rcpt:${receiptCode}:${receiptNo}` : `rcpt:${receiptNo}`
+    }
+    if (entry.id) return `rcpt-id:${entry.id}`
+  }
   const number = String(entry.invoiceNumber || '').trim()
   if (number) return `no:${number}`
   const title = String(entry.title || '').trim().replace(/^冲销：/, '')
@@ -1231,6 +1499,20 @@ function platformBillSourceLabel(entry: any): string {
   return platformBillLabelBySource(entry?.source)
 }
 
+/** 平台账单凭证的 chips 标签：标题都带同一个客户/商品名，并排展示会看着像重复。 */
+export function formatMatchedEntryChipLabel(entry: any): string {
+  const fallback = String(entry?.title || entry?.id || '')
+  const source = String(entry?.source || '').trim()
+  const isPlatformBill = source.endsWith('_bill') || Boolean(platformBillLabelBySource(source))
+  if (!isPlatformBill) return fallback
+  const amount = Number(entry?.amount) || 0
+  const amountText = formatMoney(Math.abs(amount))
+  const direction = String(entry?.direction || '')
+  if (direction === 'income') return `${amount < 0 ? '退款' : '原收入'} ${amountText}`
+  if (direction === 'expense') return `${amount < 0 ? '手续费退还' : '手续费'} ${amountText}`
+  return fallback
+}
+
 /**
  * 为第二步「匹配单据（match）」卡片生成「来源 + 确认后果」白话说明，
  * 让用户在点「确认配对」前看懂原单日期、性质/品名以及点击后是否会新增报销凭证。
@@ -1810,4 +2092,238 @@ export function findFullRedInvoiceOffsetPairs<T extends ClosingWizardEntryLike>(
   }
 
   return { pairs, offsetEntryIds }
+}
+
+export interface OffsetSuggestionCandidateLike {
+  accountCode: string
+  accountName: string
+  partnerName: string
+  availableBalance: string | number
+  coversFullAmount: boolean
+  fuzzyPartnerMatch?: boolean
+}
+
+export function formatOffsetSuggestionNotice(
+  kind: 'advance' | 'prepaid',
+  candidate: OffsetSuggestionCandidateLike,
+  entryAmount: number | string | null | undefined,
+  isBoss: boolean,
+): { text: string; buttonLabel: string } {
+  const balance = Number(candidate.availableBalance) || 0
+  const shortfall = Math.max(0, Math.abs(Number(entryAmount) || 0) - balance)
+  const balText = formatMoney(balance)
+  const shortfallText = formatMoney(shortfall)
+  const partnerName = String(candidate.partnerName || '').trim() || (kind === 'advance' ? '该客户' : '该供应商')
+  const acctSuffix = !isBoss && candidate.accountCode
+    ? `（科目 ${candidate.accountCode} ${candidate.accountName}）`
+    : ''
+
+  if (kind === 'advance') {
+    const prefix = candidate.fuzzyPartnerMatch
+      ? `账上名称相近的客户「${partnerName}」之前有多付/预付余额 ${balText}${acctSuffix}`
+      : `客户「${partnerName}」之前有多付/预付余额 ${balText}${acctSuffix}`
+    const tail = !candidate.coversFullAmount
+      ? (candidate.fuzzyPartnerMatch
+        ? `还不够抵扣这张发票的全部金额（还差 ${shortfallText}）。请先确认是否同一家客户，再点下方「客户未付款」记入欠款，后续收到尾款后再分笔核销。`
+        : `还不够抵扣这张发票的全部金额（还差 ${shortfallText}）。建议先点下方「客户未付款」记入欠款，后续收到尾款后再分笔核销。`)
+      : (candidate.fuzzyPartnerMatch
+        ? '请确认是否同一家客户后再抵扣。'
+        : '可直接抵扣这张发票，无需再收款。')
+    return {
+      text: `${prefix}，${tail}`,
+      buttonLabel: candidate.fuzzyPartnerMatch ? '确认同一客户并抵扣' : '用这笔预收抵扣',
+    }
+  }
+
+  const prefix = candidate.fuzzyPartnerMatch
+    ? `账上名称相近的供应商「${partnerName}」还有我们之前的预付余额 ${balText}${acctSuffix}`
+    : `之前已预付给「${partnerName}」的余额还有 ${balText}${acctSuffix}`
+  const tail = !candidate.coversFullAmount
+    ? (candidate.fuzzyPartnerMatch
+      ? `还不够抵扣这张发票的全部金额（还差 ${shortfallText}）。请先确认是否同一家供应商，再点下方「还没付款」记入欠款，后续付清尾款后再分笔核销。`
+      : `还不够抵扣这张发票的全部金额（还差 ${shortfallText}）。建议先点下方「还没付款」记入欠款，后续付清尾款后再分笔核销。`)
+    : (candidate.fuzzyPartnerMatch
+      ? '请确认是否同一家供应商后再抵扣。'
+      : '可直接抵扣这张发票，无需再付款。')
+  return {
+    text: `${prefix}，${tail}`,
+    buttonLabel: candidate.fuzzyPartnerMatch ? '确认同一供应商并抵扣' : '用这笔预付抵扣',
+  }
+}
+
+const BANK_MANUAL_PARTNER_PREFIXES = ['1122', '1123', '2202', '2203', '1221', '2241', '3001']
+const BANK_MANUAL_PERSON_ADVANCE_CATEGORIES = new Set([
+  '股东垫付报销',
+  '员工垫付报销',
+  '老板垫付报销',
+  '还老板垫付款',
+  '还员工垫付款',
+])
+
+export function isBankManualPartnerAccount(
+  accountCode: string | null | undefined,
+  category?: string | null,
+): boolean {
+  const cleanCategory = String(category || '').trim()
+  if (cleanCategory && BANK_MANUAL_PERSON_ADVANCE_CATEGORIES.has(cleanCategory)) {
+    return false
+  }
+  const code = String(accountCode || '').trim()
+  if (!code) return false
+  return BANK_MANUAL_PARTNER_PREFIXES.some((prefix) => code.startsWith(prefix))
+}
+
+export function formatPartnerSignedBalance(
+  signed: string | number | null | undefined,
+  normalSide: 'debit' | 'credit',
+): string {
+  const val = Number(signed || 0)
+  if (!Number.isFinite(val) || Math.abs(val) <= 0.005) {
+    return '¥0.00'
+  }
+  const side = val > 0
+    ? (normalSide === 'debit' ? '借余' : '贷余')
+    : (normalSide === 'debit' ? '贷余' : '借余')
+  return `${side} ${formatMoney(Math.abs(val))}`
+}
+
+export interface BankManualBalanceSummaryInput {
+  accountCode?: string
+  normalSide?: 'debit' | 'credit'
+  currentSigned?: string | number
+  draftCount?: number
+  lineAmount?: string | number
+  lineDelta?: string | number
+  afterSigned?: string | number
+}
+
+function partnerAccountRoleLabels(accountCode: string, normalSide: 'debit' | 'credit'): {
+  normal: string
+  reverse: string
+} {
+  if (accountCode.startsWith('1122')) return { normal: '应收', reverse: '预收/多收' }
+  if (accountCode.startsWith('2202')) return { normal: '应付', reverse: '预付/多付' }
+  if (accountCode.startsWith('2203')) return { normal: '预收', reverse: '超冲应收' }
+  if (accountCode.startsWith('1123')) return { normal: '预付', reverse: '超冲应付' }
+  return normalSide === 'debit'
+    ? { normal: '借余', reverse: '贷余' }
+    : { normal: '贷余', reverse: '借余' }
+}
+
+export function formatBankManualBalanceSummary(
+  preview: BankManualBalanceSummaryInput | null | undefined,
+): { text: string; isWarning: boolean } {
+  if (!preview) return { text: '', isWarning: false }
+  const code = String(preview.accountCode || '')
+  const normalSide = preview.normalSide || 'debit'
+  const labels = partnerAccountRoleLabels(code, normalSide)
+  const current = Number(preview.currentSigned || 0)
+  const delta = Number(preview.lineDelta || 0)
+  const lineAmt = Math.abs(Number(preview.lineAmount || 0))
+  const after = Number(preview.afterSigned || 0)
+  const draftSuffix = (preview.draftCount || 0) > 0 ? '（含本月草稿）' : ''
+  const eps = 0.005
+
+  const currentLabel = Math.abs(current) <= eps
+    ? `当前${labels.normal} ¥0.00`
+    : (current > 0
+      ? `当前${labels.normal} ${formatMoney(current)}${draftSuffix}`
+      : `当前${labels.reverse} ${formatMoney(Math.abs(current))}${draftSuffix}`)
+
+  if (delta < -eps) {
+    if (after < -eps) {
+      return {
+        text: `${currentLabel} → 入账后将形成${labels.reverse} ${formatMoney(Math.abs(after))}`,
+        isWarning: true,
+      }
+    }
+    const afterText = Math.abs(after) <= eps
+      ? '余额清零 ¥0.00'
+      : `剩余${labels.normal} ${formatMoney(after)}`
+    return {
+      text: `${currentLabel} → 冲减 ${formatMoney(lineAmt)} → ${afterText}`,
+      isWarning: false,
+    }
+  }
+
+  const afterLabel = Math.abs(after) <= eps
+    ? '余额清零 ¥0.00'
+    : (after > 0
+      ? `合计${labels.normal} ${formatMoney(after)}`
+      : `剩余${labels.reverse} ${formatMoney(Math.abs(after))}`)
+  return {
+    text: `${currentLabel} → 新增 ${formatMoney(lineAmt)} → ${afterLabel}`,
+    isWarning: false,
+  }
+}
+
+export interface PreviewWarningLike {
+  code?: string
+  message?: string
+  currentBalance?: string | number
+  deductAmount?: string | number
+  accountCode?: string
+  accountName?: string
+}
+
+const BALANCE_INSUFFICIENT_CODES = new Set([
+  'ADVANCE_BALANCE_INSUFFICIENT',
+  'PREPAID_BALANCE_INSUFFICIENT',
+  'RECEIVABLE_BALANCE_INSUFFICIENT',
+])
+
+export function formatPreviewWarningMessage(
+  warning: PreviewWarningLike | null | undefined,
+  isBoss: boolean,
+): string {
+  if (!warning) return ''
+  const code = String(warning.code || '')
+  if (!BALANCE_INSUFFICIENT_CODES.has(code)) {
+    return String(warning.message || '')
+  }
+  const hasNumericAmounts = warning.currentBalance !== undefined && warning.deductAmount !== undefined
+  if (!hasNumericAmounts) {
+    return String(warning.message || '')
+  }
+  const bal = Number(warning.currentBalance || 0)
+  const deduct = Number(warning.deductAmount || 0)
+  const shortfall = Math.max(0, deduct - Math.max(0, bal))
+  const balText = formatMoney(Math.max(0, bal))
+  const deductText = formatMoney(deduct)
+  const shortfallText = formatMoney(shortfall)
+  const acctTag = !isBoss && warning.accountCode
+    ? `（${warning.accountName ? `${warning.accountName} ` : ''}${warning.accountCode}）`
+    : ''
+
+  if (code === 'PREPAID_BALANCE_INSUFFICIENT') {
+    const head = bal > 0.005
+      ? `账上目前只有 ${balText} 预付余额${acctTag}，不够抵扣这张 ${deductText} 的发票；确认后差额 ${shortfallText} 会记为欠供应商款项。`
+      : `账上目前没有可用的预付余额${acctTag}，无法抵扣这张 ${deductText} 的发票；确认后全额 ${deductText} 会记为欠供应商款项。`
+    return `${head}如果这笔钱之前已经直接记成费用，请改用「前期已付款」关联原记录。`
+  }
+
+  if (code === 'ADVANCE_BALANCE_INSUFFICIENT') {
+    const head = bal > 0.005
+      ? `账上目前只有 ${balText} 预收余额${acctTag}，不够抵扣这张 ${deductText} 的发票；确认后差额 ${shortfallText} 会记为客户欠款。`
+      : `账上目前没有可用的预收余额${acctTag}，无法抵扣这张 ${deductText} 的发票；确认后全额 ${deductText} 会记为客户欠款。`
+    return `${head}如果之前收的钱记在别的科目或客商名下，请在上方「冲减科目」或「冲减客商」里切换。`
+  }
+
+  const head = bal > 0.005
+    ? `账上目前只有 ${balText} 待核销的客户应收余额${acctTag}，不够抵扣这笔 ${deductText} 手续费；`
+    : `账上目前没有待核销的客户应收余额${acctTag}，无法抵扣这笔 ${deductText} 手续费；`
+  return `${head}如果此前没开过全额销项发票，请改选「平台坐扣 · 还原毛收入」。`
+}
+
+export function previewWarningDialogTitle(warnings: Array<{ code?: string }>): string {
+  if (warnings.some((w) => w.code === 'voucher_manually_adjusted')) {
+    return '分录将被重新生成'
+  }
+  if (warnings.length > 0 && warnings.every((w) => w.code === 'PRIOR_PAYMENT_DUPLICATE_RISK')) {
+    return '疑似与前期公户付款重复入账'
+  }
+  if (warnings.length > 0 && warnings.every((w) => BALANCE_INSUFFICIENT_CODES.has(String(w.code || '')))) {
+    return '账上可抵扣余额不足'
+  }
+  return '请确认后继续入账'
 }

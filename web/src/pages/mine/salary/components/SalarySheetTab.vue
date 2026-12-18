@@ -355,7 +355,13 @@ const voucherDropdownOptions = computed(() => {
   if (!s) return []
   const items: Array<{ label: string; key: string }> = []
   if (s.accrual_voucher_id) items.push({ label: '查看计提凭证', key: s.accrual_voucher_id })
-  if (s.payment_voucher_id) items.push({ label: '查看发放凭证', key: s.payment_voucher_id })
+  if (s.payment_voucher_id) {
+    items.push({ label: '查看发放凭证', key: s.payment_voucher_id })
+  } else {
+    for (const v of s.recordPaymentVouchers || []) {
+      items.push({ label: `查看发放凭证（${v.employeeName}）`, key: v.voucherId })
+    }
+  }
   if (s.ss_paid_voucher_id) items.push({ label: '查看社保凭证', key: s.ss_paid_voucher_id })
   if (s.hf_paid_voucher_id) items.push({ label: '查看公积金凭证', key: s.hf_paid_voucher_id })
   if (s.tax_paid_voucher_id) items.push({ label: '查看个税凭证', key: s.tax_paid_voucher_id })
@@ -469,7 +475,7 @@ const activeDownstreamLabels = computed(() => {
   if (!s) return []
   const active = (st?: string) => st === 'posted' || st === 'pending_review'
   const labels: string[] = []
-  if (active(s.paymentStatus) || Boolean(s.payment_voucher_id)) labels.push('工资发放')
+  if (active(s.paymentStatus) || s.paymentStatus === 'partial' || Boolean(s.payment_voucher_id) || Boolean(s.recordPaymentVouchers?.length)) labels.push('工资发放')
   if (active(s.ssPaymentStatus) || Boolean(s.ss_paid_voucher_id)) labels.push('社保')
   if (active(s.hfPaymentStatus) || Boolean(s.hf_paid_voucher_id)) labels.push('公积金')
   if (active(s.taxPaymentStatus) || Boolean(s.tax_paid_voucher_id)) labels.push('个税')
@@ -551,12 +557,17 @@ async function applyLiability(item: PayrollLiabilitySuggestion) {
 async function applySalary(item: SalaryPaymentSuggestion) {
   applyingKey.value = `salary-${item.statement.id}`
   try {
-    const result: any = await applySalaryPayment(item.month, item.statement.id)
+    const result: any = item.statementIds && item.statementIds.length > 1
+      ? await applySalaryPayment(item.month, item.statement.id, item.recordId, item.statementIds)
+      : await applySalaryPayment(item.month, item.statement.id, item.recordId)
     await entryStore.fetchEntries()
     emit('reload-suggestions')
     if (item.month === props.selectedMonth) emit('sheet-updated', result)
+    const multiText = item.statementIds && item.statementIds.length > 1
+      ? `（合并 ${item.statementIds.length} 笔流水）`
+      : ''
     message.success(result.linked
-      ? `${item.month} 工资已按 ${item.statement.date} 流水发放并核销`
+      ? `${item.month} ${item.employeeName ? `${item.employeeName} ` : ''}工资${multiText}已按 ${item.statement.date} 流水发放并核销`
       : `工资已发放，但流水自动核销失败：${result.linkError || '请到银行流水页手工关联'}`)
   } catch (error: any) {
     message.error(errMsg(error, '工资发放核销失败'))
@@ -799,12 +810,18 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
                 <span class="todo-name">实发工资</span>
                 <span class="todo-amount">{{ formatMoney(totals.net) }}</span>
               </div>
-              <NButton v-if="sheet.status === 'accrued' && !sheet.payment_voucher_id" size="tiny" type="primary" @click="pay">
+              <NButton v-if="sheet.status === 'accrued' && !sheet.payment_voucher_id && (sheet.paymentStatus === 'unpaid' || !sheet.paymentStatus)" size="tiny" type="primary" @click="pay">
                 发放工资记账（生成划扣凭证）
+              </NButton>
+              <NButton v-else-if="sheet.status === 'accrued' && sheet.paymentStatus === 'partial'" size="tiny" type="primary" @click="pay">
+                发放剩余工资记账（¥{{ sheet.unpaidSalaryTotal || '0.00' }}）
               </NButton>
               <NButton v-else-if="sheet.paymentStatus === 'posted' && sheet.payment_voucher_id" size="tiny" secondary @click="viewVoucher(sheet.payment_voucher_id!)">
                 查看发放凭证
               </NButton>
+              <span v-else-if="sheet.paymentStatus === 'posted' && sheet.recordPaymentVouchers?.length" class="todo-done-text">
+                已分笔结清
+              </span>
               <NButton v-else-if="sheet.paymentStatus === 'pending_review'" size="tiny" secondary disabled>
                 发放凭证待复核
               </NButton>
@@ -881,11 +898,18 @@ defineExpose({ exportSheet, exporting, triggerAutoSave: scheduleAutoSave })
           <NButton size="small" type="primary" :loading="applyingKey === `${item.kind}-${item.statement.id}`" @click="applyLiability(item)">确认缴纳并核销</NButton>
         </div>
         <div v-for="item in paymentSuggestions" :key="item.statement.id" class="suggest-row">
-          <span class="suggest-main">{{ item.month }} 工资 <b>实发 ¥{{ item.netSalary }}</b></span>
+          <span class="suggest-main">{{ item.month }} 工资<template v-if="item.employeeName">（{{ item.employeeName }}）</template> <b>实发 ¥{{ item.netSalary }}</b></span>
           <NTag size="tiny" :type="item.confidence === 'high' ? 'success' : 'warning'" :bordered="false">
             {{ item.confidence === 'high' ? '高置信' : '请确认' }}
           </NTag>
-          <span class="suggest-desc" :title="item.reason">{{ item.statement.date }} · {{ item.statement.description }}</span>
+          <span class="suggest-desc" :title="item.reason">
+            <template v-if="item.statements && item.statements.length > 1">
+              合并 {{ item.statements.length }} 笔流水（¥{{ item.netSalary }}）：{{ item.statements.map((s) => `${s.date} ${s.description}`).join(' + ') }}
+            </template>
+            <template v-else>
+              {{ item.statement.date }} · {{ item.statement.description }}
+            </template>
+          </span>
           <NButton size="small" type="primary" :loading="applyingKey === `salary-${item.statement.id}`" @click="applySalary(item)">确认发放并核销</NButton>
         </div>
       </div>

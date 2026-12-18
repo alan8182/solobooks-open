@@ -9,6 +9,8 @@ import { defineComponent, h, nextTick } from 'vue'
 import { NCheckbox, NMessageProvider } from 'naive-ui'
 import InvoiceImportDrawer from '@/pages/invoice/InvoiceImportDrawer.vue'
 import {
+  formatClosedPeriodBackfillNotice,
+  formatClosedPeriodVatWarning,
   formatMonthSpan,
   formatPreOpeningSummaryText,
   invoiceBackfillPayload,
@@ -361,5 +363,94 @@ describe('pre-opening invoice guard in utils & drawer', () => {
     expect(updatedSummary.text()).toContain('共 1 张')
     expect(updatedSummary.text()).toContain('进项 1 张 ¥600.00')
     expect(updatedSummary.text()).not.toContain('销项 1 张')
+  })
+
+  it('allows same-year closed-period invoices with warnings and blocks cross-year rows', async () => {
+    const sameYearClosed = invoicePreviewRow({
+      invoice_number: 'INV-CLOSED-1',
+      is_closed_period: true,
+      closed_period: '2026-10',
+      backfill_target_period: '2026-11',
+      closed_period_blocked: false,
+      direction: 'expense',
+    })
+    const crossYearBlocked = invoicePreviewRow({
+      invoice_number: 'INV-CROSS-1',
+      is_closed_period: true,
+      closed_period: '2025-12',
+      backfill_cross_year: true,
+      closed_period_blocked: true,
+      closed_period_block_reason: '系统不支持跨年自动补记',
+      direction: 'expense',
+    })
+    expect(isInvoiceRowImportable(sameYearClosed)).toBe(true)
+    expect(isInvoiceRowImportable(crossYearBlocked)).toBe(false)
+    expect(
+      formatClosedPeriodBackfillNotice({ count: 2, fromMonths: ['2026-10'], toMonths: ['2026-11'] }),
+    ).toContain('2026-10')
+    expect(
+      formatClosedPeriodVatWarning({ incomeCount: 1, crossQuarterCount: 1, fromMonths: ['2026-09'] }),
+    ).toContain('30 万免税起征点')
+
+    const validRows = [
+      {
+        invoice_number: 'INV-CLOSED-INC',
+        invoice_date: '2026-09-18',
+        buyer_name: '测试客户',
+        amount: 1010,
+        direction: 'income',
+        category: '主营业务收入',
+        is_closed_period: true,
+        closed_period: '2026-09',
+        backfill_target_period: '2026-11',
+        backfill_cross_quarter: true,
+        closed_period_blocked: false,
+      },
+      {
+        invoice_number: 'INV-CROSS-YEAR',
+        invoice_date: '2025-12-10',
+        seller_name: '去年供应商',
+        amount: 500,
+        direction: 'expense',
+        category: '办公费',
+        is_closed_period: true,
+        closed_period: '2025-12',
+        backfill_cross_year: true,
+        closed_period_blocked: true,
+        closed_period_block_reason: '单据日期 2025-12-10 属于 2025 年，系统不支持跨年自动补记',
+      },
+    ]
+
+    vi.mocked(invoiceApi.parseInvoiceRows).mockResolvedValue({
+      valid: validRows,
+      errors: [],
+      total: 2,
+      valid_count: 2,
+      closed_period_count: 1,
+      closed_period_income_count: 1,
+      closed_period_cross_quarter_income_count: 1,
+      closed_period_blocked_count: 1,
+      closed_period_from_months: ['2026-09'],
+      closed_period_to_months: ['2026-11'],
+    })
+
+    const wrapper = mount(withProvider(), {
+      global: {
+        stubs: {
+          SoloDrawer: { template: '<div class="solo-drawer-stub"><slot /></div>' },
+          FileDropzone: { template: '<div class="file-dropzone-stub" />' },
+        },
+      },
+    })
+    await flush()
+
+    const vm = wrapper.findComponent(InvoiceImportDrawer).vm as any
+    await vm.openWithRows(validRows)
+    await flush()
+
+    expect(wrapper.find('[data-testid="closed-period-backfill-alert"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="closed-period-vat-warning"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="closed-period-blocked-alert"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('确认导入 (1 张)')
   })
 })

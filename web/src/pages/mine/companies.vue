@@ -22,7 +22,8 @@ import {
 } from '@/api/auth'
 import { deleteDemoCompany } from '@/api/setup'
 import { leaveCompany } from '@/api/members'
-import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone } from '@/utils/verificationCode'
+import { useVerificationCodeSender } from '@/composables/useVerificationCodeSender'
 import { listTaxRegistrations, type TaxRegistrationRow } from '@/api/tax-registration'
 import { reportErrorToast, errorSummary } from '@/utils/errorPresenter'
 import { restrictedIndustryFor, filterIndustryGroups } from '@/utils/industryTax'
@@ -692,7 +693,11 @@ const isDemoDelete = computed(() => Boolean(deleteTarget.value?.isDemo))
 const boundPhone = computed(() => String(authStore.user?.phone || '').trim())
 const deleteCode = ref('')
 const deleteBizId = ref('')
-const deleteSending = ref(false)
+const {
+  loading: deleteSending,
+  countdown: deleteCountdown,
+  send: sendDeleteCodeRequest,
+} = useVerificationCodeSender()
 
 const deleteNameMatches = computed(
   () => (deleteTarget.value?.name || '').trim() === deleteNameInput.value.trim(),
@@ -729,17 +734,12 @@ function openDelete(co: CompanyInfo) {
 }
 
 async function sendDeleteCode() {
-  deleteSending.value = true
-  try {
-    const outcome = await sendVerificationCode(
-      message,
-      boundPhone.value,
-      '当前账号尚未绑定手机号，请先前往个人设置绑定',
-    )
-    if (outcome.ok) deleteBizId.value = outcome.bizId
-  } finally {
-    deleteSending.value = false
-  }
+  const outcome = await sendDeleteCodeRequest(
+    message,
+    boundPhone.value,
+    '当前账号尚未绑定手机号，请先前往个人设置绑定',
+  )
+  if (outcome.ok) deleteBizId.value = outcome.bizId
 }
 
 async function applyNextCompanySession(nextCompanyId: string, accessToken?: string | null) {
@@ -1142,10 +1142,10 @@ async function handleUnbindFirm() {
                   />
                   <NButton
                     :loading="deleteSending"
-                    :disabled="deleteSending || deleting || !boundPhone"
+                    :disabled="deleteSending || deleteCountdown > 0 || deleting || !boundPhone"
                     @click="sendDeleteCode"
                   >
-                    发送验证码
+                    {{ deleteCountdown > 0 ? `${deleteCountdown}s 后重发` : '发送验证码' }}
                   </NButton>
                 </NSpace>
               </NSpace>
@@ -1211,29 +1211,29 @@ async function handleUnbindFirm() {
         </p>
 
         <div class="next-step-cards">
-          <!-- 新成立公司：主推税费种认定，备选工作台记账 -->
+          <!-- 从零建账：主推开始首月记账，税费种认定放报税前核对 -->
           <template v-if="createSuccessState.onboardingType === 'new'">
-            <div class="next-step-card primary-card" role="button" tabindex="0" @click="handleNextAction('/tax-registration')">
+            <div class="next-step-card primary-card" role="button" tabindex="0" @click="handleNextAction('/closing-wizard?step=1')">
               <div class="step-card-badge">推荐第一步</div>
+              <div class="step-card-content">
+                <i class="ri-file-upload-line step-icon" aria-hidden="true" />
+                <div class="step-text">
+                  <strong>开始首月记账（上传流水与发票）</strong>
+                  <span>导入第一个月的银行流水和发票，系统自动生成账目、利润与现金流报表</span>
+                </div>
+              </div>
+              <NButton type="primary" size="small">开始首月记账</NButton>
+            </div>
+
+            <div class="next-step-card secondary-card" role="button" tabindex="0" @click="handleNextAction('/tax-registration')">
               <div class="step-card-content">
                 <i class="ri-government-line step-icon" aria-hidden="true" />
                 <div class="step-text">
-                  <strong>同步电子税务局税费种认定</strong>
-                  <span>同为小规模，各地城建税率与文化/水利等地方基金不同；花 1 分钟同步税局认定表，避免漏报（含零申报逾期）或算错税率</span>
+                  <strong>同步电子税务局税费种认定（报税前完成即可）</strong>
+                  <span>日常记账可先跳过；正式报税前花 1 分钟同步税局认定表，对齐各地附加税率与征期</span>
                 </div>
               </div>
-              <NButton type="primary" size="small">立即前往同步</NButton>
-            </div>
-
-            <div class="next-step-card secondary-card" role="button" tabindex="0" @click="handleNextAction('/')">
-              <div class="step-card-content">
-                <i class="ri-dashboard-line step-icon" aria-hidden="true" />
-                <div class="step-text">
-                  <strong>先去工作台记账 / 上传流水</strong>
-                  <span>日常记账不受影响，系统先按小微常规口径暂估，正式报税前再对照电子税局核准即可</span>
-                </div>
-              </div>
-              <NButton secondary size="small">进入工作台</NButton>
+              <NButton secondary size="small">去税费种认定</NButton>
             </div>
           </template>
 
@@ -1333,7 +1333,173 @@ async function handleUnbindFirm() {
           </div>
           <NGrid :cols="2" :x-gap="16" :y-gap="8">
             <NGi :span="2">
-              <NFormItem label="第一步：选择建账情况">
+              <div class="form-section-title">第一步：主体信息</div>
+            </NGi>
+
+            <NGi>
+              <NFormItem label="公司名称" required>
+                <NInput
+                  :value="createForm.name"
+                  placeholder="请输入公司全称"
+                  @update:value="onCreateNameChange"
+                />
+              </NFormItem>
+            </NGi>
+            <NGi>
+              <!-- 税号是申报作业包和报表报送的必填项，建账时即要求填写 -->
+              <NFormItem label="纳税人识别号" required>
+                <div class="tax-id-stack">
+                  <NInput
+                    v-model:value="createForm.taxId"
+                    maxlength="20"
+                    placeholder="15/17/18/20 位统一社会信用代码"
+                  >
+                    <template #suffix>
+                      <NTooltip trigger="hover">
+                        <template #trigger>
+                          <NButton
+                            text
+                            tag="a"
+                            class="tax-search-btn"
+                            :class="{ 'is-ready': Boolean(createForm.name.trim()) }"
+                            :href="bingSearchUrl(createForm.name)"
+                            target="_blank"
+                            :disabled="!createForm.name.trim()"
+                            tabindex="-1"
+                          >
+                            查税号
+                            <i class="ri-external-link-line" aria-hidden="true" />
+                          </NButton>
+                        </template>
+                        {{ createForm.name.trim() ? '去必应/企查查搜索并复制统一社会信用代码' : '先填写左侧公司名称，即可一键搜索税号' }}
+                      </NTooltip>
+                    </template>
+                  </NInput>
+                  <div class="form-tip tax-id-tip">
+                    没记住税号？传上方营业执照自动填，或输完公司名点「查税号」复制。
+                  </div>
+                </div>
+              </NFormItem>
+            </NGi>
+            <NGi>
+              <NFormItem label="主体类型">
+                <div class="entity-type-stack">
+                  <NSelect
+                    :value="createForm.type"
+                    :options="companyTypes"
+                    @update:value="onCreateTypeChange"
+                  />
+                  <div v-if="entityTypeAutoHint" class="form-tip">
+                    <i class="ri-information-line" aria-hidden="true" />
+                    已根据公司名称自动匹配，可手动调整。
+                  </div>
+                  <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
+                    该主体不缴企业所得税，按经营所得缴纳个人所得税（5%–35%）；税务申报模块的企业所得税作业包不适用，仅支持<strong>查账征收</strong>。
+                  </div>
+                  <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
+                    <NCheckbox v-model:checked="createForm.auditCollectionConfirmed">
+                      已确认本主体为查账征收（非定期定额 / 核定征收）
+                    </NCheckbox>
+                    <div style="margin-top: 2px; opacity: 0.85">
+                      可在电子税务局 →「税费种认定」查看征收方式；核定征收暂不适用本系统。
+                    </div>
+                  </div>
+                </div>
+              </NFormItem>
+            </NGi>
+            <NGi>
+              <NFormItem label="注册地" required>
+                <NSelect
+                  :key="`create-region-${regionSelectSync}`"
+                  v-model:value="createForm.region"
+                  :options="regionOptions"
+                  filterable
+                  placeholder="选择公司注册所在省市"
+                />
+              </NFormItem>
+            </NGi>
+            <NGi :span="2">
+              <NFormItem>
+                <template #label>
+                  所属行业（选填）
+                  <NPopover trigger="click" :style="{ maxWidth: '320px' }">
+                    <template #trigger>
+                      <i class="ri-question-line form-help-icon" />
+                    </template>
+                    <div>
+                      可到爱企查、企查查等平台查询贵公司的所属行业（按国民经济行业分类的大类显示），照抄选择即可。
+                      <NButton
+                        size="tiny"
+                        type="primary"
+                        secondary
+                        tag="a"
+                        :href="bingSearchUrl(createForm.name)"
+                        target="_blank"
+                        :disabled="!createForm.name.trim()"
+                        style="margin-top: 8px"
+                      >
+                        <i class="ri-external-link-line" />&nbsp;去搜索公司行业
+                      </NButton>
+                    </div>
+                  </NPopover>
+                </template>
+                <div class="industry-field">
+                  <!-- :key 哨兵计数器强制重渲染：见 onIndustryChange 注释 -->
+                  <NSelect
+                    :key="`create-${industrySelectSync}`"
+                    v-model:value="createForm.industryCode"
+                    :options="createIndustryOptions"
+                    :loading="industryLoading"
+                    :disabled="industryLoading"
+                    placeholder="选填；可输入搜索"
+                    clearable
+                    filterable
+                    :virtual-scroll="false"
+                    @update:value="onIndustryChange('create', $event)"
+                  />
+                  <NButton text type="primary" size="tiny" class="industry-more-toggle" @click="showAllIndustries = !showAllIndustries">
+                    {{ showAllIndustries ? '收起全部行业' : '找不到你的行业？显示全部行业' }}
+                  </NButton>
+                  <div
+                    v-if="createForm.restrictedIndustry === 'yes'"
+                    class="industry-restriction-hint is-restricted"
+                  >
+                    <div>该行业默认按「属于国家限制或禁止行业」处理，不享受小型微利企业优惠。</div>
+                    <NButton
+                      text
+                      type="primary"
+                      size="tiny"
+                      class="industry-override-link"
+                      @click="createForm.restrictedIndustry = 'no'"
+                    >
+                      实际不涉及限制类业务？改为「否」
+                    </NButton>
+                  </div>
+                  <div
+                    v-else-if="createForm.industryCode && defaultRestrictedFor('create') === 'yes'"
+                    class="industry-restriction-hint"
+                  >
+                    <div>已按实际业务标记为「非限制/禁止行业」。</div>
+                    <NButton
+                      text
+                      type="primary"
+                      size="tiny"
+                      class="industry-override-link"
+                      @click="restoreIndustryDefault('create')"
+                    >
+                      恢复默认判断
+                    </NButton>
+                  </div>
+                </div>
+              </NFormItem>
+            </NGi>
+
+            <NGi :span="2">
+              <div class="form-section-title">第二步：记账起点</div>
+            </NGi>
+
+            <NGi :span="2">
+              <NFormItem label="建账情况">
                 <!-- 只有两个场景，直接平铺成卡片：少一次展开，也把两条路的差别写在同一屏 -->
                 <div class="onboarding-block">
                   <div class="onboarding-choice" role="radiogroup" aria-label="建账情况">
@@ -1348,7 +1514,7 @@ async function handleUnbindFirm() {
                       <i class="ri-seedling-line" aria-hidden="true" />
                       <span class="onboarding-copy">
                         <strong>从零开始记账</strong>
-                        <span>公司以前没有账，或旧账不导入；期初为空</span>
+                        <span>刚注册或以前没记过账，直接从所选月份开始记</span>
                       </span>
                       <i class="ri-checkbox-circle-fill onboarding-check" aria-hidden="true" />
                     </button>
@@ -1363,21 +1529,17 @@ async function handleUnbindFirm() {
                       <i class="ri-exchange-box-line" aria-hidden="true" />
                       <span class="onboarding-copy">
                         <strong>接续旧账</strong>
-                        <span>已有代账或财务软件在做账；创建后导入上月末科目余额</span>
+                        <span>以前找代账或软件记过账，创建后导入上月末科目余额表</span>
                       </span>
                       <i class="ri-checkbox-circle-fill onboarding-check" aria-hidden="true" />
                     </button>
                   </div>
                   <div class="form-tip onboarding-scope-tip">
                     <i class="ri-information-line" aria-hidden="true" />
-                    按“是否已有账”选择，与公司成立多久无关。
+                    按“是否已有账”选择，与公司成立多久无关；创建后未记账前仍可修改。
                   </div>
                 </div>
               </NFormItem>
-            </NGi>
-
-            <NGi :span="2">
-              <div class="form-section-title">记账起点</div>
             </NGi>
 
             <NGi :span="1">
@@ -1424,154 +1586,7 @@ async function handleUnbindFirm() {
                 />
               </NFormItem>
             </NGi>
-
-            <NGi :span="2">
-              <div class="form-section-title">主体信息</div>
-            </NGi>
-
-            <NGi>
-              <NFormItem label="公司名称" required>
-                <NInput
-                  :value="createForm.name"
-                  placeholder="请输入公司全称"
-                  @update:value="onCreateNameChange"
-                />
-              </NFormItem>
-            </NGi>
-            <NGi>
-              <!-- 税号是申报作业包和报表报送的必填项，建账时即要求填写 -->
-              <NFormItem label="纳税人识别号" required>
-                <NInput
-                  v-model:value="createForm.taxId"
-                  maxlength="20"
-                  placeholder="15/17/18/20 位字母数字"
-                >
-                  <template #suffix>
-                    <NTooltip trigger="hover">
-                      <template #trigger>
-                        <NButton text tag="a" class="tax-search-btn" :href="bingSearchUrl(createForm.name)" target="_blank" :disabled="!createForm.name.trim()" tabindex="-1">
-                          <i class="ri-external-link-line" />
-                        </NButton>
-                      </template>
-                      {{ createForm.name.trim() ? '去搜索并复制统一社会信用代码' : '先填写公司名称，再去搜索税号' }}
-                    </NTooltip>
-                  </template>
-                </NInput>
-              </NFormItem>
-            </NGi>
-            <NGi>
-              <NFormItem label="主体类型">
-                <div class="entity-type-stack">
-                  <NSelect
-                    :value="createForm.type"
-                    :options="companyTypes"
-                    @update:value="onCreateTypeChange"
-                  />
-                  <div v-if="entityTypeAutoHint" class="form-tip">
-                    <i class="ri-information-line" aria-hidden="true" />
-                    已根据公司名称自动匹配，可手动调整。
-                  </div>
-                  <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
-                    该主体不缴企业所得税，按经营所得缴纳个人所得税（5%–35%）；税务申报模块的企业所得税作业包不适用，仅支持<strong>查账征收</strong>。
-                  </div>
-                  <div v-if="createForm.type !== '有限责任公司'" class="entity-type-hint">
-                    <NCheckbox v-model:checked="createForm.auditCollectionConfirmed">
-                      已确认本主体为查账征收（非定期定额 / 核定征收）
-                    </NCheckbox>
-                    <div style="margin-top: 2px; opacity: 0.85">
-                      可在电子税务局 →「税费种认定」查看征收方式；核定征收暂不适用本系统。
-                    </div>
-                  </div>
-                </div>
-              </NFormItem>
-            </NGi>
-            <NGi>
-              <NFormItem label="注册地" required>
-                <NSelect
-                  :key="`create-region-${regionSelectSync}`"
-                  v-model:value="createForm.region"
-                  :options="regionOptions"
-                  filterable
-                  placeholder="选择公司注册所在省市"
-                />
-              </NFormItem>
-            </NGi>
-          <NGi :span="2">
-            <NFormItem>
-              <template #label>
-                所属行业
-                <NPopover trigger="click" :style="{ maxWidth: '320px' }">
-                  <template #trigger>
-                    <i class="ri-question-line form-help-icon" />
-                  </template>
-                  <div>
-                    可到爱企查、企查查等平台查询贵公司的所属行业（按国民经济行业分类的大类显示），照抄选择即可。
-                    <NButton
-                      size="tiny"
-                      type="primary"
-                      secondary
-                      tag="a"
-                      :href="bingSearchUrl(createForm.name)"
-                      target="_blank"
-                      :disabled="!createForm.name.trim()"
-                      style="margin-top: 8px"
-                    >
-                      <i class="ri-external-link-line" />&nbsp;去搜索公司行业
-                    </NButton>
-                  </div>
-                </NPopover>
-              </template>
-              <div class="industry-field">
-                <!-- :key 哨兵计数器强制重渲染：见 onIndustryChange 注释 -->
-                <NSelect
-                  :key="`create-${industrySelectSync}`"
-                  v-model:value="createForm.industryCode"
-                  :options="createIndustryOptions"
-                  :loading="industryLoading"
-                  :disabled="industryLoading"
-                  placeholder="选填；可输入搜索"
-                  clearable
-                  filterable
-                  :virtual-scroll="false"
-                  @update:value="onIndustryChange('create', $event)"
-                />
-                <NButton text type="primary" size="tiny" class="industry-more-toggle" @click="showAllIndustries = !showAllIndustries">
-                  {{ showAllIndustries ? '收起全部行业' : '找不到你的行业？显示全部行业' }}
-                </NButton>
-                <div
-                  v-if="createForm.restrictedIndustry === 'yes'"
-                  class="industry-restriction-hint is-restricted"
-                >
-                  <div>该行业默认按「属于国家限制或禁止行业」处理，不享受小型微利企业优惠。</div>
-                  <NButton
-                    text
-                    type="primary"
-                    size="tiny"
-                    class="industry-override-link"
-                    @click="createForm.restrictedIndustry = 'no'"
-                  >
-                    实际不涉及限制类业务？改为「否」
-                  </NButton>
-                </div>
-                <div
-                  v-else-if="createForm.industryCode && defaultRestrictedFor('create') === 'yes'"
-                  class="industry-restriction-hint"
-                >
-                  <div>已按实际业务标记为「非限制/禁止行业」。</div>
-                  <NButton
-                    text
-                    type="primary"
-                    size="tiny"
-                    class="industry-override-link"
-                    @click="restoreIndustryDefault('create')"
-                  >
-                    恢复默认判断
-                  </NButton>
-                </div>
-              </div>
-            </NFormItem>
-          </NGi>
-        </NGrid>
+          </NGrid>
       </NForm>
       <div class="form-tip"><i class="ri-information-line" />目前仅支持小规模纳税人，一般纳税人暂不支持</div>
       </template>
@@ -1606,11 +1621,21 @@ async function handleUnbindFirm() {
                 <template #suffix>
                   <NTooltip trigger="hover">
                     <template #trigger>
-                      <NButton text tag="a" class="tax-search-btn" :href="bingSearchUrl(editForm.name)" target="_blank" :disabled="!editForm.name.trim()" tabindex="-1">
-                        <i class="ri-external-link-line" />
+                      <NButton
+                        text
+                        tag="a"
+                        class="tax-search-btn"
+                        :class="{ 'is-ready': Boolean(editForm.name.trim()) }"
+                        :href="bingSearchUrl(editForm.name)"
+                        target="_blank"
+                        :disabled="!editForm.name.trim()"
+                        tabindex="-1"
+                      >
+                        查税号
+                        <i class="ri-external-link-line" aria-hidden="true" />
                       </NButton>
                     </template>
-                    {{ editForm.name.trim() ? '去搜索并复制统一社会信用代码' : '先填写公司名称，再去搜索税号' }}
+                    {{ editForm.name.trim() ? '去必应/企查查搜索并复制统一社会信用代码' : '先填写公司名称，即可一键搜索税号' }}
                   </NTooltip>
                 </template>
               </NInput>
@@ -1962,9 +1987,31 @@ async function handleUnbindFirm() {
   font-size: 14px;
   color: var(--solo-text-muted);
 }
+.tax-id-stack {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+.tax-id-tip {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+}
 .tax-search-btn {
-  font-size: 15px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--solo-text-muted);
+  white-space: nowrap;
+}
+.tax-search-btn.is-ready {
+  color: var(--solo-primary);
+}
+.tax-search-btn i {
+  font-size: 13px;
 }
 .onboarding-choice {
   display: grid;

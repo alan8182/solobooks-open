@@ -32,6 +32,7 @@ from db.models import (
     JournalEntry,
     JournalLine,
     LegacyImportRecord,
+    LlmUsage,
     TaxRegistration,
 )
 from services.accounting_core_service import book_start_date
@@ -51,6 +52,7 @@ VIEW_STEPS: dict[str, tuple[str, ...]] = {
         "opening_balance",
         "first_voucher",
         "report_view",
+        "ask_copilot",
         "tax_registration",
     ),
     "accounting": (
@@ -81,12 +83,16 @@ _STEP_TEXT: dict[str, dict[str, tuple[str, str]]] = {
         "accounting": ("旧账导入（可选）", "年中建账时导入历史凭证，与期初二选一"),
     },
     "first_voucher": {
-        "boss": ("记第一笔账", "一句话、一张发票或一份流水都可以"),
+        "boss": ("完成首月记账", "上传银行流水或发票，系统自动生成账目"),
         "accounting": ("首张凭证过账", "走完 draft → posted，账簿和报表才有数"),
     },
     "report_view": {
         "boss": ("看一眼经营情况", "收入、支出、这个月赚了多少"),
         "accounting": ("查看经营报表", "确认报表口径与账簿一致"),
+    },
+    "ask_copilot": {
+        "boss": ("向 AI 财务官提一个问题", "结合你的真实账本问经营、问税负、问合规风险"),
+        "accounting": ("体验 AI 财务官", "结合账簿数据快速查异常、问口径"),
     },
     "chart_accounts": {
         "boss": ("科目表", "系统已按小企业会计准则预置"),
@@ -99,8 +105,9 @@ DEEP_LINKS: dict[str, dict[str, str]] = {
     "tax_registration": {"boss": "/tax-registration", "accounting": "/tax-registration"},
     "opening_balance": {"boss": "/mine/opening", "accounting": "/mine/opening"},
     "legacy_import": {"boss": "/mine/legacy-import", "accounting": "/mine/legacy-import"},
-    "first_voucher": {"boss": "/copilot", "accounting": "/vouchers"},
+    "first_voucher": {"boss": "/closing-wizard", "accounting": "/vouchers"},
     "report_view": {"boss": "/reports", "accounting": "/reports"},
+    "ask_copilot": {"boss": "/copilot?from=onboarding", "accounting": "/copilot?from=onboarding"},
     "chart_accounts": {"boss": "/mine/accounts", "accounting": "/mine/accounts"},
 }
 
@@ -122,6 +129,7 @@ def _step(
     blocked_by: str | None = None,
     progress: dict[str, Any] | None = None,
     informational: bool = False,
+    deep_link: str | None = None,
 ) -> dict[str, Any]:
     title, hint = _STEP_TEXT[key][view]
     return {
@@ -131,7 +139,7 @@ def _step(
         "status": status,
         "blockedBy": blocked_by,
         "detail": detail,
-        "deepLink": DEEP_LINKS[key][view],
+        "deepLink": deep_link or DEEP_LINKS[key][view],
         "informational": informational,
         "progress": progress,
     }
@@ -334,7 +342,7 @@ async def _legacy_result(
 
 
 async def _voucher_result(
-    session: AsyncSession, company_id: str
+    session: AsyncSession, company_id: str, view: str = "boss"
 ) -> tuple[ReadinessStatus, str | None, dict[str, Any] | None]:
     posted = int(
         (
@@ -349,7 +357,8 @@ async def _voucher_result(
         or 0
     )
     if posted:
-        return "done", f"已过账 {posted} 张凭证", {"current": posted, "target": 1, "unit": "张"}
+        detail = f"已入账 {posted} 笔业务" if view == "boss" else f"已过账 {posted} 张凭证"
+        return "done", detail, {"current": posted, "target": 1, "unit": "笔" if view == "boss" else "张"}
     drafts = int(
         (
             await session.execute(
@@ -363,8 +372,29 @@ async def _voucher_result(
         or 0
     )
     if drafts:
-        return "doing", f"有 {drafts} 张凭证待过账", {"current": 0, "target": 1, "unit": "张"}
-    return "todo", None, {"current": 0, "target": 1, "unit": "张"}
+        detail = f"已有 {drafts} 笔业务待确认入账" if view == "boss" else f"有 {drafts} 张凭证待过账"
+        return "doing", detail, {"current": 0, "target": 1, "unit": "笔" if view == "boss" else "张"}
+    return "todo", None, {"current": 0, "target": 1, "unit": "笔" if view == "boss" else "张"}
+
+
+async def _copilot_result(
+    session: AsyncSession, company_id: str
+) -> tuple[ReadinessStatus, str | None]:
+    asked = int(
+        (
+            await session.execute(
+                select(func.count(LlmUsage.id)).where(
+                    LlmUsage.company_id == company_id,
+                    LlmUsage.scene.in_(("agent_chat", "copilot")),
+                    LlmUsage.status == "ok",
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    if asked:
+        return "done", "已体验 AI 财务官答疑"
+    return "todo", None
 
 
 async def _report_result(
@@ -466,7 +496,7 @@ async def compute_readiness(
 
     if has_start:
         voucher_status, voucher_detail, voucher_progress = await _voucher_result(
-            session, company_id
+            session, company_id, view
         )
     else:
         voucher_status, voucher_detail, voucher_progress = (
@@ -474,6 +504,11 @@ async def compute_readiness(
             "填好启用日期才能开始记账",
             None,
         )
+    first_voucher_link = (
+        "/closing-wizard?step=1"
+        if (view == "boss" and voucher_status == "todo")
+        else None
+    )
     results["first_voucher"] = _step(
         "first_voucher",
         view,
@@ -481,6 +516,7 @@ async def compute_readiness(
         detail=voucher_detail,
         blocked_by="company_profile" if voucher_status == "locked" else None,
         progress=voucher_progress,
+        deep_link=first_voucher_link,
     )
 
     if "report_view" in needed:
@@ -490,7 +526,7 @@ async def compute_readiness(
         else:
             report_status, report_detail, report_blocked = (
                 "locked",
-                "先记第一笔账，报表才有数",
+                "先完成首月记账，报表才有数",
                 "first_voucher",
             )
         results["report_view"] = _step(
@@ -499,6 +535,24 @@ async def compute_readiness(
             report_status,
             detail=report_detail,
             blocked_by=report_blocked,
+        )
+
+    if "ask_copilot" in needed:
+        if voucher_status in ("done", "waived"):
+            copilot_status, copilot_detail = await _copilot_result(session, company_id)
+            copilot_blocked = None
+        else:
+            copilot_status, copilot_detail, copilot_blocked = (
+                "locked",
+                "先完成首月记账，AI 才能结合你的账本回答",
+                "first_voucher",
+            )
+        results["ask_copilot"] = _step(
+            "ask_copilot",
+            view,
+            copilot_status,
+            detail=copilot_detail,
+            blocked_by=copilot_blocked,
         )
 
     # 每个视图取各自顺序的子集；waived 只有显式标记的那些，从零起账不算跳过

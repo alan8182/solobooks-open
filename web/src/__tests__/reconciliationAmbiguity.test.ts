@@ -182,16 +182,16 @@ describe('reconciliation ambiguity group', () => {
     expect(ws.selectedStatementIds.value).toEqual([decisive.id])
     expect(ws.batchTargetStatements.value.map((s: any) => s.id)).toEqual([decisive.id])
 
-    // 口径同源：未点选候选前归入「需要你拍板」，点选后转入「系统有把握」
+    // 口径同源：未点选候选前归入「需要你拍板」，点选后仍留在原位不跨段飞跳
     expect(ws.isNeedsAttentionStatement(vague)).toBe(true)
     expect(ws.isNeedsAttentionStatement(decisive)).toBe(false)
     expect(ws.readyStatements.value.map((s: any) => s.id)).toEqual([decisive.id])
     expect(ws.attentionStatements.value.map((s: any) => s.id)).toEqual([vague.id])
 
     ws.rowCategoryChoice.value[vague.id] = '资本公积'
-    expect(ws.isNeedsAttentionStatement(vague)).toBe(false)
-    expect(ws.readyStatements.value.map((s: any) => s.id)).toEqual([vague.id, decisive.id])
-    expect(ws.attentionStatements.value).toEqual([])
+    expect(ws.isNeedsAttentionStatement(vague)).toBe(true)
+    expect(ws.readyStatements.value.map((s: any) => s.id)).toEqual([decisive.id])
+    expect(ws.attentionStatements.value.map((s: any) => s.id)).toEqual([vague.id])
   })
 
   it('refund_pair 与 micro_auth 确定性规则不展开模糊候选，自动归入系统有把握并默认预勾选', async () => {
@@ -279,8 +279,11 @@ describe('reconciliation ambiguity group', () => {
       accountName: '营业外支出-罚款支出',
     })
     expect(ws.isAmbiguityActive(taxStmt)).toBe(false)
-    expect(ws.isNeedsAttentionStatement(taxStmt)).toBe(false)
-    expect(ws.readyStatements.value.map((s: any) => s.id)).toEqual([taxStmt.id])
+    // 选完用途后卡片原地留在「需要你拍板」，同时开放勾选和批量确认资格
+    expect(ws.isNeedsAttentionStatement(taxStmt)).toBe(true)
+    expect(ws.isSelectableForBatch(taxStmt)).toBe(true)
+    expect(ws.attentionStatements.value.map((s: any) => s.id)).toEqual([taxStmt.id])
+    expect(ws.batchTargetStatements.value.map((s: any) => s.id)).toEqual([taxStmt.id])
 
     // 批量确认与单笔确认都应提交用户所选「罚款支出」且不附带 rememberRule
     await ws.handleBatchConfirmRules()

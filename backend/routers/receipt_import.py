@@ -4,14 +4,18 @@
 """其他入账凭证（非税票据 / 完税证明 / 境外账单 / 收据）上传与导入路由。"""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from pydantic import BaseModel
 
 from deps.auth import AuthContext, require_auth, require_write_role
 from services.audit_service import log_action
-from services.receipt_import_service import confirm_receipt_import, preview_receipt_files
+from services.receipt_import_service import (
+    confirm_receipt_import,
+    list_receipt_imports,
+    preview_receipt_files,
+)
 from services.setup_readiness_service import require_migration_opening_ready
 
 router = APIRouter(
@@ -59,3 +63,27 @@ async def confirm_receipts(
         {"imported": result.get("imported"), "total": result.get("total")},
     )
     return result
+
+
+@router.get("/list")
+async def get_receipt_imports(
+    month_from: Optional[str] = Query(None, description="起始期间 YYYY-MM"),
+    month_to: Optional[str] = Query(None, description="截止期间 YYYY-MM"),
+    document_kind: Optional[str] = Query(None, description="单据类型"),
+    posting: Optional[str] = Query(None, description="pending / posted"),
+    keyword: Optional[str] = Query(None, description="收款方/票号/摘要关键字"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    ctx: AuthContext = Depends(require_auth),
+):
+    """查询已导入的其他入账凭证列表与汇总（含原件附件）。"""
+    return await list_receipt_imports(
+        ctx.company_id,
+        month_from=month_from,
+        month_to=month_to,
+        document_kind=document_kind,
+        posting=posting,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
+    )

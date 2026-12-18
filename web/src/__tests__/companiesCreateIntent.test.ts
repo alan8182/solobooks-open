@@ -296,7 +296,7 @@ describe('新建账套：开始记账月份', () => {
       name: '测试公司',
       taxId: '91330110MA2KEHHR0T',
       month: monthAgo(-2),
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
 
     expect(modal.text()).toContain('不能晚于开始记账月份')
@@ -315,7 +315,7 @@ describe('新建账套：开始记账月份', () => {
       name: '同月公司',
       taxId: '91330110MA2KEHHR0T',
       month,
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
 
     expect(modal.text()).not.toContain('不能晚于开始记账月份')
@@ -337,7 +337,7 @@ describe('新建账套：开始记账月份', () => {
     await fillAndSubmit(wrapper, {
       name: '老公司',
       taxId: '91330110MA2KEHHR0T',
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
 
     expect(harness.company.create).toHaveBeenCalledWith(
@@ -378,7 +378,7 @@ describe('营业执照识别预填', () => {
 
     expect((wrapper.find('input[placeholder="请输入公司全称"]').element as HTMLInputElement).value)
       .toBe('杭州芥子星辰科技有限公司')
-    expect((wrapper.find('input[placeholder="15/17/18/20 位字母数字"]').element as HTMLInputElement).value)
+    expect((wrapper.find('input[placeholder="15/17/18/20 位统一社会信用代码"]').element as HTMLInputElement).value)
       .toBe('91330110MA2KEHHR0T')
     // 老执照的成立日期只作为损益累计说明，不能把开始记账月份拉回 2019 年
     expect(modal.findComponent(SoloMonthPicker).props('value')).toBe(currentMonthString())
@@ -430,7 +430,7 @@ describe('建账引导创建主体', () => {
       name: '测试公司',
       taxId: '91330110MA2KEHHR0T',
       month: '2026-11',
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
 
     expect(harness.company.create).toHaveBeenCalledWith(
@@ -447,7 +447,7 @@ describe('建账引导创建主体', () => {
     await fillAndSubmit(wrapper, {
       name: '新公司',
       month: '2026-11',
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
 
     expect(harness.company.create).not.toHaveBeenCalled()
@@ -464,7 +464,7 @@ describe('建账引导创建主体', () => {
       name: '新公司',
       taxId: '91330110MA2KEHHR0T',
       month: '2026-11',
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
 
     expect(harness.company.create).toHaveBeenCalledWith(
@@ -477,8 +477,8 @@ describe('建账引导创建主体', () => {
       }),
     )
     expect(harness.auth.switchCompanyContext).toHaveBeenCalledWith('c_new')
-    // 新成立公司建账完成后落点优先前往税费种认定
-    expect(harness.push).toHaveBeenCalledWith('/tax-registration')
+    // 从零建账完成后回到工作台按上手清单推进首月记账
+    expect(harness.push).toHaveBeenCalledWith('/')
     expect(harness.warning).not.toHaveBeenCalled()
   })
 })
@@ -496,7 +496,7 @@ describe('主体管理页直接创建主体后的下一步行动指引', () => {
       name: '自动测试主体',
       taxId: '91330110MA2KEHHR0T',
       month: '2026-11',
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
 
     // 弹窗未直接消失，而是呈现下一步行动卡
@@ -526,7 +526,7 @@ describe('主体管理页直接创建主体后的下一步行动指引', () => {
       name: '自动测试主体',
       taxId: '91330110MA2KEHHR0T',
       month: '2026-11',
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
     expect(wrapper.text()).toContain('主体创建成功')
 
@@ -549,7 +549,7 @@ describe('主体管理页直接创建主体后的下一步行动指引', () => {
       name: '自动测试主体',
       taxId: '91330110MA2KEHHR0T',
       month: '2026-11',
-      taxPlaceholder: '15/17/18/20 位字母数字',
+      taxPlaceholder: '15/17/18/20 位统一社会信用代码',
     })
     const closeBtn = wrapper.findAll('button').find((b) => b.text().includes('稍后处理，留在本页'))
     expect(closeBtn).toBeDefined()

@@ -43,6 +43,8 @@ import {
 } from '@/utils/bankImport'
 import { readFileAsArrayBuffer } from '@/utils/workbookFile'
 import {
+  formatClosedPeriodBackfillNotice,
+  formatClosedPeriodVatWarning,
   formatPreOpeningSummaryText,
   invoiceFileRejection,
   mergePreOpeningSummaries,
@@ -566,11 +568,39 @@ export function useClosingImports(options: {
     imported: number
     ignored: number
     skippedPreOpening: number
+    closedPeriodBackfilled: number
+    closedPeriodIncomeBackfilled: number
+    closedPeriodCrossQuarterIncome: number
+    closedPeriodFromMonths: string[]
+    closedPeriodToMonths: string[]
+    closedPeriodBlockedCount: number
+    closedPeriodBlockedReason: string
+    failedCount: number
+    firstFailedError: string
     cutoffDate: string
     cutoffKind: string
     preOpeningSummary: PreOpeningSummary | null
     offsets: any[]
   }> {
+    const emptyResult = {
+      ok: false,
+      imported: 0,
+      ignored: 0,
+      skippedPreOpening: 0,
+      closedPeriodBackfilled: 0,
+      closedPeriodIncomeBackfilled: 0,
+      closedPeriodCrossQuarterIncome: 0,
+      closedPeriodFromMonths: [] as string[],
+      closedPeriodToMonths: [] as string[],
+      closedPeriodBlockedCount: 0,
+      closedPeriodBlockedReason: '',
+      failedCount: 0,
+      firstFailedError: '',
+      cutoffDate: '',
+      cutoffKind: '',
+      preOpeningSummary: null as PreOpeningSummary | null,
+      offsets: [] as any[],
+    }
     try {
       const data = new Uint8Array(await readFileAsArrayBuffer(file))
       const workbook = XLSX.read(data, { type: 'array' })
@@ -578,16 +608,7 @@ export function useClosingImports(options: {
       const json = XLSX.utils.sheet_to_json(sheet, { defval: '' })
       if (json.length === 0) {
         message.warning(`${file.name}：Excel 文件为空`)
-        return {
-          ok: false,
-          imported: 0,
-          ignored: 0,
-          skippedPreOpening: 0,
-          cutoffDate: '',
-          cutoffKind: '',
-          preOpeningSummary: null,
-          offsets: [],
-        }
+        return emptyResult
       }
 
       const columns = Object.keys(json[0] as any)
@@ -596,16 +617,7 @@ export function useClosingImports(options: {
       const rejection = invoiceFileRejection(columns)
       if (rejection) {
         message.error(`${file.name}：${rejection}`)
-        return {
-          ok: false,
-          imported: 0,
-          ignored: 0,
-          skippedPreOpening: 0,
-          cutoffDate: '',
-          cutoffKind: '',
-          preOpeningSummary: null,
-          offsets: [],
-        }
+        return emptyResult
       }
       const isTaxBureauFormat = columns.includes('数电发票号码') || columns.includes('销方名称') || columns.includes('购买方名称')
 
@@ -691,40 +703,61 @@ export function useClosingImports(options: {
       if (parseRes.valid.length === 0) {
         const reason = Array.isArray(parseRes.errors) ? parseRes.errors[0]?.reason : ''
         message.error(`${file.name}：${reason || '未在文件中解析到有效发票行'}`)
-        return {
-          ok: false,
-          imported: 0,
-          ignored: 0,
-          skippedPreOpening: 0,
-          cutoffDate: '',
-          cutoffKind: '',
-          preOpeningSummary: null as PreOpeningSummary | null,
-          offsets: [],
-        }
+        return emptyResult
       }
 
-      const rows = parseRes.valid.map((r: any) => {
-        const direction = r.direction || 'expense'
-        // 只有明确分类或品名规则建议过的分类才提交；两者都没有时不要兜底成
-        // 「其他支出」——交给后端按品名规则/LLM 补分类（classify=true）。
-        const category = String(r.category ?? '').trim() || String(r.suggestedCategory ?? '').trim()
+      const blockedRows = parseRes.valid.filter(
+        (r: any) => !r.is_duplicate && !r.is_pre_opening && r.closed_period_blocked,
+      )
+      const rows = parseRes.valid
+        .filter((r: any) => !r.closed_period_blocked)
+        .map((r: any) => {
+          const direction = r.direction || 'expense'
+          // 只有明确分类或品名规则建议过的分类才提交；两者都没有时不要兜底成
+          // 「其他支出」——交给后端按品名规则/LLM 补分类（classify=true）。
+          const category = String(r.category ?? '').trim() || String(r.suggestedCategory ?? '').trim()
+          return {
+            ...r,
+            direction,
+            ...(category ? { category } : {}),
+          }
+        })
+
+      if (rows.length === 0 && blockedRows.length > 0) {
         return {
-          ...r,
-          direction,
-          ...(category ? { category } : {}),
+          ...emptyResult,
+          ok: true,
+          closedPeriodBlockedCount: blockedRows.length,
+          closedPeriodBlockedReason: String(blockedRows[0]?.closed_period_block_reason || ''),
         }
-      })
+      }
 
       const importRes: any = await importInvoices(rows, true)
       const resolvedCutoffKind = String(
         importRes.cutoff_kind ||
           (importRes.opening_date ? 'opening_date' : importRes.book_start_date ? 'start_date' : ''),
       )
+      const failedEntries = Array.isArray(importRes.entries)
+        ? importRes.entries.filter((e: any) => e?.success === false)
+        : []
       return {
         ok: true,
         imported: Number(importRes.imported) || 0,
         ignored: Number(importRes.ignored_duplicates) || 0,
         skippedPreOpening: Number(importRes.skipped_pre_opening) || 0,
+        closedPeriodBackfilled: Number(importRes.closed_period_backfilled) || 0,
+        closedPeriodIncomeBackfilled: Number(importRes.closed_period_income_backfilled) || 0,
+        closedPeriodCrossQuarterIncome: Number(importRes.closed_period_cross_quarter_income) || 0,
+        closedPeriodFromMonths: Array.isArray(importRes.closed_period_from_months)
+          ? importRes.closed_period_from_months
+          : [],
+        closedPeriodToMonths: Array.isArray(importRes.closed_period_to_months)
+          ? importRes.closed_period_to_months
+          : [],
+        closedPeriodBlockedCount: blockedRows.length,
+        closedPeriodBlockedReason: String(blockedRows[0]?.closed_period_block_reason || ''),
+        failedCount: failedEntries.length,
+        firstFailedError: String(failedEntries.find((e: any) => e?.error)?.error || ''),
         cutoffDate: String(importRes.cutoff_date || importRes.opening_date || importRes.book_start_date || ''),
         cutoffKind: resolvedCutoffKind,
         preOpeningSummary: (importRes.pre_opening_summary || null) as PreOpeningSummary | null,
@@ -732,16 +765,7 @@ export function useClosingImports(options: {
       }
     } catch (err) {
       message.error(accountingErrorText(err, `${file.name} 导入解析失败`))
-      return {
-        ok: false,
-        imported: 0,
-        ignored: 0,
-        skippedPreOpening: 0,
-        cutoffDate: '',
-        cutoffKind: '',
-        preOpeningSummary: null as PreOpeningSummary | null,
-        offsets: [],
-      }
+      return emptyResult
     }
   }
 
@@ -754,6 +778,15 @@ export function useClosingImports(options: {
       let totalImported = 0
       let totalIgnored = 0
       let totalSkippedPreOpening = 0
+      let totalClosedPeriodBackfilled = 0
+      let totalClosedPeriodIncomeBackfilled = 0
+      let totalClosedPeriodCrossQuarterIncome = 0
+      const closedFromMonths = new Set<string>()
+      const closedToMonths = new Set<string>()
+      let totalClosedPeriodBlocked = 0
+      let firstBlockedReason = ''
+      let totalFailed = 0
+      let firstFailedError = ''
       let cutoffDateHint = ''
       let cutoffKindHint = ''
       const skippedSummaries: Array<PreOpeningSummary | null> = []
@@ -766,6 +799,19 @@ export function useClosingImports(options: {
         totalImported += res.imported
         totalIgnored += res.ignored
         totalSkippedPreOpening += res.skippedPreOpening
+        totalClosedPeriodBackfilled += res.closedPeriodBackfilled
+        totalClosedPeriodIncomeBackfilled += res.closedPeriodIncomeBackfilled
+        totalClosedPeriodCrossQuarterIncome += res.closedPeriodCrossQuarterIncome
+        for (const m of res.closedPeriodFromMonths) closedFromMonths.add(m)
+        for (const m of res.closedPeriodToMonths) closedToMonths.add(m)
+        totalClosedPeriodBlocked += res.closedPeriodBlockedCount
+        if (!firstBlockedReason && res.closedPeriodBlockedReason) {
+          firstBlockedReason = res.closedPeriodBlockedReason
+        }
+        totalFailed += res.failedCount
+        if (!firstFailedError && res.firstFailedError) {
+          firstFailedError = res.firstFailedError
+        }
         if (!cutoffDateHint && res.cutoffDate) cutoffDateHint = res.cutoffDate
         if (!cutoffKindHint && res.cutoffKind) cutoffKindHint = res.cutoffKind
         if (res.preOpeningSummary) skippedSummaries.push(res.preOpeningSummary)
@@ -773,6 +819,8 @@ export function useClosingImports(options: {
       }
 
       if (okCount > 0) {
+        const fromList = [...closedFromMonths].sort()
+        const toList = [...closedToMonths].sort()
         const cutoffLabel = preOpeningCutoffLabel(cutoffKindHint)
         const cutoffText = cutoffDateHint ? `（${cutoffDateHint}）` : ''
         const mergedSummary = mergePreOpeningSummaries(skippedSummaries)
@@ -782,7 +830,7 @@ export function useClosingImports(options: {
           message.info(
             `已自动跳过 ${totalSkippedPreOpening} 张早于${cutoffLabel}${cutoffText}的历史发票${summarySuffix}，避免重复记账；若确有原账漏记或需前移启用日期，请在「发票台账 → 导入」中处理。`,
           )
-        } else {
+        } else if (totalImported > 0 || (totalFailed === 0 && totalClosedPeriodBlocked === 0)) {
           let msg =
             files.length === 1
               ? `成功导入 ${totalImported} 张新发票！请在对账步骤查看候选建议并手动确认。`
@@ -793,10 +841,38 @@ export function useClosingImports(options: {
           if (totalSkippedPreOpening > 0) {
             msg += `；已自动跳过 ${totalSkippedPreOpening} 张早于${cutoffLabel}${cutoffText}的历史发票${summarySuffix}，避免重复记账`
           }
+          const closedNotice = formatClosedPeriodBackfillNotice({
+            count: totalClosedPeriodBackfilled,
+            fromMonths: fromList,
+            toMonths: toList,
+          })
+          if (closedNotice) {
+            msg += `；${closedNotice}`
+          }
           if (allOffsets.length > 0) {
             msg += `；已自动冲抵 ${allOffsets.length} 笔历史往来暂付款（${allOffsets.map((o: any) => `¥${o.amount}`).join('、')}），凭证往来侧已直接对冲`
           }
           message.success(msg)
+        }
+        const vatWarning = formatClosedPeriodVatWarning({
+          incomeCount: totalClosedPeriodIncomeBackfilled,
+          crossQuarterCount: totalClosedPeriodCrossQuarterIncome,
+          fromMonths: fromList,
+        })
+        if (vatWarning) {
+          message.warning(vatWarning, { duration: 8000, closable: true })
+        }
+        if (totalClosedPeriodBlocked > 0) {
+          message.warning(
+            `已跳过 ${totalClosedPeriodBlocked} 张无法自动补记的发票：${firstBlockedReason || '跨年或无可用未关账期间，请专项处理'}`,
+            { duration: 7000, closable: true },
+          )
+        }
+        if (totalFailed > 0) {
+          message.warning(`另有 ${totalFailed} 张发票导入失败：${firstFailedError || '请检查期间锁或凭证科目'}`, {
+            duration: 7000,
+            closable: true,
+          })
         }
         await reloadAll()
       }
@@ -875,16 +951,16 @@ export function useClosingImports(options: {
     }
   }
 
-  async function handleDeleteInvoice(id: string) {
+  async function handleDeleteInvoice(id: string, isReceipt = false) {
     loading.value = true
     try {
       await entryStore.removeEntry(id)
-      message.success('已成功删除该发票，不予入账')
+      message.success(isReceipt ? '已删除该凭证及对应草稿' : '已成功删除该发票，不予入账')
       await reloadAll()
     } catch (err) {
       const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
       const reason = typeof detail === 'string' ? detail : (detail as { message?: string } | undefined)?.message
-      message.error(reason || '删除发票失败')
+      message.error(reason || (isReceipt ? '删除凭证失败' : '删除发票失败'))
     } finally {
       loading.value = false
     }

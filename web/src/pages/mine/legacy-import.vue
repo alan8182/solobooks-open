@@ -9,7 +9,8 @@ import {
 import * as XLSX from 'xlsx'
 import apiClient from '@/api/client'
 import { requestStepUp } from '@/api/auth'
-import { maskPhone, sendVerificationCode } from '@/utils/verificationCode'
+import { maskPhone } from '@/utils/verificationCode'
+import { useVerificationCodeSender } from '@/composables/useVerificationCodeSender'
 import {
   confirmLegacyBalance, confirmLegacyVouchers, parseLegacyBalance, parseLegacyVouchers,
 } from '@/api/legacy'
@@ -76,7 +77,11 @@ const stepUpVisible = ref(false)
 const boundPhone = computed(() => String(authStore.user?.phone || '').trim())
 const code = ref('')
 const bizId = ref('')
-const sendingCode = ref(false)
+const {
+  loading: sendingCode,
+  countdown: codeCountdown,
+  send: sendCodeRequest,
+} = useVerificationCodeSender()
 
 const parsed = computed(() => (mode.value === 'balance' ? balanceResult.value : voucherResult.value))
 const issues = computed<ParseIssue[]>(() => parsed.value?.errors || [])
@@ -307,17 +312,12 @@ async function confirmVouchers() {
 }
 
 async function sendCode() {
-  sendingCode.value = true
-  try {
-    const outcome = await sendVerificationCode(
-      message,
-      boundPhone.value,
-      '当前账号尚未绑定手机号，请先前往个人设置绑定',
-    )
-    if (outcome.ok) bizId.value = outcome.bizId
-  } finally {
-    sendingCode.value = false
-  }
+  const outcome = await sendCodeRequest(
+    message,
+    boundPhone.value,
+    '当前账号尚未绑定手机号，请先前往个人设置绑定',
+  )
+  if (outcome.ok) bizId.value = outcome.bizId
 }
 
 async function confirmBalanceWithStepUp() {
@@ -622,8 +622,8 @@ onMounted(loadAccounts)
       <NFormItem label="验证码">
         <div class="code-row">
           <NInput v-model:value="code" placeholder="6 位验证码" :disabled="!boundPhone" />
-          <NButton :loading="sendingCode" :disabled="!boundPhone || sendingCode" @click="sendCode">
-            获取验证码
+          <NButton :loading="sendingCode" :disabled="!boundPhone || sendingCode || codeCountdown > 0" @click="sendCode">
+            {{ codeCountdown > 0 ? `${codeCountdown}s 后重发` : '获取验证码' }}
           </NButton>
         </div>
       </NFormItem>

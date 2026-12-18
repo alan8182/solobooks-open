@@ -11,6 +11,8 @@ import { parseInvoiceRows, importInvoices } from '@/api/invoice'
 import { relinkInvoiceAttachments, uploadInvoiceAttachments } from '@/api/invoices'
 import type { InvoiceImportRow } from '@/api/invoices'
 import {
+  formatClosedPeriodBackfillNotice,
+  formatClosedPeriodVatWarning,
   formatMonthSpan,
   formatPreOpeningSummaryText,
   invoiceBackfillPayload,
@@ -429,6 +431,22 @@ const previewColumns = computed(() => [
             () => preOpeningRowTagText(row),
           )
         )
+      } else if (row.closed_period_blocked) {
+        mainChildren.push(
+          h(
+            NTag,
+            { size: 'tiny', type: 'error' },
+            () => (row.backfill_cross_year ? '跨年不可补记' : '无可用开放期'),
+          )
+        )
+      } else if (row.is_closed_period) {
+        mainChildren.push(
+          h(
+            NTag,
+            { size: 'tiny', type: 'warning' },
+            () => `${row._direction === 'income' ? '销项补记至 ' : '补记至 '}${row.backfill_target_period || '开放期'}`,
+          )
+        )
       }
 
       const itemName = String(row.item_name ?? '').trim()
@@ -522,6 +540,33 @@ const skippedPreOpeningSummary = computed(() => summarizePreOpeningRows(classifi
 const skippedSummaryText = computed(() => formatPreOpeningSummaryText(skippedPreOpeningSummary.value))
 const skippedMonthSpan = computed(() => formatMonthSpan(skippedPreOpeningSummary.value.months))
 
+const closedPeriodBackfillRows = computed(() =>
+  classifiedRows.value.filter(
+    r => !r.is_duplicate && !r.is_pre_opening && r.is_closed_period && !r.closed_period_blocked,
+  ),
+)
+const closedPeriodIncomeRows = computed(() =>
+  closedPeriodBackfillRows.value.filter(r => r._direction === 'income'),
+)
+const closedPeriodCrossQuarterIncomeRows = computed(() =>
+  closedPeriodIncomeRows.value.filter(r => Boolean(r.backfill_cross_quarter)),
+)
+const closedPeriodBlockedRows = computed(() =>
+  classifiedRows.value.filter(
+    r => !r.is_duplicate && !r.is_pre_opening && Boolean(r.closed_period_blocked),
+  ),
+)
+const closedPeriodFromLabel = computed(() =>
+  [...new Set(closedPeriodBackfillRows.value.map(r => String(r.closed_period || '')).filter(Boolean))]
+    .sort()
+    .join('、') || '已关账期间',
+)
+const closedPeriodToLabel = computed(() =>
+  [...new Set(closedPeriodBackfillRows.value.map(r => String(r.backfill_target_period || '')).filter(Boolean))]
+    .sort()
+    .join('、') || '当前开放期',
+)
+
 /** 本批发票涉及的月份（去重升序），用于导入成功后提示去哪个账期查看 */
 function importedInvoiceMonths(rows: Array<{ invoice_date?: unknown }>): string[] {
   const months = new Set<string>()
@@ -573,6 +618,14 @@ async function handleImport() {
         const targetPeriod = (result.backfill_date || backfillDate.value || '').slice(0, 7)
         successText += `（其中 ${backfilled} 张已补记至开放期${targetPeriod ? ` ${targetPeriod}` : ''}）`
       }
+      const closedPeriodNotice = formatClosedPeriodBackfillNotice({
+        count: Number(result.closed_period_backfilled) || 0,
+        fromMonths: result.closed_period_from_months,
+        toMonths: result.closed_period_to_months,
+      })
+      if (closedPeriodNotice) {
+        successText += `；${closedPeriodNotice}`
+      }
       const offsets = (result as any).offsets || []
       if (offsets.length > 0) {
         successText += `；已自动冲抵 ${offsets.length} 笔历史往来暂付款（${offsets.map((o: any) => `¥${o.amount}`).join('、')}）`
@@ -582,6 +635,14 @@ async function handleImport() {
         successText += `；发票月份 ${months.join('、')}，如台账当前筛选不在此月份，切换月份即可查看`
       }
       message.success(successText)
+      const vatWarning = formatClosedPeriodVatWarning({
+        incomeCount: Number(result.closed_period_income_backfilled) || 0,
+        crossQuarterCount: Number(result.closed_period_cross_quarter_income) || 0,
+        fromMonths: result.closed_period_from_months,
+      })
+      if (vatWarning) {
+        message.warning(vatWarning, { duration: 8000, closable: true })
+      }
       const failedEntries = ((result as any).entries || []).filter((r: any) => r?.success === false)
       if (failedEntries.length > 0) {
         const firstErr = failedEntries.find((r: any) => r?.error)?.error || '请检查凭证科目或金额'
@@ -714,6 +775,9 @@ async function handleImport() {
               <span v-if="skippedPreOpeningCount > 0" class="dup-text">
                 （已默认跳过 {{ skippedPreOpeningCount }} 张早于{{ cutoffLabel }}的发票）
               </span>
+              <span v-if="closedPeriodBlockedRows.length > 0" class="dup-text">
+                （{{ closedPeriodBlockedRows.length }} 张跨年/无开放期发票已跳过）
+              </span>
             </p>
           </div>
           <NSpace>
@@ -781,6 +845,37 @@ async function handleImport() {
               </li>
             </ul>
           </div>
+        </NAlert>
+
+        <NAlert
+          v-if="closedPeriodBackfillRows.length > 0"
+          type="warning"
+          :bordered="false"
+          style="margin-bottom: 12px;"
+          data-testid="closed-period-backfill-alert"
+        >
+          <div class="pre-opening-banner">
+            <p class="pre-opening-banner-main">
+              检测到 <strong>{{ closedPeriodBackfillRows.length }}</strong> 张发票原属已关账期间（<strong>{{ closedPeriodFromLabel }}</strong>），确认导入后将保留原开票日期并自动补记至开放期 <strong>{{ closedPeriodToLabel }}</strong>（写入补记台账）；若原期间尚未报税，也可取消后先去反结账再导入。
+            </p>
+            <p
+              v-if="closedPeriodIncomeRows.length > 0"
+              class="pre-opening-banner-summary"
+              data-testid="closed-period-vat-warning"
+            >
+              销项强提醒：其中含 {{ closedPeriodIncomeRows.length }} 张销项发票，增值税纳税义务仍属原开票期（{{ closedPeriodFromLabel }}）{{ closedPeriodCrossQuarterIncomeRows.length > 0 ? '，且涉及跨季度补记，可能影响小规模纳税人按季 30 万免税起征点判断' : '' }}，请在结账前核对「增值税申报所属期差异」清单。
+            </p>
+          </div>
+        </NAlert>
+
+        <NAlert
+          v-if="closedPeriodBlockedRows.length > 0"
+          type="error"
+          :bordered="false"
+          style="margin-bottom: 12px;"
+          data-testid="closed-period-blocked-alert"
+        >
+          已跳过 {{ closedPeriodBlockedRows.length }} 张无法自动补记的发票：{{ closedPeriodBlockedRows[0]?.closed_period_block_reason || '跨年或无可用未关账期间，请先专项处理后再导入。' }}
         </NAlert>
 
         <NSpin :show="loading">

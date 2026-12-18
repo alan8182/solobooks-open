@@ -362,12 +362,11 @@ export function todoCardBadge(todo: TodoItem): TodoCardBadge | null {
   return null
 }
 
-/** 非批量未完成态下，需明确选择资金去向或走专页/申报API办结的待办不展示独立勾选框，避免跳过入账/申报写库。 */
+/** 非批量未完成态下统一隐藏勾选框，避免跳过业务写库且保持卡片左对齐；仅在批量管理或已办结回溯态展示。 */
 export function showCardCheckbox(todo: TodoItem, isBatchMode: boolean): boolean {
   const ruleId = String(todo.meta?.ruleId || '')
   if (ruleId === 'opening_balance_required' || todo.meta?.nonDismissible) return false
-  if (isBatchMode || todo.done) return true
-  return !['invoice_unpaid', 'owner_transfer_nature', 'filing_deadline', 'tax_registration_unsynced'].includes(ruleId)
+  return Boolean(isBatchMode || todo.done)
 }
 
 export interface TodoCounts {

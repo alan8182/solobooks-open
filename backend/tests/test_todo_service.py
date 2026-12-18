@@ -215,12 +215,14 @@ def test_todo_categories_cover_all_known_rules():
     """规则全集都必须有归属分类（未匹配银行流水归结账向导处理，不再派生待办）。"""
     known_rules = {
         "opening_balance_required",
+        "tax_registration_unsynced",
         "missing_document", "invoice_unpaid", "income_invoice", "fixed_asset_depreciation",
         "intangible_asset_amortization", "entertainment_limit", "ad_limit",
         "owner_transfer_nature", "filing_deadline", "personal_proxy_withholding",
         "intangible_review", "intangible_expiry",
     }
     assert set(TODO_CATEGORIES) == known_rules
+    assert TODO_CATEGORIES["tax_registration_unsynced"] == "setup"
     assert set(TODO_CATEGORIES.values()) == {
         "setup", "filing", "receipt", "reimburse", "billing", "risk", "intangible",
     }
@@ -546,6 +548,56 @@ def test_deterministic_todos_skip_llm_advice():
             assert "aiSuggestion" not in (result[0].get("meta") or {})
     finally:
         todo_service.list_todos = orig_list
+
+
+def test_todo_ai_advice_requests_token_budget_and_parse_retry():
+    """生产 2026-12-14：10 条待办的中文 JSON 按默认 2048 max_tokens 被截断成非法 JSON、
+    deepseek-flash 偶发空回复且 max_retries=1 不重试，导致 AI 建议全部静默降级。"""
+    import asyncio
+    from unittest.mock import patch
+
+    from services import todo_service
+
+    todos = [{
+        "todoKey": "entry:inv-1:invoice_unpaid",
+        "category": "reimburse",
+        "title": "发票未付款",
+        "amount": "100.00",
+        "desc": "已收到发票尚未付款",
+        "done": False,
+        "dismissed": False,
+        "meta": {"ruleId": "invoice_unpaid"},
+    }]
+
+    async def fake_list_todos(_uid: str, _cid: str):
+        return todos
+
+    captured = {}
+
+    def fake_safe_chat(system_prompt, user_message, fallback, **kwargs):
+        captured.update(kwargs)
+        return {
+            "entry:inv-1:invoice_unpaid": {
+                "action": "match_bank_flow",
+                "label": "匹配流水",
+                "reason": "这笔发票已付款，和银行流水对上即可。",
+            }
+        }
+
+    orig_list = todo_service.list_todos
+    todo_service.list_todos = fake_list_todos
+    try:
+        with patch("services.llm.safe_chat_text_json", side_effect=fake_safe_chat):
+            result = asyncio.run(todo_service.advise_todos_with_llm("u1", "c1"))
+    finally:
+        todo_service.list_todos = orig_list
+
+    assert captured["max_tokens"] >= 4096
+    assert captured["max_retries"] >= 2
+    assert captured["retry_on_parse"] is True
+    advice = result[0]["meta"]["aiSuggestion"]
+    assert advice["source"] == "llm"
+    assert advice["label"] == "匹配流水"
 
 
 def test_personal_proxy_withholding_invoice_detection_and_tiers():

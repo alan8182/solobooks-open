@@ -88,6 +88,9 @@ export interface SalaryRecord {
   total_cost: number
   /** 补助/扣款说明：导出工资表与工资条时作为备注列 */
   remark?: string | null
+  /** 按员工分笔发薪核销的凭证 ID 与状态 */
+  payment_voucher_id?: string | null
+  paymentVoucherStatus?: string | null
 }
 
 export interface CarryForwardMeta {
@@ -126,7 +129,16 @@ export interface SalarySheet {
   payment_voucher_id: string | null
   accrualVoucherStatus?: string | null
   paymentVoucherStatus?: string | null
-  paymentStatus?: 'posted' | 'pending_review' | 'unpaid'
+  paymentStatus?: 'posted' | 'pending_review' | 'partial' | 'unpaid'
+  paidSalaryTotal?: string
+  unpaidSalaryTotal?: string
+  recordPaymentVouchers?: Array<{
+    recordId: string
+    employeeName: string
+    amount: string
+    voucherId: string
+    status: string
+  }>
   ssPaymentStatus?: 'posted' | 'pending_review' | 'unpaid' | 'not_required'
   hfPaymentStatus?: 'posted' | 'pending_review' | 'unpaid' | 'not_required'
   taxPaymentStatus?: 'posted' | 'pending_review' | 'unpaid' | 'not_required'
@@ -202,6 +214,10 @@ export interface PayrollLiabilitySuggestion {
 
 export interface SalaryPaymentSuggestion {
   sheetId: string
+  recordId?: string | null
+  employeeId?: string | null
+  employeeName?: string | null
+  scope?: 'sheet' | 'employee'
   month: string
   netSalary: string
   payDate: string
@@ -213,12 +229,30 @@ export interface SalaryPaymentSuggestion {
     description: string
     amount: string
   }
+  statements?: Array<{
+    id: string
+    date: string
+    description: string
+    amount: string
+  }>
+  statementIds?: string[]
 }
 
 export interface SalaryPaymentApplyResult extends SalarySheet {
   statementId: string
+  statementIds?: string[]
+  paymentVoucherIds?: string[]
   linked: boolean
   linkError?: string
+}
+
+export interface SalarySupplementResult {
+  accrualVoucherId?: string | null
+  paymentVoucherId: string
+  statementId: string
+  amount: string
+  occurDate: string
+  linked: boolean
 }
 
 export interface RdSalaryAllocation {
@@ -321,8 +355,27 @@ export function getSalaryPaymentSuggestions(): Promise<{ total: number; suggesti
   return apiClient.get<{ total: number; suggestions: SalaryPaymentSuggestion[] }>('/api/salary/payments/suggestions')
 }
 
-export function applySalaryPayment(month: string, statementId: string): Promise<SalaryPaymentApplyResult> {
-  return apiClient.post<SalaryPaymentApplyResult>('/api/salary/payments/apply', { month, statementId })
+export function applySalaryPayment(
+  month: string,
+  statementId: string,
+  recordId?: string | null,
+  statementIds?: string[] | null,
+): Promise<SalaryPaymentApplyResult> {
+  return apiClient.post<SalaryPaymentApplyResult>('/api/salary/payments/apply', {
+    month,
+    statementId,
+    ...(recordId ? { recordId } : {}),
+    ...(statementIds && statementIds.length > 1 ? { statementIds } : {}),
+  })
+}
+
+export function supplementSalaryFromStatement(payload: {
+  statementId: string
+  employeeName?: string | null
+  reason?: string | null
+  allowBackfill?: boolean
+}): Promise<SalarySupplementResult> {
+  return apiClient.post<SalarySupplementResult>('/api/salary/payments/supplement', payload)
 }
 
 export function paySalarySheet(month: string, payDate?: string): Promise<SalarySheet> {

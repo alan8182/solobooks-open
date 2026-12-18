@@ -28,10 +28,10 @@ describe('company onboarding entry', () => {
     expect(parseCompanyCreateQuery('onboarding')).toBeNull()
   })
 
-  it('代账转入落到期初建账工作台，新成立公司优先前往税费种认定', () => {
+  it('代账转入落到期初建账工作台，从零建账回到工作台按上手清单推进', () => {
     expect(companyCreateLandingPath('migration', '2026-11-01')).toBe('/mine/opening')
-    expect(companyCreateLandingPath('new', '2026-11-01')).toBe('/tax-registration')
-    expect(companyCreateLandingPath('new')).toBe('/tax-registration')
+    expect(companyCreateLandingPath('new', '2026-11-01')).toBe('/')
+    expect(companyCreateLandingPath('new')).toBe('/')
   })
 
   // 回归 2026-11-21 事故：建账后未自动切换且弹窗对「当前账套」保持沉默，

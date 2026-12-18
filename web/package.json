@@ -24,6 +24,7 @@
     "dompurify": "^3.4.16",
     "echarts": "^6.1.0",
     "html-to-image": "^1.11.13",
+    "jspdf": "^4.2.1",
     "marked": "^18.0.14",
     "naive-ui": "^2.44.1",
     "pinia": "^3.0.4",

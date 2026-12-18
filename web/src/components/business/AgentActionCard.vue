@@ -25,7 +25,12 @@ import {
   buildBatchCategoryOptions,
   formatBatchCardTitle,
   formatBatchRowHeading,
+  formatClosingBundlePreviewLine,
+  formatClosingBundleRowHeadline,
+  groupClosingBundleItems,
   resolveBatchClosingMonth,
+  summarizeClosingBundleResult,
+  type ClosingBundleItemLike,
   type VoucherRowLike,
 } from '@/utils/agentActionCard'
 import {
@@ -44,12 +49,18 @@ import {
 
 interface VoucherRow extends VoucherRowLike {}
 
+export interface ResolvedActionEvent {
+  actionId: string
+  status: string
+  result?: Record<string, unknown> | null
+}
+
 const props = defineProps<{
   action: AgentActionItem
 }>()
 
 const emit = defineEmits<{
-  (e: 'resolved'): void
+  (e: 'resolved', detail?: ResolvedActionEvent): void
 }>()
 
 function resolveRouter() {
@@ -92,10 +103,12 @@ watch(
 const payload = computed(() => props.action.payload || {})
 const isCompanySetup = computed(() => props.action.actionType === 'propose_company_setup')
 const isManualVoucher = computed(() => props.action.actionType === 'propose_manual_voucher')
+const isClosingBundle = computed(() => props.action.actionType === 'propose_closing_bundle')
 const isBatch = computed(
   () =>
     !isCompanySetup.value &&
     !isManualVoucher.value &&
+    !isClosingBundle.value &&
     Array.isArray(payload.value.items) &&
     payload.value.items.length > 0,
 )
@@ -257,6 +270,11 @@ const cardBadges = computed(() => {
   if (isManualVoucher.value) {
     badges.push({ text: '调账凭证', type: 'info' })
   }
+  if (isClosingBundle.value && !closingBinding.value) {
+    badges.push({ text: '月度结账包', type: 'info' })
+    const bundleMonth = String(payload.value.month || '').trim()
+    if (bundleMonth) badges.push({ text: bundleMonth, type: 'default' })
+  }
   if (closingBinding.value) {
     badges.push({
       text: `结账快照 · ${closingBinding.value.month}`,
@@ -329,8 +347,70 @@ function toggleAuxFields() {
   if (showAuxFields.value) void ensureAuxCatalog()
 }
 
-if (showAuxFields.value && local.status === 'pending' && !isBatch.value && !isMatch.value && !isAccrual.value && !isCompanySetup.value && !isManualVoucher.value) {
+if (showAuxFields.value && local.status === 'pending' && !isBatch.value && !isClosingBundle.value && !isMatch.value && !isAccrual.value && !isCompanySetup.value && !isManualVoucher.value) {
   void ensureAuxCatalog()
+}
+
+// ── 月度结账修复包（propose_closing_bundle） ─────────────────────
+const bundleItems = computed<ClosingBundleItemLike[]>(() =>
+  isClosingBundle.value && Array.isArray(payload.value.items)
+    ? (payload.value.items as ClosingBundleItemLike[])
+    : [],
+)
+const bundleIncludes = reactive<boolean[]>([])
+
+watch(
+  () => [props.action.id, bundleItems.value.length] as const,
+  ([, len]) => {
+    bundleIncludes.splice(0, bundleIncludes.length, ...Array.from({ length: len }, () => true))
+  },
+  { immediate: true },
+)
+
+const bundleIncludedCount = computed(() => bundleIncludes.filter(Boolean).length)
+const bundleExcludedIndexes = computed(() =>
+  bundleIncludes.map((inc, idx) => (inc ? -1 : idx)).filter((idx) => idx >= 0),
+)
+const bundleSections = computed(() => groupClosingBundleItems(bundleItems.value))
+const bundleResultByIndex = computed(() => {
+  const map = new Map<number, Record<string, unknown>>()
+  const items = (local.result as Record<string, unknown> | null)?.items
+  if (!Array.isArray(items)) return map
+  items.forEach((it, pos) => {
+    if (!it || typeof it !== 'object') return
+    const rec = it as Record<string, unknown>
+    const idx = typeof rec.index === 'number' ? rec.index : pos
+    map.set(idx, rec)
+  })
+  return map
+})
+const bundleSummary = computed(() => summarizeClosingBundleResult(local.result))
+
+function bundleRowDotStatus(index: number): string {
+  const res = bundleResultByIndex.value.get(index)
+  if (!res) return bundleIncludes[index] === false ? 'excluded' : 'pending'
+  if (res.status === 'applied') return 'booked'
+  if (res.status === 'excluded') return 'excluded'
+  if (res.status === 'failed') return 'failed'
+  return 'pending'
+}
+
+function bundleRowResultText(index: number): string {
+  const res = bundleResultByIndex.value.get(index)
+  if (!res) return ''
+  if (res.status === 'applied') return `已执行 ${(res.voucherRef as string) || ''}`.trim()
+  if (res.status === 'excluded') return '已跳过'
+  if (res.status === 'failed') return `失败：${String(res.error || '执行出错')}`
+  return ''
+}
+
+async function approveBundle() {
+  if (bundleIncludedCount.value === 0) {
+    message.warning('请至少保留 1 项修复操作')
+    return
+  }
+  const excludeIndexes = bundleExcludedIndexes.value
+  await doApprove(excludeIndexes.length ? { excludeIndexes } : undefined)
 }
 
 const auxPartnerOptions = computed(() =>
@@ -463,14 +543,22 @@ async function doApprove(opts: Parameters<typeof approveAgentAction>[1] = {}) {
       await authStore.fetchProfile().catch(() => {})
       message.success(r.switchedFromDemo ? '已创建正式账套并完成切换！' : '主体建账信息已保存！')
     }
-    emit('resolved')
+    emit('resolved', {
+      actionId: props.action.id,
+      status: local.status,
+      result: (local.result as Record<string, unknown> | null) ?? null,
+    })
   } catch (err) {
     if (guideStartDate(err)) return
     const detail = (err as any)?.response?.data?.detail
     if (detail?.code === 'CLOSING_SNAPSHOT_STALE') {
       local.status = 'expired'
       local.result = detail as Record<string, unknown>
-      emit('resolved')
+      emit('resolved', {
+        actionId: props.action.id,
+        status: local.status,
+        result: (local.result as Record<string, unknown> | null) ?? null,
+      })
     }
     message.error(accountingErrorText(err))
   } finally {
@@ -633,7 +721,11 @@ async function reject() {
   try {
     await rejectAgentAction(props.action.id)
     local.status = 'rejected'
-    emit('resolved')
+    emit('resolved', {
+      actionId: props.action.id,
+      status: local.status,
+      result: (local.result as Record<string, unknown> | null) ?? null,
+    })
   } catch (err) {
     message.error(accountingErrorText(err))
   } finally {
@@ -691,6 +783,7 @@ const approveText = computed(() => {
   if (isMatch.value) return '确认对账'
   if (isAssetClosure.value) return '确认处理'
   if (isAccrual.value) return '确认计提'
+  if (isClosingBundle.value) return `确认执行（${bundleIncludedCount.value} 项）`
   if (isBatch.value) return rows.length === 1 ? '确认入账' : `确认记录（${includedIndexes.value.length} 笔）`
   return '确认记录'
 })
@@ -711,9 +804,11 @@ const approveText = computed(() => {
                 ? `${accrualKindText}（${accrualData.month}）`
                 : isManualVoucher
                   ? action.title || '科目调账凭证'
-                  : isBatch
-                    ? formatBatchCardTitle((payload.items as VoucherRow[]).length, isBankStatementBatch)
-                    : action.title || '记账草稿'
+                  : isClosingBundle
+                    ? action.title || `月度结账修复包（${bundleItems.length} 项）`
+                    : isBatch
+                      ? formatBatchCardTitle((payload.items as VoucherRow[]).length, isBankStatementBatch)
+                      : action.title || '记账草稿'
         }}
       </span>
       <div class="card-head-tags">
@@ -1035,6 +1130,94 @@ const approveText = computed(() => {
       </p>
     </template>
 
+    <!-- 月度结账修复包 -->
+    <div v-else-if="isClosingBundle" class="bundle-sections">
+      <p v-if="payload.note && payload.note !== action.evidence?.note" class="bundle-note">
+        {{ String(payload.note) }}
+      </p>
+      <div v-for="section in bundleSections" :key="section.op" class="bundle-section">
+        <div class="bundle-section-head">
+          <span class="bundle-section-title">{{ section.label }}</span>
+          <NTag size="tiny" :bordered="false" type="info">{{ section.items.length }} 项</NTag>
+        </div>
+        <div
+          v-for="{ index, item } in section.items"
+          :key="`${section.op}-${index}`"
+          class="bundle-row"
+          :class="{ 'is-excluded': bundleIncludes[index] === false }"
+        >
+          <div class="bundle-row-head">
+            <NCheckbox
+              v-if="local.status === 'pending'"
+              v-model:checked="bundleIncludes[index]"
+              size="small"
+            />
+            <span v-else class="row-dot" :class="bundleRowDotStatus(index)" />
+            <span
+              class="bundle-row-title"
+              :title="formatClosingBundleRowHeadline(item).primary"
+            >
+              {{ formatClosingBundleRowHeadline(item).primary }}
+            </span>
+            <span
+              v-if="formatClosingBundleRowHeadline(item).amountText"
+              class="row-amount bundle-row-amount"
+              :class="item.direction === 'income' ? 'is-income' : ''"
+            >
+              {{ formatClosingBundleRowHeadline(item).amountText }}
+            </span>
+          </div>
+          <div
+            v-if="item.date || formatClosingBundleRowHeadline(item).secondary"
+            class="bundle-row-sub"
+            :class="{ 'no-checkbox': local.status !== 'pending' }"
+          >
+            <span v-if="item.date" class="bundle-row-date">{{ item.date }}</span>
+            <span
+              v-if="formatClosingBundleRowHeadline(item).secondary"
+              class="bundle-row-memo"
+              :title="formatClosingBundleRowHeadline(item).secondary"
+            >
+              {{ formatClosingBundleRowHeadline(item).secondary }}
+            </span>
+          </div>
+          <div
+            v-if="item.reason"
+            class="bundle-row-reason"
+            :class="{ 'no-checkbox': local.status !== 'pending' }"
+          >
+            {{ item.reason }}
+          </div>
+          <div
+            v-if="item.previewLines && item.previewLines.length"
+            class="bundle-preview-lines"
+            :class="{ 'no-checkbox': local.status !== 'pending' }"
+          >
+            <span
+              v-for="(line, li) in item.previewLines"
+              :key="li"
+              class="bundle-preview-line"
+            >
+              {{ formatClosingBundlePreviewLine(line, isBossView) }}
+            </span>
+          </div>
+          <div
+            v-if="item.balanceWarning || item.futureNote || bundleRowResultText(index)"
+            class="bundle-row-meta"
+            :class="{ 'no-checkbox': local.status !== 'pending' }"
+          >
+            <span v-if="item.balanceWarning" class="bundle-warning">
+              <i class="ri-alert-line"></i> {{ item.balanceWarning }}
+            </span>
+            <span v-if="item.futureNote" class="bundle-future-note">{{ item.futureNote }}</span>
+            <span v-if="bundleRowResultText(index)" class="bundle-row-status">
+              {{ bundleRowResultText(index) }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 批量清单 -->
     <div v-else-if="isBatch" class="batch-list">
       <div v-for="(r, i) in rows" :key="i" class="batch-row">
@@ -1203,7 +1386,10 @@ const approveText = computed(() => {
         查看凭证
       </button>
     </div>
-    <div class="card-result" v-else-if="local.status === 'approved' && !isBatch && !isMatch && !isAccrual && !isCompanySetup && local.result">
+    <div class="card-result" v-else-if="local.status === 'approved' && isClosingBundle">
+      {{ bundleSummary.text }}
+    </div>
+    <div class="card-result" v-else-if="local.status === 'approved' && !isBatch && !isClosingBundle && !isMatch && !isAccrual && !isCompanySetup && local.result">
       已记入账簿，凭证号 {{ (local.result as Record<string, unknown>).voucherRef || '—' }}
       <span v-if="payer.kind === 'receivable'" class="muted" style="margin-left: 6px;">
         （已挂入应收账款，后续导入银行流水时直接对账核销）
@@ -1251,8 +1437,8 @@ const approveText = computed(() => {
           size="small"
           type="primary"
           :loading="busy.approving"
-          :disabled="isCompanySetup && companyForm.type !== '有限责任公司' && !companyForm.auditCollectionConfirmed"
-          @click="isBatch ? approveBatch() : approveSingle()"
+          :disabled="(isCompanySetup && companyForm.type !== '有限责任公司' && !companyForm.auditCollectionConfirmed) || (isClosingBundle && bundleIncludedCount === 0)"
+          @click="isClosingBundle ? approveBundle() : isBatch ? approveBatch() : approveSingle()"
         >
           {{ approveText }}
         </NButton>
@@ -1304,6 +1490,9 @@ const approveText = computed(() => {
   background: var(--solo-bg-card, #ffffff);
   font-size: 13px;
   transition: all 0.2s ease;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .agent-action-card.approved {
   border-left-color: var(--solo-income, #0f7354);
@@ -1315,17 +1504,23 @@ const approveText = computed(() => {
 }
 .card-head {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
 }
 .card-head-tags {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 .card-title {
+  flex: 1 1 200px;
+  min-width: 0;
+  line-height: 1.4;
   font-weight: 600;
   color: var(--solo-text-primary, #182230);
 }
@@ -1706,5 +1901,145 @@ const approveText = computed(() => {
   margin: 6px 0 0;
   font-size: 11.5px;
   color: var(--solo-text-muted);
+}
+
+/* 月度结账修复包 */
+.bundle-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bundle-note {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-blue-soft);
+  color: var(--solo-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.bundle-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bundle-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bundle-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--solo-text-secondary);
+}
+.bundle-row {
+  border: 1px solid var(--solo-border);
+  border-radius: var(--solo-radius);
+  padding: 9px 11px;
+  background: var(--solo-bg-page);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.bundle-row.is-excluded {
+  opacity: 0.6;
+}
+.bundle-row-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.bundle-row-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--solo-text-primary);
+  font-weight: 600;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.bundle-row-amount {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 13.5px;
+}
+.bundle-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-left: 24px;
+  font-size: 11.5px;
+  color: var(--solo-text-muted);
+}
+.bundle-row-date {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.bundle-row-memo {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bundle-row-reason,
+.bundle-row-meta {
+  padding-left: 24px;
+  font-size: 12px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+.bundle-row-sub.no-checkbox,
+.bundle-row-reason.no-checkbox,
+.bundle-row-meta.no-checkbox {
+  padding-left: 16px;
+}
+.bundle-row-reason {
+  color: var(--solo-text-secondary);
+}
+.bundle-preview-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 2px;
+  margin-left: 24px;
+  padding: 6px 9px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-card);
+  border: 1px solid var(--solo-border);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--solo-text-primary);
+}
+.bundle-preview-lines.no-checkbox {
+  margin-left: 16px;
+}
+.bundle-preview-line {
+  font-variant-numeric: tabular-nums;
+}
+.bundle-row-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.bundle-warning {
+  color: var(--solo-expense);
+  font-weight: 500;
+}
+.bundle-future-note {
+  padding: 4px 8px;
+  border-radius: var(--solo-radius-sm);
+  background: var(--solo-bg-blue-soft);
+  color: var(--solo-text-secondary);
+  font-size: 11.5px;
+}
+.bundle-row-status {
+  color: var(--solo-primary);
+  font-weight: 500;
 }
 </style>

@@ -13,17 +13,16 @@ export function parseCompanyCreateQuery(value: unknown): CompanyOnboardingType |
 }
 
 /**
- * 建账完成后的落点：代账转入去期初建账工作台，新成立公司优先前往税费种认定。
+ * 建账完成后的落点：代账转入去期初建账工作台，从零建账回到工作台按上手清单推进首月记账。
  *
- * 新成立公司无历史期初，第一步应同步税费种认定以接管征期与申报事项；
- * 已记账公司则需先导入科目余额表确保账目连续。
+ * 税费种认定在报税前核对即可，不在新账套创建完成的第一秒强跳电子税务局。
  */
 export function companyCreateLandingPath(
   type: CompanyOnboardingType,
   _startDate?: string | null,
 ): string {
   if (type === 'migration') return '/mine/opening'
-  return '/tax-registration'
+  return '/'
 }
 
 /**

@@ -28,6 +28,7 @@ const {
   mockSyncSalarySheetFromPrevious,
   mockPreviewSalaryRosterSync,
   mockSyncSalarySheetRoster,
+  mockApplySalaryPayment,
 } = vi.hoisted(() => ({
   mockGetPayrollRates: vi.fn(),
   mockUpdatePayrollRates: vi.fn(),
@@ -39,6 +40,7 @@ const {
   mockSyncSalarySheetFromPrevious: vi.fn(),
   mockPreviewSalaryRosterSync: vi.fn(),
   mockSyncSalarySheetRoster: vi.fn(),
+  mockApplySalaryPayment: vi.fn(),
 }))
 
 vi.mock('@/api/salary', async (importOriginal) => {
@@ -55,6 +57,7 @@ vi.mock('@/api/salary', async (importOriginal) => {
     syncSalarySheetFromPrevious: mockSyncSalarySheetFromPrevious,
     previewSalaryRosterSync: mockPreviewSalaryRosterSync,
     syncSalarySheetRoster: mockSyncSalarySheetRoster,
+    applySalaryPayment: mockApplySalaryPayment,
   }
 })
 
@@ -760,6 +763,61 @@ describe('salary refactor', () => {
     expect(mockSyncSalarySheetFromPrevious).toHaveBeenCalledWith('2026-10')
     expect(wrapper.emitted('sheet-updated')?.[0]?.[0]).toMatchObject({ status: 'draft' })
     expect(wrapper.emitted('reload-rd')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('forwards recordId on per-employee salary payment suggestions and displays partial payment state', async () => {
+    mockApplySalaryPayment.mockReset()
+    mockApplySalaryPayment.mockResolvedValue({
+      id: 's1',
+      status: 'accrued',
+      paymentStatus: 'partial',
+      unpaidSalaryTotal: '1839.48',
+      recordPaymentVouchers: [{ recordId: 'r1', employeeName: '唐秀娟', amount: '300.00', voucherId: 'v-r1', status: 'posted' }],
+      records: [],
+      linked: true,
+    })
+
+    const wrapper = mountTab('accrued', {
+      sheet: {
+        id: 's1',
+        status: 'accrued',
+        records: [],
+        paymentStatus: 'partial',
+        paidSalaryTotal: '300.00',
+        unpaidSalaryTotal: '1839.48',
+        payment_voucher_id: null,
+        accrual_voucher_id: 'v-acc',
+        recordPaymentVouchers: [
+          { recordId: 'r1', employeeName: '唐秀娟', amount: '300.00', voucherId: 'v-r1', status: 'posted' },
+        ],
+      },
+      paymentSuggestions: [
+        {
+          sheetId: 's1',
+          recordId: 'r2',
+          employeeId: 'e2',
+          employeeName: '吴华',
+          scope: 'employee',
+          month: '2026-10',
+          netSalary: '1839.48',
+          payDate: '2026-11-17',
+          confidence: 'high',
+          reason: '金额与员工「吴华」实发精确匹配',
+          statement: { id: 'st-wu', date: '2026-11-17', description: '转账支出 | 附言: 工资 (对方: 吴华)', amount: '-1839.48' },
+        },
+      ],
+    })
+
+    expect(wrapper.text()).toContain('发放剩余工资记账（¥1839.48）')
+    await wrapper.find('.suggest-bar button').trigger('click')
+    await nextTick()
+    expect(wrapper.text()).toContain('2026-10 工资（吴华）')
+    const applyBtn = wrapper.findAll('.suggest-row button').find((b) => b.text().includes('确认发放并核销'))!
+    await applyBtn.trigger('click')
+    await flushPromises()
+
+    expect(mockApplySalaryPayment).toHaveBeenCalledWith('2026-10', 'st-wu', 'r2')
     wrapper.unmount()
   })
 })

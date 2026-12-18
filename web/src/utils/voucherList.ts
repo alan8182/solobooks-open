@@ -142,7 +142,8 @@ export function isAdjustmentVoucher(entry: Entry): boolean {
     source === 'manual_adjustment' ||
     source === 'agent_manual_adjustment' ||
     category === '科目重分类' ||
-    category === '科目调账'
+    category === '科目调账' ||
+    category === '往来客商合并结转'
   )
 }
 

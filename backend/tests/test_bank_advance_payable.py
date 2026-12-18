@@ -791,3 +791,591 @@ async def test_ai_suggest_flags_fallback_category_invoice_for_review():
     assert concrete_hit.get("requiresReview") is not True
     assert concrete_hit["matchedEntry"].get("item_name") == "*信息技术服务*软件测试服务"
     assert concrete_hit["matchedEntry"].get("categoryReason") == "品名关键词「技术服务」命中信息技术服务费规则"
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_enriches_customer_receivable_inflow_instead_of_duplicate_revenue(monkeypatch):
+    """客户账上已有期初 1122 欠款与待核销销项发票时，部分收款流水应推荐「收回客户欠款」贷 1122，避免重复记收入。"""
+    from datetime import date
+    from types import SimpleNamespace
+    from sqlalchemy import select
+    from db.models import JournalEntry, JournalLine, Partner, SourceTransaction
+    from db.session import session_scope
+    from routers.bank import ConfirmSuggestionRequest, confirm_suggestion
+    from services import llm
+    from services.accounting_core_service import create_entry
+    from services.bank_service import _ensure_schema as ensure_bank_schema
+    from services.bank_service import ai_suggest_matches, import_statements_core
+
+    company_id = "c-customer-receivable-inflow"
+    await _setup_company(company_id)
+    await ensure_bank_schema()
+
+    customer_name = "海南止观山芝健康产业有限公司"
+    async with session_scope() as session:
+        partner = Partner(
+            id="pt-zg-1",
+            company_id=company_id,
+            code="C-ZG",
+            name=customer_name,
+            type="customer",
+            is_active=True,
+        )
+        session.add(partner)
+        opening = JournalEntry(
+            id="opening-zg-2026-10",
+            company_id=company_id,
+            entry_type="opening",
+            status="posted",
+            occurred_on=date(2026, 10, 1),
+            period_start=date(2026, 10, 1),
+            summary="期初余额",
+            created_by="owner-1",
+            metadata_json={"source": "opening_balance"},
+        )
+        session.add(opening)
+        await session.flush()
+        session.add_all([
+            JournalLine(
+                id="op-zg-l1",
+                company_id=company_id,
+                journal_entry_id=opening.id,
+                line_no=1,
+                direction="debit",
+                account_id=f"acct-{company_id}-1122",
+                account_code="1122",
+                account_name="应收账款",
+                amount=Decimal("2200.00"),
+                auxiliary={"partner_id": partner.id, "partner_name": customer_name},
+            ),
+            JournalLine(
+                id="op-zg-l2",
+                company_id=company_id,
+                journal_entry_id=opening.id,
+                line_no=2,
+                direction="credit",
+                account_id=f"acct-{company_id}-1002",
+                account_code="1002",
+                account_name="银行存款",
+                amount=Decimal("2200.00"),
+                auxiliary={},
+            ),
+        ])
+        await create_entry(
+            session,
+            {
+                "id": "inv-zg-1260",
+                "source": "invoice_import",
+                "sourceType": "invoice_import",
+                "direction": "income",
+                "amount": "1260.00",
+                "title": f"发票-{customer_name}",
+                "buyerName": customer_name,
+                "category": "主营业务收入",
+                "occurDate": "2026-11-25",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "1260.00"}],
+                    "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "1260.00"}],
+                },
+            },
+            company_id=company_id,
+            user_id="owner-1",
+            request_id="req-inv-zg-1260",
+            confirm=False,
+        )
+        await import_statements_core(
+            session,
+            company_id=company_id,
+            user_id="owner-1",
+            rows=[
+                {
+                    "transaction_date": "2026-11-06",
+                    "description": f"转账收入 | 附言: 商标版权登记费 (对方: {customer_name})",
+                    "amount": "780.00",
+                    "balance": "8529.84",
+                }
+            ],
+            statement_id=f"upload-{company_id}",
+            request_id=f"req-stmt-{company_id}",
+        )
+        stmt_id = str((
+            await session.execute(
+                select(SourceTransaction.external_key).where(
+                    SourceTransaction.company_id == company_id,
+                    SourceTransaction.source_type == "bank",
+                )
+            )
+        ).scalar_one())
+
+    monkeypatch.setattr(
+        llm,
+        "safe_chat_text_json",
+        lambda *args, **kwargs: {
+            "direction": "income",
+            "category": "主营业务收入",
+            "accountCode": "5001",
+            "accountName": "主营业务收入",
+            "title": "商标版权登记收入",
+            "confidence": 0.9,
+            "reason": "商标服务收入",
+        },
+    )
+
+    suggestions = await ai_suggest_matches(company_id, month="2026-11", user_id="owner-1")
+    assert len(suggestions) == 1
+    hit = suggestions[0]
+    assert hit["statementId"] == stmt_id
+    assert hit["type"] == "new"
+    assert hit["rule"] == "customer_receivable"
+    assert hit["requiresReview"] is True
+    assert hit["suggestedEntry"]["category"] == "收回客户欠款"
+    assert hit["suggestedEntry"]["accountCode"] == "1122"
+    assert hit["suggestedEntry"]["counterparty"] == customer_name
+    assert hit["receivableSettlement"]["postedBalance"] == "2200.00"
+    assert hit["receivableSettlement"]["draftInvoiceTotal"] == "1260.00"
+    assert hit["receivableSettlement"]["original"]["category"] == "主营业务收入"
+
+    # 确认按「收回客户欠款」入账：应生成 借 1002 / 贷 1122 且挂上该客户辅助核算
+    ctx = SimpleNamespace(company_id=company_id, user_id="owner-1", role="owner")
+    async with session_scope() as session:
+        resp = await confirm_suggestion(
+            ConfirmSuggestionRequest(
+                statement_id=stmt_id,
+                type="new",
+                new_entry={
+                    "title": hit["suggestedEntry"]["title"],
+                    "category": hit["suggestedEntry"]["category"],
+                    "direction": "income",
+                    "amount": 780.00,
+                    "occurDate": "2026-11-06",
+                    "counterparty": hit["suggestedEntry"]["counterparty"],
+                },
+            ),
+            ctx=ctx,
+            request=None,
+            session=session,
+            idempotency_key="req-confirm-zg-780",
+        )
+    created_entry_id = resp["entryId"]
+    async with session_scope() as session:
+        lines = (
+            await session.execute(
+                select(JournalLine).where(JournalLine.journal_entry_id == created_entry_id)
+            )
+        ).scalars().all()
+        debit = next(l for l in lines if l.direction == "debit")
+        credit = next(l for l in lines if l.direction == "credit")
+        assert debit.account_code == "1002"
+        assert credit.account_code == "1122"
+        assert (credit.auxiliary or {}).get("partner_name") == customer_name
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_skips_cross_company_match_when_invoice_has_advance_offset(monkeypatch):
+    """发票已有同客商足额 2203 预收挂账时，无关客商的同金额流水不得因纯金额巧合抢占配对。"""
+    from datetime import date
+    from db.models import JournalEntry, JournalLine, Partner
+    from db.session import session_scope
+    from services import llm
+    from services.accounting_core_service import create_entry
+    from services.bank_service import _ensure_schema as ensure_bank_schema
+    from services.bank_service import ai_suggest_matches, import_statements_core
+
+    company_id = "c-skip-cross-advance"
+    await _setup_company(company_id)
+    await ensure_bank_schema()
+
+    async with session_scope() as session:
+        partner_zdx = Partner(
+            id="pt-zdx-1",
+            company_id=company_id,
+            code="C-ZDX",
+            name="海南瞻达犀投资有限公司",
+            type="customer",
+            is_active=True,
+        )
+        session.add(partner_zdx)
+        opening = JournalEntry(
+            id="opening-zdx-2026-10",
+            company_id=company_id,
+            entry_type="opening",
+            status="posted",
+            occurred_on=date(2026, 10, 1),
+            period_start=date(2026, 10, 1),
+            summary="期初余额",
+            created_by="owner-1",
+            metadata_json={"source": "opening_balance"},
+        )
+        session.add(opening)
+        await session.flush()
+        session.add_all([
+            JournalLine(
+                id="op-zdx-l1",
+                company_id=company_id,
+                journal_entry_id=opening.id,
+                line_no=1,
+                direction="credit",
+                account_id=f"acct-{company_id}-2203",
+                account_code="2203",
+                account_name="预收账款",
+                amount=Decimal("2000.00"),
+                auxiliary={"partner_id": partner_zdx.id, "partner_name": partner_zdx.name},
+            ),
+            JournalLine(
+                id="op-zdx-l2",
+                company_id=company_id,
+                journal_entry_id=opening.id,
+                line_no=2,
+                direction="debit",
+                account_id=f"acct-{company_id}-1002",
+                account_code="1002",
+                account_name="银行存款",
+                amount=Decimal("2000.00"),
+                auxiliary={},
+            ),
+        ])
+        await create_entry(
+            session,
+            {
+                "id": "inv-zdx-2000",
+                "source": "invoice_import",
+                "sourceType": "invoice_import",
+                "direction": "income",
+                "amount": "2000.00",
+                "title": f"发票-{partner_zdx.name}",
+                "buyerName": partner_zdx.name,
+                "category": "主营业务收入",
+                "occurDate": "2026-11-25",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "2000.00"}],
+                    "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "2000.00"}],
+                },
+            },
+            company_id=company_id,
+            user_id="owner-1",
+            request_id="req-inv-zdx-2000",
+            confirm=False,
+        )
+        await import_statements_core(
+            session,
+            company_id=company_id,
+            user_id="owner-1",
+            rows=[
+                {
+                    "transaction_date": "2026-11-06",
+                    "description": "小额普通 | 附言: 货款 (对方: 海南广联达通科技有限公司)",
+                    "amount": "2000.00",
+                    "balance": "7749.84",
+                }
+            ],
+            statement_id=f"upload-{company_id}",
+            request_id=f"req-stmt-{company_id}",
+        )
+
+    monkeypatch.setattr(
+        llm,
+        "safe_chat_text_json",
+        lambda *args, **kwargs: {
+            "direction": "income",
+            "category": "主营业务收入",
+            "accountCode": "5001",
+            "accountName": "主营业务收入",
+            "title": "货款收入",
+            "confidence": 0.9,
+            "reason": "收款分类",
+        },
+    )
+
+    suggestions = await ai_suggest_matches(company_id, month="2026-11", user_id="owner-1")
+    assert len(suggestions) == 1
+    assert suggestions[0]["type"] == "new"
+    assert suggestions[0].get("matchedEntryId") != "inv-zdx-2000"
+
+
+@pytest.mark.asyncio
+async def test_partner_offset_balance_resolves_partner_id_without_partner_name():
+    """结转分录 auxiliary 仅写 partner_id 而无 partner_name 时，也要能回查客商名识别足额挂账。"""
+    from datetime import date
+    from db.models import JournalEntry, JournalLine, Partner
+    from db.session import session_scope
+    from services.bank_service import _entries_with_partner_offset_balance
+
+    company_id = "c-offset-partner-id-only"
+    await _setup_company(company_id)
+
+    async with session_scope() as session:
+        partner = Partner(
+            id="pt-only-id-1",
+            company_id=company_id,
+            code="C-ONLY-ID",
+            name="海南瞻达犀投资有限公司",
+            type="customer",
+            is_active=True,
+        )
+        session.add(partner)
+        je = JournalEntry(
+            id="reclass-zdx-only-id",
+            company_id=company_id,
+            entry_type="standard",
+            status="posted",
+            occurred_on=date(2026, 11, 30),
+            period_start=date(2026, 11, 1),
+            summary="客商合并结转",
+            created_by="owner-1",
+            metadata_json={"sourceType": "reclassification"},
+        )
+        session.add(je)
+        await session.flush()
+        session.add_all([
+            JournalLine(
+                id="reclass-zdx-l1",
+                company_id=company_id,
+                journal_entry_id=je.id,
+                line_no=1,
+                direction="credit",
+                account_id=f"acct-{company_id}-2203",
+                account_code="2203",
+                account_name="预收账款",
+                amount=Decimal("2000.00"),
+                auxiliary={"partner_id": partner.id},
+            ),
+            JournalLine(
+                id="reclass-zdx-l2",
+                company_id=company_id,
+                journal_entry_id=je.id,
+                line_no=2,
+                direction="debit",
+                account_id=f"acct-{company_id}-1002",
+                account_code="1002",
+                account_name="银行存款",
+                amount=Decimal("2000.00"),
+                auxiliary={},
+            ),
+        ])
+
+    covered = await _entries_with_partner_offset_balance(
+        company_id,
+        [
+            {
+                "id": "inv-zdx-only-id",
+                "source": "invoice_import",
+                "direction": "income",
+                "amount": Decimal("2000.00"),
+                "buyer_name": "海南瞻达犀投资有限公司",
+                "title": "发票-海南瞻达犀投资有限公司",
+            }
+        ],
+    )
+    assert "inv-zdx-only-id" in covered
+
+
+@pytest.mark.asyncio
+async def test_difference_match_enriches_customer_receivable_with_prepaid_offset(monkeypatch):
+    """LLM 返回差额匹配(confidence>=0.5 且金额差>=0.01)时，不得阻断分类与 1122 应收增强。"""
+    from db.models import JournalEntry, JournalLine, Partner
+    from db.session import session_scope
+    from services import llm
+    from services.accounting_core_service import create_entry
+    from services.bank_service import _ensure_schema as ensure_bank_schema
+    from services.bank_service import ai_suggest_matches, import_statements_core
+
+    company_id = "c-diff-receivable-offset"
+    await _setup_company(company_id)
+    await ensure_bank_schema()
+
+    async with session_scope() as session:
+        partner = Partner(
+            id="pt-gldt-test",
+            company_id=company_id,
+            code="C-GLDT",
+            name="海南广联达通科技有限公司",
+            type="customer",
+            is_active=True,
+        )
+        session.add(partner)
+        opening = JournalEntry(
+            id="opening-gldt-2026-10",
+            company_id=company_id,
+            entry_type="opening",
+            status="posted",
+            occurred_on=date(2026, 10, 1),
+            period_start=date(2026, 10, 1),
+            summary="2026 年 10 月期初余额",
+            created_by="owner-1",
+            metadata_json={"source": "opening_balance"},
+        )
+        session.add(opening)
+        await session.flush()
+        session.add_all([
+            JournalLine(
+                id="op-gldt-l1",
+                company_id=company_id,
+                journal_entry_id=opening.id,
+                line_no=1,
+                direction="credit",
+                account_id=f"acct-{company_id}-1122",
+                account_code="1122",
+                account_name="应收账款",
+                amount=Decimal("450.00"),
+                auxiliary={"type": "partner", "partner_id": partner.id, "partner_name": partner.name},
+            ),
+            JournalLine(
+                id="op-gldt-l2",
+                company_id=company_id,
+                journal_entry_id=opening.id,
+                line_no=2,
+                direction="debit",
+                account_id=f"acct-{company_id}-1002",
+                account_code="1002",
+                account_name="银行存款",
+                amount=Decimal("450.00"),
+                auxiliary={},
+            ),
+        ])
+        await create_entry(
+            session,
+            {
+                "id": "inv-gldt-2450",
+                "source": "invoice_import",
+                "sourceType": "invoice_import",
+                "direction": "income",
+                "amount": "2450.00",
+                "title": f"发票-{partner.name}",
+                "buyerName": partner.name,
+                "category": "主营业务收入",
+                "occurDate": "2026-11-25",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "2450.00"}],
+                    "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "2450.00"}],
+                },
+            },
+            company_id=company_id,
+            user_id="owner-1",
+            request_id="req-inv-gldt-2450",
+            confirm=False,
+        )
+        await import_statements_core(
+            session,
+            company_id=company_id,
+            user_id="owner-1",
+            rows=[
+                {
+                    "transaction_date": "2026-11-06",
+                    "description": "小额普通 | 附言: beps.121.001.01 (对方: 海南广联达通科技有限公司)",
+                    "amount": "2000.00",
+                    "balance": "7749.84",
+                }
+            ],
+            statement_id=f"upload-{company_id}",
+            request_id=f"req-stmt-{company_id}",
+        )
+
+    def _fake_llm(system_prompt, user_msg, **kwargs):
+        if "最可能匹配哪条账目记录" in system_prompt:
+            return {
+                "matchedEntryId": "inv-gldt-2450",
+                "confidence": 0.55,
+                "reason": "对方户名一致，但流水 2000.00 低于发票 2450.00",
+            }
+        return {
+            "direction": "income",
+            "category": "主营业务收入",
+            "accountCode": "5001",
+            "accountName": "主营业务收入",
+            "title": "客户收款",
+            "confidence": 0.4,
+            "requiresConfirmation": True,
+            "reason": "普通收款",
+        }
+
+    monkeypatch.setattr(llm, "safe_chat_text_json", _fake_llm)
+
+    suggestions = await ai_suggest_matches(company_id, month="2026-11", user_id="owner-1")
+    assert len(suggestions) == 1
+    sug = suggestions[0]
+    assert sug["type"] == "difference"
+    assert sug["matchedEntryId"] == "inv-gldt-2450"
+    assert Decimal(str(sug["amountDifference"])) == Decimal("450.00")
+    assert sug["suggestedEntry"]["category"] == "收回客户欠款"
+    assert sug["suggestedEntry"]["accountCode"] == "1122"
+    assert sug["receivableSettlement"]["totalReceivable"] == "2000.00"
+    assert sug["confidence"] >= 0.85
+    assert sug["requiresReview"] is True
+    assert "抵扣前期预收 ¥450.00 后净应收 ¥2000.00" in sug["reason"]
+
+
+@pytest.mark.asyncio
+async def test_rule_tier3_difference_match_populates_suggested_entry(monkeypatch):
+    """规则 Tier 3 差额匹配时应补全 suggestedEntry 与 requiresReview，不能返回无分类空壳。"""
+    from db.session import session_scope
+    from services import llm
+    from services.accounting_core_service import create_entry
+    from services.bank_service import _ensure_schema as ensure_bank_schema
+    from services.bank_service import ai_suggest_matches, import_statements_core
+
+    company_id = "c-rule-tier3-diff"
+    await _setup_company(company_id)
+    await ensure_bank_schema()
+
+    async with session_scope() as session:
+        await create_entry(
+            session,
+            {
+                "id": "exp-cloud-1000",
+                "source": "invoice_import",
+                "sourceType": "invoice_import",
+                "direction": "expense",
+                "amount": "1000.00",
+                "title": "腾讯云服务器续费",
+                "merchant": "腾讯云计算（北京）有限责任公司",
+                "category": "信息技术服务费",
+                "occurDate": "2026-11-05",
+                "voucherLines": {
+                    "debit": [{"accountCode": "5602016", "accountName": "管理费用-信息技术服务费", "amount": "1000.00"}],
+                    "credit": [{"accountCode": "1002", "accountName": "银行存款", "amount": "1000.00"}],
+                },
+            },
+            company_id=company_id,
+            user_id="owner-1",
+            request_id="req-exp-cloud-1000",
+            confirm=False,
+        )
+        await import_statements_core(
+            session,
+            company_id=company_id,
+            user_id="owner-1",
+            rows=[
+                {
+                    "transaction_date": "2026-11-10",
+                    "description": "转账支出 | 附言: 腾讯云服务器 (对方: 腾讯云计算（北京）有限责任公司)",
+                    "amount": "-980.00",
+                    "balance": "4020.00",
+                }
+            ],
+            statement_id=f"upload-{company_id}",
+            request_id=f"req-stmt-{company_id}",
+        )
+
+    monkeypatch.setattr(
+        llm,
+        "safe_chat_text_json",
+        lambda *args, **kwargs: {
+            "direction": "expense",
+            "category": "信息技术服务费",
+            "accountCode": "5602016",
+            "accountName": "管理费用-信息技术服务费",
+            "title": "腾讯云服务器费",
+            "confidence": 0.85,
+            "requiresConfirmation": False,
+            "reason": "云服务费支出",
+        },
+    )
+
+    suggestions = await ai_suggest_matches(company_id, month="2026-11", user_id="owner-1")
+    assert len(suggestions) == 1
+    sug = suggestions[0]
+    assert sug["type"] == "difference"
+    assert sug["matchedEntryId"] == "exp-cloud-1000"
+    assert Decimal(str(sug["amountDifference"])) == Decimal("20.00")
+    assert sug["suggestedEntry"]["category"] == "信息技术服务费"
+    assert sug["requiresReview"] is True

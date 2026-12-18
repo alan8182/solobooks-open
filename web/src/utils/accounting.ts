@@ -79,6 +79,7 @@ export const CHART_OF_ACCOUNTS: Record<string, string> = {
   '5301004': '营业外收入-盘盈收益',
   '5401001': '主营业务成本-人力',
   '5401002': '主营业务成本-生产',
+  '5401003': '主营业务成本-服务交付',
   '5403': '税金及附加',
   '4301': '研发支出-费用化支出',
   '5601': '销售费用',
@@ -135,6 +136,8 @@ const CATEGORY_DEBIT_MAP: Record<string, { code: string; name: string }> = {
   '原材料采购': { code: '1403', name: '原材料' },
   '商品采购': { code: '1405', name: '库存商品' },
   '生产成本': { code: '5401002', name: '主营业务成本-生产' },
+  '主营业务成本': { code: '5401003', name: '主营业务成本-服务交付' },
+  '服务外包成本': { code: '5401003', name: '主营业务成本-服务交付' },
   '差旅费': { code: '5602006', name: '管理费用-差旅费' },
   '办公': { code: '5602004', name: '管理费用-办公费' },
   '办公费': { code: '5602004', name: '管理费用-办公费' },
@@ -212,6 +215,7 @@ const CATEGORY_DEBIT_MAP: Record<string, { code: string; name: string }> = {
   '其他应收款': { code: '122103', name: '其他应收款-员工往来' },
   '其他应付款': { code: '2241', name: '其他应付款' },
   '往来款': { code: '122199', name: '其他应收款-待收款项' },
+  '收回客户欠款': { code: '1122', name: '应收账款' },
 }
 
 export interface AccountMappingItem {

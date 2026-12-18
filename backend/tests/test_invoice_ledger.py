@@ -1502,3 +1502,107 @@ async def test_import_red_invoice_persists_structured_offset_metadata():
         meta = entry.metadata_json or {}
         assert meta.get("isRedInvoice") is True
         assert meta.get("redOffsetInvoiceNumber") == "26462000000764570551"
+
+
+@pytest.mark.asyncio
+async def test_closed_period_invoice_parse_and_import_auto_backfills_and_blocks_cross_year(monkeypatch):
+    """同年度已关账发票在 parse 标注提示并由 import 自动补记到开放期，跨年发票保持拦截。"""
+    from datetime import date
+    from sqlalchemy import select
+    from db.models import AccountingPeriod, JournalEntry, PeriodBackfill
+    from db.session import session_scope
+    from services.invoice_service import parse_invoice_rows
+
+    company_id = "c-inv-closed-backfill"
+    await _setup_company(company_id)
+    monkeypatch.setattr("services.period_resolution_service._current_month", lambda: date(2026, 12, 1))
+
+    async with session_scope() as session:
+        session.add(AccountingPeriod(company_id=company_id, period_start=date(2026, 9, 1), status="closed"))
+        session.add(AccountingPeriod(company_id=company_id, period_start=date(2026, 10, 1), status="closed"))
+        session.add(AccountingPeriod(company_id=company_id, period_start=date(2025, 12, 1), status="closed"))
+
+    rows = [
+        {
+            "invoice_number": "INV-CLOSED-EXP-01",
+            "invoice_date": "2026-10-16",
+            "total_amount": "810.00",
+            "tax_amount": "0",
+            "seller_name": "杭州乙供应商",
+            "buyer_name": "默认账本",
+            "direction": "expense",
+            "item_name": "办公用品",
+            "category": "办公费",
+        },
+        {
+            "invoice_number": "INV-CLOSED-INC-01",
+            "invoice_date": "2026-09-20",
+            "total_amount": "1010.00",
+            "tax_amount": "10.00",
+            "tax_rate": "1%",
+            "seller_name": "默认账本",
+            "buyer_name": "三亚甲客户",
+            "direction": "income",
+            "item_name": "咨询服务",
+            "category": "主营业务收入",
+        },
+        {
+            "invoice_number": "INV-CROSS-YEAR-01",
+            "invoice_date": "2025-12-18",
+            "total_amount": "500.00",
+            "tax_amount": "0",
+            "seller_name": "去年供应商",
+            "buyer_name": "默认账本",
+            "direction": "expense",
+            "item_name": "办公用品",
+            "category": "办公费",
+        },
+    ]
+
+    parsed = await parse_invoice_rows(rows, company_id=company_id)
+    assert parsed["closed_period_count"] == 2
+    assert parsed["closed_period_income_count"] == 1
+    assert parsed["closed_period_cross_quarter_income_count"] == 1
+    assert parsed["closed_period_blocked_count"] == 1
+    assert parsed["closed_period_from_months"] == ["2026-09", "2026-10"]
+    assert parsed["closed_period_to_months"] == ["2026-11"]
+    assert "销项发票" in parsed["closed_period_hint"]
+
+    by_no = {r["invoice_number"]: r for r in parsed["valid"]}
+    assert by_no["INV-CLOSED-EXP-01"]["is_closed_period"] is True
+    assert by_no["INV-CLOSED-EXP-01"]["backfill_target_period"] == "2026-11"
+    assert by_no["INV-CLOSED-EXP-01"]["closed_period_blocked"] is False
+    assert by_no["INV-CLOSED-INC-01"]["backfill_cross_quarter"] is True
+    assert by_no["INV-CROSS-YEAR-01"]["closed_period_blocked"] is True
+    assert by_no["INV-CROSS-YEAR-01"]["backfill_cross_year"] is True
+
+    imported = await import_invoices(company_id, "owner-1", rows, classify=False)
+    assert imported["imported"] == 2
+    assert imported["closed_period_backfilled"] == 2
+    assert imported["closed_period_income_backfilled"] == 1
+    assert imported["closed_period_cross_quarter_income"] == 1
+    assert imported["closed_period_from_months"] == ["2026-09", "2026-10"]
+    assert imported["closed_period_to_months"] == ["2026-11"]
+
+    entry_by_title = {e["title"]: e for e in imported["entries"]}
+    cross_year_res = entry_by_title["发票-去年供应商"]
+    assert cross_year_res["success"] is False
+    assert cross_year_res["errorCode"] == "BACKFILL_CROSS_YEAR"
+
+    async with session_scope() as session:
+        entries = (
+            await session.execute(
+                select(JournalEntry).where(JournalEntry.company_id == company_id)
+            )
+        ).scalars().all()
+        assert len(entries) == 2
+        assert all(e.period_start == date(2026, 11, 1) for e in entries)
+        assert {e.occurred_on for e in entries} == {date(2026, 10, 16), date(2026, 9, 20)}
+
+        ledgers = (
+            await session.execute(
+                select(PeriodBackfill).where(PeriodBackfill.company_id == company_id)
+            )
+        ).scalars().all()
+        assert len(ledgers) == 2
+        assert all(row.posting_period == date(2026, 11, 1) and row.status == "active" for row in ledgers)

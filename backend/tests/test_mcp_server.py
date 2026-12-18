@@ -187,22 +187,24 @@ class TestPatTokenService:
 
 class TestMcpToolRegistration:
     async def test_open_tools_registered(self):
-        """MCP 暴露 24 个只读工具与 8 个草稿/对账闭环工具，但不暴露锁账工具。"""
+        """MCP 暴露 25 个只读工具与 9 个草稿/对账闭环工具，但不暴露锁账工具。"""
         from agent.mcp_server import MCP_READ_TOOLS, MCP_WRITE_TOOLS, mcp
 
         tools = await mcp.list_tools()
         names = {t.name for t in tools}
         assert names == MCP_READ_TOOLS | MCP_WRITE_TOOLS
-        assert len(names) == 32
+        assert len(names) == 34
         assert "get_advance_balances" in names
         assert "list_intangible_assets" in names
         assert "list_private_expenses" in names
         assert "record_private_expense" in names
         assert "propose_statement_vouchers" in names
+        assert "inspect_reconciliation_exceptions" in names
         assert {
             "propose_match",
             "propose_accrual",
             "propose_asset_closure",
+            "propose_closing_bundle",
         } <= names
         assert "close_period" not in names
 

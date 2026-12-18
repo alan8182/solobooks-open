@@ -5,7 +5,7 @@ import { accountingErrorText } from '@/utils/errors'
 import { reportErrorToast } from '@/utils/errorPresenter'
 import { useRouter } from 'vue-router'
 import {
-  NAlert, NCard, NButton, NTag, NSpace, useMessage, NSpin,
+  NAlert, NCard, NButton, NTag, NSpace, NDropdown, useMessage, NSpin,
   NInput, NInputNumber, NModal, NDataTable, NSelect, NDatePicker, NSwitch, useDialog,
   NCollapse, NCollapseItem,
 } from 'naive-ui'
@@ -310,6 +310,7 @@ const unpostedNetAmount = computed(() => partitionedEffectIssues.value.unpostedN
 const mismatchNetAmount = computed(() => partitionedEffectIssues.value.mismatchNetAmount)
 const unpostedExpanded = ref(false)
 const mismatchesExpanded = ref(false)
+const showBalanceFormula = ref(false)
 const visibleBankEffectMismatches = computed(() =>
   mismatchesExpanded.value
     ? bankEffectMismatches.value
@@ -458,8 +459,51 @@ function cashCardIcon(kind: CashAccountItem['kind']) {
 }
 
 function handleCashCardClick(acct: CashAccountItem) {
-  if (acct.kind !== 'bank') return
+  if (acct.kind !== 'bank' || !isMultiAccount.value) return
   selectedAccountFilter.value = selectedAccountFilter.value === acct.id ? 'all' : acct.id
+}
+
+const moreActionOptions = computed(() => {
+  const options = [
+    {
+      label: activeBankAccounts.value.length >= 2
+        ? `银行账户 (${activeBankAccounts.value.length})`
+        : '银行账户',
+      key: 'bank-accounts',
+    },
+    { label: '分类规则', key: 'category-rules' },
+    {
+      label: cashSummary.value?.alipayConfigured ? '校准企业支付宝' : '对账企业支付宝',
+      key: 'alipay-snapshot',
+    },
+  ]
+  if (cashSummary.value?.wechatConfigured) {
+    options.push({ label: '校准微信商户号', key: 'wechat-snapshot' })
+  }
+  options.push({ label: '导入平台账单', key: 'import-platform' })
+  return options
+})
+
+function handleMoreAction(key: string) {
+  if (key === 'bank-accounts') {
+    showBankAccounts.value = true
+    return
+  }
+  if (key === 'category-rules') {
+    showCategoryRules.value = true
+    return
+  }
+  if (key === 'alipay-snapshot') {
+    openPlatformSnapshotModal('alipay')
+    return
+  }
+  if (key === 'wechat-snapshot') {
+    openPlatformSnapshotModal('wechat')
+    return
+  }
+  if (key === 'import-platform') {
+    router.push('/closing-wizard')
+  }
 }
 
 function openPlatformSnapshotModal(platform: 'alipay' | 'wechat') {
@@ -885,6 +929,7 @@ async function loadDiff() {
   loading.value = true
   unpostedExpanded.value = false
   mismatchesExpanded.value = false
+  showBalanceFormula.value = false
   try {
     const [diffRes] = await Promise.all([
       apiClient.get('/api/bank/difference', {
@@ -1011,7 +1056,7 @@ async function confirmSuggestion(
   try {
     if (payroll?.mode === 'salary_sheet') {
       const res: any = payroll.kind === 'salary'
-        ? await applySalaryPayment(payroll.month, suggestion.statementId)
+        ? await applySalaryPayment(payroll.month, suggestion.statementId, payroll.recordId, payroll.statementIds)
         : await applyPayrollLiability(payroll.month, payroll.kind, suggestion.statementId)
       message.success(res?.linked ? `${payroll.month} ${payroll.label || '工资'}已核销` : `${payroll.label || '工资'}已确认，请检查流水关联`)
       aiSuggestions.value = aiSuggestions.value.filter(s => s.statementId !== suggestion.statementId)
@@ -1021,7 +1066,7 @@ async function confirmSuggestion(
 
     const payload: any = {
       statement_id: suggestion.statementId,
-      type: suggestion.type,
+      type: suggestion.type === 'match' ? 'match' : 'new',
     }
     if (suggestion.type === 'match') {
       payload.matched_entry_id = suggestion.matchedEntryId
@@ -1265,26 +1310,30 @@ usePageRefresh(loadStatements)
     <BossTrackNav />
     <div class="page-header">
       <div class="header-left">
-        <div class="title-section">
-          <h2>{{ viewStore.isBoss ? '公户流水与对账' : '银行对账' }}</h2>
-          <p class="subtitle">{{ viewStore.isBoss ? '告别传统代账“只抄发票不对流水”。把每一笔公户流水 100% 勾稽配平，你的报表才具备真实的授信与尽调含金量' : '核对银行流水并 100% 匹配系统记账凭证，确保账实相符、随时经得起审计与尽调核查' }}</p>
+        <div class="bank-header-title-row">
+          <h2>{{ viewStore.isBoss ? '公户流水' : '银行对账' }}</h2>
+          <NSelect
+            v-model:value="month"
+            :options="monthOptions"
+            size="small"
+            class="month-select"
+            aria-label="核对月份"
+            @update:value="loadDiff"
+          />
         </div>
       </div>
       <div class="header-right">
-        <NSpace>
-          <NButton size="small" @click="showBankAccounts = true">
-            银行账户<template v-if="activeBankAccounts.length >= 2"> ({{ activeBankAccounts.length }})</template>
-          </NButton>
-          <NButton
-            v-if="!cashSummary?.alipayConfigured"
-            size="small"
-            @click="openPlatformSnapshotModal('alipay')"
-          >
-            对账企业支付宝
-          </NButton>
-          <NButton size="small" @click="showCategoryRules = true">分类规则</NButton>
+        <NSpace :size="8">
           <NButton size="small" :loading="matching" @click="handleMatch">智能对账</NButton>
-          <NButton size="small" @click="openExcelImport">导入文件</NButton>
+          <NButton size="small" type="primary" @click="openExcelImport">导入文件</NButton>
+          <NDropdown
+            trigger="click"
+            placement="bottom-end"
+            :options="moreActionOptions"
+            @select="handleMoreAction"
+          >
+            <NButton size="small" secondary aria-label="更多设置">设置</NButton>
+          </NDropdown>
         </NSpace>
       </div>
     </div>
@@ -1342,246 +1391,220 @@ usePageRefresh(loadStatements)
     </NAlert>
 
     <NSpin :show="loading">
-      <section
-        v-if="shouldShowCashSummary && cashSummary"
-        class="cash-accounts-overview mb-4"
-        aria-labelledby="cash-accounts-overview-title"
-      >
-        <div class="cash-overview-header">
-          <div>
-            <h3 id="cash-accounts-overview-title">资金账户总览（{{ cashSummary.month }}）</h3>
-            <p>逐户核对银行卡与企业支付宝/微信商户号账实余额，银行卡点击可筛选下方流水</p>
-          </div>
-          <div class="cash-overview-actions">
-            <NButton size="tiny" secondary @click="openPlatformSnapshotModal('alipay')">
-              校准企业支付宝
-            </NButton>
-            <NButton
-              v-if="cashSummary.wechatConfigured"
-              size="tiny"
-              secondary
-              @click="openPlatformSnapshotModal('wechat')"
+      <section class="fund-recon-panel mb-4" aria-label="资金账户与余额核对">
+        <template v-if="shouldShowCashSummary && cashSummary">
+          <div class="fund-strip-meta">
+            <span class="fund-strip-total">
+              货币资金合计 <strong>{{ formatMoney(cashSummary.totalBookBalance) }}</strong>
+            </span>
+            <div
+              v-if="Math.abs(cashSummary.unassignedBankBookBalance) > 0.01 || Math.abs(cashSummary.inTransitBalance) > 0.01"
+              class="cash-overview-notices"
             >
-              校准微信商户号
-            </NButton>
-            <NButton size="tiny" quaternary @click="router.push('/closing-wizard')">
-              导入平台账单
-            </NButton>
-          </div>
-        </div>
-
-        <div class="cash-accounts-grid">
-          <div
-            v-for="acct in cashSummary.accounts"
-            :key="acct.id"
-            class="cash-account-card"
-            :class="{
-              'is-clickable': acct.kind === 'bank',
-              'is-selected': acct.kind === 'bank' && selectedAccountFilter === acct.id,
-              'is-diff': getCashAccountStatus(acct).status === 'diff',
-            }"
-            @click="handleCashCardClick(acct)"
-          >
-            <div class="cash-card-top">
-              <div class="cash-card-title">
-                <i :class="cashCardIcon(acct.kind)" aria-hidden="true" />
-                <div class="cash-card-name-wrap">
-                  <strong>{{ acct.name }}</strong>
-                  <span class="cash-card-sub">{{ acct.subLabel }}</span>
-                </div>
-              </div>
-              <NTag size="small" :bordered="false" :type="getCashAccountStatus(acct).tagType">
-                {{ getCashAccountStatus(acct).label }}
+              <NTag
+                v-if="Math.abs(cashSummary.unassignedBankBookBalance) > 0.01"
+                size="small"
+                :bordered="false"
+                type="warning"
+              >
+                历史未指定银行账户 {{ formatMoney(cashSummary.unassignedBankBookBalance) }}
+              </NTag>
+              <NTag
+                v-if="Math.abs(cashSummary.inTransitBalance) > 0.01"
+                size="small"
+                :bordered="false"
+                type="warning"
+              >
+                跨行互转在途（1012003）{{ formatMoney(cashSummary.inTransitBalance) }}
               </NTag>
             </div>
-
-            <div class="cash-card-metrics">
-              <div class="cash-metric">
-                <span>账面余额</span>
-                <strong>{{ formatMoney(acct.bookBalance) }}</strong>
-              </div>
-              <div v-if="acct.kind !== 'cash'" class="cash-metric">
-                <span>{{ acct.kind === 'bank' ? '流水余额' : '实有余额' }}</span>
-                <strong>
-                  {{ acct.actualBalance !== null ? formatMoney(acct.actualBalance) : '—' }}
-                </strong>
-              </div>
-              <div
-                v-if="acct.kind !== 'cash' && acct.difference !== null"
-                class="cash-metric"
-              >
-                <span>账实差额</span>
-                <strong :class="Math.abs(acct.difference) > 0.01 ? 'text-diff' : ''">
-                  {{ formatMoney(acct.difference) }}
-                </strong>
-              </div>
-            </div>
-
-            <div v-if="acct.kind === 'alipay' || acct.kind === 'wechat'" class="cash-card-actions">
-              <NButton
-                size="tiny"
-                text
-                type="primary"
-                @click.stop="openPlatformSnapshotModal(acct.kind)"
-              >
-                校准实有余额
-              </NButton>
-              <NButton
-                size="tiny"
-                text
-                @click.stop="router.push({ path: '/reports/sub-ledger', query: { account: acct.accountCode } })"
-              >
-                查看明细账
-              </NButton>
-            </div>
-          </div>
-        </div>
-
-        <div class="cash-overview-footer">
-          <span>
-            全口径账面合计（含未指定/在途）= 货币资金
-            <strong>{{ formatMoney(cashSummary.totalBookBalance) }}</strong>
-          </span>
-          <div class="cash-overview-notices">
-            <NTag
-              v-if="Math.abs(cashSummary.unassignedBankBookBalance) > 0.01"
-              size="small"
-              :bordered="false"
-              type="warning"
-            >
-              历史未指定银行账户 {{ formatMoney(cashSummary.unassignedBankBookBalance) }}
-            </NTag>
-            <NTag
-              v-if="Math.abs(cashSummary.inTransitBalance) > 0.01"
-              size="small"
-              :bordered="false"
-              type="warning"
-            >
-              跨行互转在途（1012003）{{ formatMoney(cashSummary.inTransitBalance) }}
-            </NTag>
-          </div>
-        </div>
-      </section>
-
-      <section class="reconciliation-summary mb-4" aria-labelledby="reconciliation-title">
-        <div class="reconciliation-heading">
-          <div>
-            <h3 id="reconciliation-title">余额核对</h3>
-            <p>核对银行流水连续性，并与账本中的银行存款余额比较</p>
-          </div>
-          <NSelect
-            v-model:value="month"
-            :options="monthOptions"
-            size="small"
-            class="month-select"
-            aria-label="核对月份"
-            @update:value="loadDiff"
-          />
-        </div>
-
-        <template v-if="balanceSummary?.has_data">
-          <div class="balance-equation">
-            <div class="balance-term">
-              <span>期初余额</span>
-              <strong>{{ formatMoney(balanceSummary.opening_balance) }}</strong>
-            </div>
-            <span class="operator">+</span>
-            <div class="balance-term income-term">
-              <span>本期收入</span>
-              <strong>{{ formatMoney(balanceSummary.income_total) }}</strong>
-            </div>
-            <span class="operator">−</span>
-            <div class="balance-term expense-term">
-              <span>本期支出</span>
-              <strong>{{ formatMoney(balanceSummary.expense_total) }}</strong>
-            </div>
-            <span class="operator">=</span>
-            <div class="balance-term closing-term">
-              <span>计算期末余额</span>
-              <strong>{{ formatMoney(balanceSummary.calculated_closing_balance) }}</strong>
-            </div>
           </div>
 
-          <div class="reconciliation-result">
+          <div class="fund-accounts-strip">
             <div
-              class="result-status"
-              :class="balanceSummary.fully_reconciled ? 'is-complete' : 'needs-attention'"
+              v-for="acct in cashSummary.accounts"
+              :key="acct.id"
+              class="fund-account-item"
+              :class="{
+                'is-clickable': acct.kind === 'bank' && isMultiAccount,
+                'is-selected': acct.kind === 'bank' && isMultiAccount && selectedAccountFilter === acct.id,
+                'is-diff': getCashAccountStatus(acct).status === 'diff',
+              }"
+              @click="handleCashCardClick(acct)"
             >
-              <i :class="balanceSummary.fully_reconciled ? 'ri-checkbox-circle-line' : 'ri-information-line'" />
-              <span>{{ reconciliationStatusText }}</span>
-            </div>
-            <div class="result-details">
-              <span>银行期末余额 {{ formatMoney(balanceSummary.bank_closing_balance) }}</span>
-              <span>流水连续差额 {{ formatMoney(balanceSummary.flow_difference) }}</span>
-              <span>账本银行存款 {{ formatMoney(balanceSummary.book_bank_balance) }}</span>
-              <span>账银差额 {{ formatMoney(balanceSummary.book_difference) }}</span>
-            </div>
-            <NButton
-              size="small"
-              :type="unmatchedCount > 0 ? 'warning' : 'default'"
-              secondary
-              @click="showUnmatched = !showUnmatched"
-            >
-              {{ showUnmatched ? '收起未匹配项' : `查看未匹配项 (${unmatchedCount})` }}
-            </NButton>
-          </div>
-
-          <div
-            v-if="balanceSummary.is_multi_account && Array.isArray(balanceSummary.accounts) && balanceSummary.accounts.length > 0"
-            class="account-recon-list"
-          >
-            <div
-              v-for="acct in balanceSummary.accounts"
-              :key="acct.account_id"
-              class="account-recon-row"
-              :class="{ 'is-broken': !acct.flow_balanced }"
-            >
-              <div class="account-recon-name">
-                <strong>{{ acct.account_name }}</strong>
-                <span v-if="acct.account_no_last4" class="account-recon-last4">尾号 {{ acct.account_no_last4 }}</span>
-                <span v-if="balanceSourceLabel(acct.balance_source)" class="account-recon-dormant">
-                  {{ balanceSourceLabel(acct.balance_source) }}
+              <div class="fund-account-head">
+                <span class="fund-account-name">
+                  <i :class="cashCardIcon(acct.kind)" aria-hidden="true" />
+                  <strong>{{ acct.name }}</strong>
                 </span>
-              </div>
-              <div class="account-recon-metrics">
-                <span>期初 {{ formatMoney(acct.opening_balance) }}</span>
-                <span>收入 {{ formatMoney(acct.income_total) }}</span>
-                <span>支出 {{ formatMoney(acct.expense_total) }}</span>
-                <span>流水期末 <strong>{{ formatMoney(acct.bank_closing_balance) }}</strong></span>
-                <template v-if="acct.book_bank_balance !== undefined && acct.book_bank_balance !== null">
-                  <span>账面 {{ formatMoney(acct.book_bank_balance) }}</span>
-                  <NTag
-                    size="small"
-                    :bordered="false"
-                    :type="Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? 'success' : 'warning'"
-                  >
-                    {{ Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? '账银一致' : `账银差 ${formatMoney(acct.book_difference)}` }}
-                  </NTag>
-                </template>
-                <NTag
-                  size="small"
-                  :bordered="false"
-                  :type="acct.flow_balanced ? 'success' : 'error'"
-                >
-                  {{ acct.flow_balanced ? '连续正常' : `断链差 ${formatMoney(acct.flow_difference)}` }}
+                <NTag size="small" :bordered="false" :type="getCashAccountStatus(acct).tagType">
+                  {{ getCashAccountStatus(acct).label }}
                 </NTag>
+              </div>
+
+              <div class="fund-account-metrics">
+                <span>账面 <strong>{{ formatMoney(acct.bookBalance) }}</strong></span>
+                <span v-if="acct.kind === 'bank'">
+                  流水 <strong>{{ acct.actualBalance !== null ? formatMoney(acct.actualBalance) : '—' }}</strong>
+                </span>
+                <span v-else-if="acct.kind === 'alipay' || acct.kind === 'wechat'">
+                  实有 <strong>{{ acct.actualBalance !== null ? formatMoney(acct.actualBalance) : '—' }}</strong>
+                </span>
+                <span v-if="acct.kind === 'alipay' || acct.kind === 'wechat'" class="fund-account-inline-actions">
+                  <NButton
+                    size="tiny"
+                    text
+                    type="primary"
+                    @click.stop="openPlatformSnapshotModal(acct.kind)"
+                  >
+                    校准
+                  </NButton>
+                  <NButton
+                    size="tiny"
+                    text
+                    @click.stop="router.push({ path: '/reports/sub-ledger', query: { account: acct.accountCode } })"
+                  >
+                    明细
+                  </NButton>
+                </span>
               </div>
             </div>
           </div>
         </template>
-        <SoloEmpty
-          v-else
-          title="这个月还没有银行流水"
-          description="上传网银导出的 CSV 或 Excel，系统会自动配对已记账的收支。"
-          icon="ri-bank-line"
-        >
-          <template #action>
-            <div class="empty-actions">
-              <NButton type="primary" size="small" @click="openExcelImport">导入文件</NButton>
-              <GuideTrigger guide="bank-statement" label="不知道去哪下载？" />
+
+        <template v-if="balanceSummary?.has_data">
+          <div class="recon-bar" :class="{ 'has-strip': shouldShowCashSummary && cashSummary }">
+            <div class="recon-bar-main">
+              <div
+                class="result-status"
+                :class="balanceSummary.fully_reconciled ? 'is-complete' : 'needs-attention'"
+              >
+                <i :class="balanceSummary.fully_reconciled ? 'ri-checkbox-circle-line' : 'ri-information-line'" />
+                <span>{{ reconciliationStatusText }}</span>
+              </div>
+              <div class="recon-bar-metrics">
+                <span>流水期末 {{ formatMoney(balanceSummary.bank_closing_balance) }}</span>
+                <span>账本 {{ formatMoney(balanceSummary.book_bank_balance) }}</span>
+                <span
+                  v-if="Math.abs(Number(balanceSummary.book_difference || 0)) > 0.01"
+                  class="recon-diff-text"
+                >
+                  账银差 {{ formatMoney(balanceSummary.book_difference) }}
+                </span>
+                <span v-if="!balanceSummary.flow_balanced" class="recon-diff-text">
+                  断链差 {{ formatMoney(balanceSummary.flow_difference) }}
+                </span>
+              </div>
             </div>
-          </template>
-        </SoloEmpty>
+            <div class="recon-bar-actions">
+              <NButton
+                size="tiny"
+                :type="unmatchedCount > 0 ? 'warning' : 'default'"
+                secondary
+                @click="showUnmatched = !showUnmatched"
+              >
+                {{ showUnmatched ? '收起未匹配' : `未匹配 (${unmatchedCount})` }}
+              </NButton>
+              <NButton
+                size="tiny"
+                quaternary
+                @click="showBalanceFormula = !showBalanceFormula"
+              >
+                {{ showBalanceFormula ? '收起核对公式' : '核对公式' }}
+              </NButton>
+            </div>
+          </div>
+
+          <div v-if="showBalanceFormula" class="recon-formula-drawer">
+            <div class="balance-equation">
+              <div class="balance-term">
+                <span>期初余额</span>
+                <strong>{{ formatMoney(balanceSummary.opening_balance) }}</strong>
+              </div>
+              <span class="operator">+</span>
+              <div class="balance-term income-term">
+                <span>本期收入</span>
+                <strong>{{ formatMoney(balanceSummary.income_total) }}</strong>
+              </div>
+              <span class="operator">−</span>
+              <div class="balance-term expense-term">
+                <span>本期支出</span>
+                <strong>{{ formatMoney(balanceSummary.expense_total) }}</strong>
+              </div>
+              <span class="operator">=</span>
+              <div class="balance-term closing-term">
+                <span>计算期末余额</span>
+                <strong>{{ formatMoney(balanceSummary.calculated_closing_balance) }}</strong>
+              </div>
+            </div>
+
+            <div
+              v-if="balanceSummary.is_multi_account && Array.isArray(balanceSummary.accounts) && balanceSummary.accounts.length > 0"
+              class="account-recon-list"
+            >
+              <div
+                v-for="acct in balanceSummary.accounts"
+                :key="acct.account_id"
+                class="account-recon-row"
+                :class="{ 'is-broken': !acct.flow_balanced }"
+              >
+                <div class="account-recon-name">
+                  <strong>{{ acct.account_name }}</strong>
+                  <span v-if="acct.account_no_last4" class="account-recon-last4">尾号 {{ acct.account_no_last4 }}</span>
+                  <span v-if="balanceSourceLabel(acct.balance_source)" class="account-recon-dormant">
+                    {{ balanceSourceLabel(acct.balance_source) }}
+                  </span>
+                </div>
+                <div class="account-recon-metrics">
+                  <span>期初 {{ formatMoney(acct.opening_balance) }}</span>
+                  <span>收入 {{ formatMoney(acct.income_total) }}</span>
+                  <span>支出 {{ formatMoney(acct.expense_total) }}</span>
+                  <span>流水期末 <strong>{{ formatMoney(acct.bank_closing_balance) }}</strong></span>
+                  <template v-if="acct.book_bank_balance !== undefined && acct.book_bank_balance !== null">
+                    <span>账面 {{ formatMoney(acct.book_bank_balance) }}</span>
+                    <NTag
+                      size="small"
+                      :bordered="false"
+                      :type="Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? 'success' : 'warning'"
+                    >
+                      {{ Math.abs(Number(acct.book_difference || 0)) <= 0.01 ? '账银一致' : `账银差 ${formatMoney(acct.book_difference)}` }}
+                    </NTag>
+                  </template>
+                  <NTag
+                    size="small"
+                    :bordered="false"
+                    :type="acct.flow_balanced ? 'success' : 'error'"
+                  >
+                    {{ acct.flow_balanced ? '连续正常' : `断链差 ${formatMoney(acct.flow_difference)}` }}
+                  </NTag>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+        <div v-else-if="shouldShowCashSummary && cashSummary" class="recon-bar has-strip">
+          <div class="recon-bar-main">
+            <span class="recon-empty-hint">本月还没有银行流水，上传网银 CSV/Excel 即可自动配对。</span>
+          </div>
+          <div class="recon-bar-actions">
+            <NButton type="primary" size="tiny" @click="openExcelImport">导入文件</NButton>
+            <GuideTrigger guide="bank-statement" label="下载指引" />
+          </div>
+        </div>
+        <div v-else class="recon-empty-standalone">
+          <SoloEmpty
+            title="这个月还没有银行流水"
+            description="上传网银导出的 CSV 或 Excel，系统会自动配对已记账的收支。"
+            icon="ri-bank-line"
+          >
+            <template #action>
+              <div class="empty-actions">
+                <NButton type="primary" size="small" @click="openExcelImport">导入文件</NButton>
+                <GuideTrigger guide="bank-statement" label="不知道去哪下载？" />
+              </div>
+            </template>
+          </SoloEmpty>
+        </div>
       </section>
 
       <!-- 已匹配但凭证尚在草稿/待复核的流水：默认收起为轻量单行提醒 -->
@@ -1875,7 +1898,7 @@ usePageRefresh(loadStatements)
                 <span class="entry-cat">{{ s.matchedEntry.category }}</span>
                 <span class="entry-amount">¥{{ s.matchedEntry.amount?.toFixed(2) }}</span>
               </div>
-              <div v-else-if="s.type === 'new' && s.suggestedEntry" class="new-entry">
+              <div v-else-if="s.suggestedEntry" class="new-entry">
                 <span class="entry-title">{{ s.suggestedEntry.title }}</span>
                 <span class="entry-cat">{{ s.suggestedEntry.category }} · {{ s.suggestedEntry.accountName }}</span>
               </div>
@@ -2377,69 +2400,186 @@ usePageRefresh(loadStatements)
 .page-header {
   margin-bottom: 16px;
 }
-.header-row {
+.bank-header-title-row {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  margin-top: 8px;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-.header-row h2 {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
+.month-select {
+  width: 120px;
+  flex: 0 0 auto;
 }
 .mb-4 { margin-bottom: 16px; }
 .table-card {
   border-radius: var(--solo-radius-lg);
 }
-.reconciliation-summary {
-  padding: 18px 20px;
+.fund-recon-panel {
   border: 1px solid var(--solo-border);
   border-radius: var(--solo-radius-lg);
   background: var(--solo-bg-card);
+  overflow: hidden;
 }
-.reconciliation-heading,
-.reconciliation-result {
+.fund-strip-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: var(--solo-bg-soft);
 }
-.reconciliation-heading h3 {
-  margin: 0;
+.fund-strip-total {
+  color: var(--solo-text-secondary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.fund-strip-total strong {
   color: var(--solo-text-primary);
-  font-size: 16px;
+  font-size: 13.5px;
   font-weight: 650;
 }
-.reconciliation-heading p {
-  margin: 3px 0 0;
+.fund-accounts-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  border-top: 1px solid var(--solo-border-light);
+}
+.fund-account-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 16px;
+  border-right: 1px solid var(--solo-border-light);
+  border-bottom: 1px solid var(--solo-border-light);
+  transition: background-color 0.16s ease;
+}
+.fund-account-item:last-child {
+  border-right: 0;
+}
+.fund-account-item.is-clickable {
+  cursor: pointer;
+}
+.fund-account-item.is-clickable:hover,
+.fund-account-item.is-selected {
+  background: var(--solo-bg-blue-soft);
+}
+.fund-account-item.is-diff {
+  background: var(--solo-warning-bg);
+}
+.fund-account-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fund-account-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--solo-text-primary);
+  font-size: 13.5px;
+}
+.fund-account-name i {
+  color: var(--solo-primary);
+  font-size: 15px;
+  flex-shrink: 0;
+}
+.fund-account-name strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fund-account-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
   color: var(--solo-text-secondary);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-.month-select {
-  width: 124px;
-  flex: 0 0 auto;
+.fund-account-metrics strong {
+  color: var(--solo-text-primary);
+  font-weight: 600;
+}
+.fund-account-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.recon-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+}
+.recon-bar.has-strip {
+  border-top: 1px solid var(--solo-border-light);
+  margin-top: -1px;
+}
+.recon-bar-main {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-width: 0;
+}
+.recon-bar-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  color: var(--solo-text-secondary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.recon-diff-text {
+  color: var(--solo-expense);
+  font-weight: 600;
+}
+.recon-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.recon-formula-drawer {
+  padding: 14px 16px 16px;
+  border-top: 1px dashed var(--solo-border-light);
+  background: var(--solo-bg-soft);
+}
+.recon-empty-hint {
+  color: var(--solo-text-secondary);
+  font-size: 12.5px;
+}
+.recon-empty-standalone {
+  padding: 16px;
 }
 .balance-equation {
   display: grid;
   grid-template-columns: 1fr auto 1fr auto 1fr auto 1.15fr;
   align-items: end;
   gap: 12px;
-  margin: 20px 0 16px;
 }
 .balance-term {
   min-width: 0;
 }
 .balance-term span {
   display: block;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
   color: var(--solo-text-muted);
   font-size: 12px;
 }
 .balance-term strong {
   display: block;
   color: var(--solo-text-primary);
-  font-size: 18px;
+  font-size: 17px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -2454,10 +2594,6 @@ usePageRefresh(loadStatements)
   color: var(--solo-text-muted);
   font-size: 18px;
 }
-.reconciliation-result {
-  padding-top: 12px;
-  border-top: 1px solid var(--solo-border-light);
-}
 .result-status {
   display: inline-flex;
   align-items: center;
@@ -2468,20 +2604,6 @@ usePageRefresh(loadStatements)
 }
 .result-status.is-complete { color: var(--solo-income); }
 .result-status.needs-attention { color: var(--solo-warning); }
-.result-details {
-  display: flex;
-  flex: 1;
-  flex-wrap: wrap;
-  gap: 6px 16px;
-  color: var(--solo-text-secondary);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-.reconciliation-empty {
-  padding: 28px 0 12px;
-  color: var(--solo-text-muted);
-  text-align: center;
-}
 .unposted-notice {
   overflow: hidden;
   border: 1px solid var(--solo-border);
@@ -2927,17 +3049,18 @@ usePageRefresh(loadStatements)
     padding-left: 0;
     border-left: 0;
   }
-  .reconciliation-result {
+  .recon-bar {
     align-items: flex-start;
     flex-direction: column;
+  }
+  .fund-account-item {
+    border-right: 0;
   }
   .unmatched-section { grid-template-columns: 1fr; }
   .statement-toolbar { grid-template-columns: 1fr 1fr; }
 }
 
 @media (max-width: 600px) {
-  .reconciliation-heading { align-items: flex-start; }
-  .reconciliation-heading p { display: none; }
   .balance-equation { grid-template-columns: 1fr 1fr; }
   .balance-term strong { font-size: 16px; }
   .statement-toolbar { grid-template-columns: 1fr; }
@@ -3226,137 +3349,6 @@ usePageRefresh(loadStatements)
 }
 .import-account-hint {
   font-size: 12px;
-  color: var(--solo-text-secondary);
-}
-.cash-accounts-overview {
-  background: var(--solo-bg-card);
-  border: 1px solid var(--solo-border-light);
-  border-radius: var(--solo-radius-md);
-  padding: 16px 18px;
-}
-.cash-overview-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-.cash-overview-header h3 {
-  margin: 0 0 2px;
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--solo-text-primary);
-}
-.cash-overview-header p {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--solo-text-muted);
-}
-.cash-overview-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.cash-accounts-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 10px;
-}
-.cash-account-card {
-  border: 1px solid var(--solo-border-light);
-  border-radius: var(--solo-radius-sm);
-  background: var(--solo-bg-soft);
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  transition: border-color 0.16s ease, background-color 0.16s ease;
-}
-.cash-account-card.is-clickable {
-  cursor: pointer;
-}
-.cash-account-card.is-clickable:hover,
-.cash-account-card.is-selected {
-  border-color: var(--solo-primary);
-  background: var(--solo-bg-blue-soft);
-}
-.cash-account-card.is-diff {
-  border-color: var(--solo-warning);
-}
-.cash-card-top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-.cash-card-title {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-}
-.cash-card-title i {
-  color: var(--solo-primary);
-  font-size: 16px;
-  margin-top: 2px;
-}
-.cash-card-name-wrap {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.cash-card-name-wrap strong {
-  font-size: 13.5px;
-  color: var(--solo-text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.cash-card-sub {
-  font-size: 11.5px;
-  color: var(--solo-text-muted);
-}
-.cash-card-metrics {
-  display: flex;
-  gap: 14px;
-  flex-wrap: wrap;
-  font-variant-numeric: tabular-nums;
-}
-.cash-metric {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.cash-metric span {
-  font-size: 11px;
-  color: var(--solo-text-muted);
-}
-.cash-metric strong {
-  font-size: 13.5px;
-  color: var(--solo-text-primary);
-}
-.cash-metric strong.text-diff {
-  color: var(--solo-expense);
-}
-.cash-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--solo-border-light);
-}
-.cash-overview-footer {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--solo-border-light);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
   color: var(--solo-text-secondary);
 }
 .cash-overview-notices {

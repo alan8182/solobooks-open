@@ -714,6 +714,7 @@ async def preview_entry_voucher(
         account_code=req.accountCode,
         account_name=req.accountName,
         offset_account_code=req.offsetAccountCode,
+        offset_partner_id=req.offsetPartnerId,
         rd_detail={
             "rdProjectId": req.rdProjectId,
             "rdExpenseType": req.rdExpenseType,

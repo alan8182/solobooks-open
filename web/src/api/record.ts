@@ -92,6 +92,15 @@ export interface PrepaidOffsetCandidate {
   coversFullAmount: boolean
   exactAmountMatch: boolean
   isMisclassified: boolean
+  fuzzyPartnerMatch?: boolean
+}
+
+export interface AdvanceOffsetPoolItem {
+  accountCode: string
+  accountName: string
+  partnerId: string
+  partnerName: string
+  availableBalance: string
 }
 
 /**
@@ -103,6 +112,8 @@ export function fetchPriorPaymentCandidates(
 ): Promise<{
   candidates: Record<string, PriorPaymentCandidate[]>
   prepaidOffsets?: Record<string, PrepaidOffsetCandidate[]>
+  advanceOffsets?: Record<string, PrepaidOffsetCandidate[]>
+  advanceOffsetPool?: AdvanceOffsetPoolItem[]
 }> {
   return apiClient.post('/api/invoices/prior-payment/candidates', { entryIds }, { timeout: 30000 })
 }

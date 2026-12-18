@@ -333,3 +333,28 @@ async def test_opening_save_persists_baseline_and_reset_reimport_versions_it(bas
     details2 = await get_opening_details("c_base", 2026, session=session)
     assert details2["health_baseline"]["generation"] == 2
     assert details2["health_baseline"]["status"] == "skipped"
+
+
+def test_sanitize_baseline_export_receipt():
+    from services.opening_balance_service import _sanitize_baseline_export_receipt
+
+    assert _sanitize_baseline_export_receipt(None) is None
+    assert _sanitize_baseline_export_receipt({"format": "docx"}) is None
+    fallback = _sanitize_baseline_export_receipt({"format": "pdf", "exportedAt": "", "fingerprint": "abc"})
+    assert fallback is not None and fallback["format"] == "pdf" and bool(fallback["exportedAt"])
+
+    sanitized = _sanitize_baseline_export_receipt(
+        {
+            "format": "PDF",
+            "exportedAt": "2026-12-15T10:00:00.000Z",
+            "fingerprint": "v1|2026|2026-06|1002",
+            "focusCount": 3,
+            "extra": "ignored",
+        }
+    )
+    assert sanitized == {
+        "format": "pdf",
+        "exportedAt": "2026-12-15T10:00:00.000Z",
+        "fingerprint": "v1|2026|2026-06|1002",
+        "focusCount": 3,
+    }

@@ -132,12 +132,13 @@ async def test_empty_book_has_no_self_proving_completion(session):
     assert result["view"] == "boss"
     assert result["ready"] is False
     assert result["completed"] == 0
-    assert result["total"] == 5
+    assert result["total"] == 6
     assert [item["key"] for item in result["items"]] == [
         "company_profile",
         "opening_balance",
         "first_voucher",
         "report_view",
+        "ask_copilot",
         "tax_registration",
     ]
     assert by_key(result, "company_profile")["status"] == "todo"
@@ -145,6 +146,7 @@ async def test_empty_book_has_no_self_proving_completion(session):
     assert opening["status"] == "locked"
     assert opening["blockedBy"] == "company_profile"
     assert by_key(result, "report_view")["blockedBy"] == "first_voucher"
+    assert by_key(result, "ask_copilot")["blockedBy"] == "first_voucher"
     # 深链必须是真实路由
     assert by_key(result, "company_profile")["deepLink"] == "/mine/companies"
 
@@ -159,7 +161,7 @@ async def test_zero_start_book_waives_opening_balance(session):
     assert opening["status"] == "waived"
     assert opening["waivedReason"] == "zero_start"
     # waived 不进分母
-    assert result["total"] == 4
+    assert result["total"] == 5
 
 
 async def test_migration_book_in_current_year_requires_opening_balance(session):
@@ -171,7 +173,7 @@ async def test_migration_book_in_current_year_requires_opening_balance(session):
 
     assert opening["status"] == "todo"
     assert "迁入" in (opening["detail"] or "")
-    assert result["total"] == 5
+    assert result["total"] == 6
 
 
 async def test_tax_registration_counts_as_done(session):
@@ -196,14 +198,27 @@ async def test_tax_registration_counts_as_done(session):
 
 
 async def test_first_voucher_unlocks_report(session):
-    await _fill_profile(session)
-    entry = await _add_entry(session)
+    from db.models import LlmUsage
 
+    await _fill_profile(session)
+    before = await compute_readiness(session, CID, user_id=UID, today=TODAY)
+    assert by_key(before, "first_voucher")["deepLink"] == "/closing-wizard?step=1"
+    assert by_key(before, "ask_copilot")["status"] == "locked"
+
+    entry = await _add_entry(session)
     result = await compute_readiness(session, CID, user_id=UID, today=TODAY)
 
     assert by_key(result, "first_voucher")["status"] == "done"
+    assert by_key(result, "first_voucher")["deepLink"] == "/closing-wizard"
     assert by_key(result, "report_view")["status"] == "done"
+    assert by_key(result, "ask_copilot")["status"] == "todo"
+    assert by_key(result, "ask_copilot")["deepLink"] == "/copilot?from=onboarding"
     assert entry.status == "posted"
+
+    session.add(LlmUsage(company_id=CID, user_id=UID, scene="agent_chat", model="test", status="ok"))
+    await session.commit()
+    after_ask = await compute_readiness(session, CID, user_id=UID, today=TODAY)
+    assert by_key(after_ask, "ask_copilot")["status"] == "done"
 
 
 async def test_opening_entry_that_is_not_balanced_is_still_in_progress(session):
@@ -325,7 +340,7 @@ async def test_view_switch_keeps_the_same_truth(session):
 
     # 文案与顺序必须不同
     assert boss_status.keys() != accounting_status.keys()
-    assert by_key(boss, "first_voucher")["title"] == "记第一笔账"
+    assert by_key(boss, "first_voucher")["title"] == "完成首月记账"
     assert by_key(accounting, "first_voucher")["title"] == "首张凭证过账"
     # 科目表是信息项，不进分母
     chart = by_key(accounting, "chart_accounts")

@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # filing_deadline 在各自构造处直接写死 category；未匹配银行流水归月度结账向导统一认领，不派生独立待办。
 TODO_CATEGORIES: Dict[str, str] = {
     "opening_balance_required": "setup",
+    "tax_registration_unsynced": "setup",
     "filing_deadline": "filing",
     "personal_proxy_withholding": "filing",
     "missing_document": "receipt",
@@ -332,14 +333,14 @@ def _derive_entry_todos(
             todos.append(t)
 
         if (category == "固定资产" or account_code.startswith("1601")) and entry_id not in linked_asset_entry_ids:
-            t = _todo(entry, "fixed_asset_depreciation", "task", "high",
+            t = _todo(entry, "fixed_asset_depreciation", "task", "medium",
                       f"{title} - 固定资产需确认折旧方案", f"¥{amount:,.0f}，固定资产需要按使用年限计提折旧。",
                       meta={"action": "confirm_asset"})
             t["meta"]["aiSuggestion"] = _default_ai_suggestion(t, entry)
             todos.append(t)
 
         if (category == "无形资产" or account_code.startswith("1701")) and entry_id not in linked_intangible_entry_ids:
-            t = _todo(entry, "intangible_asset_amortization", "task", "high",
+            t = _todo(entry, "intangible_asset_amortization", "task", "medium",
                       f"{title} - 无形资产需确认摊销方案", f"¥{amount:,.0f}，无形资产需要按使用年限摊销。",
                       meta={"action": "confirm_intangible"})
             t["meta"]["aiSuggestion"] = _default_ai_suggestion(t, entry)
@@ -429,19 +430,20 @@ def _derive_entry_todos(
         else:
             desc = f"¥{inv_amount:,.0f}，此发票在流水中未找到对应支出。请确认是否已付款，或将其与银行流水匹配。"
 
-        t = _todo(inv, "invoice_unpaid", "task", "high",
+        t = _todo(inv, "invoice_unpaid", "task", "medium",
                   f"{inv_title} - 发票待付款/报销", desc, meta=meta_extra)
         t["meta"]["aiSuggestion"] = _default_ai_suggestion(t, inv)
         todos.append(t)
 
-    # 未被发票撮合的独立支出，正常保留待补票据待办
+    # 未被发票撮合的独立支出，正常保留待补票据待办（仅大额 >= 1000 标为重要，小额归为常规，不占用紧急口径）
     for exp in missing_doc_candidates:
         exp_id = str(exp.get("id"))
         if exp_id in suppressed_missing_doc_ids:
             continue
         exp_title = str(exp.get("title") or exp.get("merchant") or "这笔业务")
         exp_amount = _amount(exp.get("amount"))
-        t = _todo(exp, "missing_document", "receipt", "high",
+        exp_level = "medium" if exp_amount >= Decimal("1000") else "low"
+        t = _todo(exp, "missing_document", "receipt", exp_level,
                   f"{exp_title} - 补充票据", f"¥{exp_amount:,.0f}，这笔支出需要补齐发票或注明无票原因。")
         t["meta"]["aiSuggestion"] = _default_ai_suggestion(t, exp)
         todos.append(t)
@@ -944,10 +946,10 @@ async def list_todos(user_id: str, company_id: str) -> List[Dict[str, Any]]:
             derived.append({
                 "id": "tax-registration-unsynced",
                 "todoKey": "tax-registration-unsynced",
-                "type": "filing",
-                "category": "filing",
-                "level": "high",
-                "priority": "high",
+                "type": "setup",
+                "category": TODO_CATEGORIES["tax_registration_unsynced"],
+                "level": "medium",
+                "priority": "medium",
                 "title": "同步税费种认定表",
                 "desc": "同为小规模，不同地区的城建税率（7%/5%/1%）及文化事业建设费、水利建设基金等核定不同；未同步时仅按通用小微口径暂估，同步一次即可对齐税局真实申报清单，避免漏报（含零申报逾期）或算错税率。",
                 "done": False,
@@ -1081,7 +1083,11 @@ async def advise_todos_with_llm(user_id: str, company_id: str) -> List[Dict[str,
             system_prompt,
             user_prompt,
             fallback={},
-            max_retries=1,
+            # 10 条待办的中文 JSON 建议接近默认 2048 max_tokens 上限，生产里会被截断成非法 JSON；
+            # 空回复（deepseek-flash 偶发）与解析失败各留一次重试，避免整批静默降级为规则建议。
+            max_retries=2,
+            max_tokens=4096,
+            retry_on_parse=True,
             scene="todo_advice",
             user_id=user_id,
             company_id=company_id,

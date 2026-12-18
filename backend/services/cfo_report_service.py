@@ -382,23 +382,46 @@ async def build_cfo_facts(
         logger.debug("CFO 报告现金预测读取失败 company=%s month=%s", company_id, month)
 
     # ── 维度 3：应收应付账龄 + 2241 老板/员工累计未报销垫付 ───────────────────
+    def _overdue_from_aging_group(group: dict[str, Any]) -> Decimal:
+        buckets = group.get("buckets")
+        overdue_labels = {"31-60天", "61-90天", "91-120天", "120天以上"}
+        if isinstance(buckets, list):
+            return sum(
+                (
+                    money(b.get("total", ZERO))
+                    for b in buckets
+                    if isinstance(b, dict) and b.get("label") in overdue_labels
+                ),
+                ZERO,
+            )
+        if isinstance(buckets, dict):
+            return sum((money(buckets.get(k, ZERO)) for k in overdue_labels), ZERO)
+        return ZERO
+
+    def _collect_overdue(aging_res: dict[str, Any], default_label: str) -> tuple[Decimal, list[dict[str, Any]]]:
+        overdue_total = ZERO
+        top_items: list[dict[str, Any]] = []
+        all_groups = list(aging_res.get("groups") or [])
+        if isinstance(aging_res.get("unassigned"), dict):
+            all_groups.append(aging_res["unassigned"])
+        for g in all_groups:
+            over_30 = _overdue_from_aging_group(g)
+            if over_30 > ZERO:
+                overdue_total = money(overdue_total + over_30)
+                top_items.append(
+                    {
+                        "name": g.get("partnerName") or g.get("name") or default_label,
+                        "overdueAmount": _fmt_num(over_30),
+                    }
+                )
+        top_items.sort(key=lambda x: x["overdueAmount"], reverse=True)
+        return overdue_total, top_items
+
     ar_aging_summary: dict[str, Any] = {"total": _fmt_num(ar_balance), "overdueTotal": 0.0, "topOverdue": []}
     ap_aging_summary: dict[str, Any] = {"total": _fmt_num(ap_balance), "overdueTotal": 0.0, "topOverdue": []}
     try:
         ar_res = await query_ar_aging(company_id, as_of=month_end.isoformat(), group_by="partner")
-        overdue_ar = ZERO
-        top_ar: list[dict[str, Any]] = []
-        for g in ar_res.get("groups") or []:
-            buckets = g.get("buckets") or {}
-            # 超过 30 天视为逾期/长账龄关注项
-            over_30 = sum(
-                (money(buckets.get(k, ZERO)) for k in ("31-60天", "61-90天", "91-120天", "120天以上")),
-                ZERO,
-            )
-            if over_30 > ZERO:
-                overdue_ar = money(overdue_ar + over_30)
-                top_ar.append({"name": g.get("name") or "未指定客户", "overdueAmount": _fmt_num(over_30)})
-        top_ar.sort(key=lambda x: x["overdueAmount"], reverse=True)
+        overdue_ar, top_ar = _collect_overdue(ar_res, "未指定客户")
         ar_aging_summary = {
             "total": _fmt_num(ar_res.get("total", ar_balance)),
             "overdueTotal": _fmt_num(overdue_ar),
@@ -409,18 +432,7 @@ async def build_cfo_facts(
 
     try:
         ap_res = await query_ap_aging(company_id, as_of=month_end.isoformat(), group_by="partner")
-        overdue_ap = ZERO
-        top_ap: list[dict[str, Any]] = []
-        for g in ap_res.get("groups") or []:
-            buckets = g.get("buckets") or {}
-            over_30 = sum(
-                (money(buckets.get(k, ZERO)) for k in ("31-60天", "61-90天", "91-120天", "120天以上")),
-                ZERO,
-            )
-            if over_30 > ZERO:
-                overdue_ap = money(overdue_ap + over_30)
-                top_ap.append({"name": g.get("name") or "未指定供应商", "overdueAmount": _fmt_num(over_30)})
-        top_ap.sort(key=lambda x: x["overdueAmount"], reverse=True)
+        overdue_ap, top_ap = _collect_overdue(ap_res, "未指定供应商")
         ap_aging_summary = {
             "total": _fmt_num(ap_res.get("total", ap_balance)),
             "overdueTotal": _fmt_num(overdue_ap),

@@ -522,6 +522,15 @@ class SheetPayRequest(BaseModel):
 class SalaryPaymentApplyRequest(BaseModel):
     month: str = Field(..., pattern=r"^\d{4}-\d{2}$")
     statementId: str = Field(..., min_length=1)
+    recordId: Optional[str] = None
+    statementIds: Optional[List[str]] = None
+
+
+class SalarySupplementRequest(BaseModel):
+    statementId: str = Field(..., min_length=1)
+    employeeName: Optional[str] = None
+    reason: Optional[str] = None
+    allowBackfill: bool = False
 
 
 @router.get("/payments/suggestions")
@@ -545,6 +554,30 @@ async def apply_payment(
             req.month,
             req.statementId,
             request_id=f"salary-payment-{uuid4().hex}",
+            record_id=req.recordId,
+            statement_ids=req.statementIds,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/payments/supplement")
+async def supplement_payment(
+    req: SalarySupplementRequest,
+    ctx: AuthContext = Depends(require_posting_role),
+):
+    """针对前期已关账/已核销完的漏计提薪酬流水，在流水当期成对生成补计提与发放核销凭证。"""
+    from uuid import uuid4
+
+    try:
+        return await service.supplement_salary_from_statement(
+            ctx.company_id,
+            ctx.user_id,
+            req.statementId,
+            request_id=f"salary-supplement-{uuid4().hex}",
+            employee_name=req.employeeName,
+            reason=req.reason,
+            allow_backfill=req.allowBackfill,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

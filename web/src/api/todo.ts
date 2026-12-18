@@ -41,7 +41,8 @@ export function updateTodoState(todoKey: string, data: TodoStateUpdate): Promise
 }
 
 export function requestTodoAiAdvice(): Promise<{ todos: TodoItem[] }> {
-  return apiClient.post('/api/todos/ai-advise')
+  // 后端可能因空回复/解析失败重试一次，单次模型调用约 11–12s，放宽到 60s 避免客户端先超时
+  return apiClient.post('/api/todos/ai-advise', undefined, { timeout: 60000 })
 }
 
 export function linkInvoiceToExpense(invoiceEntryId: string, expenseEntryId: string): Promise<{ success: boolean; result: any }> {

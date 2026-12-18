@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import time
+import zipfile
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -45,15 +46,24 @@ from services.attachment_storage_service import (
     attach_bytes_to_entry,
 )
 from services.entry_service import list_entries, save_entry
-from services.invoice_service import get_real_company_name
+from services.invoice_service import (
+    _category_fits_direction,
+    classify_invoice,
+    get_real_company_name,
+)
 from services.llm import chat_vision_json
 from services.ocr import OTHER_RECEIPT_VL_PROMPT
 from services.tax_rules import is_tax_deductible
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_RECEIPT_EXTS = {"pdf", "png", "jpg", "jpeg", "webp", "heic", "heif"}
+ALLOWED_RECEIPT_EXTS = {"pdf", "zip", "png", "jpg", "jpeg", "webp", "heic", "heif"}
+ALLOWED_INNER_EXTS = ALLOWED_RECEIPT_EXTS - {"zip"}
 MAX_PREVIEW_FILES = 20
+MAX_PDF_PAGES = 50
+MAX_PREVIEW_UNITS = 50
+MAX_ZIP_BYTES = 50 * 1024 * 1024
+MAX_ZIP_UNPACKED_BYTES = 120 * 1024 * 1024
 _STAGING_TTL_SECONDS = 24 * 3600
 
 VAT_INVOICE_REJECT_CODE = "VAT_INVOICE_NOT_ALLOWED"
@@ -204,28 +214,22 @@ def _is_similar_company_name(a: str, b: str) -> bool:
     return True
 
 
-def _render_to_data_url(ext: str, payload: bytes) -> tuple[str, str]:
-    """将 PDF 首页或图片（含 HEIC）归一化为 VLM 可读的 base64 data URL，同时返回 PDF 文本层（若有）。"""
-    pdf_text = ""
-    if ext == "pdf":
-        import fitz  # PyMuPDF
+def _render_pdf_page_to_data_url(page: Any) -> tuple[str, str]:
+    """将单个 PyMuPDF 页面渲染为 VLM 可读 PNG data URL，并返回页面文本层。"""
+    import fitz  # PyMuPDF
 
-        doc = fitz.open(stream=payload, filetype="pdf")
-        try:
-            if doc.page_count == 0:
-                raise ValueError("PDF 文件无有效页面")
-            page = doc[0]
-            pdf_text = str(page.get_text() or "")
-            rect = page.rect
-            max_side = max(rect.width, rect.height, 1.0)
-            scale = min(2.0, 2000.0 / max_side)
-            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-            png_bytes = pix.tobytes("png")
-        finally:
-            doc.close()
-        b64 = base64.b64encode(png_bytes).decode("ascii")
-        return f"data:image/png;base64,{b64}", pdf_text
+    pdf_text = str(page.get_text() or "")
+    rect = page.rect
+    max_side = max(rect.width, rect.height, 1.0)
+    scale = min(2.0, 2000.0 / max_side)
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    png_bytes = pix.tobytes("png")
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    return f"data:image/png;base64,{b64}", pdf_text
 
+
+def _render_image_to_data_url(ext: str, payload: bytes) -> str:
+    """将图片（含 HEIC）归一化为 VLM 可读的 base64 JPEG data URL。"""
     from PIL import Image
 
     if ext in {"heic", "heif"}:
@@ -247,7 +251,334 @@ def _render_to_data_url(ext: str, payload: bytes) -> tuple[str, str]:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=88)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{b64}", ""
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def _render_to_data_url(ext: str, payload: bytes) -> tuple[str, str]:
+    """将 PDF 首页或图片（含 HEIC）归一化为 VLM 可读的 base64 data URL，同时返回 PDF 文本层（若有）。"""
+    if ext == "pdf":
+        import fitz  # PyMuPDF
+
+        doc = fitz.open(stream=payload, filetype="pdf")
+        try:
+            if doc.page_count == 0:
+                raise ValueError("PDF 文件无有效页面")
+            return _render_pdf_page_to_data_url(doc[0])
+        finally:
+            doc.close()
+
+    return _render_image_to_data_url(ext, payload), ""
+
+
+def _decode_zip_name(info: zipfile.ZipInfo) -> str:
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        return info.filename.encode("cp437").decode("gbk")
+    except Exception:  # noqa: BLE001
+        return info.filename
+
+
+def _rejected_unit(
+    file_name: str,
+    reject_code: str,
+    reject_reason: str,
+    *,
+    source_file_name: str = "",
+    source_archive_name: str = "",
+    page_number: int | None = None,
+    page_count: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "file_name": file_name,
+        "source_file_name": source_file_name or file_name,
+        "source_archive_name": source_archive_name,
+        "page_number": page_number,
+        "page_count": page_count,
+        "reject_code": reject_code,
+        "reject_reason": reject_reason,
+    }
+
+
+def _split_pdf_page_bytes(doc: Any, page_idx: int) -> bytes:
+    """将多页 PDF 的指定页切为确定性单页 PDF 字节，确保各页 SHA-256 独立且重传可判重。"""
+    import fitz  # PyMuPDF
+
+    single_doc = fitz.open()
+    try:
+        single_doc.insert_pdf(doc, from_page=page_idx, to_page=page_idx)
+        single_doc.set_metadata({})
+        return single_doc.tobytes(garbage=3, deflate=True, no_new_id=True)
+    finally:
+        single_doc.close()
+
+
+def _expand_pdf_units(
+    file_name: str,
+    payload: bytes,
+    *,
+    source_archive_name: str = "",
+) -> list[dict[str, Any]]:
+    import fitz  # PyMuPDF
+
+    try:
+        doc = fitz.open(stream=payload, filetype="pdf")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("其他凭证 PDF 打开失败 file=%s: %s", file_name, exc)
+        return [
+            _rejected_unit(
+                file_name,
+                "RENDER_FAILED",
+                f"无法解析该文件（{exc}），请确认文件未损坏或未加密",
+                source_archive_name=source_archive_name,
+            )
+        ]
+
+    try:
+        total_pages = int(doc.page_count or 0)
+        if total_pages == 0:
+            return [
+                _rejected_unit(
+                    file_name,
+                    "RENDER_FAILED",
+                    "无法解析该文件（PDF 文件无有效页面），请确认文件未损坏或未加密",
+                    source_archive_name=source_archive_name,
+                )
+            ]
+        if total_pages > MAX_PDF_PAGES:
+            return [
+                _rejected_unit(
+                    file_name,
+                    "TOO_MANY_PAGES",
+                    f"单个 PDF 最多支持 {MAX_PDF_PAGES} 页（当前 {total_pages} 页），请拆分后分批上传",
+                    source_archive_name=source_archive_name,
+                    page_count=total_pages,
+                )
+            ]
+        if total_pages == 1:
+            try:
+                data_url, pdf_text = _render_pdf_page_to_data_url(doc[0])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("其他凭证 PDF 首页渲染失败 file=%s: %s", file_name, exc)
+                return [
+                    _rejected_unit(
+                        file_name,
+                        "RENDER_FAILED",
+                        f"无法解析该文件（{exc}），请确认文件未损坏或未加密",
+                        source_archive_name=source_archive_name,
+                    )
+                ]
+            return [
+                {
+                    "file_name": file_name,
+                    "source_file_name": file_name,
+                    "source_archive_name": source_archive_name,
+                    "ext": "pdf",
+                    "payload": payload,
+                    "sha256": _sha256(payload),
+                    "data_url": data_url,
+                    "pdf_text": pdf_text,
+                    "page_number": None,
+                    "page_count": 1,
+                }
+            ]
+
+        stem, _ = os.path.splitext(file_name)
+        units: list[dict[str, Any]] = []
+        for page_idx in range(total_pages):
+            page_no = page_idx + 1
+            page_file_name = f"{stem}_p{page_no}.pdf"
+            try:
+                page_bytes = _split_pdf_page_bytes(doc, page_idx)
+                data_url, pdf_text = _render_pdf_page_to_data_url(doc[page_idx])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("其他凭证 PDF 分页渲染失败 file=%s page=%s: %s", file_name, page_no, exc)
+                units.append(
+                    _rejected_unit(
+                        page_file_name,
+                        "RENDER_FAILED",
+                        f"无法解析该页（{exc}），请确认文件未损坏或未加密",
+                        source_file_name=file_name,
+                        source_archive_name=source_archive_name,
+                        page_number=page_no,
+                        page_count=total_pages,
+                    )
+                )
+                continue
+            units.append(
+                {
+                    "file_name": page_file_name,
+                    "source_file_name": file_name,
+                    "source_archive_name": source_archive_name,
+                    "ext": "pdf",
+                    "payload": page_bytes,
+                    "sha256": _sha256(page_bytes),
+                    "data_url": data_url,
+                    "pdf_text": pdf_text,
+                    "page_number": page_no,
+                    "page_count": total_pages,
+                }
+            )
+        return units
+    finally:
+        doc.close()
+
+
+def _expand_zip_units(zip_name: str, payload: bytes) -> list[dict[str, Any]]:
+    if not payload:
+        return [_rejected_unit(zip_name, "EMPTY_FILE", "文件内容为空，请重新选择", source_archive_name=zip_name)]
+    if len(payload) > MAX_ZIP_BYTES:
+        return [
+            _rejected_unit(
+                zip_name,
+                "FILE_TOO_LARGE",
+                f"压缩包大小超过 {MAX_ZIP_BYTES // (1024 * 1024)}MB 上限",
+                source_archive_name=zip_name,
+            )
+        ]
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(payload))
+    except zipfile.BadZipFile:
+        return [
+            _rejected_unit(
+                zip_name,
+                "RENDER_FAILED",
+                "无法解压 ZIP 文件，请确认压缩包未损坏或未加密",
+                source_archive_name=zip_name,
+            )
+        ]
+
+    units: list[dict[str, Any]] = []
+    unpacked_total = 0
+    with archive:
+        member_infos: list[tuple[zipfile.ZipInfo, str]] = []
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            raw_name = _decode_zip_name(info)
+            base_name = os.path.basename(raw_name.replace("\\", "/")).strip()
+            if not base_name or raw_name.startswith("__MACOSX/") or base_name.startswith("._"):
+                continue
+            member_infos.append((info, base_name))
+
+        if len(member_infos) > MAX_PREVIEW_UNITS:
+            raise AccountingError(
+                "TOO_MANY_FILES",
+                f"压缩包内文件数超过 {MAX_PREVIEW_UNITS} 个上限（当前 {len(member_infos)} 个），请拆分后上传",
+                400,
+            )
+
+        for info, base_name in member_infos:
+            ext = _ext_of(base_name)
+            if ext not in ALLOWED_INNER_EXTS:
+                units.append(
+                    _rejected_unit(
+                        base_name,
+                        "UNSUPPORTED_FILE_TYPE",
+                        f"暂不支持 .{ext or '未知'} 格式，压缩包内请放 PDF 或 PNG/JPG/WEBP/HEIC 图片",
+                        source_archive_name=zip_name,
+                    )
+                )
+                continue
+            unpacked_total += int(info.file_size or 0)
+            if unpacked_total > MAX_ZIP_UNPACKED_BYTES:
+                raise AccountingError("FILE_TOO_LARGE", "ZIP 解压总大小超过限制，请分批上传", 400)
+            data = archive.read(info)
+            if not data:
+                units.append(
+                    _rejected_unit(
+                        base_name,
+                        "EMPTY_FILE",
+                        "文件内容为空，请重新选择",
+                        source_archive_name=zip_name,
+                    )
+                )
+                continue
+            if len(data) > MAX_ATTACHMENT_BYTES:
+                units.append(
+                    _rejected_unit(
+                        base_name,
+                        "FILE_TOO_LARGE",
+                        f"文件大小超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB 上限",
+                        source_archive_name=zip_name,
+                    )
+                )
+                continue
+            if ext == "pdf":
+                units.extend(_expand_pdf_units(base_name, data, source_archive_name=zip_name))
+            else:
+                units.append(
+                    {
+                        "file_name": base_name,
+                        "source_file_name": base_name,
+                        "source_archive_name": zip_name,
+                        "ext": ext,
+                        "payload": data,
+                        "sha256": _sha256(data),
+                        "page_number": None,
+                        "page_count": None,
+                    }
+                )
+
+    if not units:
+        return [
+            _rejected_unit(
+                zip_name,
+                "EMPTY_FILE",
+                "压缩包内未找到可识别的图片或 PDF 文件",
+                source_archive_name=zip_name,
+            )
+        ]
+    return units
+
+
+def _expand_input_files(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    units: list[dict[str, Any]] = []
+    for idx, source in enumerate(files):
+        file_name = os.path.basename(str(source.get("file_name") or "")) or f"文件{idx + 1}"
+        payload: bytes = source.get("payload") or b""
+        ext = _ext_of(file_name)
+
+        if ext not in ALLOWED_RECEIPT_EXTS:
+            units.append(
+                _rejected_unit(
+                    file_name,
+                    "UNSUPPORTED_FILE_TYPE",
+                    f"暂不支持 .{ext or '未知'} 格式，请上传 PDF、ZIP 或 PNG/JPG/WEBP/HEIC 图片",
+                )
+            )
+            continue
+        if ext == "zip":
+            units.extend(_expand_zip_units(file_name, payload))
+            continue
+        if not payload:
+            units.append(_rejected_unit(file_name, "EMPTY_FILE", "文件内容为空，请重新选择"))
+            continue
+        if len(payload) > MAX_ATTACHMENT_BYTES:
+            units.append(
+                _rejected_unit(
+                    file_name,
+                    "FILE_TOO_LARGE",
+                    f"文件大小超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB 上限",
+                )
+            )
+            continue
+        if ext == "pdf":
+            units.extend(_expand_pdf_units(file_name, payload))
+        else:
+            units.append(
+                {
+                    "file_name": file_name,
+                    "source_file_name": file_name,
+                    "source_archive_name": "",
+                    "ext": ext,
+                    "payload": payload,
+                    "sha256": _sha256(payload),
+                    "page_number": None,
+                    "page_count": None,
+                }
+            )
+    return units
 
 
 def _detect_vat_invoice_from_text(pdf_text: str) -> bool:
@@ -340,11 +671,19 @@ async def preview_receipt_files(
     user_id: str,
     files: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """批量上传其他入账凭证（图片/PDF）进行识别预览，严禁单张增值税发票通过。"""
+    """批量上传其他入账凭证（图片/PDF/ZIP）进行识别预览，多页 PDF 自动逐页拆分，严禁增值税发票通过。"""
     if not files:
-        raise AccountingError("EMPTY_FILES", "请至少选择一份凭证文件（图片或 PDF）", 400)
+        raise AccountingError("EMPTY_FILES", "请至少选择一份凭证文件（图片、PDF 或 ZIP）", 400)
     if len(files) > MAX_PREVIEW_FILES:
         raise AccountingError("TOO_MANY_FILES", f"单次最多上传 {MAX_PREVIEW_FILES} 份凭证文件", 400)
+
+    units = await asyncio.to_thread(_expand_input_files, files)
+    if len(units) > MAX_PREVIEW_UNITS:
+        raise AccountingError(
+            "TOO_MANY_FILES",
+            f"单次解析最多支持 {MAX_PREVIEW_UNITS} 页/份凭证（当前共 {len(units)} 份），请拆分或分批上传",
+            400,
+        )
 
     company_name = await get_real_company_name(company_id, [])
     cutoff_info = await _resolve_cutoff_and_backfill(company_id)
@@ -370,63 +709,66 @@ async def preview_receipt_files(
                 if d_str:
                     existing_business_keys.add(f"{d_str}:{m_norm}:{amt_str}")
 
-    # 预计算 SHA-256 查已归档附件
-    shas: list[str] = []
-    for f in files:
-        payload = f.get("payload") or b""
-        if payload:
-            shas.append(_sha256(payload))
+    # 预计算 SHA-256 查已归档附件（覆盖拆页后的单页 PDF 与 ZIP 解压出的文件）
+    shas: list[str] = [str(u["sha256"]) for u in units if u.get("sha256")]
     existing_attachments = await _existing_by_sha(company_id, shas)
 
     sem = asyncio.Semaphore(4)
 
-    async def _process_one(idx: int, source: dict[str, Any]) -> dict[str, Any]:
-        file_name = os.path.basename(str(source.get("file_name") or "")) or f"文件{idx + 1}"
-        payload: bytes = source.get("payload") or b""
-        ext = _ext_of(file_name)
+    async def _process_one(idx: int, unit: dict[str, Any]) -> dict[str, Any]:
+        file_name = str(unit.get("file_name") or f"文件{idx + 1}")
+        source_file_name = str(unit.get("source_file_name") or file_name)
+        source_archive_name = str(unit.get("source_archive_name") or "")
+        page_number = unit.get("page_number")
+        page_count = unit.get("page_count")
 
-        if ext not in ALLOWED_RECEIPT_EXTS:
+        if unit.get("reject_code"):
             return {
                 "index": idx,
                 "fileName": file_name,
+                "sourceFileName": source_file_name,
+                "sourceArchiveName": source_archive_name,
+                "pageNumber": page_number,
+                "pageCount": page_count,
                 "rejected": True,
-                "rejectCode": "UNSUPPORTED_FILE_TYPE",
-                "rejectReason": f"暂不支持 .{ext or '未知'} 格式，请上传 PDF 或 PNG/JPG/WEBP/HEIC 图片",
-            }
-        if not payload:
-            return {
-                "index": idx,
-                "fileName": file_name,
-                "rejected": True,
-                "rejectCode": "EMPTY_FILE",
-                "rejectReason": "文件内容为空，请重新选择",
-            }
-        if len(payload) > MAX_ATTACHMENT_BYTES:
-            return {
-                "index": idx,
-                "fileName": file_name,
-                "rejected": True,
-                "rejectCode": "FILE_TOO_LARGE",
-                "rejectReason": f"文件大小超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB 上限",
+                "rejectCode": unit["reject_code"],
+                "rejectReason": unit.get("reject_reason") or "文件校验失败",
             }
 
-        try:
-            data_url, pdf_text = await asyncio.to_thread(_render_to_data_url, ext, payload)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("其他凭证渲染失败 file=%s: %s", file_name, exc)
-            return {
-                "index": idx,
-                "fileName": file_name,
-                "rejected": True,
-                "rejectCode": "RENDER_FAILED",
-                "rejectReason": f"无法解析该文件（{exc}），请确认文件未损坏或未加密",
-            }
+        payload: bytes = unit.get("payload") or b""
+        ext = str(unit.get("ext") or _ext_of(file_name))
+        digest = str(unit.get("sha256") or (_sha256(payload) if payload else ""))
+
+        if unit.get("data_url"):
+            data_url = str(unit["data_url"])
+            pdf_text = str(unit.get("pdf_text") or "")
+        else:
+            try:
+                data_url = await asyncio.to_thread(_render_image_to_data_url, ext, payload)
+                pdf_text = ""
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("其他凭证渲染失败 file=%s: %s", file_name, exc)
+                return {
+                    "index": idx,
+                    "fileName": file_name,
+                    "sourceFileName": source_file_name,
+                    "sourceArchiveName": source_archive_name,
+                    "pageNumber": page_number,
+                    "pageCount": page_count,
+                    "rejected": True,
+                    "rejectCode": "RENDER_FAILED",
+                    "rejectReason": f"无法解析该文件（{exc}），请确认文件未损坏或未加密",
+                }
 
         # 第一道硬拦截：PDF 文本层已明确属于中国内地增值税发票，直接拦截不耗 VLM
         if _detect_vat_invoice_from_text(pdf_text):
             return {
                 "index": idx,
                 "fileName": file_name,
+                "sourceFileName": source_file_name,
+                "sourceArchiveName": source_archive_name,
+                "pageNumber": page_number,
+                "pageCount": page_count,
                 "documentKind": "vat_invoice",
                 "documentKindLabel": "增值税发票",
                 "rejected": True,
@@ -452,6 +794,10 @@ async def preview_receipt_files(
                 return {
                     "index": idx,
                     "fileName": file_name,
+                    "sourceFileName": source_file_name,
+                    "sourceArchiveName": source_archive_name,
+                    "pageNumber": page_number,
+                    "pageCount": page_count,
                     "rejected": True,
                     "rejectCode": "OCR_FAILED",
                     "rejectReason": f"AI 识别失败，请稍后重试（{exc}）",
@@ -466,6 +812,10 @@ async def preview_receipt_files(
             return {
                 "index": idx,
                 "fileName": file_name,
+                "sourceFileName": source_file_name,
+                "sourceArchiveName": source_archive_name,
+                "pageNumber": page_number,
+                "pageCount": page_count,
                 "documentKind": "vat_invoice",
                 "documentKindLabel": str(parsed.get("documentKindLabel") or "增值税发票"),
                 "rejected": True,
@@ -500,8 +850,7 @@ async def preview_receipt_files(
         duplicate_type = ""
 
         # 重复检测（文件 SHA-256 + 业务单据号/日期商户金额）
-        digest = _sha256(payload)
-        if digest in existing_attachments:
+        if digest and digest in existing_attachments:
             is_duplicate = True
             duplicate_type = "file"
             warnings.append("该文件原件已上传归档过，请确认是否重复入账")
@@ -514,6 +863,12 @@ async def preview_receipt_files(
                 is_duplicate = True
                 duplicate_type = "business"
                 warnings.append("账套中已存在同号或同日期金额的其他凭证，请核对是否重复")
+
+        if amount_str == "0.00":
+            if page_count and page_count > 1:
+                warnings.append("未识别到有效金额（若为上一页账单的明细续页或空白页，请取消勾选或移除）")
+            else:
+                warnings.append("未识别到有效金额，请核对并手动补填金额后再导入")
 
         # 交款人抬头一致性提醒（非阻断，允许长名称 1 字 OCR 容错）
         if payer_name and company_name:
@@ -561,12 +916,20 @@ async def preview_receipt_files(
                 "amount": amount_str,
                 "currency": currency,
                 "date": occur_date,
+                "sourceFileName": source_file_name,
+                "sourceArchiveName": source_archive_name,
+                "pageNumber": page_number,
+                "pageCount": page_count,
             },
         )
 
         return {
             "index": idx,
             "fileName": file_name,
+            "sourceFileName": source_file_name,
+            "sourceArchiveName": source_archive_name,
+            "pageNumber": page_number,
+            "pageCount": page_count,
             "stagingToken": staging_token,
             "rejected": False,
             "rejectCode": "",
@@ -595,19 +958,183 @@ async def preview_receipt_files(
             "cutoffDate": cutoff_date_str,
             "backfillDate": backfill_date_str,
             "cutoffKind": cutoff_kind,
+            "isClosedPeriod": False,
+            "closedPeriod": "",
+            "backfillTargetPeriod": "",
+            "crossQuarter": False,
+            "crossYear": False,
+            "closedPeriodBlocked": False,
+            "closedPeriodBlockReason": "",
             "warnings": warnings,
+            "_sha256": digest,
         }
 
-    items = await asyncio.gather(*(_process_one(idx, f) for idx, f in enumerate(files)))
+    items = list(await asyncio.gather(*(_process_one(idx, u) for idx, u in enumerate(units))))
+
+    # 同批内（含多页 PDF 与 ZIP 解压后）按固定顺序做批内重复检测
+    seen_batch_shas: set[str] = set()
+    seen_batch_receipt_keys: set[str] = set()
+    seen_batch_business_keys: set[str] = set()
+    for item in items:
+        item_sha = str(item.pop("_sha256", "") or "")
+        if item.get("rejected"):
+            continue
+        r_code = str(item.get("receiptCode") or "").strip()
+        r_no = str(item.get("receiptNumber") or "").strip()
+        r_key = f"{r_code}:{r_no}" if (r_code and r_no) else r_no
+        occur_d = str(item.get("occurDate") or "").strip()
+        payee = str(item.get("payeeName") or "").strip()
+        amt_s = str(item.get("amount") or "0.00")
+        b_key = (
+            f"{occur_d}:{_normalize_text(payee)}:{amt_s}"
+            if (occur_d and payee and amt_s != "0.00")
+            else ""
+        )
+        is_batch_dup = (
+            (item_sha and item_sha in seen_batch_shas)
+            or (r_key and r_key in seen_batch_receipt_keys)
+            or (b_key and b_key in seen_batch_business_keys)
+        )
+        if is_batch_dup and not item.get("isDuplicate"):
+            item["isDuplicate"] = True
+            item["duplicateType"] = "batch"
+            item.setdefault("warnings", []).append(
+                "本次上传中存在相同原件或同号/同金额日期的重复凭证，请核对是否重复"
+            )
+        if item_sha:
+            seen_batch_shas.add(item_sha)
+        if r_key:
+            seen_batch_receipt_keys.add(r_key)
+        if b_key:
+            seen_batch_business_keys.add(b_key)
+    closed_candidates = [
+        item
+        for item in items
+        if not item.get("rejected")
+        and not item.get("isPreOpening")
+        and _parse_iso_date(str(item.get("occurDate") or "")) is not None
+    ]
+    if closed_candidates:
+        from db.session import session_scope
+        from services.period_resolution_service import preview_closed_period_backfill
+
+        month_cache: dict[str, dict[str, Any]] = {}
+        async with session_scope() as session:
+            for item in closed_candidates:
+                occur_date = str(item.get("occurDate") or "")
+                month_key = occur_date[:7]
+                info = month_cache.get(month_key)
+                if info is None:
+                    info = await preview_closed_period_backfill(session, company_id, occur_date)
+                    month_cache[month_key] = info
+                if not info.get("is_closed_period"):
+                    continue
+                closed_period = str(info.get("closed_period") or month_key)
+                target_period = str(info.get("target_period") or "")
+                blocked = bool(info.get("blocked"))
+                block_reason = str(info.get("block_reason") or "")
+                item["isClosedPeriod"] = True
+                item["closedPeriod"] = closed_period
+                item["backfillTargetPeriod"] = target_period
+                item["crossQuarter"] = bool(info.get("cross_quarter"))
+                item["crossYear"] = bool(info.get("cross_year"))
+                item["closedPeriodBlocked"] = blocked
+                item["closedPeriodBlockReason"] = block_reason
+                item_warnings = item.setdefault("warnings", [])
+                if blocked:
+                    if block_reason:
+                        item_warnings.append(block_reason)
+                else:
+                    item_warnings.append(
+                        f"单据日期 {occur_date} 所属期间 {closed_period} 已关账，"
+                        f"确认导入后将自动补记入当前开放期（{target_period}），保留原单据日期并写入补记台账；"
+                        f"若 {closed_period} 尚未报税，也可先反结账后再导入。"
+                    )
+
     rejected_count = sum(1 for item in items if item.get("rejected"))
     vat_rejected_count = sum(1 for item in items if item.get("rejectCode") == VAT_INVOICE_REJECT_CODE)
     return {
-        "items": list(items),
+        "items": items,
         "total": len(items),
         "validCount": len(items) - rejected_count,
         "rejectedCount": rejected_count,
         "vatRejectedCount": vat_rejected_count,
     }
+
+
+_FALLBACK_RECEIPT_CATEGORIES = ("其他支出", "管理费用-其他")
+
+
+async def _resolve_receipt_category(
+    *,
+    item: dict[str, Any],
+    kind_meta: dict[str, Any],
+    payer_name: str,
+    payee_name: str,
+    item_name: str,
+    title: str,
+    remark: str,
+    amt: Decimal,
+    company_name: str,
+    user_id: str,
+    company_id: str,
+    classify_cache: dict[tuple[str, str, str, str], dict[str, Any]],
+) -> tuple[str, str, str]:
+    """解析其他入账凭证的支出分类：显式非兜底分类优先，否则走带行业口诀的 classify_invoice。"""
+    raw_category = str(item.get("category") or "").strip()
+    raw_source = str(item.get("categorySource") or "").strip()
+    if (
+        raw_category
+        and raw_category in CATEGORY_TO_ACCOUNT
+        and _category_fits_direction(raw_category, "expense")
+        and raw_category not in _FALLBACK_RECEIPT_CATEGORIES
+        and raw_source != "fallback"
+    ):
+        return raw_category, "manual", "其他入账凭证导入时已指定分类"
+
+    cache_key = (
+        payee_name,
+        item_name or title,
+        str(kind_meta.get("label") or ""),
+        remark,
+    )
+    suggestion = classify_cache.get(cache_key)
+    if suggestion is None:
+        classify_row = {
+            "buyer_name": payer_name,
+            "seller_name": payee_name,
+            "item_name": item_name or title,
+            "amount": money_text(amt),
+            "total_amount": money_text(amt),
+            "direction": "expense",
+            "remark": "；".join(p for p in (str(kind_meta.get("label") or ""), remark) if p),
+        }
+        try:
+            suggestion = await classify_invoice(
+                classify_row,
+                company_name,
+                user_id=user_id,
+                company_id=company_id,
+            )
+        except AccountingError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("其他凭证分类建议失败，回落其他支出: %s", exc)
+            suggestion = {}
+        classify_cache[cache_key] = suggestion if isinstance(suggestion, dict) else {}
+
+    suggested_cat = str((suggestion or {}).get("category") or "").strip()
+    suggested_reason = str((suggestion or {}).get("reason") or "").strip()
+    if (
+        suggested_cat
+        and suggested_cat in CATEGORY_TO_ACCOUNT
+        and _category_fits_direction(suggested_cat, "expense")
+        and suggested_cat not in _FALLBACK_RECEIPT_CATEGORIES
+    ):
+        source = "rule" if suggested_reason.startswith("品名") else "llm"
+        return suggested_cat, source, suggested_reason or "结合行业与票据信息自动建议"
+
+    return "其他支出", "fallback", "其他入账凭证导入，待第二步确认分类"
 
 
 async def confirm_receipt_import(
@@ -630,10 +1157,16 @@ async def confirm_receipt_import(
     book_start = cutoff_info["book_start"]
     backfill_date = cutoff_info["backfill_date"]
 
+    company_name = await get_real_company_name(company_id, [])
+    classify_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
     created_entries: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     warnings: list[str] = []
     backfilled_count = 0
+    closed_period_backfilled_count = 0
+    closed_period_from_months: set[str] = set()
+    closed_period_to_months: set[str] = set()
 
     for idx, item in enumerate(items):
         file_name = str(item.get("fileName") or f"第{idx + 1}条")
@@ -654,19 +1187,6 @@ async def confirm_receipt_import(
         if not orig_occur_date:
             orig_occur_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        raw_category = str(item.get("category") or "").strip()
-        if raw_category and raw_category in CATEGORY_TO_ACCOUNT:
-            category = raw_category
-        else:
-            category = "其他支出"
-        is_fallback_category = (not raw_category) or category in ("其他支出", "管理费用-其他")
-        category_source = "fallback" if is_fallback_category else "manual"
-        category_reason = (
-            "其他入账凭证导入，待第二步确认分类"
-            if is_fallback_category
-            else "其他入账凭证导入时已指定分类"
-        )
-
         payee_name = str(item.get("payeeName") or item.get("merchant") or "").strip()
         payer_name = str(item.get("payerName") or "").strip()
         item_name = str(item.get("itemName") or "").strip()
@@ -679,6 +1199,21 @@ async def confirm_receipt_import(
         if not title:
             parts = [p for p in (payee_name, item_name) if p]
             title = "-".join(parts)[:30] if parts else f"{kind_meta['label']}"
+
+        category, category_source, category_reason = await _resolve_receipt_category(
+            item=item,
+            kind_meta=kind_meta,
+            payer_name=payer_name,
+            payee_name=payee_name,
+            item_name=item_name,
+            title=title,
+            remark=remark,
+            amt=amt,
+            company_name=company_name,
+            user_id=user_id,
+            company_id=company_id,
+            classify_cache=classify_cache,
+        )
 
         posting_date = orig_occur_date
         is_backfill = False
@@ -745,12 +1280,23 @@ async def confirm_receipt_import(
             entry_data["backfillPriorPeriod"] = True
 
         try:
-            saved = await save_entry(
-                entry_data,
-                user_id=user_id,
-                company_id=company_id,
-                trusted_voucher=True,
-            )
+            save_kwargs: dict[str, Any] = {
+                "user_id": user_id,
+                "company_id": company_id,
+                "trusted_voucher": True,
+            }
+            if not is_backfill:
+                save_kwargs["allow_backfill"] = True
+                save_kwargs["backfill_reason"] = f"迟到凭证跨期补记（原单据日期 {orig_occur_date}）"
+            saved = await save_entry(entry_data, **save_kwargs)
+        except AccountingError as exc:
+            errors.append({
+                "index": idx,
+                "fileName": file_name,
+                "error": str(exc),
+                "errorCode": exc.code,
+            })
+            continue
         except Exception as exc:  # noqa: BLE001
             errors.append({"index": idx, "fileName": file_name, "error": str(exc)})
             continue
@@ -761,6 +1307,18 @@ async def confirm_receipt_import(
             warnings.append(
                 f"「{file_name}」单据日期 {orig_occur_date} 早于{cutoff_label} {cutoff_date.isoformat()}，"
                 f"已自动补记入当前开放期（{posting_date}）并保留原单据日期。"
+            )
+        elif not is_backfill and saved.get("isBackfill"):
+            closed_period_backfilled_count += 1
+            from_m = str(saved.get("backfillFromPeriod") or "")
+            to_m = str(saved.get("period") or "")
+            if from_m:
+                closed_period_from_months.add(from_m)
+            if to_m:
+                closed_period_to_months.add(to_m)
+            warnings.append(
+                f"「{file_name}」单据日期 {orig_occur_date} 所属期间 {from_m} 已关账，"
+                f"已补记入 {to_m} 并保留原单据日期。"
             )
 
         entry_id = str(saved.get("id") or "")
@@ -787,7 +1345,7 @@ async def confirm_receipt_import(
                             "checkCode": check_code,
                             "receiptDate": orig_occur_date,
                         },
-                        period=posting_date[:7],
+                        period=str(saved.get("period") or posting_date[:7])[:7],
                         source="receipt_import",
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -804,7 +1362,194 @@ async def confirm_receipt_import(
         "imported": len(created_entries),
         "total": len(items),
         "backfilledCount": backfilled_count,
+        "closedPeriodBackfilledCount": closed_period_backfilled_count,
+        "closedPeriodFromMonths": sorted(closed_period_from_months),
+        "closedPeriodToMonths": sorted(closed_period_to_months),
         "warnings": warnings,
         "entries": created_entries,
         "errors": errors,
+    }
+
+
+def _parse_month_start(raw: str | None) -> date | None:
+    text = str(raw or "").strip()[:7]
+    if not text or not re.match(r"^\d{4}-\d{2}$", text):
+        return None
+    try:
+        year, month = (int(part) for part in text.split("-", 1))
+        return date(year, month, 1)
+    except ValueError:
+        return None
+
+
+async def list_receipt_imports(
+    company_id: str,
+    *,
+    month_from: str | None = None,
+    month_to: str | None = None,
+    document_kind: str | None = None,
+    posting: str | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    """查询「其他入账凭证」台账（仅读 source=receipt_import 活凭证，与 invoices 隔离）。"""
+    from sqlalchemy import select
+    from db.models import Attachment, JournalEntry, SourceTransaction
+    from db.session import session_scope
+
+    safe_page = max(1, int(page or 1))
+    safe_page_size = min(200, max(1, int(page_size or 20)))
+    start_period = _parse_month_start(month_from)
+    end_period = _parse_month_start(month_to)
+    kind_filter = str(document_kind or "").strip().lower()
+    posting_filter = str(posting or "").strip().lower()
+    kw = str(keyword or "").strip().lower()
+
+    async with session_scope() as session:
+        stmt = (
+            select(JournalEntry, SourceTransaction.source_type)
+            .outerjoin(SourceTransaction, SourceTransaction.id == JournalEntry.source_transaction_id)
+            .where(
+                JournalEntry.company_id == company_id,
+                JournalEntry.entry_type == "standard",
+                JournalEntry.status != "reversed",
+            )
+            .order_by(
+                JournalEntry.period_start.desc(),
+                JournalEntry.occurred_on.desc(),
+                JournalEntry.created_at.desc(),
+            )
+        )
+        if start_period is not None:
+            stmt = stmt.where(JournalEntry.period_start >= start_period)
+        if end_period is not None:
+            stmt = stmt.where(JournalEntry.period_start <= end_period)
+        if posting_filter == "pending":
+            stmt = stmt.where(JournalEntry.status.in_(("draft", "pending_review")))
+        elif posting_filter == "posted":
+            stmt = stmt.where(JournalEntry.status == "posted")
+
+        rows = (await session.execute(stmt)).all()
+
+        filtered: list[tuple[dict[str, Any], Decimal, bool]] = []
+        for entry, source_type in rows:
+            metadata = entry.metadata_json if isinstance(entry.metadata_json, dict) else {}
+            if source_type != "receipt_import" and str(metadata.get("source") or "") != "receipt_import":
+                continue
+
+            raw_kind = str(metadata.get("documentKind") or "informal_receipt").strip().lower()
+            if raw_kind not in DOCUMENT_KIND_META:
+                raw_kind = "informal_receipt"
+            if kind_filter and raw_kind != kind_filter:
+                continue
+
+            kind_meta = DOCUMENT_KIND_META[raw_kind]
+            try:
+                amt = abs(money(metadata.get("amount") or ZERO))
+            except Exception:  # noqa: BLE001
+                amt = ZERO
+            cit_deductible = bool(kind_meta["citDeductible"])
+            merchant = str(metadata.get("merchant") or metadata.get("payeeName") or "").strip()
+            payer_name = str(metadata.get("payerName") or "").strip()
+            receipt_code = str(metadata.get("receiptCode") or "").strip()
+            receipt_number = str(metadata.get("receiptNumber") or "").strip()
+            item_name = str(metadata.get("itemName") or "").strip()
+            title = str(entry.summary or metadata.get("title") or "").strip()
+            remark = str(metadata.get("remark") or "").strip()
+
+            if kw:
+                haystack = " ".join(
+                    (merchant, payer_name, receipt_number, receipt_code, title, item_name, remark)
+                ).lower()
+                if kw not in haystack:
+                    continue
+
+            row_payload: dict[str, Any] = {
+                "id": entry.id,
+                "entryId": entry.id,
+                "occurDate": entry.occurred_on.isoformat(),
+                "receiptDate": str(metadata.get("receiptDate") or entry.occurred_on.isoformat()),
+                "period": entry.period_start.strftime("%Y-%m"),
+                "isBackfill": bool(metadata.get("isBackfill")),
+                "backfillFromPeriod": str(metadata.get("backfillFromPeriod") or ""),
+                "documentKind": raw_kind,
+                "documentKindLabel": str(metadata.get("documentKindLabel") or kind_meta["label"]),
+                "citDeductible": cit_deductible,
+                "billingStatus": str(metadata.get("billingStatus") or kind_meta["billingStatus"]),
+                "receiptCode": receipt_code,
+                "receiptNumber": receipt_number,
+                "merchant": merchant,
+                "payerName": payer_name,
+                "itemName": item_name,
+                "title": title,
+                "category": str(metadata.get("category") or ""),
+                "amount": money_text(amt),
+                "currency": str(metadata.get("currency") or "CNY"),
+                "voucherStatus": entry.status,
+                "voucherRef": entry.voucher_no or "",
+                "remark": remark,
+                "attachments": [],
+            }
+            filtered.append((row_payload, amt, cit_deductible))
+
+        total_amount = ZERO
+        deductible_count = 0
+        deductible_amount = ZERO
+        non_deductible_count = 0
+        non_deductible_amount = ZERO
+        for _, amt, is_deductible in filtered:
+            total_amount += amt
+            if is_deductible:
+                deductible_count += 1
+                deductible_amount += amt
+            else:
+                non_deductible_count += 1
+                non_deductible_amount += amt
+
+        total = len(filtered)
+        offset = (safe_page - 1) * safe_page_size
+        page_items = [row for row, _, _ in filtered[offset : offset + safe_page_size]]
+
+        if page_items:
+            page_entry_ids = [item["entryId"] for item in page_items]
+            att_rows = (
+                await session.execute(
+                    select(Attachment)
+                    .where(
+                        Attachment.company_id == company_id,
+                        Attachment.journal_entry_id.in_(page_entry_ids),
+                        Attachment.status == "active",
+                    )
+                    .order_by(Attachment.created_at.asc())
+                )
+            ).scalars().all()
+            att_by_entry: dict[str, list[dict[str, Any]]] = {}
+            for att in att_rows:
+                eid = str(att.journal_entry_id or "")
+                att_by_entry.setdefault(eid, []).append(
+                    {
+                        "id": att.id,
+                        "fileName": att.file_name,
+                        "fileExt": att.file_ext,
+                        "sizeBytes": int(att.size_bytes or 0),
+                        "documentType": att.document_type,
+                    }
+                )
+            for item in page_items:
+                item["attachments"] = att_by_entry.get(item["entryId"], [])
+
+    return {
+        "items": page_items,
+        "total": total,
+        "page": safe_page,
+        "pageSize": safe_page_size,
+        "summary": {
+            "totalCount": total,
+            "totalAmount": money_text(total_amount),
+            "deductibleCount": deductible_count,
+            "deductibleAmount": money_text(deductible_amount),
+            "nonDeductibleCount": non_deductible_count,
+            "nonDeductibleAmount": money_text(non_deductible_amount),
+        },
     }

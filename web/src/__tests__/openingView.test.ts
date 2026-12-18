@@ -6,9 +6,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildAgencyRequestCopy,
+  buildOpeningBaselineFingerprint,
   buildOpeningNextStepPlan,
+  clearOpeningBaselineExportReceipt,
   isGeneralTaxpayerVatCode,
   isTaxRegistrationDone,
+  loadOpeningBaselineExportReceipt,
+  requiresOpeningBaselineExport,
+  saveOpeningBaselineExportReceipt,
   shouldShowOpeningBalanceRow,
 } from '@/utils/openingView'
 
@@ -142,5 +147,78 @@ describe('openingView helpers', () => {
       hasOpeningPayroll: true,
     })
     expect(plan.payrollHint).toContain('录入员工与社保公积金基数')
+  })
+
+  it('requires baseline export only when preview baseline is ready with focus > 0', () => {
+    expect(requiresOpeningBaselineExport(null)).toBe(false)
+    expect(requiresOpeningBaselineExport({ status: 'skipped', counts: { focus: 0 } })).toBe(false)
+    expect(requiresOpeningBaselineExport({ status: 'ready', counts: { focus: 0 } })).toBe(false)
+    expect(requiresOpeningBaselineExport({ status: 'ready', counts: { focus: 2 } })).toBe(true)
+  })
+
+  it('builds deterministic order-independent fingerprint ignoring zero rows and reacting to data changes', () => {
+    const base = buildOpeningBaselineFingerprint({
+      fiscalYear: 2026,
+      startPeriod: '2026-06',
+      items: [
+        { account_code: '1002', debit_balance: 10000, credit_balance: 0 },
+        { account_code: '3001', debit_balance: 0, credit_balance: 10000 },
+        { account_code: '1001', debit_balance: 0, credit_balance: 0 },
+      ],
+      ytdItems: [
+        { account_code: '5001', debit_balance: 0, credit_balance: 5000 },
+      ],
+    })
+    const reordered = buildOpeningBaselineFingerprint({
+      fiscalYear: 2026,
+      startPeriod: '2026-06',
+      items: [
+        { account_code: '3001', debit_balance: 0, credit_balance: 10000 },
+        { account_code: '1002', debit_balance: 10000, credit_balance: 0 },
+      ],
+      ytdItems: [
+        { account_code: '5001', debit_balance: 0, credit_balance: 5000 },
+        { account_code: '5401', debit_balance: 0, credit_balance: 0 },
+      ],
+    })
+    const changedAmount = buildOpeningBaselineFingerprint({
+      fiscalYear: 2026,
+      startPeriod: '2026-06',
+      items: [
+        { account_code: '1002', debit_balance: 10001, credit_balance: 0 },
+        { account_code: '3001', debit_balance: 0, credit_balance: 10001 },
+      ],
+      ytdItems: [
+        { account_code: '5001', debit_balance: 0, credit_balance: 5000 },
+      ],
+    })
+    const changedPeriod = buildOpeningBaselineFingerprint({
+      fiscalYear: 2026,
+      startPeriod: '2026-07',
+      items: [
+        { account_code: '1002', debit_balance: 10000, credit_balance: 0 },
+        { account_code: '3001', debit_balance: 0, credit_balance: 10000 },
+      ],
+      ytdItems: [
+        { account_code: '5001', debit_balance: 0, credit_balance: 5000 },
+      ],
+    })
+    expect(reordered).toBe(base)
+    expect(changedAmount).not.toBe(base)
+    expect(changedPeriod).not.toBe(base)
+  })
+
+  it('persists, validates fingerprint match, and clears opening baseline export receipt', () => {
+    const receipt = {
+      format: 'pdf' as const,
+      exportedAt: '2026-12-15T10:00:00.000Z',
+      fingerprint: 'fp-abc',
+      focusCount: 2,
+    }
+    saveOpeningBaselineExportReceipt('c_42', 2026, '2026-06', receipt)
+    expect(loadOpeningBaselineExportReceipt('c_42', 2026, '2026-06', 'fp-abc')).toEqual(receipt)
+    expect(loadOpeningBaselineExportReceipt('c_42', 2026, '2026-06', 'fp-changed')).toBeNull()
+    clearOpeningBaselineExportReceipt('c_42', 2026, '2026-06')
+    expect(loadOpeningBaselineExportReceipt('c_42', 2026, '2026-06', 'fp-abc')).toBeNull()
   })
 })

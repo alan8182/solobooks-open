@@ -5363,6 +5363,162 @@ async def test_auto_repost_in_closed_period_with_backfill_aligns_reversal_and_re
             assert proj_data["billingStatus"] == "reconciled"
 
 
+@pytest.mark.asyncio
+async def test_list_journals_order_deterministic_with_identical_created_at(accounting_sessions):
+    """同业务日期且同 created_at（同事务批量导入）的凭证，list_journals 必须按 id 稳定排序。"""
+    from datetime import datetime, timezone
+    from services.accounting_core_service import list_journals
+
+    same_ts = datetime(2026, 12, 17, 7, 2, 52, 465384, tzinfo=timezone.utc)
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-sort-tie", "owner-1")
+            for eid in ("je-tie-c", "je-tie-a", "je-tie-b"):
+                session.add(
+                    JournalEntry(
+                        id=eid,
+                        company_id="c-sort-tie",
+                        occurred_on=date(2026, 11, 25),
+                        period_start=date(2026, 11, 1),
+                        summary=f"批量导入-{eid}",
+                        status="draft",
+                        entry_type="standard",
+                        currency="CNY",
+                        created_by="owner-1",
+                        created_at=same_ts,
+                        updated_at=same_ts,
+                    )
+                )
+            await session.flush()
+
+    async with accounting_sessions() as session:
+        rows = await list_journals(session, "c-sort-tie")
+        assert [row["id"] for row in rows] == ["je-tie-a", "je-tie-b", "je-tie-c"]
+
+
+@pytest.mark.asyncio
+async def test_reset_unreconciled_invoice_draft_disposition_keeps_pending_1122_and_2241(accounting_sessions):
+    """未对账发票草稿点「恢复待确认」(paymentStatus=None, payer=company_account) 不得误落 1002。"""
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-reset-inv-pending", "owner-1")
+            await create_entry(
+                session,
+                {
+                    **sample_payload("inv-sales-reset", occurred_on="2026-11-25"),
+                    "direction": "income",
+                    "amount": "2450.00",
+                    "title": "发票-海南广联达通科技有限公司",
+                    "buyerName": "海南广联达通科技有限公司",
+                    "category": "主营业务收入",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "invoiceNumber": "26462000000870538291",
+                    "billingStatus": "has_invoice",
+                    "paymentStatus": "unpaid",
+                    "payer": "company_account",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "2450.00"}],
+                        "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "2450.00"}],
+                    },
+                },
+                company_id="c-reset-inv-pending",
+                user_id="owner-1",
+                request_id="req-inv-sales-create",
+                confirm=False,
+            )
+            await create_entry(
+                session,
+                {
+                    **sample_payload("inv-exp-reset", occurred_on="2026-11-25"),
+                    "direction": "expense",
+                    "amount": "300.00",
+                    "title": "发票-深圳市腾讯计算机系统有限公司",
+                    "merchant": "深圳市腾讯计算机系统有限公司",
+                    "category": "信息技术服务费",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "invoiceNumber": "26957000000148730099",
+                    "billingStatus": "has_invoice",
+                    "payer": "boss_personal",
+                    "voucherLines": {
+                        "debit": [{"accountCode": "5602015", "accountName": "管理费用-信息技术服务费", "amount": "300.00"}],
+                        "credit": [{"accountCode": "2241", "accountName": "其他应付款", "amount": "300.00"}],
+                    },
+                },
+                company_id="c-reset-inv-pending",
+                user_id="owner-1",
+                request_id="req-inv-exp-create",
+                confirm=False,
+            )
+            await create_entry(
+                session,
+                {
+                    **sample_payload("inv-reconciled-keep", occurred_on="2026-11-25"),
+                    "direction": "income",
+                    "amount": "500.00",
+                    "title": "发票-已对账客户",
+                    "buyerName": "已对账客户",
+                    "category": "主营业务收入",
+                    "source": "invoice_import",
+                    "sourceType": "invoice_import",
+                    "invoiceNumber": "26462000000870539999",
+                    "billingStatus": "reconciled",
+                    "payer": "company_account",
+                },
+                company_id="c-reset-inv-pending",
+                user_id="owner-1",
+                request_id="req-inv-reconciled-create",
+                confirm=False,
+            )
+
+    async with accounting_sessions() as session:
+        async with session.begin():
+            await update_draft(
+                session,
+                "inv-sales-reset",
+                {"paymentStatus": None, "payer": "company_account"},
+                company_id="c-reset-inv-pending",
+                user_id="owner-1",
+                request_id="req-inv-sales-reset",
+            )
+            await update_draft(
+                session,
+                "inv-exp-reset",
+                {"paymentStatus": None, "payer": "company_account"},
+                company_id="c-reset-inv-pending",
+                user_id="owner-1",
+                request_id="req-inv-exp-reset",
+            )
+            await update_draft(
+                session,
+                "inv-reconciled-keep",
+                {"paymentStatus": None, "payer": "company_account"},
+                company_id="c-reset-inv-pending",
+                user_id="owner-1",
+                request_id="req-inv-reconciled-reset",
+            )
+
+            sales_lines = (
+                await session.execute(select(JournalLine).where(JournalLine.journal_entry_id == "inv-sales-reset"))
+            ).scalars().all()
+            sales_debits = [line for line in sales_lines if line.direction == "debit"]
+            assert [line.account_code for line in sales_debits] == ["1122"]
+            assert (sales_debits[0].auxiliary or {}).get("partner_name") == "海南广联达通科技有限公司"
+
+            exp_lines = (
+                await session.execute(select(JournalLine).where(JournalLine.journal_entry_id == "inv-exp-reset"))
+            ).scalars().all()
+            exp_credits = [line for line in exp_lines if line.direction == "credit"]
+            assert [line.account_code for line in exp_credits] == ["2241"]
+
+            reconciled_lines = (
+                await session.execute(select(JournalLine).where(JournalLine.journal_entry_id == "inv-reconciled-keep"))
+            ).scalars().all()
+            reconciled_debits = [line for line in reconciled_lines if line.direction == "debit"]
+            assert [line.account_code for line in reconciled_debits] == ["1002"]
+
+
 
 
 

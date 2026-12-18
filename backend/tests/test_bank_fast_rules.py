@@ -1097,3 +1097,526 @@ def test_invalid_suggested_sub_account_parent_code_is_stripped():
     )
     assert short_parent["suggestedSubAccount"] is None
     assert short_parent["confidence"] == 0.42
+
+
+@pytest.mark.asyncio
+async def test_bank_fallback_enrichment_injects_company_industry_context(monkeypatch):
+    """银行兜底补查应把公司所属行业与成本归类口诀注入提示词，避免知产官费被按通用企业误判。"""
+    from services import bank_service, industry_template_service, llm
+
+    async def fake_guide(company_id: str):
+        return {
+            "industryName": "商务服务业",
+            "industryCode": "ind___12_02",
+            "costKeywords": ["商标", "官费", "商标局"],
+            "classificationPrompt": "本公司主营商务/知识产权/企服代理，向商标局缴纳的注册官费优先归入「主营业务成本」。",
+        }
+
+    captured: dict[str, str] = {}
+
+    def fake_chat_json(system_prompt: str, user_msg: str, **kwargs):
+        captured["system"] = system_prompt
+        captured["user"] = user_msg
+        return {
+            "direction": "expense",
+            "category": "其他支出",
+            "suggestedSubAccount": {"parentCode": "5401", "name": "主营业务成本-官费"},
+            "confidence": 0.85,
+            "reason": "知产代理公司商标注册官费归入主营业务成本",
+        }
+
+    monkeypatch.setattr(industry_template_service, "get_company_classification_guide", fake_guide)
+    monkeypatch.setattr(llm, "safe_chat_text_json", fake_chat_json)
+
+    suggestions = [
+        {
+            "type": "match",
+            "fallbackCategory": True,
+            "statement": {
+                "date": "2026-10-20",
+                "description": "吴华 · 转账支出 · 报销",
+                "amount": "-3780.00",
+            },
+            "matchedEntries": [
+                {
+                    "id": "rcpt-1",
+                    "title": "[补记前期未入账] 商标局-受理商标注册费",
+                    "merchant": "国家知识产权局商标局",
+                    "itemName": "受理商标注册费",
+                    "category": "其他支出",
+                    "source": "receipt_import",
+                }
+            ],
+        }
+    ]
+
+    await bank_service._enrich_fallback_match_sub_accounts("co-ip-1", "u-1", suggestions)
+
+    assert "本公司所属行业：商务服务业" in captured["user"]
+    assert "注册官费优先归入「主营业务成本」" in captured["user"]
+    assert "国家知识产权局商标局" in captured["user"]
+    assert suggestions[0]["suggestedSubAccount"] == {
+        "parentCode": "5401",
+        "name": "主营业务成本-官费",
+    }
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_recognizes_active_employee_commission_as_salary_payment(monkeypatch):
+    """在职员工花名册命中 + 提成/绩效等薪酬附言应走工资发放（221101），外部人员/报销/离职人员不误短路。"""
+    from sqlalchemy import delete
+    from db.models import Employee
+    from db.session import session_scope
+    from services import llm
+
+    await _ensure_core_schema()
+    company_id = "test_emp_roster_comm_co"
+    async with session_scope() as session:
+        await session.execute(delete(Employee).where(Employee.company_id == company_id))
+        session.add_all([
+            Employee(
+                id="emp-roster-active-1",
+                company_id=company_id,
+                name="吴华",
+                department="行政部",
+                is_owner=0,
+                is_active=1,
+                created_at="2026-10-01T00:00:00Z",
+                updated_at="2026-10-01T00:00:00Z",
+            ),
+            Employee(
+                id="emp-roster-inactive-1",
+                company_id=company_id,
+                name="离职李四",
+                department="销售部",
+                is_owner=0,
+                is_active=0,
+                created_at="2026-10-01T00:00:00Z",
+                updated_at="2026-10-01T00:00:00Z",
+            ),
+        ])
+
+    await _insert_statements(company_id, [
+        ("stmt-emp-comm", company_id, "2026-11-17", "转账支出 | 附言: 提成 (对方: 吴华)", "-1000.00", "9000.00", "batch-emp", "2026-11-17T00:00:00Z"),
+        ("stmt-emp-reim", company_id, "2026-11-17", "转账支出 | 附言: 差旅补贴报销 (对方: 吴华)", "-200.00", "8800.00", "batch-emp", "2026-11-17T00:00:00Z"),
+        ("stmt-ext-comm", company_id, "2026-11-17", "转账支出 | 附言: 提成 (对方: 外部顾问张三)", "-1000.00", "7800.00", "batch-emp", "2026-11-17T00:00:00Z"),
+        ("stmt-left-comm", company_id, "2026-11-17", "转账支出 | 附言: 提成 (对方: 离职李四)", "-1000.00", "6800.00", "batch-emp", "2026-11-17T00:00:00Z"),
+    ])
+
+    llm_calls: list[dict] = []
+
+    def fake_chat_json(system_prompt: str, user_msg: str, **kwargs):
+        llm_calls.append({"system": system_prompt, "user": user_msg})
+        if "差旅补贴报销" in user_msg:
+            return {
+                "direction": "expense",
+                "category": "差旅费",
+                "accountCode": "5602003",
+                "accountName": "管理费用-差旅费",
+                "title": "吴华差旅补贴报销",
+                "confidence": 0.9,
+                "reason": "员工差旅补贴报销",
+            }
+        return {
+            "direction": "expense",
+            "category": "人力成本",
+            "accountCode": "5401001",
+            "accountName": "主营业务成本-人力",
+            "title": "外部提成",
+            "confidence": 0.85,
+            "reason": "外部人员提成",
+        }
+
+    monkeypatch.setattr(llm, "safe_chat_text_json", fake_chat_json)
+
+    suggestions = await ai_suggest_matches(company_id, month="2026-11")
+    by_id = {item["statementId"]: item for item in suggestions}
+
+    # 1) 在职员工提成：规则短路归入工资发放（221101），不调用 LLM
+    emp_sug = by_id["stmt-emp-comm"]
+    assert emp_sug["suggestedEntry"]["category"] == "工资发放"
+    assert emp_sug["suggestedEntry"]["accountCode"] == "221101"
+    assert emp_sug["suggestedEntry"]["requiresSalarySettlement"] is True
+    assert "吴华" in emp_sug["reason"]
+    assert "花名册在职员工" in emp_sug["reason"]
+    assert not any("附言: 提成 (对方: 吴华)" in call["user"] for call in llm_calls)
+
+    # 2) 报销排除：不得误短路为工资发放
+    reim_sug = by_id["stmt-emp-reim"]
+    assert reim_sug["suggestedEntry"]["category"] == "差旅费"
+    assert any("差旅补贴报销" in call["user"] and "对方身份核验：交易对方「吴华」为本公司员工花名册在职员工（行政部）" in call["user"] for call in llm_calls)
+
+    # 3) 非花名册自然人 & 离职人员：不短路，且提示词明确告知不在当前在职员工花名册中
+    ext_sug = by_id["stmt-ext-comm"]
+    assert ext_sug["suggestedEntry"]["category"] == "人力成本"
+    assert any("外部顾问张三" in call["user"] and "不在本公司当前在职员工花名册中" in call["user"] for call in llm_calls)
+
+    left_sug = by_id["stmt-left-comm"]
+    assert left_sug["suggestedEntry"]["category"] == "人力成本"
+    assert any("离职李四" in call["user"] and "不在本公司当前在职员工花名册中" in call["user"] for call in llm_calls)
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_and_classify_single_inject_employee_roster_context_into_llm(monkeypatch):
+    """ai_suggest_matches 与 classify_single_statement 均应利用花名册识别员工并在 LLM 路径注入身份核验。"""
+    from sqlalchemy import delete
+    from db.models import Employee
+    from db.session import session_scope
+    from services import bank_service, llm
+
+    await _ensure_core_schema()
+    company_id = "test_emp_roster_llm_co"
+    async with session_scope() as session:
+        await session.execute(delete(Employee).where(Employee.company_id == company_id))
+        session.add(
+            Employee(
+                id="emp-roster-active-2",
+                company_id=company_id,
+                name="吴华",
+                department="行政部",
+                is_owner=0,
+                is_active=1,
+                created_at="2026-10-01T00:00:00Z",
+                updated_at="2026-10-01T00:00:00Z",
+            )
+        )
+
+    await _insert_statements(company_id, [
+        ("stmt-single-comm", company_id, "2026-11-17", "转账支出 | 附言: 提成 (对方: 吴华)", "-1000.00", "9000.00", "batch-emp2", "2026-11-17T00:00:00Z"),
+        ("stmt-llm-award", company_id, "2026-11-18", "转账支出 | 附言: 项目奖励 (对方: 吴华)", "-800.00", "8200.00", "batch-emp2", "2026-11-18T00:00:00Z"),
+    ])
+
+    captured_msgs: list[str] = []
+
+    def fake_chat_json(system_prompt: str, user_msg: str, **kwargs):
+        captured_msgs.append(user_msg)
+        return {
+            "direction": "expense",
+            "category": "工资发放",
+            "accountCode": "221101",
+            "accountName": "应付职工薪酬-工资",
+            "title": "吴华项目奖励",
+            "confidence": 0.95,
+            "reason": "在职员工项目奖励归入工资发放",
+        }
+
+    monkeypatch.setattr(llm, "safe_chat_text_json", fake_chat_json)
+
+    # 1) classify_single_statement 无补充说明时对在职员工提成直接走规则，不调 LLM
+    direct_res = await bank_service.classify_single_statement(company_id, "stmt-single-comm")
+    assert direct_res is not None
+    assert direct_res["category"] == "工资发放"
+    assert direct_res["accountCode"] == "221101"
+    assert direct_res["requiresSalarySettlement"] is True
+    assert "吴华" in direct_res["reason"]
+    assert captured_msgs == []
+
+    # 2) ai_suggest_matches 对未命中关键词的在职员工流水注入「对方身份核验」到 LLM
+    sugs = await ai_suggest_matches(company_id, month="2026-11")
+    by_id = {item["statementId"]: item for item in sugs}
+    assert by_id["stmt-llm-award"]["suggestedEntry"]["category"] == "工资发放"
+    assert len(captured_msgs) == 1
+    assert "对方身份核验：交易对方「吴华」为本公司员工花名册在职员工（行政部）" in captured_msgs[0]
+
+    # 3) classify_single_statement 带补充说明进入 LLM 时同样注入「对方身份核验」
+    ctx_res = await bank_service.classify_single_statement(
+        company_id,
+        "stmt-single-comm",
+        business_context="客户签约项目提成激励",
+    )
+    assert ctx_res is not None
+    assert ctx_res["category"] == "工资发放"
+    assert len(captured_msgs) == 2
+    assert "对方身份核验：交易对方「吴华」为本公司员工花名册在职员工（行政部）" in captured_msgs[1]
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_persists_llm_cache_and_skips_repeat_llm_calls(monkeypatch):
+    """首次 AI 分类结果持久化到 bank_statements.ai_classify_cache，重复调用跳过 LLM 且不泄漏到 get_statements。"""
+    from services import bank_service, llm
+
+    await _ensure_core_schema()
+    company_id = "test_ai_cache_hit_co"
+    await _insert_statements(company_id, [
+        (
+            "stmt-cache-hit-1",
+            company_id,
+            "2026-11-18",
+            "转账支出 | 附言: 市场推广物料制作费 (对方: 缓存测试传媒有限公司)",
+            "-800.00",
+            "8200.00",
+            "batch-cache-1",
+            "2026-11-18T00:00:00Z",
+        ),
+    ])
+
+    call_count = 0
+
+    def fake_chat_json(system_prompt: str, user_msg: str, fallback: dict, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return {
+            "direction": "expense",
+            "category": "业务宣传费",
+            "accountCode": "5601003",
+            "accountName": "销售费用-广告宣传费",
+            "title": "市场推广物料制作费",
+            "confidence": 0.96,
+            "reason": f"第 {call_count} 次 LLM 识别",
+        }
+
+    monkeypatch.setattr(llm, "safe_chat_text_json", fake_chat_json)
+
+    first = await ai_suggest_matches(company_id, month="2026-11")
+    assert call_count == 1
+    assert first[0]["suggestedEntry"]["category"] == "业务宣传费"
+    assert "第 1 次 LLM 识别" in first[0]["reason"]
+
+    # 缓存已落库，但 get_statements 响应必须剥离该内部字段
+    conn = await get_conn()
+    try:
+        row = await (
+            await conn.execute(
+                "SELECT ai_classify_cache FROM bank_statements WHERE id = ?",
+                ("stmt-cache-hit-1",),
+            )
+        ).fetchone()
+        assert row is not None and row["ai_classify_cache"]
+    finally:
+        await conn.close()
+    listed = await bank_service.get_statements(company_id)
+    assert listed and "ai_classify_cache" not in listed[0]
+
+    # 第二次调用命中缓存，不再调用 LLM
+    second = await ai_suggest_matches(company_id, month="2026-11")
+    assert call_count == 1
+    assert second[0]["suggestedEntry"]["category"] == "业务宣传费"
+    assert "第 1 次 LLM 识别" in second[0]["reason"]
+
+    # force_refresh=True 强制重跑 LLM 并覆盖缓存
+    refreshed = await ai_suggest_matches(company_id, month="2026-11", force_refresh=True)
+    assert call_count == 2
+    assert "第 2 次 LLM 识别" in refreshed[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_does_not_cache_llm_fallback(monkeypatch):
+    """LLM 失败返回 fallback 时不得写入缓存，恢复后下次调用能重新识别。"""
+    from services import llm
+
+    await _ensure_core_schema()
+    company_id = "test_ai_cache_fallback_co"
+    await _insert_statements(company_id, [
+        (
+            "stmt-cache-fb-1",
+            company_id,
+            "2026-11-19",
+            "转账支出 | 附言: 临时采购 (对方: 兜底测试商行)",
+            "-320.00",
+            "7880.00",
+            "batch-cache-fb",
+            "2026-11-19T00:00:00Z",
+        ),
+    ])
+
+    mode = "fallback"
+    calls = 0
+
+    def fake_chat_json(system_prompt: str, user_msg: str, fallback: dict, **kwargs):
+        nonlocal calls
+        calls += 1
+        if mode == "fallback":
+            return fallback
+        return {
+            "direction": "expense",
+            "category": "办公费",
+            "accountCode": "5602001",
+            "accountName": "管理费用-办公费",
+            "title": "临时办公采购",
+            "confidence": 0.9,
+            "reason": "恢复后识别成功",
+        }
+
+    monkeypatch.setattr(llm, "safe_chat_text_json", fake_chat_json)
+
+    first = await ai_suggest_matches(company_id, month="2026-11")
+    assert calls == 1
+    assert first[0]["suggestedEntry"]["category"] == "其他支出"
+
+    conn = await get_conn()
+    try:
+        row = await (
+            await conn.execute(
+                "SELECT ai_classify_cache FROM bank_statements WHERE id = ?",
+                ("stmt-cache-fb-1",),
+            )
+        ).fetchone()
+        assert row is not None and row["ai_classify_cache"] is None
+    finally:
+        await conn.close()
+
+    mode = "ok"
+    second = await ai_suggest_matches(company_id, month="2026-11")
+    assert calls == 2
+    assert second[0]["suggestedEntry"]["category"] == "办公费"
+
+
+@pytest.mark.asyncio
+async def test_ai_suggest_entry_order_stable_after_entry_update():
+    """两张同日期同金额发票，修改其中一张的 updated_at 后，匹配目标不得因排序漂移而换人。"""
+    import json as _json
+
+    await _ensure_core_schema()
+    company_id = "test_ai_entry_stable_co"
+    await _insert_statements(company_id, [
+        (
+            "stmt-stable-1",
+            company_id,
+            "2026-11-20",
+            "转账收入 | 附言: 商标注册 (对方: 海南止观山芝健康产业有限公司)",
+            "380.00",
+            "4345.36",
+            "batch-stable",
+            "2026-11-20T00:00:00Z",
+        ),
+    ])
+
+    conn = await get_conn()
+    try:
+        await conn.execute("DELETE FROM entries WHERE company_id = ?", (company_id,))
+        for eid, title in (
+            ("inv-tie-a", "发票-甲公司"),
+            ("inv-tie-b", "发票-乙公司"),
+        ):
+            payload = _json.dumps({
+                "id": eid,
+                "title": title,
+                "direction": "income",
+                "amount": 380.0,
+                "occurDate": "2026-11-25",
+                "category": "主营业务收入",
+                "source": "invoice_import",
+            }, ensure_ascii=False)
+            await conn.execute(
+                "INSERT INTO entries (id, user_id, company_id, payload, created_at, updated_at) "
+                "VALUES (?, 'u-1', ?, ?, '2026-11-25T10:00:00Z', '2026-11-25T10:00:00Z')",
+                (eid, company_id, payload),
+            )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    first = await ai_suggest_matches(company_id, month="2026-11")
+    assert len(first) == 1
+    assert first[0]["matchedEntryId"] == "inv-tie-a"
+
+    # 更新第二张发票的 updated_at（模拟编辑单据保存），配对候选顺序必须保持稳定
+    conn = await get_conn()
+    try:
+        await conn.execute(
+            "UPDATE entries SET updated_at = '2026-12-17T12:00:00Z' WHERE id = ?",
+            ("inv-tie-b",),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    second = await ai_suggest_matches(company_id, month="2026-11")
+    assert len(second) == 1
+    assert second[0]["matchedEntryId"] == "inv-tie-a"
+
+
+def test_build_match_candidates_excludes_partner_merge_and_reclassification():
+    """客商合并结转与内部重分类凭证（即便含 1122/2241）不得进入银行流水匹配候选。"""
+    import json as _json
+    from services import bank_service
+
+    rows = [
+        {
+            "id": "e-partner-merge",
+            "payload": _json.dumps({
+                "id": "e-partner-merge",
+                "title": "客商合并结转：海南广联达通科技股份有限公司 → 海南广联达通科技有限公司",
+                "amount": "450.00",
+                "direction": "expense",
+                "category": "往来客商合并结转",
+                "sourceType": "reclassification",
+                "occurDate": "2026-11-30",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "450.00"}],
+                    "credit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "450.00"}],
+                },
+            }, ensure_ascii=False),
+        },
+        {
+            "id": "e-real-invoice",
+            "payload": _json.dumps({
+                "id": "e-real-invoice",
+                "title": "发票-真实客户",
+                "amount": "450.00",
+                "direction": "income",
+                "category": "主营业务收入",
+                "source": "invoice_import",
+                "occurDate": "2026-11-30",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1122", "accountName": "应收账款", "amount": "450.00"}],
+                    "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "450.00"}],
+                },
+            }, ensure_ascii=False),
+        },
+    ]
+
+    candidates = bank_service._build_match_candidates(rows, set(), allow_advancement=True)
+    assert [c["id"] for c in candidates] == ["e-real-invoice"]
+
+
+def test_seller_affinity_ignores_bank_branch_and_corporate_suffix():
+    """流水附言里的银行/支行名称与企业「有限公司」后缀不得击穿 seller_affinity。"""
+    from services.bank_service import _try_rule_match, seller_affinity
+
+    desc = (
+        "小额普通 | 附言: beps.121.001.01 A100 R104641003352 "
+        "中国银行股份有限公司海口海怡支行 (对方: 海南广联达通科技有限公司)"
+    )
+    stmt = {
+        "id": "stmt-gldt-2000",
+        "description": desc,
+        "amount": Decimal("2000.00"),
+        "transaction_date": "2026-11-06 16:10:40",
+    }
+    zdx_entry = {
+        "id": "inv-zdx-2000",
+        "title": "发票-海南瞻达犀投资有限公司",
+        "buyer_name": "海南瞻达犀投资有限公司",
+        "amount": Decimal("2000.00"),
+        "direction": "income",
+        "occurDate": "2026-11-25",
+        "source": "invoice_import",
+    }
+    gldt_entry = {
+        "id": "inv-gldt-2000",
+        "title": "发票-海南广联达通科技股份有限公司",
+        "buyer_name": "海南广联达通科技股份有限公司",
+        "amount": Decimal("2000.00"),
+        "direction": "income",
+        "occurDate": "2026-11-28",
+        "source": "invoice_import",
+    }
+
+    assert seller_affinity(desc, zdx_entry) is False
+    assert seller_affinity(desc, gldt_entry) is True
+
+    # 有预收挂账保护时彻底拦截跨客商配对
+    assert _try_rule_match(stmt, [zdx_entry], offset_covered_entry_ids={"inv-zdx-2000"}) is None
+
+    # 无预收挂账保护时也要标 counterparty_mismatch 且降置信
+    demoted = _try_rule_match(stmt, [zdx_entry])
+    assert demoted is not None
+    assert demoted["counterparty_mismatch"] is True
+    assert demoted["confidence"] <= 0.60
+
+    # 同时存在同客商候选时，哪怕日期稍远也必须优先匹配同客商候选
+    preferred = _try_rule_match(stmt, [zdx_entry, gldt_entry])
+    assert preferred is not None
+    assert preferred["entry_id"] == "inv-gldt-2000"
+    assert preferred["counterparty_mismatch"] is False

@@ -753,7 +753,7 @@ class AgentAction(Base):
     __table_args__ = (
         CheckConstraint("status IN ('pending','approved','rejected','expired')", name="ck_agent_action_status"),
         CheckConstraint(
-            "action_type IN ('propose_voucher','propose_vouchers','propose_manual_voucher','propose_match','propose_accrual','propose_company_setup','propose_opening_balance')",
+            "action_type IN ('propose_voucher','propose_vouchers','propose_manual_voucher','propose_match','propose_accrual','propose_closing_bundle','propose_company_setup','propose_opening_balance')",
             name="ck_agent_action_type",
         ),
         Index("ix_agent_actions_company_status", "company_id", "status"),

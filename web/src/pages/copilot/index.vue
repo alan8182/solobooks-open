@@ -102,6 +102,8 @@ const TOOL_LABELS: Record<string, string> = {
   preview_accruals: '查看计提状态',
   propose_match: '发起对账确认',
   propose_accrual: '发起计提确认',
+  inspect_reconciliation_exceptions: '排查月度疑难流水',
+  propose_closing_bundle: '生成月度结账修复包',
   generate_close_report: '生成结账检查报告',
   get_entry_detail: '查看条目详情',
   get_filing_deadlines: '查询申报期限',
@@ -166,8 +168,22 @@ const stripActions = computed(() => {
   return pendingActions.value.filter((a) => !inConversation.has(a.id))
 })
 
-const examplePrompts = computed(() => (
-  viewStore.isBoss
+const ONBOARDING_PROMPTS = [
+  '这个月实际赚了多少钱，钱花哪儿去了？',
+  '下个征期预计要报哪些税、大概交多少？',
+  '我现在的账上有哪些财税风险需要注意？',
+]
+
+const onboardingBannerDismissed = ref(false)
+const isFromOnboarding = computed(
+  () => String(route.query.from || '') === 'onboarding' && !onboardingBannerDismissed.value,
+)
+
+const examplePrompts = computed(() => {
+  if (isFromOnboarding.value && viewStore.isBoss) {
+    return ONBOARDING_PROMPTS
+  }
+  return viewStore.isBoss
     ? [
         '本月赚了多少？钱花在哪？',
         '还有多少应收、应付没结？',
@@ -180,7 +196,7 @@ const examplePrompts = computed(() => (
         '生成本月结账检查摘要，列出阻断项',
         '这个月的进项和销项发票是否匹配？',
       ]
-))
+})
 
 // ── 图片附件（发票/单据识别 → 交给 agent 起草）─────────────────────
 const imageInput = ref<HTMLInputElement | null>(null)
@@ -1105,8 +1121,11 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
 
           <div v-else class="chat-empty">
             <div class="empty-icon"><i class="ri-chat-3-line"></i></div>
+            <span v-if="isFromOnboarding" class="onboarding-ask-pill">
+              <i class="ri-sparkling-line" /> 上手体验 · 点下面任意问题直接问 AI 财务官
+            </span>
             <h3 class="empty-title">有什么财税问题，直接问我</h3>
-            <p class="empty-subtitle">支持大白话提问，可粘贴或上传单据图片 / 语音记账</p>
+            <p class="empty-subtitle">结合你的真实账本回答经营、税负与合规问题，支持大白话直接提问</p>
 
             <div class="prompt-grid">
               <button
@@ -1172,6 +1191,28 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
               </button>
             </div>
             <span class="pending-image-count">{{ pendingImages.length }}/{{ CHAT_IMAGE_MAX_COUNT }}</span>
+          </div>
+          <div v-if="isFromOnboarding && messages.length > 0" class="onboarding-quick-strip">
+            <span class="onboarding-strip-label"><i class="ri-sparkling-line" /> 一键体验提问</span>
+            <div class="onboarding-strip-pills">
+              <button
+                v-for="prompt in ONBOARDING_PROMPTS"
+                :key="prompt"
+                type="button"
+                class="onboarding-strip-btn"
+                @click="askExamplePrompt(prompt); onboardingBannerDismissed = true"
+              >
+                {{ prompt }}
+              </button>
+            </div>
+            <button
+              type="button"
+              class="onboarding-strip-close"
+              title="关闭"
+              @click="onboardingBannerDismissed = true"
+            >
+              <i class="ri-close-line" />
+            </button>
           </div>
           <div class="input-bar">
             <input
@@ -1248,7 +1289,17 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
                 @keydown.enter="onComposerKeydown($event as KeyboardEvent)"
               />
             </div>
-            <NButton v-if="streaming" type="warning" secondary @click="stopStream">停止</NButton>
+            <NButton
+              v-if="streaming"
+              type="warning"
+              secondary
+              class="stop-btn"
+              title="停止生成"
+              aria-label="停止生成"
+              @click="stopStream"
+            >
+              <i class="ri-stop-fill" />
+            </NButton>
             <NButton v-else type="primary" :disabled="!canSend" @click="() => send()">发送</NButton>
           </div>
         </div>
@@ -1866,6 +1917,76 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
   display: flex;
   flex-direction: column;
 }
+.onboarding-ask-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 10px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--solo-bg-blue-soft);
+  color: var(--solo-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.onboarding-quick-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: var(--solo-bg-blue-soft);
+  border: 1px solid var(--solo-border);
+  flex-wrap: wrap;
+}
+
+.onboarding-strip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--solo-primary);
+  white-space: nowrap;
+}
+
+.onboarding-strip-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.onboarding-strip-btn {
+  appearance: none;
+  border: 1px solid var(--solo-border);
+  background: var(--solo-bg-card);
+  color: var(--solo-text-primary);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.onboarding-strip-btn:hover {
+  border-color: var(--solo-primary);
+  color: var(--solo-primary);
+}
+
+.onboarding-strip-close {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--solo-text-muted);
+  cursor: pointer;
+  padding: 2px 4px;
+  font-size: 14px;
+}
+
 .chat-empty {
   display: flex;
   flex: 1;
@@ -2069,6 +2190,11 @@ usePageRefresh(() => Promise.all([refreshPending(), entryStore.fetchEntries()]))
 .input-bar .n-button i {
   font-size: 16px;
   line-height: 1;
+}
+.input-bar .stop-btn {
+  padding: 0;
+  width: 34px;
+  flex: none;
 }
 .recording-text {
   margin-left: 4px;

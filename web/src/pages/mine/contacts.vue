@@ -3,12 +3,12 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
-  NButton, NCard, NForm, NFormItem, NInput, NModal, NSelect, NSwitch, NTabPane, NTabs, NTag, useMessage,
+  NAlert, NButton, NCard, NCheckbox, NDatePicker, NForm, NFormItem, NInput, NModal, NSelect, NSpin, NSwitch, NTabPane, NTabs, NTag, useMessage,
 } from 'naive-ui'
 import {
-  createAuxiliary, deactivateAuxiliary, deleteAuxiliary, listAuxiliary, updateAuxiliary,
+  createAuxiliary, deactivateAuxiliary, deleteAuxiliary, listAuxiliary, mergePartner, previewPartnerMerge, updateAuxiliary,
 } from '@/api/auxiliary'
-import type { AuxiliaryItem, AuxiliaryKind } from '@/api/auxiliary'
+import type { AuxiliaryItem, AuxiliaryKind, PartnerMergePreview } from '@/api/auxiliary'
 import { SoloEmpty } from '@/components/ui'
 
 const router = useRouter()
@@ -161,6 +161,126 @@ function viewSubLedger(item: AuxiliaryItem) {
   })
 }
 
+const showMergeModal = ref(false)
+const mergeLoading = ref(false)
+const mergeSubmitting = ref(false)
+const mergePreview = ref<PartnerMergePreview | null>(null)
+const mergeSource = ref<AuxiliaryItem | null>(null)
+const mergeTargetOptions = ref<{ label: string; value: string }[]>([])
+const mergeForm = ref({
+  targetPartnerId: '' as string,
+  occurDate: '' as string,
+  reason: '',
+  rebindDrafts: true,
+  deactivateSource: true,
+})
+const mergeIdempotencyKey = ref('')
+
+function makeMergeIdempotencyKey(sourceId: string): string {
+  const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return `partner-merge-${sourceId}-${rand}`
+}
+
+watch(
+  mergeForm,
+  () => {
+    if (mergeSource.value) {
+      mergeIdempotencyKey.value = makeMergeIdempotencyKey(mergeSource.value.id)
+    }
+  },
+  { deep: true },
+)
+
+const canSubmitMerge = computed(() => {
+  if (!mergePreview.value || !mergeSource.value) return false
+  if (mergePreview.value.boundShareholderName) return false
+  if (!mergeForm.value.targetPartnerId) return false
+  if (mergePreview.value.balances.length > 0 && !mergeForm.value.occurDate) return false
+  return true
+})
+
+async function openMerge(item: AuxiliaryItem) {
+  mergeSource.value = item
+  mergePreview.value = null
+  mergeForm.value = {
+    targetPartnerId: '',
+    occurDate: '',
+    reason: '',
+    rebindDrafts: true,
+    deactivateSource: true,
+  }
+  mergeIdempotencyKey.value = makeMergeIdempotencyKey(item.id)
+  showMergeModal.value = true
+  mergeLoading.value = true
+  try {
+    const [preview, partnersRes] = await Promise.all([
+      previewPartnerMerge(item.id),
+      listAuxiliary('partner', { includeInactive: false, pageSize: 500 }),
+    ])
+    mergePreview.value = preview
+    mergeForm.value.occurDate = preview.defaultOccurDate || ''
+    mergeTargetOptions.value = partnersRes.items
+      .filter((partner) => partner.id !== item.id)
+      .map((partner) => ({
+        label: partner.code ? `${partner.name}（${partner.code}）` : partner.name,
+        value: partner.id,
+      }))
+    // 默认预选同字根/最短去重候选，减少人工查找（不自动提交）
+    const simplified = item.name.replace(/股份/g, '')
+    const suggested = partnersRes.items.find(
+      (partner) => partner.id !== item.id && (partner.name === simplified || partner.name.includes(simplified) || simplified.includes(partner.name)),
+    )
+    if (suggested) {
+      mergeForm.value.targetPartnerId = suggested.id
+    }
+  } catch (error: unknown) {
+    const detail = (error as { response?: { data?: { detail?: { message?: string } | string } } })?.response?.data?.detail
+    message.error(typeof detail === 'string' ? detail : detail?.message || '加载客商合并预检信息失败')
+    showMergeModal.value = false
+  } finally {
+    mergeLoading.value = false
+  }
+}
+
+async function submitMerge() {
+  if (!mergeSource.value || !canSubmitMerge.value || mergeSubmitting.value) return
+  mergeSubmitting.value = true
+  try {
+    const result = await mergePartner(
+      mergeSource.value.id,
+      {
+        targetPartnerId: mergeForm.value.targetPartnerId,
+        occurDate: mergePreview.value && mergePreview.value.balances.length > 0 ? mergeForm.value.occurDate : undefined,
+        reason: mergeForm.value.reason.trim(),
+        rebindDrafts: mergeForm.value.rebindDrafts,
+        deactivateSource: mergeForm.value.deactivateSource,
+      },
+      mergeIdempotencyKey.value,
+    )
+    const voucherNo = result.entry?.voucherNo || result.entry?.voucher_no || ''
+    const parts: string[] = []
+    if (result.transferredBalances.length > 0) {
+      parts.push(voucherNo ? `已生成结转凭证 ${voucherNo}` : '已生成往来结转凭证')
+    }
+    if (result.reboundDraftCount > 0) {
+      parts.push(`改绑 ${result.reboundDraftCount} 笔草稿`)
+    }
+    if (result.deactivated) {
+      parts.push('已停用旧客商')
+    }
+    message.success(parts.length ? `合并完成：${parts.join('，')}` : '客商合并完成')
+    showMergeModal.value = false
+    await load()
+  } catch (error: unknown) {
+    const detail = (error as { response?: { data?: { detail?: { message?: string } | string } } })?.response?.data?.detail
+    message.error(typeof detail === 'string' ? detail : detail?.message || '合并客商失败')
+  } finally {
+    mergeSubmitting.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -220,7 +340,7 @@ onMounted(load)
               <th v-if="kind === 'employee'" style="width: 180px;">所属部门</th>
               <th v-if="kind === 'employee'" style="width: 110px;">身份</th>
               <th style="width: 90px;">状态</th>
-              <th style="width: 230px; text-align: right;">操作</th>
+              <th style="width: 260px; text-align: right;">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -248,6 +368,7 @@ onMounted(load)
               <td class="actions">
                 <NButton size="tiny" text type="primary" @click="viewSubLedger(item)">查明细账</NButton>
                 <NButton size="tiny" text type="primary" @click="openEdit(item)">编辑</NButton>
+                <NButton v-if="kind === 'partner'" size="tiny" text type="primary" @click="openMerge(item)">合并</NButton>
                 <NButton size="tiny" text @click="toggleActive(item)">{{ item.isActive ? '停用' : '启用' }}</NButton>
                 <NButton size="tiny" text type="error" @click="remove(item)">删除</NButton>
               </td>
@@ -304,6 +425,106 @@ onMounted(load)
         </div>
       </template>
     </NModal>
+
+    <NModal v-model:show="showMergeModal" preset="card" title="合并往来单位" style="max-width: 600px;">
+      <NSpin :show="mergeLoading">
+        <template v-if="mergeSource">
+          <div class="merge-source-box">
+            <div class="merge-source-label">待合并（旧客商）</div>
+            <div class="merge-source-name">
+              <span>{{ mergeSource.name }}</span>
+              <span v-if="mergeSource.code" class="merge-code mono">{{ mergeSource.code }}</span>
+              <NTag v-if="!mergeSource.isActive" size="small" :bordered="false">已停用</NTag>
+            </div>
+          </div>
+
+          <NAlert v-if="mergePreview?.boundShareholderName" type="error" class="mb-3" :show-icon="true">
+            该往来单位已绑定在册股东「{{ mergePreview.boundShareholderName }}」，请在薪酬/股东名册中调整后再合并。
+          </NAlert>
+
+          <NForm label-placement="top">
+            <NFormItem label="合并到（目标启用客商）" required>
+              <NSelect
+                v-model:value="mergeForm.targetPartnerId"
+                filterable
+                clearable
+                placeholder="搜索并选择要并入的目标往来单位"
+                :options="mergeTargetOptions"
+              />
+            </NFormItem>
+
+            <div class="merge-section">
+              <div class="merge-section-title">待结转已过账往来余额</div>
+              <table v-if="mergePreview && mergePreview.balances.length > 0" class="merge-balance-table">
+                <thead>
+                  <tr>
+                    <th>科目</th>
+                    <th style="width: 72px;">方向</th>
+                    <th style="width: 120px; text-align: right;">余额</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in mergePreview.balances" :key="row.accountCode">
+                    <td>{{ row.accountCode }} {{ row.accountName }}</td>
+                    <td>{{ row.direction === 'debit' ? '借方' : '贷方' }}</td>
+                    <td class="mono" style="text-align: right;">¥{{ row.amount }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <p v-else class="merge-empty-hint">
+                当前无已过账往来余额，合并后不会生成结转凭证，仅处理草稿并停用旧客商。
+              </p>
+            </div>
+
+            <NAlert v-if="mergePreview?.agingResetWarning" type="warning" class="mb-3" :show-icon="true">
+              该客商存在应收欠款或应付欠款余额，生成结转凭证后，新客商账上该笔欠款的账龄将按结转日期重新起算。
+            </NAlert>
+
+            <template v-if="mergePreview && mergePreview.balances.length > 0">
+              <NFormItem label="结转凭证日期（须落在未关账期间）" required>
+                <NDatePicker
+                  v-model:formatted-value="mergeForm.occurDate"
+                  value-format="yyyy-MM-dd"
+                  type="date"
+                  fast-month-select
+                  :clearable="false"
+                  style="width: 100%;"
+                />
+                <template #feedback>
+                  <span v-if="mergePreview.latestPostedDate">
+                    不得早于该客商最晚已过账凭证日期（{{ mergePreview.latestPostedDate }}）
+                  </span>
+                </template>
+              </NFormItem>
+            </template>
+
+            <div v-if="mergePreview && mergePreview.draftCount > 0" class="merge-checkbox-row">
+              <NCheckbox v-model:checked="mergeForm.rebindDrafts">
+                同步将 {{ mergePreview.draftCount }} 笔未过账草稿凭证（及对应未入账发票）改绑到目标客商
+              </NCheckbox>
+            </div>
+
+            <div class="merge-checkbox-row">
+              <NCheckbox v-model:checked="mergeForm.deactivateSource">
+                合并完成后停用旧客商（保留历史凭证可查，防止后续误选）
+              </NCheckbox>
+            </div>
+
+            <NFormItem label="合并备注（选填）" class="mt-2">
+              <NInput v-model:value="mergeForm.reason" placeholder="如：纠正客商名称多字，合并期初余额" maxlength="100" />
+            </NFormItem>
+          </NForm>
+        </template>
+      </NSpin>
+      <template #footer>
+        <div class="modal-footer">
+          <NButton @click="showMergeModal = false">取消</NButton>
+          <NButton type="primary" :loading="mergeSubmitting" :disabled="!canSubmitMerge" @click="submitMerge">
+            确认合并并结转
+          </NButton>
+        </div>
+      </template>
+    </NModal>
   </div>
 </template>
 
@@ -337,4 +558,36 @@ onMounted(load)
 .inactive td { color: var(--solo-text-muted); }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; }
+.mb-3 { margin-bottom: 12px; }
+.mt-2 { margin-top: 8px; }
+.merge-source-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--solo-border);
+  background: var(--solo-bg-subtle);
+  margin-bottom: 14px;
+}
+.merge-source-label { font-size: 12px; color: var(--solo-text-muted); margin-bottom: 4px; }
+.merge-source-name { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--solo-text); }
+.merge-code { font-size: 12px; color: var(--solo-text-muted); font-weight: 400; }
+.merge-section {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--solo-border);
+  background: var(--solo-bg-card);
+  margin-bottom: 12px;
+}
+.merge-section-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--solo-text); }
+.merge-balance-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.merge-balance-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--solo-text-muted);
+  padding: 4px 0 6px;
+  border-bottom: 1px solid var(--solo-border);
+}
+.merge-balance-table td { padding: 6px 0; border-bottom: 1px solid var(--solo-border); }
+.merge-balance-table tr:last-child td { border-bottom: none; }
+.merge-empty-hint { margin: 0; font-size: 12px; color: var(--solo-text-muted); }
+.merge-checkbox-row { margin-bottom: 8px; }
 </style>
