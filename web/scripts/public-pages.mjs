@@ -17,8 +17,8 @@ export const SPA_PAGES = [
   { path: '/', changefreq: 'weekly', priority: '1.0', lastmod: '2026-11-17' },
   { path: '/landing', changefreq: 'monthly', priority: '0.6', lastmod: '2026-11-17' },
   { path: '/free', changefreq: 'weekly', priority: '0.9', lastmod: '2026-11-17' },
+  { path: '/for-firms', changefreq: 'weekly', priority: '0.9', lastmod: '2026-12-21' },
   { path: '/audit-scan', changefreq: 'monthly', priority: '0.7', lastmod: '2026-11-17' },
-  { path: '/ai-connect', changefreq: 'monthly', priority: '0.8', lastmod: '2026-10-30' },
   { path: '/agreement', changefreq: 'yearly', priority: '0.3', lastmod: '2026-10-30' },
   { path: '/privacy', changefreq: 'yearly', priority: '0.3', lastmod: '2026-10-30' },
 ]

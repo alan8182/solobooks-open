@@ -113,6 +113,14 @@ vi.mock('@/api/report', () => ({
       { accountCode: '2241', accountName: '其他应付款-股东垫资', currentAmount: 5000 },
     ],
   })),
+  getHealthScore: vi.fn(async () => ({
+    totalScore: 86,
+    level: '良好',
+    levelCode: 'good',
+    levelLabel: '良好',
+    summary: '整体合规良好',
+    penalties: [{ id: 'p1', title: '1 笔凭证待补发票', description: '', deduction: 5, severity: 'medium' }],
+  })),
 }))
 
 vi.mock('@/api/accounting', () => ({
@@ -209,14 +217,36 @@ describe('ReportPage Dual-View UX (Boss vs Accounting)', () => {
     // 支出结构人话化
     expect(wrapper.text()).toContain('钱花哪儿了（支出分类）')
 
-    // 老板经营核心卡片
+    // 老板经营核心卡片（收敛为 4 张：移除与资金流水轨道重复的催款应付、垫付台账）
     expect(wrapper.text()).toContain('赚亏明细')
-    expect(wrapper.text()).toContain('催款与应付清单')
     expect(wrapper.text()).toContain('项目利润')
     expect(wrapper.text()).toContain('企业健康体检')
+    expect(wrapper.text()).toContain('本月 86 分 · 1 项待整改')
     expect(wrapper.text()).toContain('单据合规检查')
+    expect(wrapper.text()).not.toContain('催款与应付清单')
+    expect(wrapper.text()).not.toContain('垫付台账')
     expect(wrapper.text()).not.toContain('增值税额度与预估')
     expect(wrapper.text()).not.toContain('企业所得税优惠')
+
+    // 顶部头寸条支持直接点击下钻到应收、应付、垫付台账
+    await wrapper.find('.ar-item').trigger('click')
+    expect(harness.push).toHaveBeenCalledWith(expect.objectContaining({ path: '/reports/ar-aging' }))
+    await wrapper.find('.ap-item').trigger('click')
+    expect(harness.push).toHaveBeenCalledWith(expect.objectContaining({ path: '/reports/ap-aging' }))
+    await wrapper.find('.advance-item').trigger('click')
+    expect(harness.push).toHaveBeenCalledWith(expect.objectContaining({ path: '/reports/advance-balances' }))
+
+    // 外部 AI（MCP）接入条在老板视图展示人话文案并可直达配置页与接入指南
+    const mcpBanner = wrapper.find('.mcp-connect-banner')
+    expect(mcpBanner.exists()).toBe(true)
+    expect(mcpBanner.text()).toContain('接入你的外部 AI（MCP）')
+    expect(mcpBanner.text()).toContain('默认只读 · 随时吊销')
+    const mcpButtons = mcpBanner.findAll('button')
+    expect(mcpButtons.length).toBeGreaterThanOrEqual(2)
+    await mcpButtons[0].trigger('click')
+    expect(harness.push).toHaveBeenCalledWith('/mine/mcp')
+    await mcpButtons[1].trigger('click')
+    expect(harness.push).toHaveBeenCalledWith('/ai-connect')
 
     // 老板视图底部应提示切换会计视图
     expect(wrapper.text()).toContain('需要查看法定报表、账簿或做账底稿？')
@@ -269,6 +299,13 @@ describe('ReportPage Dual-View UX (Boss vs Accounting)', () => {
     expect(wrapper.text()).toContain('资产负债表已配平')
     expect(wrapper.text()).toContain('税局标准月季报与底册导出')
     // 账簿已移出报表中心：五本账统一走侧栏「会计账簿」工作台，不在这里重复发入口
+    // 外部 AI（MCP）接入条在会计视图展示专业文案
+    const mcpBanner = wrapper.find('.mcp-connect-banner')
+    expect(mcpBanner.exists()).toBe(true)
+    expect(mcpBanner.text()).toContain('AI 连接（MCP 协议）')
+    expect(mcpBanner.text()).toContain('31 项只读工具')
+    expect(mcpBanner.text()).toContain('默认只读 · 随时吊销')
+
     expect(wrapper.find('.ledger-book-card').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('多栏账')
   })

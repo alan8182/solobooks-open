@@ -8,6 +8,7 @@ import type { RouteRecordRaw } from 'vue-router'
 import { resolveAuthRedirect } from './guards'
 import { installSeo } from './seo'
 import { lazyShell } from '@/pages/layout/lazyShell'
+import { captureAttributionFromQuery } from '@/utils/attribution'
 
 export const routes: RouteRecordRaw[] = [
   {
@@ -34,6 +35,13 @@ export const routes: RouteRecordRaw[] = [
     path: '/free',
     name: 'FreeSoftware',
     component: () => import('@/pages/free/index.vue'),
+    meta: { requiresAuth: false },
+  },
+  {
+    // 财税机构合作专页：承接精品财税工作室「经营代账升级 + 一页纸月报交付」分流入口
+    path: '/for-firms',
+    name: 'ForFirms',
+    component: () => import('@/pages/for-firms/index.vue'),
     meta: { requiresAuth: false },
   },
   {
@@ -75,16 +83,16 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: false },
   },
   {
-    // AI 连接中心（MCP 与 Agent Skills 完整实战指南，支持公开免登录访问与外部分享）
-    //
-    // 路径刻意避开 /mcp 前缀：那个前缀在生产环境被 nginx 整段代理给后端 MCP 端点
-    // （deploy/nginx/default.conf 的 location /mcp），vite dev 的 proxy 同样按前缀匹配。
-    // 任何 /mcp-xxx 形式的前端路由都会被转发到后端并 404，前端路由永远拿不到请求。
+    // AI 连接中心文档仅维护在官网（https://solobooks.cn/ai-connect）；
+    // 开源库不含该页面源码，访问此路由时新窗口打开官网版后回到首页
     path: '/ai-connect',
     alias: ['/docs/mcp-skills'],
     name: 'McpSkillsGuide',
-    component: () => import('@/pages/mcp-guide/index.vue'),
-    meta: { requiresAuth: false },
+    beforeEnter: () => {
+      window.open('https://solobooks.cn/ai-connect', '_blank', 'noopener')
+      return '/'
+    },
+    redirect: '/',
   },
   {
     // Solo Audit Share 协审链接：CPA 免注册只读体检视图（独立布局，不进 AppLayout）
@@ -264,7 +272,6 @@ export const routes: RouteRecordRaw[] = [
       {
         path: 'reports/archive',
         name: 'ArchiveChecklist',
-        meta: { workspace: ['accounting'] },
         component: () => import('@/pages/report/archive.vue'),
       },
       // 这五本账已并入账簿工作台（/ledger/books?book=...）。旧地址保留为重定向，
@@ -429,54 +436,84 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('@/pages/tax-filing/index.vue'),
       },
       {
-        // 税费种认定：把电子税务局的认定表搬进系统，征期日历按它生成
-        path: 'tax-registration',
-        name: 'TaxRegistration',
-        component: () => import('@/pages/tax-registration/index.vue'),
-      },
-      {
-        path: 'mine',
-        name: 'Mine',
-        component: () => import('@/pages/mine/index.vue'),
-      },
-      {
-        path: 'mine/plan',
-        name: 'PlanSubscription',
-        component: () => import('@/pages/mine/plan.vue'),
-      },
-      {
-        path: 'mine/companies',
-        name: 'Companies',
-        component: () => import('@/pages/mine/companies.vue'),
-      },
-      {
-        path: 'mine/members',
-        name: 'CompanyMembers',
-        component: () => import('@/pages/mine/members.vue'),
+        // 设置中心统一嵌套布局（无路径壳路由，所有历史 URL 与深链 100% 保持不变）
+        path: '',
+        component: () => import('@/pages/mine/SettingsLayout.vue'),
+        children: [
+          {
+            // 税费种认定：把电子税务局的认定表搬进系统，征期日历按它生成
+            path: 'tax-registration',
+            name: 'TaxRegistration',
+            component: () => import('@/pages/tax-registration/index.vue'),
+          },
+          {
+            path: 'mine',
+            name: 'Mine',
+            component: () => import('@/pages/mine/index.vue'),
+          },
+          {
+            path: 'mine/plan',
+            name: 'PlanSubscription',
+            component: () => import('@/pages/mine/plan.vue'),
+          },
+          {
+            path: 'mine/companies',
+            name: 'Companies',
+            component: () => import('@/pages/mine/companies.vue'),
+          },
+          {
+            path: 'mine/members',
+            name: 'CompanyMembers',
+            component: () => import('@/pages/mine/members.vue'),
+          },
+          {
+            path: 'mine/accounts',
+            name: 'Accounts',
+            meta: { workspace: ['accounting'] },
+            component: () => import('@/pages/mine/accounts.vue'),
+          },
+          {
+            path: 'mine/opening',
+            name: 'Opening',
+            meta: { workspace: ['accounting'] },
+            component: () => import('@/pages/mine/opening.vue'),
+          },
+          {
+            // 辅助核算档案（P0 WP2 + 职员扩展）：往来单位 / 部门 / 项目 / 职员
+            path: 'mine/contacts',
+            name: 'AuxiliaryContacts',
+            meta: { workspace: ['accounting'] },
+            component: () => import('@/pages/mine/contacts.vue'),
+          },
+          {
+            // 备份与归档（P0 WP5）：导出归档与查审计日志老板也要用，不再限会计视图
+            path: 'mine/backup',
+            name: 'BackupArchive',
+            component: () => import('@/pages/mine/backup.vue'),
+          },
+          {
+            // 专家协审（Solo Audit Share）：生成/撤销协审链接 + CPA 批注回流处理（老板与会计视图均直达）
+            path: 'mine/audit-share',
+            name: 'AuditShareManage',
+            component: () => import('@/pages/mine/audit-share.vue'),
+          },
+          {
+            // AI 连接（MCP）已收进老板与会计共享菜单，不再标成会计专属以免误弹视图提示
+            path: 'mine/mcp',
+            name: 'McpTokens',
+            component: () => import('@/pages/mine/mcp-tokens.vue'),
+          },
+          {
+            path: 'mine/notifications',
+            name: 'Notifications',
+            component: () => import('@/pages/mine/notifications.vue'),
+          },
+        ],
       },
       {
         path: 'mine/categories',
         name: 'Categories',
         redirect: '/mine/accounts',
-      },
-      {
-        path: 'mine/accounts',
-        name: 'Accounts',
-        meta: { workspace: ['accounting'] },
-        component: () => import('@/pages/mine/accounts.vue'),
-      },
-      {
-        path: 'mine/opening',
-        name: 'Opening',
-        meta: { workspace: ['accounting'] },
-        component: () => import('@/pages/mine/opening.vue'),
-      },
-      {
-        // 辅助核算档案（P0 WP2 + 职员扩展）：往来单位 / 部门 / 项目 / 职员
-        path: 'mine/contacts',
-        name: 'AuxiliaryContacts',
-        meta: { workspace: ['accounting'] },
-        component: () => import('@/pages/mine/contacts.vue'),
       },
       {
         path: 'mine/auxiliary',
@@ -491,16 +528,9 @@ export const routes: RouteRecordRaw[] = [
         redirect: '/mine/opening?tab=legacy',
       },
       {
-        // 备份与归档（P0 WP5）：导出归档与查审计日志老板也要用，不再限会计视图
-        path: 'mine/backup',
-        name: 'BackupArchive',
-        component: () => import('@/pages/mine/backup.vue'),
-      },
-      {
-        // 专家协审（Solo Audit Share）：生成/撤销协审链接 + CPA 批注回流处理（老板与会计视图均直达）
-        path: 'mine/audit-share',
-        name: 'AuditShareManage',
-        component: () => import('@/pages/mine/audit-share.vue'),
+        path: 'mine/audit-log',
+        name: 'AuditLog',
+        redirect: '/mine/backup?tab=audit',
       },
       {
         path: 'mine/salary',
@@ -527,22 +557,6 @@ export const routes: RouteRecordRaw[] = [
         path: 'private-expenses/:id',
         name: 'PrivateExpenseEdit',
         component: () => import('@/pages/private-expense/create.vue'),
-      },
-      {
-        path: 'mine/audit-log',
-        name: 'AuditLog',
-        redirect: '/mine/backup?tab=audit',
-      },
-      {
-        path: 'mine/mcp',
-        name: 'McpTokens',
-        meta: { workspace: ['accounting'] },
-        component: () => import('@/pages/mine/mcp-tokens.vue'),
-      },
-      {
-        path: 'mine/notifications',
-        name: 'Notifications',
-        component: () => import('@/pages/mine/notifications.vue'),
       },
       {
         // 通用归集（T01 建路由与占位页，页面实现在 T02–T05）
@@ -615,6 +629,7 @@ const router = createRouter({
 // Navigation guard
 // ponytail: unauthenticated root access directs to landing; deep protected routes to login; logged-in users go to home workbench
 router.beforeEach((to, _from, next) => {
+  captureAttributionFromQuery(to.query, to.path)
   const redirect = resolveAuthRedirect(to, localStorage.getItem('auth_token'))
   if (redirect) {
     next(redirect)

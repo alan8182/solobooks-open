@@ -15,6 +15,7 @@ import {
   requiresOpeningBaselineExport,
   saveOpeningBaselineExportReceipt,
   shouldShowOpeningBalanceRow,
+  summarizeOpeningBalances,
 } from '@/utils/openingView'
 
 describe('openingView helpers', () => {
@@ -220,5 +221,25 @@ describe('openingView helpers', () => {
     expect(loadOpeningBaselineExportReceipt('c_42', 2026, '2026-06', 'fp-changed')).toBeNull()
     clearOpeningBaselineExportReceipt('c_42', 2026, '2026-06')
     expect(loadOpeningBaselineExportReceipt('c_42', 2026, '2026-06', 'fp-abc')).toBeNull()
+  })
+
+  it('summarizes boss-view opening balances with contra-assets deducted and accounting equation preserved', () => {
+    const summary = summarizeOpeningBalances([
+      { account_code: '1001', debit_balance: 500, credit_balance: 0 },
+      { account_code: '1002', debit_balance: 85000, credit_balance: 0 },
+      { account_code: '1012001', debit_balance: 1500, credit_balance: 0 },
+      { account_code: '1601', debit_balance: 20000, credit_balance: 0 },
+      { account_code: '1602', debit_balance: 0, credit_balance: 4000 }, // 累计折旧备抵
+      { account_code: '2202', debit_balance: 0, credit_balance: 30000 },
+      { account_code: '3001', debit_balance: 0, credit_balance: 80000 },
+      { account_code: '3104006', debit_balance: 7000, credit_balance: 0 }, // 累计亏损借方
+      { account_code: '1122', debit_balance: 0, credit_balance: 0 },
+    ])
+    expect(summary.cashTotal).toBe(87000)
+    expect(summary.assetTotal).toBe(103000) // 500 + 85000 + 1500 + 20000 - 4000
+    expect(summary.liabilityTotal).toBe(30000)
+    expect(summary.equityTotal).toBe(73000) // 80000 - 7000
+    expect(summary.assetTotal).toBe(summary.liabilityTotal + summary.equityTotal)
+    expect(summary.filledCount).toBe(8)
   })
 })

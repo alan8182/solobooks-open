@@ -253,6 +253,46 @@ def test_non_operating_inflows_silently_exempt_from_invoice_confirmation():
     assert {item["entryId"] for item in silent_items} == {"w1", "i1"}
 
 
+def test_receivable_collection_does_not_generate_invoice_confirmation_todo():
+    """收回客户欠款不产生开票确认卡，避免把应收账款回款误当新增收入要求开票。"""
+    todos = _derive_entry_todos([
+        _entry(id="collect", direction="income", amount="780.00", category="收回客户欠款",
+               title="收取客户商标版权登记及数字存证代理费",
+               counterparty="海南止观山芝健康产业有限公司",
+               source="bank_import", billingStatus="reconciled", occurDate="2026-11-06"),
+    ])
+    assert "income_invoice" not in _rule_ids(todos)
+
+
+def test_income_invoice_todo_title_prefers_counterparty_and_keeps_identity_meta():
+    todos = _derive_entry_todos([
+        _entry(id="income-cp", direction="income", amount="1200.00", category="主营业务收入",
+               title="商标注册代理服务收款", counterparty="海南止观山芝健康产业有限公司",
+               source="bank_import", billingStatus="reconciled", occurDate="2026-11-20"),
+    ])
+    todo = next(t for t in todos if t["meta"]["ruleId"] == "income_invoice")
+    assert todo["title"] == "海南止观山芝健康产业有限公司 - 开票状态确认"
+    assert todo["meta"]["counterparty"] == "海南止观山芝健康产业有限公司"
+    assert todo["meta"]["occurDate"] == "2026-11-20"
+    assert todo["meta"]["businessSummary"] == "商标注册代理服务收款"
+
+
+def test_platform_income_invoice_todo_title_does_not_use_merchant_self_name():
+    """平台账单 title 可能填的是商户自身名称，缺客户时应显示平台收款摘要与订单尾号。"""
+    todos = _derive_entry_todos([
+        _entry(id="income-huilaimi", direction="income", amount="680.00", category="主营业务收入",
+               title="海口中旗红知识产权代理有限公司", merchant="汇来米", remark="汇来米收款",
+               source="huilaimi_bill", platform="huilaimi",
+               platform_order_no="ORDER-123456",
+               billingStatus="reconciled", occurDate="2026-10-27"),
+    ])
+    todo = next(t for t in todos if t["meta"]["ruleId"] == "income_invoice")
+    assert todo["title"] == "汇来米收款 - 开票状态确认"
+    assert todo["meta"]["platformOrderTail"] == "123456"
+    assert "海口中旗红" not in todo["title"]
+    assert "businessSummary" not in todo["meta"]
+
+
 def test_same_amount_invoice_and_expense_merge_into_single_paired_todo():
     """研发相关支出与同金额发票（500元）自动撮合为单张发票卡片，并带有一键核销建议。"""
     entries = [

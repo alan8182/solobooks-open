@@ -1933,7 +1933,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         <div class="step1-import-grid">
         <NCard :bordered="false" class="report-card" :class="{ 'step1-card-expanded': monthInvoiceRows.length > 0 }">
           <div class="step-import-head">
-            <h3 class="report-section-title"><span class="step-import-num">1</span>导入发票</h3>
+            <h3 class="report-section-title"><span class="step-import-num">1</span>导入发票与凭证</h3>
             <div class="step-import-meta">
               <NTag size="small" :type="importCardTagType(monthInvoiceRows.length > 0, unmatchedInvoices.length > 0 ? 'info' : 'default')" :bordered="false">
                 {{ monthInvoiceRows.length === 0
@@ -1943,7 +1943,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
             </div>
           </div>
           <p class="report-subtitle">
-            税局进项 / 销项 Excel
+            税局进项 / 销项 Excel、其他凭证
             <GuideTrigger guide="invoice-list" label="发票在哪下载？" />
             <GuideEntryLink guide="invoice-list" />
           </p>
@@ -2663,27 +2663,19 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
         :carry-forward="payrollCarryForward"
         :missing-employees-signal="missingEmployeesSignal"
         :missing-employees-waived="missingEmployeesWaived"
-        @go-edit="router.push({ path: '/mine/salary', query: targetMonth ? { month: targetMonth } : {} })"
+        @go-edit="router.push({ path: '/mine/salary', query: { ...(targetMonth ? { month: targetMonth } : {}), from: `/closing-wizard?month=${targetMonth}&step=2` } })"
         @accrue="handleAccruePayroll"
         @waive-no-employees="waiveMissingEmployees"
         @restore-no-employees="restoreMissingEmployees"
       />
 
       <!-- 2.2 智能流水认领与配平工作台 -->
-      <NCard :bordered="false" class="report-card mb-4" style="padding: 16px 20px;">
+      <NCard :bordered="false" class="report-card mb-4" style="padding: 0;" :content-style="{ padding: '16px 18px' }">
         <div class="page-header" style="margin-bottom: 12px !important;">
           <div class="header-left">
             <h3 class="report-section-title" style="margin: 0;"><i class="ri-bank-card-line" style="color: var(--solo-primary);"></i> 第二步：银行流水智能对账与配平</h3>
-            <p class="report-subtitle">把每一笔进出账说清楚来龙去脉，报表才经得起银行授信与投资人尽调。系统有把握的可一键确认，标「需要你拍板」的请花 10 秒点选用途。</p>
           </div>
-          <div class="header-right">
-            <NTag size="small" type="info" :bordered="false">票流一致 · 尽调就绪</NTag>
-          </div>
-        </div>
-
-        <!-- Two-in-One Compact Top Action & Filter Bar -->
-        <div class="feed-summary-hero">
-          <div class="feed-hero-top">
+          <div class="header-right feed-header-status">
             <div class="feed-hero-progress">
               <span class="hero-progress-ratio">
                 已入账 <strong>{{ reconciliationStats.total ? `${reconciliationStats.matched}/${reconciliationStats.total}` : '—' }}</strong>
@@ -2694,26 +2686,13 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   :style="{ width: `${reconciliationStats.total ? Math.min(100, Math.max(0, reconciliationStats.rate || 0)) : 0}%` }"
                 ></div>
               </div>
-              <span class="hero-progress-sep">·</span>
-              <span class="hero-progress-pending">待处理银行流水 ({{ unmatchedStatements.length }})</span>
               <span v-if="reconciliationStats.linkedUnposted?.length > 0" class="hero-unposted-warn">
                 <i class="ri-error-warning-line"></i> {{ reconciliationStats.linkedUnposted.length }} 笔待过账
               </span>
             </div>
-            <NButton
-              v-if="batchTargetStatements.length > 0"
-              type="primary"
-              size="medium"
-              class="hero-action-btn"
-              :loading="batchConfirming"
-              @click="handleBatchConfirmRules"
-            >
-              <template #icon><i class="ri-check-double-line" /></template>
-              确认已勾选的已识别流水 ({{ batchTargetStatements.length }} 笔)
-            </NButton>
-            <div v-else-if="unmatchedStatements.length === 0" class="feed-hero-done-wrap">
+            <div v-if="unmatchedStatements.length === 0" class="feed-hero-done-wrap">
               <span v-if="reconciliationStats.total > 0" class="feed-hero-done-badge">
-                <i class="ri-checkbox-circle-fill" /> 全部流水已认领平衡
+                <i class="ri-checkbox-circle-fill" /> 全部已认领
               </span>
               <NButton v-if="step2AllDone" type="primary" size="small" @click="nextStep">
                 前往关账检查
@@ -2721,82 +2700,94 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               </NButton>
             </div>
           </div>
+        </div>
 
-          <div v-if="unmatchedStatements.length > 0" class="feed-hero-bottom">
-            <div class="tier-filter-pills">
-              <button
-                type="button"
-                class="tier-pill"
-                :class="{ active: statementTierFilter === 'all' }"
-                @click="statementTierFilter = 'all'"
-              >
-                全部 ({{ unmatchedStatements.length }})
-              </button>
-              <button
-                type="button"
-                class="tier-pill"
-                :class="{ active: statementTierFilter === 'ready' }"
-                @click="statementTierFilter = 'ready'"
-              >
-                系统有把握 ({{ readyStatements.length }})
-              </button>
-              <button
-                v-if="attentionStatements.length > 0"
-                type="button"
-                class="tier-pill attention"
-                :class="{ active: statementTierFilter === 'attention' }"
-                @click="statementTierFilter = 'attention'"
-              >
-                需要你拍板 · 疑义待定 ({{ attentionStatements.length }})
-              </button>
-            </div>
-            <div class="feed-hero-controls">
-              <NCheckbox
-                v-if="selectableBatchStatements.length > 0"
-                size="small"
-                :checked="allSelectableChecked"
-                :indeterminate="someSelectableChecked"
-                @update:checked="toggleSelectAllStatements"
-              >
-                <span style="font-size: 12px; color: var(--solo-text-secondary);">全选 ({{ selectableBatchStatements.length }})</span>
-              </NCheckbox>
-              <NTooltip trigger="hover" placement="top" :style="{ maxWidth: '320px' }">
-                <template #trigger>
-                  <span>
-                    <NCheckbox v-model:checked="rememberRuleOnConfirm" size="small">
-                      <span style="font-size: 12px; color: var(--solo-text-secondary);">记住此规则</span>
-                    </NCheckbox>
-                  </span>
-                </template>
-                勾选后，确认或调整某笔流水的入账科目时，系统会自动记住该对方户名或摘要特征；后续导入同类流水将直接按 98% 记忆规则自动归类。
-              </NTooltip>
-              <NButton
-                v-if="triageTargetStatements.length > 0"
-                size="tiny"
-                type="primary"
-                secondary
-                :disabled="loading || batchConfirming"
-                @click="openReconciliationTriage"
-              >
-                <template #icon><i class="ri-sparkling-2-line" /></template>
-                AI 帮我对这 {{ triageTargetStatements.length }} 笔疑难项
-              </NButton>
-              <NTooltip trigger="hover" placement="top">
-                <template #trigger>
-                  <NButton
-                    size="tiny"
-                    quaternary
-                    :loading="aiSuggestionsLoading"
-                    :disabled="loading || batchConfirming"
-                    @click="handleRefreshAiSuggestions"
-                  >
-                    <template #icon><i class="ri-refresh-line" /></template>
-                    重新识别
-                  </NButton>
-                </template>
-                清除本月 AI 分类缓存并重新识别
-              </NTooltip>
-            </div>
+        <!-- Single-Row Compact Filter & Action Bar -->
+        <div v-if="unmatchedStatements.length > 0" class="feed-summary-hero">
+          <div v-if="readyStatements.length > 0 && attentionStatements.length > 0" class="tier-filter-pills">
+            <button
+              type="button"
+              class="tier-pill"
+              :class="{ active: statementTierFilter === 'all' }"
+              @click="statementTierFilter = 'all'"
+            >
+              全部 ({{ unmatchedStatements.length }})
+            </button>
+            <button
+              type="button"
+              class="tier-pill"
+              :class="{ active: statementTierFilter === 'ready' }"
+              @click="statementTierFilter = 'ready'"
+            >
+              系统有把握 ({{ readyStatements.length }})
+            </button>
+            <button
+              type="button"
+              class="tier-pill attention"
+              :class="{ active: statementTierFilter === 'attention' }"
+              @click="statementTierFilter = 'attention'"
+            >
+              需要你拍板 ({{ attentionStatements.length }})
+            </button>
+          </div>
+          <span v-else class="hero-progress-pending">待处理 {{ unmatchedStatements.length }} 笔</span>
+          <div class="feed-hero-controls">
+            <NCheckbox
+              v-if="selectableBatchStatements.length > 0"
+              size="small"
+              :checked="allSelectableChecked"
+              :indeterminate="someSelectableChecked"
+              @update:checked="toggleSelectAllStatements"
+            >
+              <span style="font-size: 12px; color: var(--solo-text-secondary);">全选 ({{ selectableBatchStatements.length }})</span>
+            </NCheckbox>
+            <NTooltip trigger="hover" placement="top" :style="{ maxWidth: '320px' }">
+              <template #trigger>
+                <span>
+                  <NCheckbox v-model:checked="rememberRuleOnConfirm" size="small">
+                    <span style="font-size: 12px; color: var(--solo-text-secondary);">记住规则</span>
+                  </NCheckbox>
+                </span>
+              </template>
+              勾选后，确认或调整某笔流水的入账科目时，系统会自动记住该对方户名或摘要特征；后续导入同类流水将直接按 98% 记忆规则自动归类。
+            </NTooltip>
+            <NButton
+              v-if="triageTargetStatements.length > 0"
+              size="tiny"
+              type="primary"
+              secondary
+              :disabled="loading || batchConfirming"
+              @click="openReconciliationTriage"
+            >
+              <template #icon><i class="ri-sparkling-2-line" /></template>
+              AI 帮对 ({{ triageTargetStatements.length }})
+            </NButton>
+            <NTooltip trigger="hover" placement="top">
+              <template #trigger>
+                <NButton
+                  size="tiny"
+                  quaternary
+                  :loading="aiSuggestionsLoading"
+                  :disabled="loading || batchConfirming"
+                  @click="handleRefreshAiSuggestions"
+                >
+                  <template #icon><i class="ri-refresh-line" /></template>
+                  重新识别
+                </NButton>
+              </template>
+              清除本月 AI 分类缓存并重新识别
+            </NTooltip>
+            <NButton
+              v-if="batchTargetStatements.length > 0"
+              type="primary"
+              size="small"
+              class="hero-action-btn"
+              :loading="batchConfirming"
+              @click="handleBatchConfirmRules"
+            >
+              <template #icon><i class="ri-check-double-line" /></template>
+              确认所选 ({{ batchTargetStatements.length }})
+            </NButton>
           </div>
         </div>
 
@@ -4864,7 +4855,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                     size="tiny"
                     secondary
                     type="primary"
-                    @click="router.push({ path: '/mine/salary', query: notice.suggestedMonth ? { month: notice.suggestedMonth } : {} })"
+                    @click="router.push({ path: '/mine/salary', query: { ...(notice.suggestedMonth ? { month: notice.suggestedMonth } : {}), from: `/closing-wizard?month=${targetMonth}&step=3` } })"
                   >
                     去工资表
                   </NButton>
@@ -5078,6 +5069,14 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
                   数据已变动
                 </NTag>
                 <NTag
+                  v-if="cfoDiagnosis?.aiPending"
+                  size="tiny"
+                  type="info"
+                  :bordered="false"
+                >
+                  AI 解读生成中
+                </NTag>
+                <NTag
                   size="tiny"
                   :type="!cfoDiagnosis ? 'default' : cfoDiagnosis.healthRating === 'healthy' ? 'success' : cfoDiagnosis.healthRating === 'warning' ? 'error' : 'warning'"
                   :bordered="false"
@@ -5106,7 +5105,7 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
               </template>
               <template v-else>
                 <p class="action-card-desc">
-                  按需生成五维深度 CFO 简报：盈利归因与成本结构、利现桥、老板垫付安全垫、税务红线与下月行动清单。
+                  按需生成五维深度 CFO 简报：盈利归因与成本结构、利现桥、老板垫付报销、税务红线与优先行动清单。
                 </p>
               </template>
             </div>
@@ -8462,20 +8461,21 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
 /* Bank Feed Categorization Workbench (Step 4) */
 .feed-summary-hero {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 16px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
   border-radius: var(--solo-radius-lg, 12px);
   background: var(--solo-bg-soft);
   border: 1px solid var(--solo-border-light);
   margin-bottom: 14px;
 }
 
-.feed-hero-top {
+.feed-header-status {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
@@ -8488,20 +8488,10 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   flex-wrap: wrap;
 }
 
-.feed-hero-bottom {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding-top: 10px;
-  border-top: 1px solid var(--solo-border-light);
-}
-
 .feed-hero-controls {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   flex-wrap: wrap;
   margin-left: auto;
 }
@@ -8511,11 +8501,8 @@ usePageRefresh(() => Promise.all([loadAllData(), loadRdOptions()]))
   font-variant-numeric: tabular-nums;
 }
 
-.hero-progress-sep {
-  color: var(--solo-text-muted);
-}
-
 .hero-progress-pending {
+  font-size: 13px;
   color: var(--solo-text-primary);
   font-weight: 600;
 }

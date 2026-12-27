@@ -9,6 +9,7 @@ export interface McpTokenItem {
   id: string
   name: string
   companyId: string
+  companyName?: string | null
   scopes: string
   lastUsedAt: string | null
   expiresAt: string | null

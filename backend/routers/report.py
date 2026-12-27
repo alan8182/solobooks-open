@@ -53,7 +53,10 @@ from services.tax_filing_export_service import (
 from services.equity_service import get_equity_changes
 from services.vat_filing_service import build_small_scale_vat_assist
 from services.vat_service import VAT_PAYABLE_ACCOUNT
-from services.health_score_service import calculate_health_score
+from services.health_score_service import (
+    build_live_balance_rows_for_health,
+    calculate_health_score,
+)
 from services.cit_adjustment_service import build_cit_adjustments
 from services.account_service import get_user_profile
 from services import company_entity_service, headcount_service
@@ -725,6 +728,25 @@ async def health_score(
         todos = None
 
     entity_type = await company_entity_service.get_company_entity_type(ctx.company_id)
+
+    balance_rows: list[dict] = []
+    partner_rows: list[dict] = []
+    company_profile: Optional[dict] = None
+    try:
+        balance_rows, partner_rows = await build_live_balance_rows_for_health(
+            session, ctx.company_id, target_month
+        )
+    except Exception:
+        logger.warning("health-score 实时余额聚合失败 company=%s", ctx.company_id, exc_info=True)
+
+    try:
+        from services.opening_health_baseline_service import _map_company_profile
+        profile_res = await get_user_profile(ctx.user_id)
+        company_payload = (profile_res or {}).get("current_company") or {}
+        company_profile = _map_company_profile(company_payload, target_month or "")
+    except Exception:
+        company_profile = None
+
     score_result = calculate_health_score(
         entries=entries,
         all_entries=all_entries,
@@ -732,6 +754,9 @@ async def health_score(
         checks=checks,
         todos=todos,
         entity_type=entity_type,
+        balance_rows=balance_rows,
+        partner_rows=partner_rows,
+        company_profile=company_profile,
     )
 
     if req.includeDiagnosis:
@@ -1006,100 +1031,17 @@ async def cit_assist(
     )
 
 
-_INTERNAL_CLOSING_KEYWORDS = (
-    "期末损益结转",
-    "损益结转",
-    "结转损益",
-    "结转本年利润",
-    "免征增值税",
-    "结转未交增值税",
-    "计提增值税",
-    "计提附加税",
-    "计提所得税",
-    "计提折旧",
-    "累计折旧",
-    "无形资产摊销",
-    "待摊费用摊销",
-    "计提工资",
-    "计提社保",
-    "计提公积金",
-)
-
-_NO_INVOICE_BANK_KEYWORDS = (
-    "利息收入",
-    "银行结息",
-    "银行手续费",
-    "账户管理费",
-    "微额验证",
-    "打款验证",
-    "微信支付结算",
-    "支付宝结算",
-    "其他平台结算",
-    "汇来米结算",
-    "微信支付提现",
-    "支付宝提现",
-    "内部转账",
-    "资金划转",
-    "往来退款",
-    "往来暂付",
-    "往来款",
-    "股东垫付报销",
-    "报销垫付款",
-    "归还股东垫付",
-    "股东借款",
-    "股东投入",
-    "注册资本",
-    "实收资本",
-    "社保",
-    "公积金",
-    "缴税",
-    "税款",
-    "发放工资",
-    "工资发放",
-)
-
-
 def _classify_archive_compliance(
     entry: dict,
     attachment_count: int,
     amt: Decimal,
 ) -> tuple[str, str, str]:
-    """判定单条凭证的归档合规状态与明确说明，返回 (compliance, compliance_status, reason)。"""
-    from services.invoice_tracking import effective_document_status
+    """兼容旧调用签名：委托给 archive_checklist_service.classify_archive_entry。"""
+    from services.archive_checklist_service import classify_archive_entry
 
-    entry_id = str(entry.get("id") or "")
-    category = str(entry.get("category") or "")
-    title = str(entry.get("title") or "")
-    doc_status = effective_document_status(entry) or str(entry.get("billingStatus") or "no_document")
-    invoice_no = str(entry.get("invoiceNumber") or "").strip()
-    direction = str(entry.get("direction") or "")
-    combined = f"{category} {title}"
-
-    # 1. 内部结转 / 税费折旧计提：自制记账凭证，无需外部单据
-    if entry_id.startswith("closing-pnl-") or any(k in combined for k in _INTERNAL_CLOSING_KEYWORDS):
-        return "无需外部单据", "compliant", "内部结转凭证，无需外部单据"
-
-    # 2. 已有发票号 / 明确有发票或收据 / 已挂载真实附件原件
-    if invoice_no:
-        detail = f"已有发票（已附 {attachment_count} 份原件）" if attachment_count > 0 else "已有发票记录"
-        return "合规", "compliant", detail
-    if attachment_count > 0:
-        return "合规", "compliant", f"已附 {attachment_count} 份原件"
-    if doc_status in ("has_invoice", "issued", "has_receipt"):
-        return "合规", "compliant", "已有发票/收据"
-
-    # 3. 银行原生业务 / 内部资金划转 / 还款往来 / 社保税款工资（凭银行流水或回单归档，不要求发票）
-    if any(k in combined for k in _NO_INVOICE_BANK_KEYWORDS):
-        return "合规", "compliant", "银行流水/回单即凭证，无需发票"
-
-    # 4. 收入类（如平台月度汇总、未开票零售收入）：不存在成本费用税前扣除缺票风险
-    if direction == "income" or "收入" in category or "月度汇总" in title:
-        return "合规", "compliant", "收入按银行流水/平台账单申报，无需进项发票"
-
-    # 5. 真正缺票/缺凭据的成本费用支出：明确告知缺什么
-    if abs(amt) > Decimal("500"):
-        return "待补", "missing", "缺合规发票（超 500 元无票支出需纳税调增，请补传发票或原件）"
-    return "待补", "missing", "缺发票或收款凭据/支付截图（500 元以下可凭收据与付款截图入账）"
+    synthetic_atts = [{"documentType": "einvoice_xml"}] * max(0, int(attachment_count or 0))
+    verdict = classify_archive_entry(entry, synthetic_atts, amt)
+    return verdict["compliance"], verdict["complianceStatus"], verdict["missingReason"]
 
 
 @router.post("/report/archive-checklist", response_model=ArchiveChecklistResponse)
@@ -1108,77 +1050,444 @@ async def archive_checklist(
     ctx: AuthContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """单据归档清单：检查凭证单据的完备度与合规度，辅助档案装订与汇算清缴排查。"""
-    from services.invoice_tracking import effective_document_status
-
-    items = []
-    compliant = 0
-    missing = 0
-    compliant_amount = Decimal("0")
-    missing_amount = Decimal("0")
-    total_amount = Decimal("0")
+    """单据归档清单：按业务场景与 2026 财税档案口径核验凭证原件完备度与合规度。"""
+    from services.archive_checklist_service import build_archive_checklist
 
     entries = _filter_month(await _authoritative_entries(session, ctx), req.month)
-    # 附单据数来自真实附件（发票→active 附件），不再用 billingStatus 推导假数（A3）
-    attachment_counts = await attachment_counts_by_entries(
-        ctx.company_id, [str(e.get("id")) for e in entries if e.get("id")]
+    result = await build_archive_checklist(ctx.company_id, req.month, entries)
+    return ArchiveChecklistResponse(**result)
+
+
+@router.post("/report/archive-package")
+async def export_archive_package_zip(
+    req: ArchiveChecklistRequest,
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """一键导出当期电子会计档案归档包（ZIP：清单 CSV/JSON + 按凭证分目录的原件 + 月度银行对账单）。"""
+    from services.account_service import get_company
+    from services.archive_checklist_service import build_archive_package_zip
+
+    entries = _filter_month(await _authoritative_entries(session, ctx), req.month)
+    company_name = ""
+    try:
+        company = await get_company(ctx.company_id)
+        company_name = str((company or {}).get("name") or "")
+    except Exception:  # noqa: BLE001
+        company_name = ""
+
+    zip_bytes, _stats = await build_archive_package_zip(
+        ctx.company_id,
+        req.month,
+        entries,
+        company_name=company_name,
     )
-    for e in entries:
-        billing = effective_document_status(e) or e.get("billingStatus", "no_document")
-        amt = Decimal(str(e.get("amount") or 0))
-        total_amount += abs(amt)
+    filename = f"单据归档包_{req.month}.zip"
+    encoded = quote(filename)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="archive_package_{req.month}.zip"; filename*=UTF-8\'\'{encoded}',
+        },
+    )
 
-        voucher_no = e.get("voucher_no") or e.get("voucherNo") or e.get("voucherRef")
-        attachment_count = attachment_counts.get(str(e.get("id")), 0) if e.get("id") else 0
 
-        compliance, compliance_status, missing_reason = _classify_archive_compliance(
-            e, attachment_count, amt
+
+
+_BOSS_GROUP_BY_BUCKET: dict[str, str] = {
+    "operating_revenue": "income",
+    "nonoperating_income": "income",
+    "investment_income": "income",
+    "operating_cost": "directCost",
+    "selling_expenses": "operatingExpense",
+    "admin_expenses": "operatingExpense",
+    "finance_expenses": "operatingExpense",
+    "tax_surcharges": "taxAndOther",
+    "income_tax_expense": "taxAndOther",
+    "nonoperating_expense": "taxAndOther",
+}
+
+_GENERIC_BOSS_CATEGORIES = {
+    "",
+    "其他",
+    "管理费用",
+    "销售费用",
+    "财务费用",
+    "主营业务收入",
+    "其他业务收入",
+    "营业收入",
+    "营业成本",
+    "主营业务成本",
+    "税金及附加",
+    "营业外收入",
+    "营业外支出",
+}
+
+_BUCKET_FALLBACK_LABELS = {
+    "operating_revenue": "主营业务收入",
+    "nonoperating_income": "营业外收入",
+    "investment_income": "投资收益",
+    "operating_cost": "直接业务成本",
+    "selling_expenses": "销售推广费",
+    "admin_expenses": "日常管理费",
+    "finance_expenses": "财务手续费/利息",
+    "tax_surcharges": "税金及附加",
+    "income_tax_expense": "企业所得税",
+    "nonoperating_expense": "营业外支出",
+}
+
+
+def _prev_month(month: str) -> str:
+    year = int(month[:4])
+    m = int(month[5:7])
+    if m == 1:
+        return f"{year - 1}-12"
+    return f"{year}-{m - 1:02d}"
+
+
+def _pct_change(prev: Decimal, curr: Decimal) -> Optional[Decimal]:
+    if not prev:
+        return None
+    return d2((curr - prev) / abs(prev) * Decimal("100"))
+
+
+def _boss_item_label(
+    bucket: str,
+    account_name: str,
+    category: str,
+    *,
+    is_ytd_opening: bool,
+) -> str:
+    """将凭证科目/分类转为老板能直接看懂的业务项目名。"""
+    clean_name = (account_name or "").strip()
+    clean_cat = (category or "").strip()
+
+    sub_name = ""
+    for sep in ("-", "—", "/"):
+        if sep in clean_name:
+            parts = [p.strip() for p in clean_name.split(sep, 1)]
+            if len(parts) == 2 and parts[1]:
+                sub_name = parts[1]
+                break
+
+    if sub_name and sub_name not in ("其他", "其他费用", "其他收入"):
+        return sub_name
+    if not is_ytd_opening and clean_cat and clean_cat not in _GENERIC_BOSS_CATEGORIES:
+        return clean_cat
+    if clean_name:
+        return clean_name
+    if clean_cat:
+        return clean_cat
+    return _BUCKET_FALLBACK_LABELS.get(bucket, "其他")
+
+
+def _extract_boss_entry_lines(entry: dict) -> list[tuple[str, str, Decimal, str, str]]:
+    """返回 [(group, label, signed_amount, account_code, account_name)]，口径与利润表同源。"""
+    if is_platform_settlement_source(entry.get("source")) or entry.get("isClosingTransfer"):
+        return []
+    if _is_reversal_of_opening(entry):
+        return []
+    is_ytd_opening = (
+        entry.get("entryType") == "opening"
+        and str(entry.get("id") or "").endswith("-ytd")
+        and entry.get("voucherStatus") == "posted"
+    )
+    if entry.get("entryType") == "opening" and not is_ytd_opening:
+        return []
+
+    category = str(entry.get("category") or "")
+    voucher = entry.get("voucherLines") or {}
+    has_voucher = bool(voucher.get("debit") or voucher.get("credit"))
+    result: list[tuple[str, str, Decimal, str, str]] = []
+
+    if has_voucher:
+        for side in ("debit", "credit"):
+            for line in voucher.get(side, []) or []:
+                amount = d2(line.get("amount", 0) or 0)
+                code = str(line.get("accountCode") or "")
+                name = str(line.get("accountName") or "")
+                classified = _classify_statement_account(
+                    code,
+                    name,
+                    "" if code or name else category,
+                )
+                if not classified:
+                    continue
+                bucket, nature = classified
+                natural_side = "credit" if nature == "income" else "debit"
+                is_contra_expense = code.startswith("5603005")
+                if is_ytd_opening:
+                    if is_contra_expense:
+                        if side != "credit":
+                            continue
+                        signed = -amount
+                    else:
+                        if side != natural_side:
+                            continue
+                        signed = amount
+                else:
+                    signed = amount if side == natural_side else -amount
+                group = _BOSS_GROUP_BY_BUCKET.get(bucket)
+                if not group:
+                    continue
+                label = _boss_item_label(bucket, name, category, is_ytd_opening=is_ytd_opening)
+                result.append((group, label, signed, code, name or label))
+        return result
+
+    fallback = _fallback_statement_bucket(entry)
+    if fallback:
+        bucket, _nature, amount = fallback
+        group = _BOSS_GROUP_BY_BUCKET.get(bucket)
+        if group:
+            code = str(entry.get("accountCode") or "")
+            name = str(entry.get("accountName") or "")
+            label = _boss_item_label(bucket, name, category, is_ytd_opening=False)
+            result.append((group, label, amount, code, name or label))
+    return result
+
+
+def _summarize_boss_values(vals: dict[str, Decimal]) -> dict[str, Decimal]:
+    revenue = vals["operating_revenue"]
+    other_income = vals["investment_income"] + vals["nonoperating_income"]
+    total_income = revenue + other_income
+    direct_cost = vals["operating_cost"]
+    gross_profit = revenue - direct_cost
+    operating_expense = vals["selling_expenses"] + vals["admin_expenses"] + vals["finance_expenses"]
+    tax_expense = vals["tax_surcharges"] + vals["income_tax_expense"]
+    non_operating_expense = vals["nonoperating_expense"]
+    expense_and_tax = operating_expense + tax_expense + non_operating_expense
+    total_expense = direct_cost + expense_and_tax
+    net_profit = vals["net_profit"]
+    return {
+        "revenue": revenue,
+        "otherIncome": other_income,
+        "totalIncome": total_income,
+        "directCost": direct_cost,
+        "grossProfit": gross_profit,
+        "operatingExpense": operating_expense,
+        "taxExpense": tax_expense,
+        "nonOperatingExpense": non_operating_expense,
+        "expenseAndTax": expense_and_tax,
+        "totalExpense": total_expense,
+        "netProfit": net_profit,
+    }
+
+
+def _build_boss_income_breakdown(
+    entries: list[dict],
+    report_month: str,
+    view_mode: str,
+    basis: str,
+    columns: list[dict],
+    period_values: dict[str, dict[str, Decimal]],
+) -> dict:
+    """构造老板视图「赚亏明细」所需数据：盈利漏斗 + 环比 + 按业务分类拆解。"""
+    compare_month = _prev_month(report_month)
+    primary_key = "current" if view_mode == "summary" else "ytd"
+    col_keys = [col["key"] for col in columns]
+
+    prev_vals = _empty_income_statement_values()
+    group_buckets: dict[str, dict[str, dict]] = {
+        "income": {},
+        "directCost": {},
+        "operatingExpense": {},
+        "taxAndOther": {},
+    }
+
+    for entry in entries:
+        month = _entry_month(entry, basis)
+        if not month:
+            continue
+        pkeys = _income_statement_period_keys(month, report_month, view_mode)
+        is_prev = month == compare_month
+        if not pkeys and not is_prev:
+            continue
+
+        if is_prev:
+            ev = _income_statement_entry_values(entry)
+            for k, amt in ev.items():
+                prev_vals[k] += amt
+
+        entry_id = str(entry.get("id") or "")
+        for group, label, signed, code, name in _extract_boss_entry_lines(entry):
+            bucket = group_buckets[group].get(label)
+            if bucket is None:
+                bucket = {
+                    "values": {ck: Decimal("0") for ck in col_keys},
+                    "prev": Decimal("0"),
+                    "entryIds": set(),
+                    "accountWeights": {},
+                }
+                group_buckets[group][label] = bucket
+
+            for pk in pkeys:
+                bucket["values"][pk] += signed
+            if primary_key in pkeys and entry_id:
+                bucket["entryIds"].add(entry_id)
+            if is_prev:
+                bucket["prev"] += signed
+            if code and (primary_key in pkeys or "ytd" in pkeys):
+                acc_key = (code, name)
+                bucket["accountWeights"][acc_key] = (
+                    bucket["accountWeights"].get(acc_key, Decimal("0")) + abs(signed)
+                )
+
+    prev_vals = _finalize_income_statement_values(prev_vals)
+    primary_sum = _summarize_boss_values(period_values[primary_key])
+    ytd_sum = _summarize_boss_values(period_values["ytd"])
+    prev_sum = _summarize_boss_values(prev_vals)
+
+    groups_out: dict[str, list[dict]] = {}
+    for group_name, items_map in group_buckets.items():
+        active_items = []
+        for label, data in items_map.items():
+            if not any(v != 0 for v in data["values"].values()):
+                continue
+            active_items.append((label, data))
+
+        group_abs_total = sum(
+            (abs(data["values"][primary_key]) for _, data in active_items),
+            Decimal("0"),
         )
-        if compliance_status == "compliant":
-            compliant += 1
-            compliant_amount += abs(amt)
-        else:
-            missing += 1
-            missing_amount += abs(amt)
+        rows_out = []
+        for label, data in active_items:
+            primary_amt = data["values"][primary_key]
+            ytd_amt = data["values"]["ytd"]
+            prev_amt = data["prev"]
+            share_pct = (
+                d2(abs(primary_amt) / group_abs_total * Decimal("100"))
+                if group_abs_total > 0
+                else Decimal("0.00")
+            )
+            acc_code = ""
+            acc_name = ""
+            if data["accountWeights"]:
+                (acc_code, acc_name), _ = max(
+                    data["accountWeights"].items(),
+                    key=lambda kv: kv[1],
+                )
+            rows_out.append({
+                "key": f"{group_name}:{label}",
+                "name": label,
+                "currentAmount": _money(primary_amt),
+                "prevAmount": _money(prev_amt),
+                "changePercent": _pct_change(prev_amt, primary_amt) if view_mode == "summary" else None,
+                "ytdAmount": _money(ytd_amt),
+                "sharePercent": share_pct,
+                "values": {ck: _money(data["values"][ck]) for ck in col_keys},
+                "accountCode": acc_code or None,
+                "accountName": acc_name or None,
+                "entryCount": len(data["entryIds"]),
+            })
 
-        risk = None
-        tags = sanitize_risk_tags(e.get("riskTags", []))
-        if tags:
-            risk = tags[0] if isinstance(tags, list) else str(tags)
-            if compliance_status == "compliant" and risk:
-                compliance_status = "questionable"
+        rows_out.sort(
+            key=lambda item: (-abs(item["currentAmount"]), -abs(item["ytdAmount"]), item["name"])
+        )
+        groups_out[group_name] = rows_out
 
-        items.append(ArchiveItem(
-            id=str(e.get("id")) if e.get("id") else None,
-            voucherNo=str(voucher_no) if voucher_no else None,
-            date=e.get("date") or e.get("occurDate") or e.get("time", ""),
-            summary=e.get("title", ""),
-            amount=amt,
-            direction=e.get("direction"),
-            category=e.get("category"),
-            docType=billing,
-            invoiceNumber=e.get("invoiceNumber"),
-            invoiceType=e.get("invoiceType"),
-            compliance=compliance,
-            complianceStatus=compliance_status,
-            riskTag=risk,
-            attachmentCount=attachment_count,
-            missingReason=missing_reason,
-            note=e.get("explanation", ""),
-        ))
+    rev = primary_sum["revenue"]
+    gross_margin = d2(primary_sum["grossProfit"] / rev * Decimal("100")) if rev > 0 else None
+    net_margin = d2(primary_sum["netProfit"] / rev * Decimal("100")) if rev > 0 else None
 
-    return ArchiveChecklistResponse(
-        month=req.month,
-        items=items,
-        compliantCount=compliant,
-        missingCount=missing,
-        totalCount=len(items),
-        compliantAmount=compliant_amount,
-        missingAmount=missing_amount,
-        totalAmount=total_amount,
+    summary = {
+        "revenue": _money(primary_sum["revenue"]),
+        "otherIncome": _money(primary_sum["otherIncome"]),
+        "totalIncome": _money(primary_sum["totalIncome"]),
+        "directCost": _money(primary_sum["directCost"]),
+        "grossProfit": _money(primary_sum["grossProfit"]),
+        "grossMarginPercent": gross_margin,
+        "operatingExpense": _money(primary_sum["operatingExpense"]),
+        "taxExpense": _money(primary_sum["taxExpense"]),
+        "nonOperatingExpense": _money(primary_sum["nonOperatingExpense"]),
+        "expenseAndTax": _money(primary_sum["expenseAndTax"]),
+        "totalExpense": _money(primary_sum["totalExpense"]),
+        "netProfit": _money(primary_sum["netProfit"]),
+        "netMarginPercent": net_margin,
+        "hasDirectCost": bool(primary_sum["directCost"] != 0 or ytd_sum["directCost"] != 0),
+        "prevRevenue": _money(prev_sum["revenue"]),
+        "prevDirectCost": _money(prev_sum["directCost"]),
+        "prevGrossProfit": _money(prev_sum["grossProfit"]),
+        "prevExpenseAndTax": _money(prev_sum["expenseAndTax"]),
+        "prevTotalExpense": _money(prev_sum["totalExpense"]),
+        "prevNetProfit": _money(prev_sum["netProfit"]),
+        "revenueChangePercent": _pct_change(prev_sum["revenue"], primary_sum["revenue"]) if view_mode == "summary" else None,
+        "expenseChangePercent": _pct_change(prev_sum["totalExpense"], primary_sum["totalExpense"]) if view_mode == "summary" else None,
+        "netProfitChangePercent": _pct_change(prev_sum["netProfit"], primary_sum["netProfit"]) if view_mode == "summary" else None,
+        "ytdRevenue": _money(ytd_sum["revenue"]),
+        "ytdOtherIncome": _money(ytd_sum["otherIncome"]),
+        "ytdDirectCost": _money(ytd_sum["directCost"]),
+        "ytdGrossProfit": _money(ytd_sum["grossProfit"]),
+        "ytdOperatingExpense": _money(ytd_sum["operatingExpense"]),
+        "ytdTaxExpense": _money(ytd_sum["taxExpense"]),
+        "ytdExpenseAndTax": _money(ytd_sum["expenseAndTax"]),
+        "ytdTotalExpense": _money(ytd_sum["totalExpense"]),
+        "ytdNetProfit": _money(ytd_sum["netProfit"]),
+    }
+
+    return {
+        "compareMonth": compare_month,
+        "summary": summary,
+        "groups": groups_out,
+    }
+
+
+def _build_income_statement_vat_summary(
+    entries: list[dict],
+    report_month: str,
+    view_mode: str,
+    basis: str,
+    ytd_revenue: Decimal,
+) -> dict:
+    """§10 三项常驻字段：严格按当前报告期间过滤，并排除期末损益结转凭证。"""
+    revenue_codes = VAT_REVENUE_ACCOUNT_CODES
+    net_sales = Decimal("0")
+    vat_accrued = Decimal("0")
+    ytd_entries: list[dict] = []
+
+    for entry in entries:
+        month = _entry_month(entry, basis)
+        if not month:
+            continue
+        pkeys = _income_statement_period_keys(month, report_month, view_mode)
+        if not pkeys:
+            continue
+        if is_platform_settlement_source(entry.get("source")) or entry.get("isClosingTransfer"):
+            continue
+        if _is_reversal_of_opening(entry):
+            continue
+        is_ytd_opening = (
+            entry.get("entryType") == "opening"
+            and str(entry.get("id") or "").endswith("-ytd")
+            and entry.get("voucherStatus") == "posted"
+        )
+        if entry.get("entryType") == "opening" and not is_ytd_opening:
+            continue
+
+        ytd_entries.append(entry)
+        in_vat_scope = ("current" in pkeys) if view_mode == "summary" else True
+        if not in_vat_scope:
+            continue
+
+        lines = entry.get("voucherLines") or {}
+        for side, sign in (("credit", 1), ("debit", -1)):
+            for line in lines.get(side) or []:
+                code = str(line.get("accountCode") or "")
+                if code in revenue_codes:
+                    net_sales += sign * d2(line.get("amount") or 0)
+                elif code == VAT_PAYABLE_ACCOUNT:
+                    vat_accrued += sign * d2(line.get("amount") or 0)
+
+    adjustments = build_cit_adjustments(
+        ytd_entries,
+        {"revenue": max(ytd_revenue, Decimal("0"))},
     )
-
-
+    return {
+        "netSales": _money(net_sales),
+        "vatAccrued": _money(vat_accrued),
+        "pendingCitAdjustment": _money(adjustments["totalIncrease"]),
+        "pendingCitItems": len(adjustments["items"]),
+    }
 
 
 @router.post("/report/income-statement", response_model=IncomeStatementResponse)
@@ -1224,27 +1533,21 @@ async def income_statement(
         "netProfit": {col["key"]: _money(period_values[col["key"]]["net_profit"]) for col in columns},
     }
 
-    # §10 三项常驻字段：按凭证行净额直接取数（与免征转出同一口径），
-    # 不依赖文本分类。让用户看见系统知道自己不知道什么。
-    revenue_codes = VAT_REVENUE_ACCOUNT_CODES
-    net_sales = Decimal("0")
-    vat_accrued = Decimal("0")
-    for entry in entries:
-        lines = entry.get("voucherLines") or {}
-        for side, sign in (("credit", 1), ("debit", -1)):
-            for line in lines.get(side) or []:
-                code = str(line.get("accountCode") or "")
-                if code in revenue_codes:
-                    net_sales += sign * d2(line.get("amount") or 0)
-                elif code == VAT_PAYABLE_ACCOUNT:
-                    vat_accrued += sign * d2(line.get("amount") or 0)
-    adjustments = build_cit_adjustments(entries, {"revenue": max(net_sales, Decimal("0"))})
-    vat_summary = {
-        "netSales": _money(net_sales),
-        "vatAccrued": _money(vat_accrued),
-        "pendingCitAdjustment": _money(adjustments["totalIncrease"]),
-        "pendingCitItems": len(adjustments["items"]),
-    }
+    vat_summary = _build_income_statement_vat_summary(
+        entries,
+        req.month,
+        req.viewMode,
+        req.basis,
+        period_values["ytd"]["operating_revenue"],
+    )
+    boss_breakdown = _build_boss_income_breakdown(
+        entries,
+        req.month,
+        req.viewMode,
+        req.basis,
+        columns,
+        period_values,
+    )
 
     backfill_impact = await _backfill_impact(
         session, ctx.company_id, _report_months(req.month, req.viewMode)
@@ -1258,6 +1561,7 @@ async def income_statement(
         vatSummary=vat_summary,
         basis=req.basis,
         backfillImpact=backfill_impact,
+        bossBreakdown=boss_breakdown,
     )
 
 
@@ -1677,13 +1981,20 @@ class AIDiagnosisRequest(BaseModel):
 @router.get("/report/ai-diagnosis")
 async def get_cached_ai_diagnosis(
     month: str = Query(..., description="账期 YYYY-MM"),
+    light: bool = Query(False, description="轻量轮询：仅读缓存与 AI 升级状态，跳过指纹重算"),
     ctx: AuthContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
     """只读获取已缓存的月度 CFO 经营诊断（绝不触发 LLM 消耗，附带账务指纹过期检测）。"""
     from services.cfo_report_service import get_cached_cfo_report
 
-    cached = await get_cached_cfo_report(session, ctx.user_id, ctx.company_id, month)
+    cached = await get_cached_cfo_report(
+        session,
+        ctx.user_id,
+        ctx.company_id,
+        month,
+        check_stale=not light,
+    )
     return {"exists": cached is not None, "report": cached}
 
 

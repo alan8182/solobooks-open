@@ -187,26 +187,37 @@ class TestPatTokenService:
 
 class TestMcpToolRegistration:
     async def test_open_tools_registered(self):
-        """MCP 暴露 25 个只读工具与 9 个草稿/对账闭环工具，但不暴露锁账工具。"""
+        """MCP 暴露 30 个只读工具与 7 个写入/草稿工具，但不暴露锁账工具。"""
         from agent.mcp_server import MCP_READ_TOOLS, MCP_WRITE_TOOLS, mcp
 
         tools = await mcp.list_tools()
         names = {t.name for t in tools}
         assert names == MCP_READ_TOOLS | MCP_WRITE_TOOLS
-        assert len(names) == 34
+        assert len(names) == 37
+        assert "record_cash_forecast_event" in MCP_WRITE_TOOLS
         assert "get_advance_balances" in names
-        assert "list_intangible_assets" in names
         assert "list_private_expenses" in names
         assert "record_private_expense" in names
         assert "propose_statement_vouchers" in names
         assert "inspect_reconciliation_exceptions" in names
         assert {
-            "propose_match",
+            "propose_vouchers",
             "propose_accrual",
-            "propose_asset_closure",
             "propose_closing_bundle",
         } <= names
-        assert "close_period" not in names
+        # 已精简移除的冗余/内部工具不得暴露在 MCP 层
+        for hidden in (
+            "close_period",
+            "list_invoice_entries",
+            "list_fixed_assets",
+            "list_intangible_assets",
+            "get_auxiliary_combination",
+            "preview_asset_actions",
+            "propose_voucher",
+            "propose_match",
+            "propose_asset_closure",
+        ):
+            assert hidden not in names
 
     async def test_company_profile_write_not_exposed(self):
         """画像写入不对 MCP 开放：工具仍在内部层，但 MCP 侧不可见不可调。"""
@@ -599,6 +610,141 @@ class TestOptimizations:
         finally:
             _mcp_identity.reset(token)
 
+    async def test_demoted_viewer_blocked_from_write_tool_but_can_read(self):
+        """成员角色降级为 viewer 后，历史 write:draft 令牌仍可读但不得调用写入类工具。"""
+        from agent.mcp_server import _mcp_identity, mcp
+        from db.models import CompanyMember
+        from db.session import session_scope
+        from services.mcp_token_service import issue_token, validate_token
+
+        await _ensure_user("mcp_u_role_demote")
+        raw, _row = await issue_token(
+            user_id="mcp_u_role_demote",
+            company_id="c1",
+            name="rw",
+            scopes="read,write:draft",
+        )
+        async with session_scope() as session:
+            member = (
+                await session.execute(
+                    select(CompanyMember).where(
+                        CompanyMember.user_id == "mcp_u_role_demote",
+                        CompanyMember.company_id == "c1",
+                    )
+                )
+            ).scalars().first()
+            assert member is not None
+            member.role = "viewer"
+
+        identity = await validate_token(raw)
+        assert identity is not None
+        assert identity.context.role == "viewer"
+
+        token = _mcp_identity.set(identity)
+        try:
+            summary = await _call_mcp_tool(mcp, "get_month_summary", {"month": "2026-01"})
+            assert summary["month"] == "2026-01"
+
+            with pytest.raises(Exception, match="当前公司角色无权执行写入类 MCP 工具"):
+                await mcp.call_tool(
+                    "propose_vouchers",
+                    {"proposals": [{"direction": "expense", "amount": 10, "title": "降级拦截测试", "category": "办公费"}]},
+                )
+        finally:
+            _mcp_identity.reset(token)
+
+    async def test_stdio_runtime_role_demotion_blocked_after_refresh(self):
+        """stdio 长驻会话在 30s 复核窗口后应同步最新角色，拦截已降级用户的写调用。"""
+        from agent.mcp_server import _mcp_identity, _token_verified_at, mcp
+        from db.models import CompanyMember
+        from db.session import session_scope
+        from services.mcp_token_service import issue_token, validate_token
+
+        await _ensure_user("mcp_u_stdio_demote")
+        raw, _row = await issue_token(
+            user_id="mcp_u_stdio_demote",
+            company_id="c1",
+            name="stdio-rw",
+            scopes="read,write:draft",
+        )
+        identity = await validate_token(raw)
+        assert identity is not None
+        assert identity.context.role == "owner"
+
+        token = _mcp_identity.set(identity)
+        try:
+            async with session_scope() as session:
+                member = (
+                    await session.execute(
+                        select(CompanyMember).where(
+                            CompanyMember.user_id == "mcp_u_stdio_demote",
+                            CompanyMember.company_id == "c1",
+                        )
+                    )
+                ).scalars().first()
+                assert member is not None
+                member.role = "viewer"
+
+            # 模拟超过 30s 缓存窗口，触发运行时角色刷新
+            _token_verified_at[identity.token_id] = 0.0
+
+            with pytest.raises(Exception, match="当前公司角色无权执行写入类 MCP 工具"):
+                await mcp.call_tool(
+                    "propose_vouchers",
+                    {"proposals": [{"direction": "expense", "amount": 10, "title": "长驻降级测试", "category": "办公费"}]},
+                )
+            assert identity.context.role == "viewer"
+
+            summary = await _call_mcp_tool(mcp, "get_month_summary", {"month": "2026-01"})
+            assert summary["month"] == "2026-01"
+        finally:
+            _mcp_identity.reset(token)
+
+    async def test_list_pending_actions_and_unified_entries_assets(self):
+        """list_pending_actions 核对刚起草的待确认动作；list_entries 支持 has_invoice；list_assets 合并固定/无形资产。"""
+        from agent.mcp_server import _mcp_identity, mcp
+        from services.mcp_token_service import issue_token, validate_token
+
+        await _ensure_user("mcp_u_phase1")
+        rw_raw, _ = await issue_token(
+            user_id="mcp_u_phase1",
+            company_id="c1",
+            name="phase1-rw",
+            scopes="read,write:draft",
+        )
+        ro_raw, _ = await issue_token(
+            user_id="mcp_u_phase1",
+            company_id="c1",
+            name="phase1-ro",
+            scopes="read",
+        )
+        rw_identity = await validate_token(rw_raw)
+        ro_identity = await validate_token(ro_raw)
+        assert rw_identity is not None and ro_identity is not None
+
+        token = _mcp_identity.set(rw_identity)
+        try:
+            draft = await _call_mcp_tool(
+                mcp,
+                "propose_vouchers",
+                {"proposals": [{"direction": "expense", "amount": 88, "title": "Phase1草稿核对", "category": "办公费"}]},
+            )
+            pending = await _call_mcp_tool(mcp, "list_pending_actions", {"status": "pending", "limit": 20})
+            assert pending["statusFilter"] == "pending"
+            matched = [a for a in pending["actions"] if a["actionId"] == draft["actionId"]]
+            assert len(matched) == 1
+            assert matched[0]["status"] == "pending"
+            assert matched[0]["confirmUrl"] == draft["confirmUrl"]
+
+            inv_entries = await _call_mcp_tool(mcp, "list_entries", {"has_invoice": True, "limit": 10})
+            assert "entries" in inv_entries
+            assets = await _call_mcp_tool(mcp, "list_assets", {"asset_type": "all"})
+            assert assets["assetType"] == "all"
+            assert "fixedAssets" in assets and "intangibleAssets" in assets
+        finally:
+            _mcp_identity.reset(token)
+
+
     async def test_rate_bucket_pruning(self):
         import time
         from collections import deque
@@ -730,7 +876,8 @@ class TestListFixedAssets:
         from agent.mcp_server import MCP_READ_TOOLS
         from agent.tools import TOOLS_BY_NAME
 
-        assert "list_fixed_assets" in MCP_READ_TOOLS
+        assert "list_assets" in MCP_READ_TOOLS
+        assert "list_fixed_assets" not in MCP_READ_TOOLS
         tool = TOOLS_BY_NAME["list_fixed_assets"]
         props = tool.parameters["properties"]
         assert "in_use" in props["status"]["enum"]
@@ -805,4 +952,267 @@ class TestMcpPrivateExpenses:
         assert any(it["title"] == "个人打车见客户" for it in listed["items"])
         assert "summary" in listed
         assert "expenseAmount" in listed["summary"]
+
+
+class TestMcpBusinessAnalysisTools:
+    """经营分析 5 项只读工具可通过只读 PAT 经 MCP 协议调用。"""
+
+    async def test_read_only_pat_can_call_business_analysis_tools(self):
+        from agent.mcp_server import _mcp_identity, mcp
+        from services.mcp_token_service import issue_token
+
+        await _ensure_user("mcp_u_biz_analysis")
+        raw, _row = await issue_token(
+            user_id="mcp_u_biz_analysis",
+            company_id="c1",
+            name="biz-ro",
+            scopes="read",
+        )
+        identity = await _validate(raw)
+        token = _mcp_identity.set(identity)
+        try:
+            inc = await _call_mcp_tool(mcp, "get_income_statement", {"month": "2026-01"})
+            bs = await _call_mcp_tool(mcp, "get_balance_sheet", {"month": "2026-01"})
+            health = await _call_mcp_tool(mcp, "get_health_score", {"month": "2026-01"})
+            fc = await _call_mcp_tool(mcp, "get_cash_forecast", {"horizon_days": 30})
+            attr = await _call_mcp_tool(mcp, "get_business_attribution", {"month": "2026-01"})
+        finally:
+            _mcp_identity.reset(token)
+
+        assert inc["month"] == "2026-01"
+        assert "totals" in inc and "rows" in inc
+        assert bs["month"] == "2026-01"
+        assert "totalAssets" in bs and "standard" not in bs
+        assert "totalScore" in health and "dimensions" in health
+        assert fc["horizonDays"] == 30 and "currentCash" in fc
+        assert attr["baseMonth"] == "2026-01" and "profitDelta" in attr
+
+
+class TestMcpPhase2Tools:
+    """Phase 2 新增工具：明细账、现金流量表、只读薪酬汇总、现金流预测事件写入。"""
+
+    async def test_sub_ledger_and_cash_flow_via_read_only_pat(self):
+        from agent.mcp_server import _mcp_identity, mcp
+        from services.mcp_token_service import issue_token
+
+        await _ensure_user("mcp_u_phase2_ro")
+        raw, _row = await issue_token(
+            user_id="mcp_u_phase2_ro",
+            company_id="c1",
+            name="phase2-ro",
+            scopes="read",
+        )
+        identity = await _validate(raw)
+        token = _mcp_identity.set(identity)
+        try:
+            sub = await _call_mcp_tool(
+                mcp, "get_sub_ledger", {"account_code": "1002", "month": "2026-01", "limit": 20}
+            )
+            cf = await _call_mcp_tool(
+                mcp, "get_cash_flow_statement", {"month": "2026-01", "period_type": "month"}
+            )
+        finally:
+            _mcp_identity.reset(token)
+
+        assert sub["accountCode"] == "1002"
+        assert sub["month"] == "2026-01"
+        assert "closingBalance" in sub and isinstance(sub["items"], list)
+        assert cf["month"] == "2026-01"
+        assert "operatingNet" in cf and "endingCash" in cf
+        for sec in ("operating", "investing", "financing"):
+            for item in cf.get(sec, []):
+                assert (
+                    float(item.get("inflow") or 0) != 0
+                    or float(item.get("outflow") or 0) != 0
+                    or float(item.get("netAmount") or 0) != 0
+                )
+
+    async def test_salary_summary_strictly_read_only_and_no_pii(self):
+        from agent.mcp_server import _mcp_identity, mcp
+        from services.database import get_conn
+        from services.mcp_token_service import issue_token
+        from services.salary_service import _ensure_db_ready
+
+        await _ensure_user("mcp_u_phase2_sal")
+        raw, _row = await issue_token(
+            user_id="mcp_u_phase2_sal",
+            company_id="c1",
+            name="sal-ro",
+            scopes="read",
+        )
+        identity = await _validate(raw)
+        token = _mcp_identity.set(identity)
+        try:
+            empty_res = await _call_mcp_tool(mcp, "get_salary_summary", {"month": "2026-05"})
+        finally:
+            _mcp_identity.reset(token)
+
+        assert empty_res["month"] == "2026-05"
+        assert empty_res["exists"] is False
+        assert empty_res["status"] == "not_created"
+        assert empty_res["headcount"] == 0
+
+        # 验证未产生任何 salary_sheets 写入副作用
+        await _ensure_db_ready()
+        conn = await get_conn()
+        try:
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM salary_sheets WHERE company_id = ? AND month = ?",
+                ("c1", "2026-05"),
+            )
+            row = await cur.fetchone()
+            assert int(row["cnt"]) == 0
+
+            # 写入一条含敏感信息的员工与工资表，验证汇总准确且不泄露敏感字段
+            await conn.execute(
+                "INSERT INTO employees (id, company_id, name, department, is_owner, is_active, "
+                "id_card_no, bank_account_no, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "emp_p2_1",
+                    "c1",
+                    "张三",
+                    "研发部",
+                    1,
+                    1,
+                    "330101199001011234",
+                    "6222021234567890123",
+                    "2026-05-01T00:00:00",
+                    "2026-05-01T00:00:00",
+                ),
+            )
+            await conn.execute(
+                "INSERT INTO salary_sheets (id, company_id, month, status, accrual_voucher_id, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "sheet_p2_1",
+                    "c1",
+                    "2026-05",
+                    "accrued",
+                    "v_acc_1",
+                    "2026-05-25T00:00:00",
+                    "2026-05-25T00:00:00",
+                ),
+            )
+            await conn.execute(
+                "INSERT INTO salary_records (id, sheet_id, employee_id, employee_name, "
+                "base_salary, bonus, allowance, deduction, personal_social_security, personal_tax, "
+                "company_social_security, net_salary, total_cost, personal_housing_fund, "
+                "company_housing_fund, remark, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "rec_p2_1",
+                    "sheet_p2_1",
+                    "emp_p2_1",
+                    "张三",
+                    10000,
+                    2000,
+                    500,
+                    100,
+                    800,
+                    300,
+                    2000,
+                    10800,
+                    14900,
+                    500,
+                    500,
+                    "5月工资",
+                    "2026-05-25T00:00:00",
+                    "2026-05-25T00:00:00",
+                ),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        token = _mcp_identity.set(identity)
+        try:
+            full_res = await _call_mcp_tool(mcp, "get_salary_summary", {"month": "2026-05"})
+
+            assert full_res["exists"] is True
+            assert full_res["status"] == "accrued"
+            assert full_res["headcount"] == 1
+            assert full_res["vouchers"]["hasAccrualVoucher"] is True
+            assert full_res["vouchers"]["hasPaymentVoucher"] is False
+            assert full_res["totals"]["grossSalary"] == "12400.00"
+            assert full_res["totals"]["netSalary"] == "10800.00"
+            assert full_res["totals"]["totalCost"] == "14900.00"
+            rec = full_res["records"][0]
+            assert rec["employeeName"] == "张三" and rec["department"] == "研发部" and rec["isOwner"] is True
+            serialized = json.dumps(full_res, ensure_ascii=False)
+            assert "330101199001011234" not in serialized
+            assert "6222021234567890123" not in serialized
+        finally:
+            _mcp_identity.reset(token)
+            # 清理本用例写入的工资行/工资表/员工：共享测试库中残留的研发部在职员工
+            # 会让后续要求「研发部员工全部登记工时」的计提用例（test_rd_accounting）失败
+            conn = await get_conn()
+            try:
+                await conn.execute("DELETE FROM salary_records WHERE id = ?", ("rec_p2_1",))
+                await conn.execute("DELETE FROM salary_sheets WHERE id = ?", ("sheet_p2_1",))
+                await conn.execute("DELETE FROM employees WHERE id = ?", ("emp_p2_1",))
+                await conn.commit()
+            finally:
+                await conn.close()
+
+        # 验证测试现场已还原（防止用例残留污染共享库中的其他用例）
+        conn = await get_conn()
+        try:
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM salary_sheets WHERE company_id = ? AND month = ?",
+                ("c1", "2026-05"),
+            )
+            row = await cur.fetchone()
+            assert int(row["cnt"]) == 0
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM employees WHERE id = ?",
+                ("emp_p2_1",),
+            )
+            row = await cur.fetchone()
+            assert int(row["cnt"]) == 0
+        finally:
+            await conn.close()
+
+    async def test_record_cash_forecast_event_scope_and_role_gate(self):
+        from agent.mcp_server import _mcp_identity, mcp
+        from services.mcp_token_service import issue_token
+
+        await _ensure_user("mcp_u_phase2_fc")
+        # 1. 只读 PAT 应被拦截
+        raw_ro, _ = await issue_token(
+            user_id="mcp_u_phase2_fc",
+            company_id="c1",
+            name="fc-ro",
+            scopes="read",
+        )
+        token = _mcp_identity.set(await _validate(raw_ro))
+        try:
+            with pytest.raises(Exception) as exc_info:
+                await _call_mcp_tool(
+                    mcp,
+                    "record_cash_forecast_event",
+                    {"name": "季度房租", "amount": 6000, "type": "outflow", "date": "2026-06-15"},
+                )
+            assert "write:draft" in str(exc_info.value)
+        finally:
+            _mcp_identity.reset(token)
+
+        # 2. owner + write:draft 应成功写入
+        raw_rw, _ = await issue_token(
+            user_id="mcp_u_phase2_fc",
+            company_id="c1",
+            name="fc-rw",
+            scopes="read,write:draft",
+        )
+        token = _mcp_identity.set(await _validate(raw_rw))
+        try:
+            res = await _call_mcp_tool(
+                mcp,
+                "record_cash_forecast_event",
+                {"name": "客户尾款预期", "amount": 18000, "type": "inflow", "date": "2026-06-20", "confidence": "medium"},
+            )
+        finally:
+            _mcp_identity.reset(token)
+
+        assert res.get("success") is True or "event" in res or "eventId" in res
 

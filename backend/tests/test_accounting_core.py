@@ -54,7 +54,7 @@ from services.accounting_core_service import (
     sync_bank_reconciliation,
     update_draft,
 )
-from services.opening_balance_service import get_opening_balances, save_opening_balances
+from services.opening_balance_service import get_opening_balances, reset_opening_balances, save_opening_balances
 from services.bank_service import (
     _STATEMENT_ORDER,
     build_balance_reconciliation,
@@ -2323,21 +2323,9 @@ async def test_opening_balance_is_a_step_up_protected_immutable_journal(accounti
     async with accounting_sessions() as session:
         async with session.begin():
             await ensure_tenant(session, "c1", "owner-1")
-            with pytest.raises(AccountingError) as missing:
-                await save_opening_balances(
-                    "c1", 2026, items, user_id="owner-1", step_up_token=None,
-                    request_id="opening-missing-step-up", session=session,
-                )
-            assert missing.value.code == "STEP_UP_REQUIRED"
-
-            token = await issue_step_up_token(
-                session,
-                company_id="c1",
-                user_id="owner-1",
-                action="adjust_opening_balance",
-            )
+            # 首次锁定期初无需短信二次验证
             entry = await save_opening_balances(
-                "c1", 2026, items, user_id="owner-1", step_up_token=token,
+                "c1", 2026, items, user_id="owner-1", step_up_token=None,
                 request_id="opening-create", session=session,
             )
             assert entry["voucherStatus"] == "posted"
@@ -2348,18 +2336,31 @@ async def test_opening_balance_is_a_step_up_protected_immutable_journal(accounti
             balances = await get_opening_balances("c1", 2026, session=session)
             bank = next(item for item in balances if item["account_code"] == "1002")
             assert bank["debit_balance"] == "50000.00"
+            # 重复覆盖仍被不可变凭证规则拦截
+            with pytest.raises(AccountingError) as duplicate:
+                await save_opening_balances(
+                    "c1", 2026, items, user_id="owner-1", step_up_token=None,
+                    request_id="opening-rewrite", session=session,
+                )
+            assert duplicate.value.code == ENTRY_POSTED_IMMUTABLE
+            # 破坏性的冲销重置仍必须提供 Step-Up 令牌
+            with pytest.raises(AccountingError) as missing:
+                await reset_opening_balances(
+                    "c1", 2026, user_id="owner-1", step_up_token=None,
+                    request_id="opening-reset-missing-step-up", session=session,
+                )
+            assert missing.value.code == "STEP_UP_REQUIRED"
             token = await issue_step_up_token(
                 session,
                 company_id="c1",
                 user_id="owner-1",
                 action="adjust_opening_balance",
             )
-            with pytest.raises(AccountingError) as duplicate:
-                await save_opening_balances(
-                    "c1", 2026, items, user_id="owner-1", step_up_token=token,
-                    request_id="opening-rewrite", session=session,
-                )
-            assert duplicate.value.code == ENTRY_POSTED_IMMUTABLE
+            reset_res = await reset_opening_balances(
+                "c1", 2026, user_id="owner-1", step_up_token=token,
+                request_id="opening-reset-ok", session=session,
+            )
+            assert reset_res["ok"] is True
 
 
 @pytest.mark.asyncio
@@ -2385,36 +2386,32 @@ async def test_tenant_isolation_and_step_up_single_use(accounting_sessions):
                 )
             assert isolated.value.code == "NOT_FOUND"
 
+            opening_items = [
+                {"account_code": "1002", "account_name": "银行存款", "debit_balance": "1.00"},
+                {"account_code": "3001", "account_name": "实收资本", "credit_balance": "1.00"},
+            ]
+            await save_opening_balances(
+                "tenant-a", 2025, opening_items, user_id="owner-a", step_up_token=None,
+                request_id="single-use-setup-2025", session=session,
+            )
+            await save_opening_balances(
+                "tenant-a", 2024, opening_items, user_id="owner-a", step_up_token=None,
+                request_id="single-use-setup-2024", session=session,
+            )
             token = await issue_step_up_token(
                 session,
                 company_id="tenant-a",
                 user_id="owner-a",
                 action="adjust_opening_balance",
             )
-            await save_opening_balances(
-                "tenant-a",
-                2025,
-                [
-                    {"account_code": "1002", "account_name": "银行存款", "debit_balance": "1.00"},
-                    {"account_code": "3001", "account_name": "实收资本", "credit_balance": "1.00"},
-                ],
-                user_id="owner-a",
-                step_up_token=token,
-                request_id="single-use-first",
-                session=session,
+            await reset_opening_balances(
+                "tenant-a", 2025, user_id="owner-a", step_up_token=token,
+                request_id="single-use-first", session=session,
             )
             with pytest.raises(AccountingError) as replayed:
-                await save_opening_balances(
-                    "tenant-a",
-                    2024,
-                    [
-                        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "1.00"},
-                        {"account_code": "3001", "account_name": "实收资本", "credit_balance": "1.00"},
-                    ],
-                    user_id="owner-a",
-                    step_up_token=token,
-                    request_id="single-use-replay",
-                    session=session,
+                await reset_opening_balances(
+                    "tenant-a", 2024, user_id="owner-a", step_up_token=token,
+                    request_id="single-use-replay", session=session,
                 )
             assert replayed.value.code == "STEP_UP_REQUIRED"
 

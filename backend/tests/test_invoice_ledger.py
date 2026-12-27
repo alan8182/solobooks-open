@@ -1606,3 +1606,38 @@ async def test_closed_period_invoice_parse_and_import_auto_backfills_and_blocks_
         ).scalars().all()
         assert len(ledgers) == 2
         assert all(row.posting_period == date(2026, 11, 1) and row.status == "active" for row in ledgers)
+
+
+@pytest.mark.asyncio
+async def test_invoice_reserves_deduction_status_and_certified_period_defaults():
+    """发票台账默认预埋 deductionStatus=not_applicable 与 certifiedPeriod=''，为一般纳税人预留。"""
+    from services.invoice_ledger_service import list_invoices, record_invoices_bulk
+
+    company_id = "c-inv-deduction-reserve"
+    written = await record_invoices_bulk(
+        company_id,
+        [
+            (
+                None,
+                {
+                    "direction": "expense",
+                    "invoiceNumber": "26519999000011112222",
+                    "invoice_type": "电子普通发票",
+                    "invoice_date": "2026-11-15",
+                    "seller_name": "杭州测试供应商有限公司",
+                    "amount": "106.00",
+                    "tax_amount": "6.00",
+                    "amountExcludingTax": "100.00",
+                    "tax_rate": "6%",
+                },
+                None,
+            )
+        ],
+    )
+    assert written == 1
+    result = await list_invoices(company_id, page=1, page_size=10)
+    assert result["total"] == 1
+    item = result["items"][0]
+    assert item["deductionStatus"] == "not_applicable"
+    assert item["certifiedPeriod"] == ""
+

@@ -280,9 +280,22 @@ def chat_text(system_prompt: str, user_message: str, **kwargs) -> str:
         _record_usage(model=model, duration_ms=0, status="circuit_open", error_type="circuit_open", **attribution)
         raise RuntimeError("LLM calls are temporarily suspended due to previous quota/authorization errors.")
 
+    timeout = kwargs.get("timeout")
+    sdk_max_retries = kwargs.get("sdk_max_retries")
+
     def _call():
         max_tokens = kwargs.get("max_tokens", 2048)
-        resp = _oai().chat.completions.create(
+        client = _oai()
+        # 可选单次调用预算：交互式长请求（如 CFO 简报）需要显式限制单次超时，
+        # 并关闭 SDK 自带重试，避免 SDK 默认 2 次重试与 _retry、解析重试叠加放大耗时。
+        if timeout is not None or sdk_max_retries is not None:
+            options: Dict[str, object] = {}
+            if timeout is not None:
+                options["timeout"] = timeout
+            if sdk_max_retries is not None:
+                options["max_retries"] = sdk_max_retries
+            client = client.with_options(**options)
+        resp = client.chat.completions.create(
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},

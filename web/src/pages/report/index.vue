@@ -14,6 +14,7 @@ import {
   getCashForecastConfig,
   updateCashForecastConfig,
   getBusinessAttribution,
+  getHealthScore,
 } from '@/api/report'
 import { exportSmallBusinessMonthQuarterTaxReport } from '@/api/tax-report'
 import { getAvailablePeriods, type AvailablePeriodItem } from '@/api/accounting'
@@ -34,6 +35,7 @@ import type {
   CashForecastConfig,
   ManualCashEvent,
   BusinessAttributionResponse,
+  HealthScoreResponse,
 } from '@/api/types'
 
 import { use } from 'echarts/core'
@@ -368,24 +370,41 @@ const chartOption = computed(() => {
   }
 })
 
+const healthScoreData = ref<HealthScoreResponse | null>(null)
+
+const healthCardDesc = computed(() => {
+  if (healthScoreData.value) {
+    const score = healthScoreData.value.totalScore
+    const penaltyCount = healthScoreData.value.penalties?.length ?? 0
+    if (penaltyCount > 0) {
+      return `${periodScopeName.value} ${score} 分 · ${penaltyCount} 项待整改`
+    }
+    return `${periodScopeName.value} ${score} 分 · 各项合规指标健康`
+  }
+  return viewStore.isBoss
+    ? '从账实相符、公私边界与现金跑道评估财税健康'
+    : '企业综合健康度评测，监控现金与发票风险'
+})
+
+const healthCardWarning = computed(() =>
+  Boolean(
+    healthScoreData.value &&
+    (healthScoreData.value.penalties?.length ?? 0) > 0 &&
+    healthScoreData.value.totalScore < 80,
+  ),
+)
+
 // ── 模块归类与实时结论透出（双视图自适应：老板人话决策，会计准则底册） ─────────────────
 const businessHealthReports = computed(() => {
   if (viewStore.isBoss) {
+    // 老板视图收敛为 4 张核心分析卡（2×2 对称）：
+    // 催款应付（ar/ap）与垫付台账（advance-balances）已归属「资金流水」轨道，并在本页上方头寸条支持点击下钻。
     return [
       {
         path: '/reports/income-statement',
         label: '赚亏明细',
-        desc: report.value
-          ? `${periodScopeName.value}净赚 ${formatMoney(report.value.netProfit)} · 净利率 ${profitMargin.value !== null ? profitMargin.value + '%' : '0.0%'}`
-          : '营业收入、采购成本与实际经营利润明细',
+        desc: '拆解营业收入、成本费用结构与科目明细',
         icon: 'ri-funds-line',
-      },
-      {
-        path: '/reports/ar-aging',
-        label: '催款与应付清单',
-        desc: `客户欠款 ${formatMoney(arAmount.value)} · 待付账单 ${formatMoney(apAmount.value)}`,
-        icon: 'ri-line-chart-line',
-        isWarning: arAmount.value > 0,
       },
       {
         path: '/aggregation/report',
@@ -394,16 +413,11 @@ const businessHealthReports = computed(() => {
         icon: 'ri-projector-line',
       },
       {
-        path: '/reports/advance-balances',
-        label: '垫付台账',
-        desc: '你或员工替公司垫的钱，报了没有、还差多少',
-        icon: 'ri-hand-coin-line',
-      },
-      {
         path: '/reports/health',
         label: '企业健康体检',
-        desc: '从账实相符、公私边界、现金跑道评估合规与融资尽调就绪度',
+        desc: healthCardDesc.value,
         icon: 'ri-heart-pulse-line',
+        isWarning: healthCardWarning.value,
       },
       {
         path: '/reports/archive',
@@ -439,8 +453,9 @@ const businessHealthReports = computed(() => {
     {
       path: '/reports/health',
       label: '健康评分',
-      desc: '企业综合健康度评测，监控现金与发票风险',
+      desc: healthCardDesc.value,
       icon: 'ri-heart-pulse-line',
+      isWarning: healthCardWarning.value,
     },
     {
       path: '/reports/archive',
@@ -513,6 +528,15 @@ async function loadCashAccountsSummary() {
   }
 }
 
+// 健康分摘要仅用于「企业健康体检」卡片副标题透出，异步加载不阻塞主报表
+async function loadHealthSummary() {
+  try {
+    healthScoreData.value = await getHealthScore(representativeMonth.value)
+  } catch {
+    healthScoreData.value = null
+  }
+}
+
 async function loadReport() {
   loading.value = true
   try {
@@ -520,6 +544,7 @@ async function loadReport() {
       await entryStore.fetchEntries()
     }
     loadCashAccountsSummary()
+    loadHealthSummary()
     const [reportRes, balanceRes] = await Promise.allSettled([
       getMonthlyReport(selectedPeriod.value, periodType.value, false, viewStore.isBoss),
       getBalanceSheet(representativeMonth.value),
@@ -1078,45 +1103,72 @@ watch([attributionMode, representativeMonth], () => {
 
           <div class="position-divider" />
 
-          <div class="position-item ar-item">
+          <div
+            class="position-item position-item--clickable ar-item"
+            role="button"
+            tabindex="0"
+            @click="navigateToReport('/reports/ar-aging')"
+            @keydown.enter="navigateToReport('/reports/ar-aging')"
+          >
             <div class="position-icon-wrap amber">
               <i class="ri-hand-coin-line position-icon" />
             </div>
             <div class="position-info">
-              <div class="position-label">{{ viewStore.isBoss ? '客户待回款' : '待收回客户欠款（应收账款）' }}</div>
+              <div class="position-label">
+                <span>{{ viewStore.isBoss ? '客户待回款' : '待收回客户欠款（应收账款）' }}</span>
+                <i class="ri-arrow-right-up-line position-drill-icon" aria-hidden="true" />
+              </div>
               <div class="position-num" :class="arAmount > 0 ? 'text-warning' : 'text-primary'">
                 {{ formatMoney(arAmount) }}
               </div>
-              <div class="position-desc">{{ viewStore.isBoss ? '对方还没给我的钱，需关注回款' : '已记收入但钱还未到账，需关注催收回款' }}</div>
+              <div class="position-desc">{{ viewStore.isBoss ? '对方还没给我的钱，点击催收' : '已记收入但钱还未到账，需关注催收回款' }}</div>
             </div>
           </div>
 
           <div class="position-divider" />
 
-          <div class="position-item ap-item">
+          <div
+            class="position-item position-item--clickable ap-item"
+            role="button"
+            tabindex="0"
+            @click="navigateToReport('/reports/ap-aging')"
+            @keydown.enter="navigateToReport('/reports/ap-aging')"
+          >
             <div class="position-icon-wrap">
               <i class="ri-bill-line position-icon" />
             </div>
             <div class="position-info">
-              <div class="position-label">{{ viewStore.isBoss ? '待付支出' : '对外待付款项（应付账款）' }}</div>
+              <div class="position-label">
+                <span>{{ viewStore.isBoss ? '待付支出' : '对外待付款项（应付账款）' }}</span>
+                <i class="ri-arrow-right-up-line position-drill-icon" aria-hidden="true" />
+              </div>
               <div class="position-num text-secondary">{{ formatMoney(apAmount) }}</div>
-              <div class="position-desc">{{ viewStore.isBoss ? '我还没付给供应商或账单的钱' : '已收到货物或发票但尚未付给供应商的款项' }}</div>
+              <div class="position-desc">{{ viewStore.isBoss ? '待付供应商账单，点击查看明细' : '已收到货物或发票但尚未付给供应商的款项' }}</div>
             </div>
           </div>
 
           <template v-if="viewStore.isBoss">
             <div class="position-divider" />
 
-            <div class="position-item advance-item">
+            <div
+              class="position-item position-item--clickable advance-item"
+              role="button"
+              tabindex="0"
+              @click="navigateToReport('/reports/advance-balances')"
+              @keydown.enter="navigateToReport('/reports/advance-balances')"
+            >
               <div class="position-icon-wrap indigo">
                 <i class="ri-user-shared-line position-icon" />
               </div>
               <div class="position-info">
-                <div class="position-label">老板个人垫资</div>
+                <div class="position-label">
+                  <span>老板个人垫资</span>
+                  <i class="ri-arrow-right-up-line position-drill-icon" aria-hidden="true" />
+                </div>
                 <div class="position-num" :class="ownerAdvanceUnreimbursed > 0 ? 'text-indigo' : 'text-primary'">
                   {{ formatMoney(ownerAdvanceUnreimbursed) }}
                 </div>
-                <div class="position-desc">个人垫付公司开支尚未报销</div>
+                <div class="position-desc">个人垫付尚未报销，点击核对台账</div>
               </div>
             </div>
           </template>
@@ -1303,7 +1355,7 @@ watch([attributionMode, representativeMonth], () => {
             <i class="ri-line-chart-line section-icon" />
             <h3>{{ viewStore.isBoss ? '经营分析' : '经营体检与盈利分析' }}</h3>
           </div>
-          <span class="section-sub">{{ viewStore.isBoss ? '日常经营关切：赚亏明细、催款清单与项目毛利' : '日常经营关切：利润走势、客户欠款与健康度' }}</span>
+          <span class="section-sub">{{ viewStore.isBoss ? '深入拆解利润结构、项目盈利与财税合规' : '日常经营关切：利润走势、客户欠款与健康度' }}</span>
         </div>
         <div class="report-grid">
           <div
@@ -1321,6 +1373,37 @@ watch([attributionMode, representativeMonth], () => {
             </div>
             <i class="ri-arrow-right-s-line card-arrow" />
           </div>
+        </div>
+      </section>
+
+      <!-- 外部 AI（MCP）轻量接入条：双视图均可见，保持老板视图上方 2×2 卡片对称 -->
+      <section class="mcp-connect-banner">
+        <div class="mcp-banner-main">
+          <div class="mcp-banner-icon">
+            <i class="ri-plug-line" />
+          </div>
+          <div class="mcp-banner-copy">
+            <div class="mcp-banner-title-row">
+              <span class="mcp-banner-title">
+                {{ viewStore.isBoss ? '接入你的外部 AI（MCP）' : 'AI 连接（MCP 协议）' }}
+              </span>
+              <span class="mcp-banner-tag">默认只读 · 随时吊销</span>
+            </div>
+            <p class="mcp-banner-desc">
+              {{ viewStore.isBoss
+                ? '把利润、现金流、健康体检等经营数据安全连给 Claude、Cursor、WorkBuddy 等私人 AI，自由追问定制分析。'
+                : '开放利润表、资产负债表、现金流预测、经营归因与财税体检等 31 项只读工具，支持外部 Agent 跨期分析。' }}
+            </p>
+          </div>
+        </div>
+        <div class="mcp-banner-actions">
+          <NButton size="small" type="primary" secondary @click="router.push('/mine/mcp')">
+            <template #icon><i class="ri-key-2-line" /></template>
+            去配置连接
+          </NButton>
+          <NButton size="small" text type="primary" @click="router.push('/ai-connect')">
+            接入指南
+          </NButton>
         </div>
       </section>
 
@@ -2074,6 +2157,34 @@ watch([attributionMode, representativeMonth], () => {
   min-width: 0;
 }
 
+.position-item--clickable {
+  cursor: pointer;
+  border-radius: var(--solo-radius-sm, 6px);
+  padding: 6px 8px;
+  margin: -6px -8px;
+  transition: background-color 0.15s ease;
+}
+
+.position-item--clickable:hover {
+  background: rgba(23, 71, 176, 0.05);
+}
+
+.position-item--clickable:focus-visible {
+  outline: 2px solid var(--solo-primary, #1747b0);
+  outline-offset: 2px;
+}
+
+.position-drill-icon {
+  font-size: 13px;
+  color: var(--solo-text-muted, #636e7c);
+  transition: transform 0.15s ease, color 0.15s ease;
+}
+
+.position-item--clickable:hover .position-drill-icon {
+  color: var(--solo-primary, #1747b0);
+  transform: translate(1px, -1px);
+}
+
 .position-icon-wrap {
   width: 36px;
   height: 36px;
@@ -2141,6 +2252,9 @@ watch([attributionMode, representativeMonth], () => {
 }
 
 .position-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   font-weight: 600;
   color: var(--solo-text-secondary, #586474);
@@ -2244,6 +2358,82 @@ watch([attributionMode, representativeMonth], () => {
   gap: 10px;
 }
 
+.mcp-connect-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  border: 1px solid #d6e2fb;
+  border-radius: var(--solo-radius-lg, 12px);
+  background: #f5f8ff;
+}
+
+.mcp-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mcp-banner-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--solo-radius-md, 8px);
+  background: #e3ecff;
+  color: var(--solo-primary, #1747b0);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  flex-shrink: 0;
+}
+
+.mcp-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mcp-banner-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mcp-banner-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--solo-text-primary, #182230);
+}
+
+.mcp-banner-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: var(--solo-radius-pill, 999px);
+  background: #e3ecff;
+  color: var(--solo-primary, #1747b0);
+  white-space: nowrap;
+}
+
+.mcp-banner-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--solo-text-secondary, #586474);
+  line-height: 1.5;
+}
+
+.mcp-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
 .boss-accounting-link {
   display: flex;
   align-items: center;
@@ -2269,6 +2459,7 @@ watch([attributionMode, representativeMonth], () => {
 }
 
 @media (max-width: 720px) {
+  .mcp-connect-banner,
   .boss-accounting-link {
     align-items: flex-start;
     flex-direction: column;

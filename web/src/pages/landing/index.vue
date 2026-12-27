@@ -185,30 +185,30 @@ function switchShowcaseTab(key: ShowcaseKey) {
 // ── 方案对比 ──
 const comparisons = [
   {
-    dim: '账本质量',
+    dim: '账本与背景',
     hired: '账目规范，但年薪成本 8~15 万',
-    agency: '科目混乱乱挂往来，报表失真',
-    solo: '严格遵循《小企业会计准则》，科目规范不乱挂',
-    highlight: '准则合规',
+    agency: '只抄发票不记流水，缺少真实业务背景',
+    solo: '老板 10 秒标流水 + 遵循《小企业会计准则》，票流账税一致',
+    highlight: '票流一致',
   },
   {
-    dim: '财税答疑',
-    hired: '依赖个别会计经验',
-    agency: '1 人管 200 家，回复迟缓，只管抄税',
-    solo: '7×24h 随时问，结合公司真实账目给具体合规方案',
-    highlight: '随时在线',
+    dim: '沟通与协同',
+    hired: '依赖个别会计经验，下班难及时响应',
+    agency: '月底发一句「已报税」，日常沟通滞后',
+    solo: '老板前台标用途 + 合作会计审账把关，疑难随时问答',
+    highlight: '双边协同',
   },
   {
     dim: '经营掌控',
-    hired: '报表晦涩难懂，沟通成本高',
-    agency: '账本是黑盒，真实赚多少、欠多少看不懂',
-    solo: 'AI 预制方案，老板点一点确认，看清净利与现金',
+    hired: '专业报表偏晦涩，老板仍要再整理',
+    agency: '账本看不懂，被迫自己另记手工 Excel',
+    solo: '告别手工账，实时看清真利润、可用活钱与免税临界点',
     highlight: '一目了然',
   },
   {
     dim: '数据自主权',
     hired: '人员交接易断层，历史账目难追溯',
-    agency: '账套数据被中介扣留，更换代账扯皮繁琐',
+    agency: '换服务交接繁琐，历史凭证归档分散',
     solo: '数据 100% 归企业，账套凭证随时完整导出，绝不锁定',
     highlight: '自主可控',
   },
@@ -389,6 +389,7 @@ const pricingTiers: PricingTier[] = [
           <a href="#compare">方案对比</a>
           <a href="#pricing">定价</a>
           <a href="#faq">常见问题</a>
+          <a href="/for-firms" @click.prevent="router.push('/for-firms')">财税机构合作</a>
         </nav>
         <div class="nav-actions">
           <template v-if="isLoggedIn">
@@ -448,6 +449,10 @@ const pricingTiers: PricingTier[] = [
                 <span>AI 账本体检</span>
                 <span class="drawer-badge highlight">免费</span>
               </a>
+              <a href="/for-firms" @click.prevent="mobileMenuOpen = false; router.push('/for-firms')">
+                <i class="ri-building-2-line" />
+                <span>财税机构合作</span>
+              </a>
               <a href="/free" @click.prevent="mobileMenuOpen = false; router.push('/free')">
                 <i class="ri-money-cny-circle-line" />
                 <span>免费说明</span>
@@ -473,33 +478,32 @@ const pricingTiers: PricingTier[] = [
       <div class="hero-inner">
         <!-- 身份胶囊 -->
         <div class="hero-kicker-pill">
-          <span>小微企业的驻场 AI 财务官</span>
+          <span>小微经营账 · 财税协同工作台</span>
         </div>
 
         <!-- 品牌记忆句 -->
         <h1 class="hero-title">
-          不做糊涂账，<br class="hero-br-mobile" />
-          <span class="title-highlight">合规用梭罗。</span>
+          告别手工账，<br class="hero-br-mobile" />
+          <span class="title-highlight">不交冤枉税。</span>
         </h1>
 
         <!-- 体验副标 -->
-        <p class="hero-subline">点一点把账做清爽，问一问把公司养值钱。</p>
+        <p class="hero-subline">你花 10 秒标流水，会计审账出月报。</p>
 
-        <!-- 价值说明：一句说清「看得懂 + 拿得出手」，不提科目/借贷这类术语 -->
-        <p class="hero-sub">把机械对账交给 AI，把时间留给值得的事；钱花在哪一眼看清，授信、补贴、尽调随时接得住。</p>
+        <!-- 价值说明：双边协同说清「省掉手工账 + 一页纸月报交付」 -->
+        <p class="hero-sub">甩掉 Excel 手工账，随时看清真利润与垫付明细；合作财税机构月底交付老板看得懂的经营与税负月报，让报税看得见价值。</p>
 
         <!-- 行动按钮 -->
         <div class="hero-action-block">
           <div class="hero-cta">
             <button class="island-cta-btn" @click="router.push('/login')">
-              <span>免费开启干净账本</span>
+              <span>0元体验经营账</span>
               <span class="btn-arrow-icon"><i class="ri-arrow-right-line" /></span>
             </button>
-            <!-- 老板视角：关心的是公司有没有税务/合规风险，不是「账本」本身；
-                 时间口径对齐落点的默认页签（90 秒经营快检） -->
+            <!-- 老板视角：零心理负担自查钩子，时间口径对齐落点默认页签（90 秒经营快检） -->
             <button class="hero-scan-btn" @click="router.push('/audit-scan')">
               <i class="ri-shield-flash-line" />
-              <span>90秒自查财税风险</span>
+              <span>90秒查账本风险</span>
             </button>
           </div>
           <button class="hero-ai-link" @click="router.push('/ai-connect')">
@@ -856,7 +860,7 @@ const pricingTiers: PricingTier[] = [
                   支持 MCP 协议与 Agent Skills：在 Claude、Cursor 里查账、起草凭证，还能挂载财税技能包跑通报税核对。
                 </p>
                 <div class="stage-bullets">
-                  <div class="stage-bullet"><i class="ri-check-line" /><span><b>27 个原生 MCP 工具</b>：记账起草、流水对账、结账五项检查、申报作业包与资产台账</span></div>
+                  <div class="stage-bullet"><i class="ri-check-line" /><span><b>39 个原生 MCP 工具</b>：三大报表、科目明细账、记账起草、流水对账、结账检查与申报作业包</span></div>
                   <div class="stage-bullet"><i class="ri-check-line" /><span><b>专属 Agent Skills</b>：一键生成报税数据、识别无票收入、引导填表</span></div>
                   <div class="stage-bullet"><i class="ri-check-line" /><span><b>人机双签红线</b>：AI 只出待确认草稿，不碰税局密码与提交按钮，全程可审计</span></div>
                 </div>
@@ -867,7 +871,7 @@ const pricingTiers: PricingTier[] = [
                   </button>
                   <button
                     class="stage-cta-ghost"
-                    @click="router.push(isLoggedIn ? '/mine/mcp' : '/login')"
+                    @click="router.push(isLoggedIn ? '/mine/mcp' : '/login?redirect=/mine/mcp')"
                   >
                     <i class="ri-key-2-line" />
                     签发 MCP 令牌
@@ -879,7 +883,7 @@ const pricingTiers: PricingTier[] = [
                   <div class="window-bar dark-bar">
                     <div class="window-dots"><span class="dot red" /><span class="dot yellow" /><span class="dot green" /></div>
                     <span class="window-title">Claude Desktop / Agent · SoloBooks MCP + Tax Filing Skill</span>
-                    <span class="window-status text-emerald"><i class="ri-broadcast-fill" /> Connected (24 Tools + Skills)</span>
+                    <span class="window-status text-emerald"><i class="ri-broadcast-fill" /> Connected (39 Tools + Skills)</span>
                   </div>
                   <div class="mcp-terminal-body">
                     <!-- 用户提问 -->
@@ -939,10 +943,10 @@ const pricingTiers: PricingTier[] = [
     <section id="compare" class="section section-compare">
       <div class="section-inner">
         <div class="section-top text-center">
-          <p class="section-tag">合规优先 · 方案对比</p>
-          <h2 class="section-headline">为什么不用传统代账？</h2>
+          <p class="section-tag">方案对比</p>
+          <h2 class="section-headline">不同管账方式，差在哪？</h2>
           <p class="section-subtitle">
-            金税四期穿透监管，廉价代账留下的公私不分就是定时炸弹；规范透明才能立身。
+            老板要的是看得懂生意、不交冤枉税；专业会计要的是拿回业务背景、把服务做值钱。
           </p>
         </div>
 
@@ -956,7 +960,7 @@ const pricingTiers: PricingTier[] = [
             <!-- 梭罗记账高亮方案 -->
             <div class="solo-solution">
               <div class="solo-solution-label">
-                梭罗 AI 财务官
+                梭罗记账 SoloBooks
               </div>
               <div class="solo-solution-text">{{ comp.solo }}</div>
             </div>
@@ -968,7 +972,7 @@ const pricingTiers: PricingTier[] = [
                 <span class="legacy-desc">{{ comp.hired }}</span>
               </div>
               <div class="legacy-item">
-                <span class="legacy-tag">传统代账</span>
+                <span class="legacy-tag">纯抄票报税</span>
                 <span class="legacy-desc">{{ comp.agency }}</span>
               </div>
             </div>
@@ -1267,11 +1271,11 @@ const pricingTiers: PricingTier[] = [
       <div class="cta-banner">
         <div class="cta-glow-mesh" />
         <div class="cta-inner text-center">
-          <h2 class="cta-title">给公司配一个懂业务的 AI 财务官</h2>
-          <p class="cta-sub">不用懂借贷，也能拿到一本经得起查验的账。</p>
+          <h2 class="cta-title">一本账，老板看得懂，会计报得准。</h2>
+          <p class="cta-sub">老板告别手工账与冤枉税，财税机构用一页纸月报升级交付；底层遵循《小企业会计准则》，数据 100% 归企业。</p>
           <div class="cta-buttons">
             <button class="island-cta-btn" @click="router.push('/login')">
-              <span>免费开启干净账本</span>
+              <span>0元体验经营账</span>
               <span class="btn-arrow-icon"><i class="ri-arrow-right-line" /></span>
             </button>
           </div>
@@ -1290,6 +1294,7 @@ const pricingTiers: PricingTier[] = [
           <nav class="footer-nav">
             <a href="https://jiezixingchen.com" target="_blank" rel="noreferrer">芥子星辰</a>
             <a href="https://visanote.cn" target="_blank" rel="noreferrer">签小抄 VisaNote</a>
+            <a href="/for-firms" @click.prevent="router.push('/for-firms')">财税机构合作</a>
             <a href="/free" @click.prevent="router.push('/free')">免费说明</a>
             <a href="/agreement" target="_blank">服务协议</a>
             <a href="/privacy" target="_blank">隐私政策</a>

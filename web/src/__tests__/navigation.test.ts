@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { NAV_ITEMS } from '@/utils/constants'
+import { SETTINGS_PATHS } from '@/utils/settingsNav'
 import { resolveAuthRedirect } from '@/router/guards'
 import { routes } from '@/router'
 import router from '@/router'
@@ -23,6 +24,7 @@ describe('sidebar navigation structure', () => {
       '/closing-wizard',
       '/tax-filing',
       '/reports',
+      '/mine',
       // 工资薪金不再占顶层独立导航：老板视图由「月度结账（/closing-wizard）」核对确认，
       // 会计视图收敛于「专项核算 -> 薪酬管理」。
       // 项目利润不再占导航位：入口收敛到「经营报表」页的项目利润卡片，
@@ -59,18 +61,22 @@ describe('sidebar navigation structure', () => {
       '/aggregation',
       '/tools',
     ])
-    expect(settings?.children?.map((item) => item.path)).toEqual([
-      // 税费种认定：税局口径的配置
-      '/tax-registration',
+    // 设置在侧边栏收口为单一入口，全部分组由设置中心（SettingsLayout）承接
+    expect(settings?.path).toBe('/mine')
+    expect(settings?.children).toBeUndefined()
+    expect(SETTINGS_PATHS).toEqual([
+      '/mine',
+      '/mine/plan',
+      '/mine/companies',
       '/mine/members',
       '/mine/audit-share',
+      '/mine/notifications',
+      '/mine/mcp',
+      '/tax-registration',
       '/mine/accounts',
       '/mine/contacts',
       '/mine/opening',
       '/mine/backup',
-      '/mine/mcp',
-      '/mine/notifications',
-      '/mine',
     ])
     expect(NAV_ITEMS.some((item) => item.label === '财务工具')).toBe(false)
   })
@@ -130,7 +136,7 @@ describe('sidebar navigation structure', () => {
       '/reports',
     ])
 
-    // 设置、专项核算、账簿与归档、记账凭证与发票都在「更多」的数据源里
+    // 设置中心入口、专项核算、账簿与归档、记账凭证与发票都在「更多」的数据源里
     const secondaryPaths = NAV_ITEMS
       .filter((item) => !item.bossGroup || item.bossGroup === '设置')
       .flatMap((item) => item.path ? [item.path] : (item.children ?? []).map((child) => child.path))
@@ -145,16 +151,12 @@ describe('sidebar navigation structure', () => {
       '/mine/salary',
       '/private-expenses',
       '/aggregation',
-      '/tax-registration',
-      '/mine/audit-share',
-      '/mine/accounts',
-      '/mine/contacts',
-      '/mine/opening',
-      '/mine/backup',
-      '/mine/mcp',
-      '/mine/notifications',
       '/mine',
     ]))
+    // 设置中心内部全部 12 项均可通过有效路由直达
+    for (const path of SETTINGS_PATHS) {
+      expect(router.resolve(path).matched.length, `设置中心死链：${path}`).toBeGreaterThan(0)
+    }
   })
 
   it('redirects legacy /ledger to /vouchers and keeps shared boss/accounting routes available in both views', () => {
@@ -178,7 +180,9 @@ describe('sidebar navigation structure', () => {
     expect(router.resolve('/mine/audit-share').meta.workspace).toBeUndefined()
     // 备份与归档收进老板「更多」，路由不能再拦成会计专属
     expect(router.resolve('/mine/backup').meta.workspace).toBeUndefined()
+    expect(router.resolve('/mine/mcp').meta.workspace).toBeUndefined()
     expect(router.resolve('/mine/notifications').meta.workspace).toBeUndefined()
+    expect(router.resolve('/reports/archive').meta.workspace).toBeUndefined()
   })
 
   it('exposes /bank as 资金流水 in boss view and maintains exactly 7 primary items in boss view (salary folded into closing-wizard)', () => {

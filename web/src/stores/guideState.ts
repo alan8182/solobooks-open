@@ -37,6 +37,8 @@ export interface DemoTourStep {
   hint: string
   path: string
   icon: string
+  /** 首次点击体验步骤时自动携带并发送的 AI 提问 */
+  autoSendPrompt?: string
 }
 
 export const DEMO_TOUR_STEPS: readonly DemoTourStep[] = [
@@ -48,11 +50,11 @@ export const DEMO_TOUR_STEPS: readonly DemoTourStep[] = [
     icon: 'ri-bar-chart-box-line',
   },
   {
-    key: 'bank',
-    label: '2. 看银行流水对账',
-    hint: '公户流水与凭证 100% 勾稽',
-    path: '/bank',
-    icon: 'ri-wallet-3-line',
+    key: 'advance',
+    label: '2. 看垫付未报销',
+    hint: '老板与员工待报余额一目了然',
+    path: '/reports/advance-balances',
+    icon: 'ri-hand-coin-line',
   },
   {
     key: 'closing',
@@ -60,6 +62,15 @@ export const DEMO_TOUR_STEPS: readonly DemoTourStep[] = [
     hint: '检查完备度并一键合规封账',
     path: '/closing-wizard',
     icon: 'ri-calendar-check-line',
+  },
+  {
+    key: 'copilot',
+    label: '4. 问 AI 财务官',
+    hint: '基于真实账目一键问答经营与税务',
+    path: '/copilot',
+    icon: 'ri-sparkling-2-line',
+    autoSendPrompt:
+      '帮我算一下今年公司真实赚了多少钱，公户现金够撑多久，老板个人垫付还能免税报销提回多少钱？',
   },
 ]
 
@@ -75,7 +86,7 @@ export interface GuideState {
   l0SeenAt: string | null
   /** 用户主动跳过的可选项（如 accounting 的 legacy_import） */
   waived: string[]
-  /** 演示账套 3 步体验路线已点过的步骤 key */
+  /** 演示账套 4 步体验路线已点过的步骤 key */
   demoTourVisited: string[]
   demoCompanyId: string | null
   /** 救援弹窗「不再提示」——按错误码粒度，静音一个码不该让别的码也不响 */

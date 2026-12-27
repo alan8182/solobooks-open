@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { nextTick } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia, setActivePinia } from 'pinia'
 import Sidebar from '@/pages/layout/Sidebar.vue'
@@ -26,6 +26,8 @@ function makeRouter() {
       { path: '/ledger/book', component: { template: '<div />' } },
       { path: '/assets', component: { template: '<div />' } },
       { path: '/rd-expenses', component: { template: '<div />' } },
+      { path: '/mine', component: { template: '<div />' } },
+      { path: '/mine/accounts', component: { template: '<div />' } },
       { path: '/mine/salary', component: { template: '<div />' } },
       { path: '/tools', component: { template: '<div />' } },
     ],
@@ -110,13 +112,12 @@ describe('sidebar accordion behavior', () => {
 
     const flyout = wrapper.find('.settings-flyout')
     const columns = flyout.findAll('.settings-column')
-    // 一组一列：四列后最高一列有 10 项（设置组含新增的「消息提醒」）
+    // 一组一列：设置列收口为「设置中心 + 税费种认定 + 消息提醒」3 项快捷入口
     expect(columns.map((column) => column.find('.subnav-title').text())).toEqual([
       '账务', '账簿与归档', '专项核算', '设置',
     ])
-    expect(columns.map((column) => column.findAll('button.subnav-item').length)).toEqual([2, 3, 6, 10])
-    // 换布局不丢入口
-    expect(flyout.findAll('button.subnav-item')).toHaveLength(21)
+    expect(columns.map((column) => column.findAll('button.subnav-item').length)).toEqual([2, 3, 6, 3])
+    expect(flyout.findAll('button.subnav-item')).toHaveLength(14)
     expect(wrapper.findAll('.settings-column + .settings-column')).toHaveLength(3)
   })
 
@@ -193,18 +194,13 @@ describe('sidebar workspace filtering', () => {
     expect(navButton(wrapper, '设置')).toBeUndefined()
     expect(wrapper.find('.settings-btn').exists()).toBe(true)
 
-    // 点击左下角图标弹出「更多」：所有非主航入口都要能进
-    // （公司信息已由顶部公司管理入口承载）
+    // 点击左下角图标弹出「更多」：设置列收口为设置中心与高频快捷入口
     await wrapper.find('.settings-btn').trigger('click')
     expect(wrapper.text()).not.toContain('公司信息')
+    expect(wrapper.text()).toContain('设置中心')
     expect(wrapper.text()).toContain('税费种认定')
-    expect(wrapper.text()).toContain('个人设置')
+    expect(wrapper.text()).toContain('消息提醒')
     expect(wrapper.text()).toContain('工资薪金')
-    expect(wrapper.text()).toContain('备份与归档')
-    // 专业项不再被 workspace 过滤掉
-    expect(wrapper.text()).toContain('会计科目')
-    expect(wrapper.text()).toContain('期初建账')
-    expect(wrapper.text()).toContain('AI 连接（MCP）')
     expect(wrapper.text()).toContain('记账凭证')
     expect(wrapper.text()).not.toContain('经营账本')
 
@@ -226,7 +222,8 @@ describe('sidebar workspace filtering', () => {
     })
 
     await navButton(wrapper, '更多')!.trigger('click')
-    expect(wrapper.text()).toContain('会计科目')
+    expect(wrapper.text()).toContain('设置中心')
+    expect(wrapper.text()).toContain('税费种认定')
     expect(wrapper.text()).toContain('工资薪金')
     expect(wrapper.text()).toContain('记账凭证')
     expect(wrapper.text()).not.toContain('经营账本')
@@ -248,15 +245,16 @@ describe('sidebar workspace filtering', () => {
     expect(navButton(wrapper, '项目利润')).toBeUndefined()
   })
 
-  it('puts settings back into the accounting nav instead of the corner icon', async () => {
-    const { wrapper } = await mountSidebar({ mode: 'accounting' })
+  it('puts settings back into the accounting nav as a single entry and highlights across settings routes', async () => {
+    const { wrapper, router } = await mountSidebar({ mode: 'accounting', path: '/mine/accounts' })
 
-    // 会计科目 / 期初设置这类「不配就用不了」的项必须一眼可见
-    expect(navButton(wrapper, '设置')).toBeDefined()
-    await navButton(wrapper, '设置')!.trigger('click')
-    expect(wrapper.text()).toContain('会计科目')
-    expect(wrapper.text()).toContain('期初建账')
-    expect(wrapper.text()).toContain('备份与归档')
+    const settingsBtn = navButton(wrapper, '设置')
+    expect(settingsBtn).toBeDefined()
+    expect(settingsBtn?.classes()).toContain('active')
+
+    await settingsBtn!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/mine')
 
     // 已有导航入口，左下角图标不再重复
     expect(wrapper.find('.settings-btn').exists()).toBe(false)

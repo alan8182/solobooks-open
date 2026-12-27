@@ -19,6 +19,9 @@ export interface WechatLoginRequest {
   tos_version?: string
   privacy_version?: string
   invite_token?: string
+  utm_source?: string
+  utm_medium?: string
+  utm_campaign?: string
 }
 
 export interface AuthResponse {
@@ -68,6 +71,9 @@ export interface WechatWebBindPhoneRequest {
   code: string
   biz_id?: string
   invite_token?: string
+  utm_source?: string
+  utm_medium?: string
+  utm_campaign?: string
 }
 
 export interface PhoneSendCodeRequest {
@@ -84,6 +90,9 @@ export interface PhoneLoginRequest {
   code: string
   biz_id?: string
   invite_token?: string
+  utm_source?: string
+  utm_medium?: string
+  utm_campaign?: string
 }
 
 export interface PasswordLoginRequest {
@@ -123,6 +132,8 @@ export interface UserProfile {
   /** 从其他代账转入且尚未完成期初建账时为 true，后端据此拦截业务数据导入与记账 */
   opening_balance_required?: boolean
   opening_balance_reason?: string | null
+  utm_source?: string
+  acquisition_source?: string
   server_time: string
 }
 
@@ -163,6 +174,7 @@ export interface CompanyInfo {
 export interface UpdateProfileRequest {
   nickname?: string
   avatar?: string
+  acquisition_source?: string
 }
 
 export interface CreateCompanyRequest {
@@ -561,6 +573,38 @@ export interface HealthPenaltyItem {
   severity: 'high' | 'medium' | 'low'
   targetRoute?: string
   actionLabel?: string
+  code?: string
+  source?: 'monthly' | 'balance'
+  amount?: string | null
+  estimatedExposure?: string | null
+  legalBasis?: string | null
+  bossTitle?: string | null
+  bossDescription?: string | null
+  accountingTitle?: string | null
+  accountingDescription?: string | null
+  targetRouteAccounting?: string | null
+}
+
+export interface HealthPerspectiveView {
+  ruleId?: string | null
+  riskLevel?: string | null
+  creditLevel?: string | null
+  details: string
+  checkChain?: string | null
+}
+
+export interface HealthPassedCheckItem {
+  code: string
+  name: string
+  dimension: string
+  observed: string
+  source?: 'monthly' | 'balance'
+}
+
+export interface HealthBalanceScanSummary {
+  scannedAccounts: number
+  triggeredCount: number
+  passedCount: number
 }
 
 export interface KeyMetricItem {
@@ -588,6 +632,11 @@ export interface HealthScoreResponse {
     overview?: string
     actionPriorities?: string[]
   }
+  taxBureauView?: HealthPerspectiveView | null
+  bankFunderView?: HealthPerspectiveView | null
+  passedChecks?: HealthPassedCheckItem[]
+  balanceScanSummary?: HealthBalanceScanSummary | null
+  engineVersion?: string | null
 }
 
 export interface VatAssistResponse {
@@ -674,15 +723,45 @@ export interface CitFilingField {
   source: string
 }
 
+export interface ArchiveEvidenceSlot {
+  key: string
+  label: string
+  required: boolean
+  status: 'satisfied' | 'missing' | 'recommended'
+  satisfiedBy?: string | null
+  hint?: string | null
+  uploadKind: 'invoice_xml' | 'bank_receipt' | 'voucher_attachment'
+  suggestedDocType?: string | null
+}
+
+export interface ArchivePeriodDocument {
+  key: string
+  label: string
+  status: 'archived' | 'missing'
+  count: number
+  files: Array<{ id: string; fileName: string }>
+}
+
 export interface ArchiveChecklistResponse {
   month: string
   items: ArchiveItem[]
   compliantCount: number
   missingCount: number
+  questionableCount?: number
   totalCount: number
   compliantAmount?: Money
   missingAmount?: Money
+  questionableAmount?: Money
   totalAmount?: Money
+  missingXmlCount?: number
+  missingBankReceiptCount?: number
+  parkedInvoiceCount?: number
+  parkedBankReceiptCount?: number
+  periodDocuments?: ArchivePeriodDocument[]
+  policyMeta?: {
+    smallExpenseThreshold?: Money
+    policyBasis?: string[]
+  } | null
 }
 
 export interface ArchiveItem {
@@ -702,6 +781,13 @@ export interface ArchiveItem {
   attachmentCount?: number
   missingReason?: string
   note?: string
+  scenarioCode?: string
+  scenarioLabel?: string
+  policyBasis?: string
+  hasOriginalXml?: boolean
+  hasBankReceipt?: boolean
+  attachedDocTypes?: string[]
+  evidenceSlots?: ArchiveEvidenceSlot[]
 }
 
 // ===== Balance Sheet Types =====
@@ -814,6 +900,66 @@ export interface IncomeStatementBackfillImpact {
   periods: Array<{ originalPeriod: string; count: number; amount: Money }>
 }
 
+export interface BossIncomeBreakdownItem {
+  key: string
+  name: string
+  currentAmount: Money
+  prevAmount: Money
+  changePercent: number | null
+  ytdAmount: Money
+  sharePercent: number
+  values: Record<string, Money>
+  accountCode?: string | null
+  accountName?: string | null
+  entryCount: number
+}
+
+export interface BossIncomeBreakdownSummary {
+  revenue: Money
+  otherIncome: Money
+  totalIncome: Money
+  directCost: Money
+  grossProfit: Money
+  grossMarginPercent: number | null
+  operatingExpense: Money
+  taxExpense: Money
+  nonOperatingExpense: Money
+  expenseAndTax: Money
+  totalExpense: Money
+  netProfit: Money
+  netMarginPercent: number | null
+  hasDirectCost: boolean
+  prevRevenue: Money
+  prevDirectCost: Money
+  prevGrossProfit: Money
+  prevExpenseAndTax: Money
+  prevTotalExpense: Money
+  prevNetProfit: Money
+  revenueChangePercent: number | null
+  expenseChangePercent: number | null
+  netProfitChangePercent: number | null
+  ytdRevenue: Money
+  ytdOtherIncome: Money
+  ytdDirectCost: Money
+  ytdGrossProfit: Money
+  ytdOperatingExpense: Money
+  ytdTaxExpense: Money
+  ytdExpenseAndTax: Money
+  ytdTotalExpense: Money
+  ytdNetProfit: Money
+}
+
+export interface BossIncomeBreakdown {
+  compareMonth: string
+  summary: BossIncomeBreakdownSummary
+  groups: {
+    income: BossIncomeBreakdownItem[]
+    directCost: BossIncomeBreakdownItem[]
+    operatingExpense: BossIncomeBreakdownItem[]
+    taxAndOther: BossIncomeBreakdownItem[]
+  }
+}
+
 export interface IncomeStatementResponse {
   month: string
   viewMode: IncomeStatementViewMode
@@ -826,6 +972,8 @@ export interface IncomeStatementResponse {
   basis?: IncomeStatementBasis
   /** 本期补记：有多少笔业务的归属月份不是本期 */
   backfillImpact?: IncomeStatementBackfillImpact
+  /** 老板视图「赚亏明细」结构化拆解数据 */
+  bossBreakdown?: BossIncomeBreakdown
 }
 
 // ===== Voucher Types =====
@@ -1407,6 +1555,48 @@ export interface AggregationReportItem {
   status: string
   allocatedAmount: number
   allocatedLineCount: number
+  /** 业务口径：收入（贷方为正）、支出（借方为正）、净贡献 = 收入 - 支出 */
+  revenue?: number
+  cost?: number
+  profit?: number
+  marginPercent?: number | null
+  incomeCount?: number
+  costCount?: number
+}
+
+/** 单个项目（归集对象）的已过账收支明细行（GET /api/aggregation/report/member-lines） */
+export interface MemberReportLineItem {
+  entryId: string
+  lineId: string
+  voucherNo?: string | null
+  occurredOn: string
+  periodStart: string
+  summary: string
+  accountCode: string
+  accountName: string
+  nature: 'income' | 'cost'
+  amount: number
+  allocationRate: string | number
+  allocationMethod: string
+  allocationBasis?: string | null
+}
+
+export interface MemberReportLinesResponse {
+  member: {
+    id: string
+    code: string
+    name: string
+    status: string
+  }
+  summary: {
+    revenue: number
+    cost: number
+    profit: number
+    marginPercent: number | null
+    incomeCount: number
+    costCount: number
+  }
+  items: MemberReportLineItem[]
 }
 
 /** 报表口径规则的两种报表 */
@@ -1739,6 +1929,8 @@ export interface DemoBookResponse {
   durationMs: number
   /** true 表示复用了已存在的演示账套，没有重新生成 */
   reused: boolean
+  /** 重置当前演示账套时后端返回指向新账套的令牌 */
+  accessToken?: string | null
 }
 
 export interface DemoBookDeleteResponse {

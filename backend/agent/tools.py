@@ -138,6 +138,7 @@ async def _list_entries(
     month: Optional[str] = None,
     keyword: Optional[str] = None,
     billing_status: Optional[str] = None,
+    has_invoice: Optional[bool] = None,
     limit: int = 30,
 ) -> Any:
     from services.entry_service import list_entries
@@ -150,8 +151,13 @@ async def _list_entries(
         if month and month != row_month:
             continue
         if keyword:
-            hay = " ".join(str(row.get(k) or "") for k in ("title", "category", "merchant", "note", "remark")).lower()
+            hay = " ".join(str(row.get(k) or "") for k in ("title", "category", "merchant", "note", "remark", "sellerName", "buyerName", "invoiceNumber")).lower()
             if keyword.lower() not in hay:
+                continue
+        status_value = effective_invoice_status(row)
+        if has_invoice is not None:
+            row_has_inv = bool(row.get("invoiceNumber") or row.get("invoiceType") or status_value)
+            if row_has_inv != bool(has_invoice):
                 continue
         if billing_status is not None:
             # reconciled 是银行对账维度，单独按原字段过滤；开票/单据结论优先读新字段。
@@ -159,12 +165,21 @@ async def _list_entries(
             if billing_status == "reconciled":
                 actual = str(row.get("billingStatus") or "")
             elif billing_status == "":
-                actual = effective_invoice_status(row) or str(row.get("billingStatus") or "")
+                actual = status_value or str(row.get("billingStatus") or "")
             else:
-                actual = effective_invoice_status(row)
+                actual = status_value
             if actual != billing_status:
                 continue
-        out.append(_pick(row, ("id", "direction", "amount", "title", "category", "occurDate", "createdAt", "payer", "status", "invoiceNumber", "billingStatus", "invoiceTrackingStatus")))
+        out.append(
+            _pick(
+                row,
+                (
+                    "id", "direction", "amount", "title", "category", "occurDate", "createdAt",
+                    "payer", "status", "invoiceNumber", "invoiceType", "sellerName", "buyerName",
+                    "billingStatus", "invoiceTrackingStatus",
+                ),
+            )
+        )
     cap = max(1, min(int(limit or 30), 100))
     return {"count": len(out[:cap]), "total": len(out), "entries": out[:cap]}
 
@@ -322,6 +337,55 @@ async def _list_intangible_assets(
         "page": result.get("page", safe_page),
         "pageSize": result.get("pageSize", safe_size),
         "assets": items,
+    }
+
+
+async def _list_assets(
+    ctx: ToolContext,
+    asset_type: str = "all",
+    keyword: Optional[str] = None,
+    status: Optional[str] = None,
+    category: Optional[str] = None,
+    expiring_in_days: Optional[int] = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> Any:
+    """统一资产台账查询：按 asset_type=fixed/intangible/all 返回固定资产与无形资产原值、累计折旧/摊销与净值。"""
+    kind = str(asset_type or "all").strip().lower()
+    if kind == "fixed":
+        res = await _list_fixed_assets(
+            ctx, keyword=keyword, status=status, category=category, page=page, page_size=page_size
+        )
+        return {"assetType": "fixed", "fixedAssets": res}
+    if kind == "intangible":
+        res = await _list_intangible_assets(
+            ctx,
+            keyword=keyword,
+            status=status,
+            category=category,
+            expiring_in_days=expiring_in_days,
+            page=page,
+            page_size=page_size,
+        )
+        return {"assetType": "intangible", "intangibleAssets": res}
+    fixed = await _list_fixed_assets(
+        ctx, keyword=keyword, status=status, category=category, page=page, page_size=page_size
+    )
+    intangible = await _list_intangible_assets(
+        ctx,
+        keyword=keyword,
+        status=status,
+        category=category,
+        expiring_in_days=expiring_in_days,
+        page=page,
+        page_size=page_size,
+    )
+    return {
+        "assetType": "all",
+        "totalFixed": fixed.get("total", 0),
+        "totalIntangible": intangible.get("total", 0),
+        "fixedAssets": fixed,
+        "intangibleAssets": intangible,
     }
 
 
@@ -671,6 +735,294 @@ async def _get_business_attribution(
     }
 
 
+async def _get_income_statement(
+    ctx: ToolContext,
+    month: Optional[str] = None,
+    view_mode: str = "summary",
+    basis: str = "posting",
+) -> Any:
+    """利润表（含老板视角经营拆解、费用结构与法定口径/业务口径切换）。"""
+    from datetime import datetime, timezone
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.report import IncomeStatementRequest, income_statement
+
+    target_month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    auth = AuthContext(user_id=ctx.user_id, company_id=ctx.company_id)
+    req = IncomeStatementRequest(
+        month=target_month,
+        viewMode=view_mode if view_mode in ("summary", "quarterly") else "summary",
+        basis=basis if basis in ("posting", "business") else "posting",
+    )
+    async with session_scope() as session:
+        res = await income_statement(req, auth, session)
+    data = res.model_dump(mode="json")
+    # 裁剪零发生额非小计行，控制 MCP 上下文体积
+    data["rows"] = [
+        row
+        for row in (data.get("rows") or [])
+        if row.get("isSubtotal")
+        or any(float(v or 0) != 0 for v in (row.get("values") or {}).values())
+    ]
+    return data
+
+
+async def _get_balance_sheet(
+    ctx: ToolContext,
+    month: Optional[str] = None,
+    period_type: str = "month",
+) -> Any:
+    """资产负债表（资产、负债、权益合计、配平状态与主要科目余额）。"""
+    from datetime import datetime, timezone
+    from deps.auth import AuthContext
+    from routers.report import BalanceSheetRequest, balance_sheet
+
+    target_month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    auth = AuthContext(user_id=ctx.user_id, company_id=ctx.company_id)
+    req = BalanceSheetRequest(
+        month=target_month,
+        periodType=period_type if period_type in ("month", "quarter") else "month",
+    )
+    res = await balance_sheet(req, auth)
+    data = res.model_dump(mode="json")
+    std = data.pop("standard", None)
+    if isinstance(std, dict):
+        data["standardBalanced"] = std.get("balanced")
+        data["openingKnown"] = std.get("openingKnown")
+    return data
+
+
+async def _get_cash_flow_statement(
+    ctx: ToolContext,
+    month: Optional[str] = None,
+    period_type: str = "month",
+) -> Any:
+    """现金流量表（经营/投资/筹资活动现金净额、期初期末现金与配平校验，过滤全零行）。"""
+    from datetime import datetime, timezone
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.report import CashFlowRequest, cash_flow
+
+    target_month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    auth = AuthContext(user_id=ctx.user_id, company_id=ctx.company_id)
+    req = CashFlowRequest(
+        month=target_month,
+        periodType=period_type if period_type in ("month", "quarter") else "month",
+    )
+    async with session_scope() as session:
+        res = await cash_flow(req, auth, session)
+    data = res.model_dump(mode="json")
+    for section in ("operating", "investing", "financing"):
+        rows = data.get(section)
+        if isinstance(rows, list):
+            data[section] = [
+                it
+                for it in rows
+                if float(it.get("inflow") or 0) != 0
+                or float(it.get("outflow") or 0) != 0
+                or float(it.get("netAmount") or 0) != 0
+            ]
+    return data
+
+
+async def _get_sub_ledger(
+    ctx: ToolContext,
+    account_code: str,
+    month: Optional[str] = None,
+    partner_id: Optional[str] = None,
+    limit: int = 50,
+) -> Any:
+    """按会计科目编码查指定月份明细账（逐笔借贷发生额与滚动余额）。"""
+    from datetime import datetime, timezone
+    from services.ledger_service import query_sub_ledger
+
+    clean_code = str(account_code or "").strip()
+    if not clean_code:
+        return {"error": "account_code 不能为空（例如 1002、1122、2202、6001）"}
+    target_month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    rows = await query_sub_ledger(
+        ctx.company_id,
+        clean_code,
+        target_month,
+        partner_id=str(partner_id).strip() if partner_id else None,
+    )
+    cap = max(1, min(int(limit or 50), 100))
+    items = rows[:cap]
+    return {
+        "accountCode": clean_code,
+        "month": target_month,
+        "total": len(rows),
+        "count": len(items),
+        "truncated": len(rows) > cap,
+        "closingBalance": rows[-1]["balance"] if rows else "0.00",
+        "items": items,
+    }
+
+
+async def _get_salary_summary(
+    ctx: ToolContext,
+    month: Optional[str] = None,
+) -> Any:
+    """月度工资表与薪酬成本汇总（严格只读，不自动建表、不返回身份证与银行卡号）。"""
+    from datetime import datetime, timezone
+    from core.money import ZERO, money, money_text
+    from services.database import get_conn
+    from services.salary_service import _ensure_db_ready
+
+    target_month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    await _ensure_db_ready()
+    conn = await get_conn()
+    try:
+        cur_sheet = await conn.execute(
+            "SELECT id, status, accrual_voucher_id, payment_voucher_id, "
+            "ss_paid_voucher_id, hf_paid_voucher_id, tax_paid_voucher_id, "
+            "personal_housing_fund_total, company_housing_fund_total "
+            "FROM salary_sheets WHERE company_id = ? AND month = ?",
+            (ctx.company_id, target_month),
+        )
+        sheet = await cur_sheet.fetchone()
+        if not sheet:
+            cur_emp = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM employees WHERE company_id = ? AND is_active = 1",
+                (ctx.company_id,),
+            )
+            emp_row = await cur_emp.fetchone()
+            emp_count = int(emp_row["cnt"] or 0) if emp_row else 0
+            return {
+                "month": target_month,
+                "exists": False,
+                "status": "not_created",
+                "activeEmployeeCount": emp_count,
+                "headcount": 0,
+                "totals": {
+                    "grossSalary": "0.00",
+                    "personalSocialSecurity": "0.00",
+                    "personalHousingFund": "0.00",
+                    "personalTax": "0.00",
+                    "netSalary": "0.00",
+                    "companySocialSecurity": "0.00",
+                    "companyHousingFund": "0.00",
+                    "totalCost": "0.00",
+                },
+                "records": [],
+            }
+
+        cur_recs = await conn.execute(
+            "SELECT sr.employee_id, sr.employee_name, e.department, e.is_owner, "
+            "sr.base_salary, sr.bonus, sr.allowance, sr.deduction, "
+            "sr.personal_social_security, sr.personal_tax, sr.company_social_security, "
+            "sr.net_salary, sr.total_cost, sr.personal_housing_fund, sr.company_housing_fund, "
+            "sr.remark "
+            "FROM salary_records sr "
+            "LEFT JOIN employees e ON e.id = sr.employee_id AND e.company_id = ? "
+            "WHERE sr.sheet_id = ? "
+            "ORDER BY sr.employee_name ASC",
+            (ctx.company_id, sheet["id"]),
+        )
+        rec_rows = await cur_recs.fetchall()
+    finally:
+        await conn.close()
+
+    gross_sum = ZERO
+    personal_ss_sum = ZERO
+    personal_hf_sum = ZERO
+    tax_sum = ZERO
+    net_sum = ZERO
+    company_ss_sum = ZERO
+    company_hf_sum = ZERO
+    cost_sum = ZERO
+    records: List[Dict[str, Any]] = []
+
+    for r in rec_rows:
+        gross = money(
+            money(r["base_salary"] or ZERO)
+            + money(r["bonus"] or ZERO)
+            + money(r["allowance"] or ZERO)
+            - money(r["deduction"] or ZERO)
+        )
+        p_ss = money(r["personal_social_security"] or ZERO)
+        p_hf = money(r["personal_housing_fund"] or ZERO)
+        p_tax = money(r["personal_tax"] or ZERO)
+        net = money(r["net_salary"] or ZERO)
+        c_ss = money(r["company_social_security"] or ZERO)
+        c_hf = money(r["company_housing_fund"] or ZERO)
+        cost = money(r["total_cost"] or ZERO)
+
+        gross_sum += gross
+        personal_ss_sum += p_ss
+        personal_hf_sum += p_hf
+        tax_sum += p_tax
+        net_sum += net
+        company_ss_sum += c_ss
+        company_hf_sum += c_hf
+        cost_sum += cost
+
+        records.append(
+            {
+                "employeeName": r["employee_name"],
+                "department": r["department"] or "",
+                "isOwner": bool(r["is_owner"]),
+                "grossSalary": money_text(gross),
+                "personalSocialSecurity": money_text(p_ss),
+                "personalHousingFund": money_text(p_hf),
+                "personalTax": money_text(p_tax),
+                "netSalary": money_text(net),
+                "companySocialSecurity": money_text(c_ss),
+                "companyHousingFund": money_text(c_hf),
+                "totalCost": money_text(cost),
+                "remark": r["remark"] or "",
+            }
+        )
+
+    if personal_hf_sum == ZERO and sheet["personal_housing_fund_total"]:
+        personal_hf_sum = money(sheet["personal_housing_fund_total"])
+    if company_hf_sum == ZERO and sheet["company_housing_fund_total"]:
+        company_hf_sum = money(sheet["company_housing_fund_total"])
+
+    return {
+        "month": target_month,
+        "exists": True,
+        "status": sheet["status"],
+        "headcount": len(records),
+        "vouchers": {
+            "hasAccrualVoucher": bool(sheet["accrual_voucher_id"]),
+            "hasPaymentVoucher": bool(sheet["payment_voucher_id"]),
+            "hasSocialSecurityVoucher": bool(sheet["ss_paid_voucher_id"]),
+            "hasHousingFundVoucher": bool(sheet["hf_paid_voucher_id"]),
+            "hasTaxVoucher": bool(sheet["tax_paid_voucher_id"]),
+        },
+        "totals": {
+            "grossSalary": money_text(money(gross_sum)),
+            "personalSocialSecurity": money_text(money(personal_ss_sum)),
+            "personalHousingFund": money_text(money(personal_hf_sum)),
+            "personalTax": money_text(money(tax_sum)),
+            "netSalary": money_text(money(net_sum)),
+            "companySocialSecurity": money_text(money(company_ss_sum)),
+            "companyHousingFund": money_text(money(company_hf_sum)),
+            "totalCost": money_text(money(cost_sum)),
+        },
+        "records": records,
+    }
+
+
+async def _get_health_score(
+    ctx: ToolContext,
+    month: Optional[str] = None,
+) -> Any:
+    """企业健康评分与财税体检（综合得分、维度明细、扣分项、税局/银行视角与整改建议）。"""
+    from datetime import datetime, timezone
+    from db.session import session_scope
+    from deps.auth import AuthContext
+    from routers.report import HealthScoreRequest, health_score
+
+    target_month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    auth = AuthContext(user_id=ctx.user_id, company_id=ctx.company_id)
+    req = HealthScoreRequest(month=target_month, includeDiagnosis=False)
+    async with session_scope() as session:
+        res = await health_score(req, auth, session)
+    return res.model_dump(mode="json")
+
+
 async def _list_todos(
     ctx: ToolContext,
     type: Optional[str] = None,
@@ -689,6 +1041,40 @@ async def _list_todos(
         filtered.append(_pick(t, ("rule_id", "type", "level", "title", "desc", "amount", "entryId"), fallback_limit=200))
     cap = max(1, min(int(limit or 50), 200))
     return {"count": len(filtered[:cap]), "total": len(filtered), "todos": filtered[:cap]}
+
+
+async def _list_pending_actions(
+    ctx: ToolContext,
+    status: str = "pending",
+    limit: int = 20,
+) -> Any:
+    """查询 AI 起草的待确认动作列表与最新状态（只读）。"""
+    resolved_status = str(status or "pending").strip().lower()
+    safe_limit = max(1, min(int(limit or 20), 50))
+    rows = await agent_actions.list_actions(
+        ctx.company_id,
+        status=None if resolved_status == "all" else resolved_status,
+        limit=safe_limit,
+    )
+    items: List[Dict[str, Any]] = []
+    for row in rows:
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        batch = payload.get("items") if isinstance(payload.get("items"), list) else None
+        item: Dict[str, Any] = {
+            "actionId": row.get("id"),
+            "actionType": row.get("actionType"),
+            "title": row.get("title"),
+            "status": row.get("status"),
+            "itemCount": len(batch) if batch is not None else 1,
+            "createdAt": row.get("createdAt"),
+            "expiresAt": row.get("expiresAt"),
+        }
+        if row.get("resolvedAt"):
+            item["resolvedAt"] = row.get("resolvedAt")
+        if row.get("status") == "pending":
+            item["confirmUrl"] = build_pending_actions_url(ctx.company_id, row.get("id"))
+        items.append(item)
+    return {"count": len(items), "statusFilter": resolved_status, "actions": items}
 
 
 async def _search_books(ctx: ToolContext, query: str) -> Any:
@@ -3123,14 +3509,19 @@ TOOLS: List[Tool] = [
     Tool(
         name="list_entries",
         description=(
-            "查询账目记录列表，可按月份过滤、按关键词（标题/分类/商户）搜索、按开票状态过滤。"
+            "查询账目与发票记录列表（含发票号、发票类型、销方/购方与开票状态），"
+            "可按月份、关键词、开票/对账状态或是否带发票过滤。"
             "total 为过滤后总命中数（count 是本次返回数），超出 limit 时可调大 limit 或加过滤条件分页看。"
         ),
         parameters=_obj(
             {
                 "month": {"type": "string", "description": "可选，月份格式 YYYY-MM", "pattern": MONTH_PATTERN},
-                "keyword": {"type": "string", "description": "可选，关键词"},
-                "billing_status": {"type": "string", "description": "可选，按开票/单据状态过滤，如 has_invoice/no_invoice/no_document/issued/has_receipt；reconciled 仅按银行对账状态过滤；传空字符串可只看未标记状态的账目"},
+                "keyword": {"type": "string", "description": "可选，关键词（匹配标题/分类/商户/销方/购方/发票号）"},
+                "billing_status": {
+                    "type": "string",
+                    "description": "可选，按开票/单据状态过滤：has_invoice/no_invoice/no_document/issued/has_receipt；reconciled 仅按银行对账状态过滤；传空字符串可只看未标记状态的账目",
+                },
+                "has_invoice": {"type": "boolean", "description": "可选，true 只看带发票信息的账目 / false 只看无发票信息账目"},
                 "limit": {"type": "integer", "description": "返回条数上限，默认 30"},
             }
         ),
@@ -3138,10 +3529,14 @@ TOOLS: List[Tool] = [
     ),
     Tool(
         name="list_invoice_entries",
-        description="查询带发票信息的账目（发票号、开票状态），可按开票状态过滤。",
+        description="专查带发票信息的账目明细（含发票号、发票类型、销方/购方与开票状态）；需按月份或关键词筛普通账目时请改用 list_entries。",
         parameters=_obj(
             {
-                "status": {"type": "string", "description": "可选，开票状态，如 invoiced/uninvoiced"},
+                "status": {
+                    "type": "string",
+                    "enum": ["has_invoice", "no_invoice", "no_document", "issued", "has_receipt", "reconciled"],
+                    "description": "可选，开票/单据状态：has_invoice=已有发票 / no_invoice=无发票 / no_document=缺单据 / issued=已开票 / has_receipt=有收据 / reconciled=已银行对账",
+                },
                 "limit": {"type": "integer", "description": "返回条数上限，默认 30"},
             }
         ),
@@ -3247,6 +3642,63 @@ TOOLS: List[Tool] = [
             }
         ),
         handler=_get_business_attribution,
+    ),
+    Tool(
+        name="get_income_statement",
+        description="查询利润表（含营业收入、成本费用、净利润、增值税汇总、老板视角经营拆解与法定/业务口径切换）。",
+        parameters=_obj(
+            {
+                "month": {
+                    "type": "string",
+                    "description": "账期月份 YYYY-MM，默认当前月",
+                    "pattern": MONTH_PATTERN,
+                },
+                "view_mode": {
+                    "type": "string",
+                    "enum": ["summary", "quarterly"],
+                    "description": "展示形态：summary=月度总表（默认），quarterly=季度趋势",
+                },
+                "basis": {
+                    "type": "string",
+                    "enum": ["posting", "business"],
+                    "description": "口径：posting=法定过账口径（默认），business=按业务发生日期口径",
+                },
+            }
+        ),
+        handler=_get_income_statement,
+    ),
+    Tool(
+        name="get_balance_sheet",
+        description="查询资产负债表（资产/负债/所有者权益明细与合计、配平状态），用于核查现金、应收应付、留存收益与家底结构。",
+        parameters=_obj(
+            {
+                "month": {
+                    "type": "string",
+                    "description": "账期月份 YYYY-MM，默认当前月",
+                    "pattern": MONTH_PATTERN,
+                },
+                "period_type": {
+                    "type": "string",
+                    "enum": ["month", "quarter"],
+                    "description": "期间类型：month=月度（默认），quarter=季度",
+                },
+            }
+        ),
+        handler=_get_balance_sheet,
+    ),
+    Tool(
+        name="get_health_score",
+        description="查询企业健康评分与财税体检（综合得分、各维度评分与明细、扣分项、税局稽查/银行尽调视角与整改建议）。",
+        parameters=_obj(
+            {
+                "month": {
+                    "type": "string",
+                    "description": "体检月份 YYYY-MM，默认当前月",
+                    "pattern": MONTH_PATTERN,
+                },
+            }
+        ),
+        handler=_get_health_score,
     ),
     Tool(
         name="get_advance_balances",
@@ -3437,6 +3889,95 @@ TOOLS: List[Tool] = [
         handler=_list_todos,
     ),
     Tool(
+        name="list_pending_actions",
+        description=(
+            "查询 AI 起草的待确认草稿列表与最新处理状态（pending/approved/rejected/expired），"
+            "用于核对还有哪些草稿未确认、刚起草的动作是否已被用户在网页确认。"
+        ),
+        parameters=_obj(
+            {
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "approved", "rejected", "expired", "all"],
+                    "description": "可选，按状态过滤，默认 pending（仅看待确认）；传 all 可看近期全部状态",
+                },
+                "limit": {"type": "integer", "description": "返回条数上限，默认 20，最大 50"},
+            }
+        ),
+        handler=_list_pending_actions,
+    ),
+    Tool(
+        name="get_sub_ledger",
+        description=(
+            "按会计科目编码查指定月份的科目明细账（逐笔凭证号、日期、摘要、借方、贷方、滚动余额与往来对象），"
+            "回答「银行存款/应收账款/管理费用本月具体有哪些发生额」；支持按往来对象过滤。"
+        ),
+        parameters=_obj(
+            {
+                "account_code": {"type": "string", "description": "会计科目编码（支持前缀，如 1002、1122、2202、6001、6602）"},
+                "month": {"type": "string", "description": "月份 YYYY-MM，省略则默认当月", "pattern": MONTH_PATTERN},
+                "partner_id": {"type": "string", "description": "可选，往来对象 ID，按指定客户/供应商过滤"},
+                "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 100"},
+            },
+            required=["account_code"],
+        ),
+        handler=_get_sub_ledger,
+    ),
+    Tool(
+        name="get_cash_flow_statement",
+        description=(
+            "获取指定月份或季度的现金流量表（经营/投资/筹资活动现金流入流出与净额、期初期末现金及配平校验），"
+            "自动过滤全零行，回答「本月经营现金流净额多少、钱花在经营还是投资/筹资上」。"
+        ),
+        parameters=_obj(
+            {
+                "month": {"type": "string", "description": "月份 YYYY-MM，省略则默认当月", "pattern": MONTH_PATTERN},
+                "period_type": {
+                    "type": "string",
+                    "enum": ["month", "quarter"],
+                    "description": "报表口径：month=月报（默认），quarter=季报",
+                },
+            }
+        ),
+        handler=_get_cash_flow_statement,
+    ),
+    Tool(
+        name="get_salary_summary",
+        description=(
+            "查询指定月份的工资表与用工成本汇总（应发工资、个人/企业社保公积金、个税、实发工资、企业总成本与计提/发放状态），"
+            "严格只读且不返回身份证号和银行卡号。"
+        ),
+        parameters=_obj(
+            {
+                "month": {"type": "string", "description": "月份 YYYY-MM，省略则默认当月", "pattern": MONTH_PATTERN},
+            }
+        ),
+        handler=_get_salary_summary,
+    ),
+    Tool(
+        name="list_assets",
+        description=(
+            "查询公司资产台账（合并固定资产与无形资产：原值、累计折旧/摊销、净值、月折旧/摊销额与权利到期日），"
+            "回答「公司有哪些资产、每月折旧摊销多少、哪些软件著作权/商标即将到期」。支持按 asset_type=fixed/intangible/all 过滤。"
+        ),
+        parameters=_obj(
+            {
+                "asset_type": {
+                    "type": "string",
+                    "enum": ["all", "fixed", "intangible"],
+                    "description": "可选，资产类别：all=全部（默认）/ fixed=仅固定资产 / intangible=仅无形资产",
+                },
+                "keyword": {"type": "string", "description": "可选，按资产名称或编号模糊匹配"},
+                "status": {"type": "string", "description": "可选，按资产状态过滤（如 in_use/active/idle/fully_depreciated/disposed 等）"},
+                "category": {"type": "string", "description": "可选，按资产细分分类过滤"},
+                "expiring_in_days": {"type": "integer", "description": "可选（仅无形资产），查未来 N 天内到期的权利，如 90"},
+                "page": {"type": "integer", "description": "页码，默认 1"},
+                "page_size": {"type": "integer", "description": "每页条数，默认 50，最大 100"},
+            }
+        ),
+        handler=_list_assets,
+    ),
+    Tool(
         name="list_fixed_assets",
         description=(
             "查询固定资产台账（原值/累计折旧/净值/月折旧/剩余期数），回答「公司有哪些资产、"
@@ -3563,7 +4104,10 @@ TOOLS: List[Tool] = [
     ),
     Tool(
         name="preview_accruals",
-        description="预览本月待计提事项：折旧（未计提的在用固定资产及金额）、摊销（未计提的在用无形资产及金额）与工资（工资表状态）。",
+        description=(
+            "预览本月常规待计提事项：在用固定资产折旧、无形资产摊销与月度工资表状态；"
+            "若结账检查报 ASSET_CLOSURE（缺资产卡片或需跨期补提），请改用 preview_asset_actions。"
+        ),
         parameters=_obj(
             {
                 "month": {"type": "string", "description": "月份，格式 YYYY-MM", "pattern": MONTH_PATTERN},
@@ -3576,8 +4120,8 @@ TOOLS: List[Tool] = [
     Tool(
         name="preview_asset_actions",
         description=(
-            "预览资产处理事项：缺固定资产/无形资产卡片的原交易、待补提折旧/摊销期间、"
-            "以及不能处理的原因。用于零基础老板一键确认资产处理前的检查。"
+            "专用于 ASSET_CLOSURE 资产闭环预览：缺固定资产/无形资产卡片的原交易、待跨期补提折旧/摊销期间、"
+            "以及不能处理的原因；常规单月折旧/摊销/工资计提请用 preview_accruals。"
         ),
         parameters=_obj(
             {
@@ -3591,7 +4135,8 @@ TOOLS: List[Tool] = [
     Tool(
         name="propose_match",
         description=(
-            "基于当前结账快照发起银行流水↔账目的待确认对账草稿。"
+            "基于当前结账快照发起单笔银行流水↔账目的待确认对账草稿；"
+            "若同时有多笔流水匹配、分类或薪酬核销，优先改用 propose_closing_bundle 一次打包避免快照过期。"
             "必须原样传 snapshotHash、findingId 和 list_unmatched 返回的权威 ID；"
             "创建后仍未匹配、未入账，用户确认后才执行。"
         ),
@@ -3611,7 +4156,8 @@ TOOLS: List[Tool] = [
     Tool(
         name="propose_accrual",
         description=(
-            "基于当前结账快照发起计提确认草稿（kind=depreciation / amortization / salary）。"
+            "基于当前结账快照发起本月常规计提确认草稿（kind=depreciation / amortization / salary）；"
+            "若涉及缺资产卡片建卡或跨期补提（ASSET_CLOSURE），请改用 propose_asset_closure。"
             "必须传 snapshotHash 和 findingId；用户确认后才执行，当前不会生成任何凭证。"
         ),
         parameters=_obj(
@@ -3629,7 +4175,8 @@ TOOLS: List[Tool] = [
     Tool(
         name="propose_asset_closure",
         description=(
-            "基于当前结账快照发起资产处理确认草稿：缺卡建卡与折旧/摊销补提。"
+            "基于当前结账快照发起 ASSET_CLOSURE 资产闭环确认草稿：缺卡建卡与跨期折旧/摊销补提；"
+            "常规单月折旧/摊销/工资计提请用 propose_accrual。"
             "必须传 snapshotHash 和 ASSET_CLOSURE finding 的 findingId；"
             "只生成待确认动作，老板确认后才执行。"
         ),
@@ -3708,7 +4255,8 @@ TOOLS: List[Tool] = [
     Tool(
         name="propose_voucher",
         description=(
-            "创建记账凭证草稿（不会直接入账，用户确认后才生效）。"
+            "创建单笔记账凭证草稿（不会直接入账，用户确认后才生效）；"
+            "连续 2 笔及以上优先合并调用 propose_vouchers，银行流水请用 propose_statement_vouchers。"
             "direction=income/expense/owner_transfer；amount 为正数；"
             "category 使用系统常用分类（如 交通费、办公费、餐饮费、咨询服务收入 等）；"
             "occur_date 为业务发生日期 YYYY-MM-DD。信息不齐时先问用户，不要猜。"

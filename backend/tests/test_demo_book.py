@@ -329,8 +329,8 @@ def test_demo_book_has_bank_statements_and_no_manual_only_entries(client, auth_h
 
     assert total > 0, "演示账套一条流水都没有"
     assert uncovered == [], f"这些公户收支没有对应流水: {uncovered}"
-    # 两笔「已到账未认领」要留着，否则演示里没有需要老板动手的场景
-    assert unmatched == 2
+    # 5 笔「已到账未认领」要留着：M-1（一键结账主舞台）3 笔 + M0（日常对账）2 笔
+    assert unmatched == 5
 
     # 来源要如实标注：走公户认领的是 bank_import，不能全打成 manual
     sources = {str(entry.get("source") or "") for entry in entries}
@@ -562,18 +562,40 @@ def test_demo_book_closure_and_full_module_scenarios(client, auth_headers):
     m1_month = f"{window[1][0]:04d}-{window[1][1]:02d}"
     m0_month = f"{window[2][0]:04d}-{window[2][1]:02d}"
 
-    # 1. 期间状态：M-2 已结账，M-1 未结账且 canClose == True
+    # 1. 期间状态：M-2 已结账，M-1 未结账且刻意保留 3 笔待认领流水供结账向导体验（仅 BOOK_TO_ACTUAL 阻断）
     periods_res = client.get("/api/periods/available", headers=auth_headers)
     assert periods_res.status_code == 200, periods_res.text
     month_statuses = {item["month"]: item["status"] for item in periods_res.json()["months"]}
     assert month_statuses.get(m2_month) == "closed"
     assert month_statuses.get(m1_month) in ("open", None)
 
+    stmts_res = client.get("/api/bank/statements", headers=auth_headers)
+    assert stmts_res.status_code == 200, stmts_res.text
+    m1_unmatched = [
+        s for s in stmts_res.json()["items"]
+        if str(s.get("transaction_date") or "").startswith(m1_month)
+        and not s.get("matched_entry_ids")
+    ]
+    assert len(m1_unmatched) == 3
+
     close_checks = client.get(f"/api/periods/{m1_month}/close-checks", headers=auth_headers)
     assert close_checks.status_code == 200, close_checks.text
     close_body = close_checks.json()
-    assert close_body["canClose"] is True, close_body
-    assert close_body["blockingCount"] == 0
+    assert close_body["canClose"] is False, close_body
+    assert close_body["blockingCount"] == 1
+    blocking_codes = [
+        c["code"]
+        for c in close_body["checks"]
+        if c.get("status") == "blocking"
+    ]
+    assert blocking_codes == ["BOOK_TO_ACTUAL"], close_body["checks"]
+
+    # 1b. 历史税费征期已自动标为已申报，首页不应出现红色逾期申报告警
+    from services.filing_deadline_service import list_deadlines
+
+    deadlines = asyncio.run(list_deadlines(company_id, status="pending"))
+    overdue_deadlines = [d for d in deadlines if d["daysLeft"] < 0]
+    assert overdue_deadlines == [], overdue_deadlines
 
     # 2. 固定资产卡片 + M-1 已提折旧 + 三方勾稽平衡
     assets_res = client.get("/api/asset/assets", headers=auth_headers)
@@ -627,14 +649,22 @@ def test_demo_book_closure_and_full_module_scenarios(client, auth_headers):
     assert aux_body["projects"]
     assert aux_body["partners"]
 
-    # 5. M-1 健康体检高分 & M0 存在未清项时健康接口正常返回（不因 checks 列表结构报 500）
+    # 5. M-2 已结账月份健康体检高分 & M-1/M0 存在待认领流水时健康接口正常返回
+    health_m2 = client.post(
+        "/api/health-score",
+        headers=auth_headers,
+        json={"month": m2_month, "includeDiagnosis": False},
+    )
+    assert health_m2.status_code == 200, health_m2.text
+    assert health_m2.json()["totalScore"] >= 85
+
     health_res = client.post(
         "/api/health-score",
         headers=auth_headers,
         json={"month": m1_month, "includeDiagnosis": False},
     )
     assert health_res.status_code == 200, health_res.text
-    assert health_res.json()["totalScore"] >= 85
+    assert 0 <= health_res.json()["totalScore"] <= 100
 
     health_m0 = client.post(
         "/api/health-score",
@@ -712,4 +742,111 @@ def test_deleting_current_demo_switches_to_invited_company(client, auth_headers)
             return len(rows)
 
     assert asyncio.run(count_owned_companies()) == 0
+
+
+def test_reset_demo_book_replaces_in_place_without_empty_fallback(client, auth_headers):
+    """原地重置演示账套：返回新演示账套与新令牌，且不产生空白「我的账套」。"""
+    from sqlalchemy import select
+    from db.models import Company
+    from db.session import session_scope
+
+    uid = "u_demo_reset_in_place"
+    run_as(uid)
+    first = client.post("/api/setup/demo", headers=auth_headers)
+    assert first.status_code == 200, first.text
+    old_id = first.json()["companyId"]
+
+    reset = client.post("/api/setup/demo/reset", headers=auth_headers)
+    assert reset.status_code == 200, reset.text
+    body = reset.json()
+    new_id = body["companyId"]
+    assert new_id and new_id != old_id
+    assert body["reused"] is False
+    assert body["entries"] > 0
+    assert body.get("accessToken")
+
+    async def owned_companies() -> list[tuple[str, bool]]:
+        async with session_scope() as session:
+            rows = (
+                await session.execute(select(Company).where(Company.owner_user_id == uid))
+            ).scalars().all()
+            return [(r.company_id, bool((r.payload or {}).get("isDemo"))) for r in rows]
+
+    companies = asyncio.run(owned_companies())
+    assert companies == [(new_id, True)], companies
+
+    # 拿返回的新令牌调 /api/auth/me，当前账套已无缝指向新演示账套
+    app.dependency_overrides.pop(require_auth, None)
+    app.dependency_overrides.pop(require_user_auth, None)
+    me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {body['accessToken']}"})
+    assert me.status_code == 200, me.text
+    assert me.json()["current_company_id"] == new_id
+
+
+def test_demo_seeds_platform_bills_and_m1_boss_advance_exact_match(client, auth_headers):
+    """演示账套包含微信商户平台交易单，且 M-1 480 元报销流水与当月 480 元老板垫付 1:1 匹配、不串 12 月 680 元。"""
+    from services.bank_service import _enrich_advance_payable_suggestions, _person_payable_balances
+    from services.demo_book_service import _month_sequence
+
+    user_id = "u_demo_platform_and_adv"
+    run_as(user_id)
+    created = client.post("/api/setup/demo", headers=auth_headers)
+    assert created.status_code == 200, created.text
+    company_id = created.json()["companyId"]
+
+    app.dependency_overrides[require_auth] = lambda: AuthContext(
+        user_id=user_id, company_id=company_id
+    )
+
+    window = _month_sequence(date.today(), 3)
+    m2_month = f"{window[0][0]:04d}-{window[0][1]:02d}"
+    m1_month = f"{window[1][0]:04d}-{window[1][1]:02d}"
+    m0_month = f"{window[2][0]:04d}-{window[2][1]:02d}"
+
+    # 1. 平台账单记录：M-2（2 笔）、M-1（3 笔含月末在途）、M0（2 笔）
+    for month_str, expected_count in ((m2_month, 2), (m1_month, 3), (m0_month, 2)):
+        res = client.get(f"/api/platform-bill/records?month={month_str}", headers=auth_headers)
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["summary"]["total"] == expected_count, (month_str, data)
+        assert len(data["items"]) == expected_count, (month_str, data)
+
+    # 2. M-1 的 -480 报销流水按月末截断只看到 M-1 的 480 垫付（不串 M0 的 680 研发垫付）
+    stmts = client.get("/api/bank/statements", headers=auth_headers).json()["items"]
+    m1_reim_stmt = next(
+        s for s in stmts
+        if str(s.get("transaction_date") or "").startswith(m1_month)
+        and DEMO_OWNER_NAME in str(s.get("description") or "")
+        and Decimal(str(s.get("amount") or "0")) == Decimal("-480.00")
+    )
+    suggestions = [{
+        "statementId": m1_reim_stmt["id"],
+        "statement": {
+            "date": m1_reim_stmt["transaction_date"],
+            "description": m1_reim_stmt["description"],
+            "amount": Decimal("-480.00"),
+        },
+        "type": "new",
+        "suggestedEntry": {
+            "direction": "expense",
+            "category": "员工报销",
+            "accountCode": "122103",
+            "accountName": "其他应收款-员工往来",
+            "title": "差旅及办公采购报销",
+        },
+        "confidence": 0.9,
+    }]
+    asyncio.run(_enrich_advance_payable_suggestions(company_id, suggestions))
+    adv = suggestions[0].get("advancePayable") or {}
+    assert adv.get("counterparty") == DEMO_OWNER_NAME
+    assert adv.get("available") == "480.00", adv
+    assert adv.get("sources") and all(
+        str(src.get("date") or "").startswith(m1_month) for src in adv["sources"]
+    ), adv
+
+    # 3. 全账套待还余额仍完整保留 M-1 480 + M0 680 = 1160（冲完 M-1 480 后 M0 仍留 680 给演示第 2 步）
+    full_balances = asyncio.run(_person_payable_balances(company_id))
+    assert full_balances[DEMO_OWNER_NAME]["available"] == Decimal("1160.00")
+
+
 

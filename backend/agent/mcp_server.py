@@ -36,23 +36,29 @@ from services.mcp_token_service import SCOPE_WRITE, PatIdentity, hash_token, val
 
 logger = logging.getLogger(__name__)
 
-# 纯只读：查询账目/流水/对账差异/结账检查/征期
+# 纯只读：查询账目/流水/三大报表/明细账/薪酬/资产/对账/结账检查/征期（30 个精简工具）
 MCP_READ_TOOLS = frozenset(
     {
         "get_month_summary",
         "list_entries",
-        "list_invoice_entries",
         "list_bank_statements",
-        "list_fixed_assets",
-        "list_intangible_assets",
+        "list_assets",
         "get_advance_balances",
         "list_auxiliary_items",
         "get_auxiliary_balances",
         "get_auxiliary_sub_ledger",
-        "get_auxiliary_combination",
         "list_private_expenses",
         "get_aging",
+        "get_cash_forecast",
+        "get_business_attribution",
+        "get_income_statement",
+        "get_balance_sheet",
+        "get_cash_flow_statement",
+        "get_sub_ledger",
+        "get_salary_summary",
+        "get_health_score",
         "list_todos",
+        "list_pending_actions",
         "search_books",
         "get_company_profile",
         "get_entry_detail",
@@ -64,27 +70,31 @@ MCP_READ_TOOLS = frozenset(
         "generate_filing_package",
         # 纯预览，无副作用（只读）
         "preview_accruals",
-        "preview_asset_actions",
     }
 )
 
-# 写入类：只产生待确认草稿（agent_actions），产品内人工确认。
+# 写入类（9 个精简工具，均需 write:draft 权限与 owner/accountant 角色）：
+# - 公账类 propose_* 只产生待确认草稿（agent_actions），产品内人工确认后入账；
+# - record_private_expense 直接写入体外老板私账台账（不进正式公账）；
+# - record_cash_forecast_event 写入未来现金流预测事件（用于资金跑道推演，不进正式公账）；
 # 注意：update_company_profile 刻意不对 MCP 开放——画像是驱动后续 AI 建议的
 # 长期记忆，写入必须留在产品内（登录态 + 可见性），外部令牌直写等于给
 # 「建议回路」开投毒通道（notes 还会被逐字拼进 agent system prompt）。
 MCP_WRITE_TOOLS = frozenset(
     {
-        "propose_voucher",
         "propose_vouchers",
         "propose_manual_voucher",
         "propose_statement_vouchers",
-        "propose_match",
         "propose_accrual",
-        "propose_asset_closure",
         "propose_closing_bundle",
         "record_private_expense",
+        "record_cash_forecast_event",
     }
 )
+
+# 允许调用 MCP 写入类工具的公司角色（与签发令牌门禁 routers/mcp_tokens.py 同口径）：
+# 成员角色被降级为 viewer 等只读角色后，即使历史令牌带 write:draft 也必须拦截写操作。
+MCP_WRITE_ROLES = frozenset({"owner", "accountant"})
 
 # 每个 PAT 每分钟工具调用上限（进程内滑动窗口；多实例部署需换集中存储）。
 # 60 会拦住 AI 客户端的连环工具链（单任务连环 20+ 次调用常见，2026-10-25
@@ -232,15 +242,17 @@ def _current_identity() -> PatIdentity:
 
 
 async def _ensure_token_alive(identity: PatIdentity) -> None:
-    """确认 token 是否仍有效。HTTP 经由中间件已刷新；stdio 进程长驻时每 30s 运行时复核。"""
+    """确认 token 是否仍有效并刷新实时角色。HTTP 经由中间件已刷新；stdio 进程长驻时每 30s 运行时复核。"""
     now = time.monotonic()
-    # ponytail: stdio 模式长驻进程不会走 HTTP 中间件，加 30s 运行时复核，避免 token 吊销或用户禁用后仍被滥用
+    # ponytail: stdio 模式长驻进程不会走 HTTP 中间件，加 30s 运行时复核，避免 token 吊销、用户禁用或角色降级后仍被滥用
     if now - _token_verified_at.get(identity.token_id, 0.0) > 30.0:
-        from services.mcp_token_service import verify_token_alive
+        from services.mcp_token_service import verify_token_alive_role
 
-        if not await verify_token_alive(identity.token_id):
+        live_role = await verify_token_alive_role(identity.token_id)
+        if live_role is None:
             logger.warning("MCP 令牌已失效或被吊销：token %s", identity.token_id)
             raise PermissionError("访问令牌已失效或已被吊销，请在梭罗记账重新签发")
+        identity.context.role = live_role
         _token_verified_at[identity.token_id] = now
 
 
@@ -370,10 +382,10 @@ def _build_prompts(mcp: FastMCP) -> None:
             fn=lambda month: (
                 f"请对梭罗记账 {month} 月度结账做安全检查。步骤：\n"
                 "1. 调用 run_close_checks(month)，保留 schemaVersion、snapshotHash、periodVersion 和 findings；\n"
-                "2. 用 list_unmatched、preview_accruals、preview_asset_actions 定位问题时，传入同一 snapshotHash；\n"
+                "2. 用 list_unmatched、preview_accruals 定位未勾稽流水与常规计提问题时，传入同一 snapshotHash；\n"
                 "3. 只引用工具返回的金额、笔数、状态、findingId 和权威 ID，禁止自行加总或推测；\n"
-                "4. 只有令牌具备 write:draft 时，才可按 findingId 调用 propose_match、propose_statement_vouchers、"
-                "propose_accrual 或 propose_asset_closure（后者引用 ASSET_CLOSURE finding）；"
+                "4. 只有令牌具备 write:draft 时，才可按 findingId 调用 propose_closing_bundle（统一处理流水匹配/分类/薪酬核销）、"
+                "propose_statement_vouchers 或 propose_accrual；若涉及缺资产卡片建卡（ASSET_CLOSURE），引导用户在网页端结账向导完成；"
                 "这些只创建待确认草稿，绝不表示已执行；\n"
                 "5. 如果本轮创建了待确认草稿，且当前客户端支持内置浏览器/侧边网页预览，优先用内置浏览器直接打开工具返回的 confirmUrl，"
                 "并在回复中保留原样可点击 Markdown 链接，方便用户在同窗一次点确认；\n"
@@ -395,7 +407,7 @@ def _build_prompts(mcp: FastMCP) -> None:
                 f"请对梭罗记账 {month} 的银行/微信流水与账目做安全核对。步骤：\n"
                 "1. 先调用 run_close_checks(month)，再以同一 snapshotHash 调用 list_unmatched；\n"
                 "2. 逐笔检查金额、日期、方向；AI 对账建议只用于展示，执行前必须用 findingId、statementId、entryIds 复核；\n"
-                "3. 已有凭证的匹配使用 propose_match；需要新凭证的流水使用 propose_statement_vouchers，"
+                "3. 已有凭证的匹配（单笔或批量）统一使用 propose_closing_bundle；需要新凭证的流水使用 propose_statement_vouchers，"
                 "金额、方向、日期和摘要由服务端从原始流水填充；\n"
                 "4. 只有 write:draft 令牌可以创建草稿；创建后明确说明“待确认、尚未执行”；\n"
                 "5. 若本轮创建了草稿且客户端支持内置浏览器，优先用内置浏览器打开工具返回的 confirmUrl 让用户同窗集中确认；"
@@ -407,6 +419,27 @@ def _build_prompts(mcp: FastMCP) -> None:
     )
 
 
+    mcp.add_prompt(
+        FunctionPrompt(
+            name="business_review",
+            description="老板视角月度经营复盘（纯只读）：串起三大报表（利润/资产负债/现金流量表）、现金流预测、利现对齐、项目盈利与财税健康体检",
+            arguments=[PromptArgument(name="month", description="复盘月份，格式 YYYY-MM", required=True)],
+            fn=lambda month: (
+                f"请对梭罗记账 {month} 做一次面向老板的月度经营复盘（纯只读分析，不发起任何写操作）。步骤：\n"
+                "1. 并行调用 get_income_statement(month)、get_balance_sheet(month)、get_cash_flow_statement(month)、"
+                "get_cash_forecast(horizon_days=60)、get_business_attribution(month)、get_health_score(month) "
+                "与 get_aging(kind='ar', group_by='partner')；\n"
+                "2. 若需分析项目或客户维度盈利贡献，补充调用 get_auxiliary_balances(kind='project', month=month)；\n"
+                "3. 所有金额、占比、天数、得分与扣分项必须严格引用工具返回数据，禁止编造或自行估算未返回的科目数字；\n"
+                "4. 用老板看得懂的大白话输出 4 部分结论：\n"
+                "   - 本月赚了多少 & 钱流向哪了（收入/成本费用/净利润 + 利润与现金差额原因）；\n"
+                "   - 手头现钱还能撑多久（当前可用资金、未来 60 天最低水位、逾期应收催收优先级）；\n"
+                "   - 财税健康体检（总分、主要扣分项及税局/银行视角风险）；\n"
+                "   - 下月最值得立刻做的 2~3 条经营动作建议。"
+            ),
+        )
+    )
+
 
 def build_mcp_server(name: str = "solobooks") -> FastMCP:
     """构建 FastMCP 实例并注册全部开放工具（读 + 写草稿）。"""
@@ -416,9 +449,10 @@ def build_mcp_server(name: str = "solobooks") -> FastMCP:
             "梭罗记账 SoloBooks：一人公司及小微企业的 AI 财务官。工具按令牌绑定的公司隔离。\n"
             "工作定位与单窗体验指引：\n"
             "1. 只读查账与经营问数（收支利润、流水、发票、账龄、结账体检）直接在对话中回答，无需跳转页面；\n"
-            "2. 连续多笔单据优先合并调用 propose_vouchers 打包成一张待确认清单，减少打断；\n"
-            "3. propose_* 写入工具只产生待确认草稿，绝不直接入账，最终锁账也不对 MCP 暴露；"
-            "严禁在用户确认前宣称草稿已入账或账期已锁账；\n"
+            "2. 单笔或多笔日常单据统一调用 propose_vouchers 打包成一张待确认清单，减少打断；\n"
+            "3. 公账类 propose_* 写入工具只产生待确认草稿，绝不直接入账，最终锁账也不对 MCP 暴露；"
+            "严禁在用户确认前宣称草稿已入账或账期已锁账；可调用 list_pending_actions 核对待确认草稿的最新状态；"
+            "（注：record_private_expense 属于体外老板私账备忘台账，会直接记录但不进入正式公账）；\n"
             "4. 写入工具返回的 confirmUrl（窄窗待确认页）和结账检查返回的 manualClose.url（月度结账向导）"
             "均为需要登录的网页入口：如果当前客户端（如 WorkBuddy）支持内置浏览器/侧边网页预览，"
             "一轮起草或结账体检结束后优先直接用内置浏览器打开该 URL，并在回复中保留原样可点击 Markdown 链接，"
@@ -442,6 +476,14 @@ def build_mcp_server(name: str = "solobooks") -> FastMCP:
                     tool.name,
                 )
                 raise PermissionError(f"令牌缺少 {required} 权限，请在梭罗记账「AI 连接」设置中重新签发")
+            if required == SCOPE_WRITE and identity.context.role not in MCP_WRITE_ROLES:
+                logger.warning(
+                    "MCP 角色越权被拒：token %s（角色 %s）无权调用写入工具 %s",
+                    identity.token_id,
+                    identity.context.role,
+                    tool.name,
+                )
+                raise PermissionError("当前公司角色无权执行写入类 MCP 工具，请联系企业管理员调整权限")
             started = time.monotonic()
             try:
                 result = await _execute_with_identity(tool.name, kwargs, identity)

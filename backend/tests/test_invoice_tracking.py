@@ -11,8 +11,10 @@ from services.invoice_tracking import (
     derive_linkable_purchase_invoices,
     derive_missing_document_candidates,
     effective_invoice_status,
+    has_compliant_expense_document,
     has_document,
     has_invoice,
+    inferred_document_status,
 )
 
 
@@ -88,6 +90,20 @@ def test_income_candidates_include_bank_receipts_but_not_non_taxable_income():
     assert derive_income_invoice_candidates([bank_income]) == []
 
 
+def test_receivable_collection_is_exempt_from_invoice_confirmation():
+    """收回客户前期欠款贷记应收账款，不重复确认收入，也不应生成开票状态确认待办。"""
+    from services.invoice_tracking import silent_non_invoice_income_reason
+
+    entry = _income(
+        id="collect-1",
+        title="商标注册代理服务收款",
+        category="收回客户欠款",
+        counterparty="海南止观山芝健康产业有限公司",
+    )
+    assert derive_income_invoice_candidates([entry]) == []
+    assert "收回客户前期应收欠款" in (silent_non_invoice_income_reason(entry) or "")
+
+
 def test_missing_document_candidates_respect_new_document_status():
     reconciled_expense = _expense(billingStatus="reconciled")
     assert [entry["id"] for entry in derive_missing_document_candidates([reconciled_expense])] == ["expense-1"]
@@ -120,6 +136,40 @@ def test_normalize_supplier_name_handles_fullwidth_parentheses_and_spaces():
     assert normalize_supplier_name("杭州甲(测试)有限公司") == "杭州甲(测试)有限公司"
 
 
+def test_compliant_expense_document_recognizes_fiscal_receipt_after_reconcile():
+    """财政非税票据在银行对账后仍应视为合规凭证，不能被误判为待补发票。"""
+    for kind in ("fiscal_receipt", "tax_payment_cert", "foreign_invoice"):
+        entry = _expense(
+            source="receipt_import",
+            billingStatus="reconciled",
+            documentKind=kind,
+        )
+        assert has_compliant_expense_document(entry) is True
+
+    informal = _expense(source="receipt_import", billingStatus="reconciled", documentKind="informal_receipt")
+    assert has_compliant_expense_document(informal) is False
+    assert has_compliant_expense_document(_expense(billingStatus="no_document")) is False
+
+
+def test_inferred_document_status_recovers_pre_reconcile_document_kind():
+    assert inferred_document_status(_expense(
+        source="receipt_import",
+        billingStatus="reconciled",
+        documentKind="fiscal_receipt",
+    )) == "has_receipt"
+    assert inferred_document_status(_expense(
+        source="receipt_import",
+        billingStatus="reconciled",
+        documentKind="informal_receipt",
+    )) == "no_invoice"
+    assert inferred_document_status(_expense(
+        source="invoice_import",
+        billingStatus="reconciled",
+        invoiceNumber="INV-1",
+    )) == "has_invoice"
+    assert inferred_document_status(_expense(billingStatus="reconciled")) == ""
+
+
 def test_report_archive_compliance_reads_invoice_tracking_status():
     from decimal import Decimal
     from routers.report import _classify_archive_compliance
@@ -135,5 +185,8 @@ def test_report_archive_compliance_reads_invoice_tracking_status():
         billingStatus="reconciled",
         occurDate="2026-12-03",
     )
-    assert _classify_archive_compliance(with_receipt, 0, Decimal("800.00"))[1] == "compliant"
+    # has_receipt 视为已有收款凭据，不再判缺票；已对账但未传回单时按 2026 新口径归「建议补回单」存疑
+    with_receipt_verdict = _classify_archive_compliance(with_receipt, 0, Decimal("800.00"))
+    assert with_receipt_verdict[0] == "建议补回单"
+    assert with_receipt_verdict[1] == "questionable"
     assert _classify_archive_compliance(pending, 0, Decimal("800.00"))[1] == "missing"

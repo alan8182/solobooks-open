@@ -34,6 +34,7 @@ import type {
   AggregationRule,
   AggregationRuleInput,
   LabelOption,
+  MemberReportLinesResponse,
   ReportKind,
   ReportLineDiff,
   ReportLinePatternInput,
@@ -84,6 +85,16 @@ export interface AggregationReportResponse {
     partialLineCount: number
     unallocatedLineCount: number
     lineCount: number
+    /** 业务口径汇总（老板视角项目利润使用） */
+    totalRevenue?: number
+    totalCost?: number
+    totalProfit?: number
+    profitMarginPercent?: number | null
+    unassignedRevenue?: number
+    unassignedCost?: number
+    unassignedProfit?: number
+    profitableCount?: number
+    lossCount?: number
   }
 }
 
@@ -367,14 +378,94 @@ export function applyRules(body: ApplyRulesBody): Promise<ApplyRulesResult> {
 
 // ===== 归集报表 =====
 
+export interface MemberReportLinesParams {
+  dimensionId: string
+  memberId: string
+  start: string
+  end: string
+  basis?: AggregationBasis
+  scopePrefixes?: string
+}
+
+function toOptionalNum(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function toNullableNum(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
 /**
  * GET /api/aggregation/report —— start/end **必填**（后端 Query 无 default），漏传 422。
  * 口径只取 posted 凭证，与待归集清单（含草稿）数字不同是刻意的。
+ *
+ * 注：revenue / totalRevenue / unassignedRevenue 不命中 client.ts 的 MONEY_KEY 正则，
+ * 这里做一次集中数值归一化，保证页面层拿到的一律是 number。
  */
-export function getAggregationReport(
+export async function getAggregationReport(
   params: AggregationReportParams,
 ): Promise<AggregationReportResponse> {
-  return apiClient.get('/api/aggregation/report', { params })
+  const raw = (await apiClient.get('/api/aggregation/report', { params })) as AggregationReportResponse
+  const totals = raw?.totals
+  return {
+    ...raw,
+    items: (raw?.items ?? []).map((item) => ({
+      ...item,
+      ...(item.revenue !== undefined ? { revenue: toNum(item.revenue) } : {}),
+      ...(item.cost !== undefined ? { cost: toNum(item.cost) } : {}),
+      ...(item.profit !== undefined ? { profit: toNum(item.profit) } : {}),
+      ...(item.marginPercent !== undefined ? { marginPercent: toNullableNum(item.marginPercent) } : {}),
+    })),
+    totals: totals
+      ? {
+          ...totals,
+          ...(totals.totalRevenue !== undefined ? { totalRevenue: toOptionalNum(totals.totalRevenue) } : {}),
+          ...(totals.totalCost !== undefined ? { totalCost: toOptionalNum(totals.totalCost) } : {}),
+          ...(totals.totalProfit !== undefined ? { totalProfit: toOptionalNum(totals.totalProfit) } : {}),
+          ...(totals.profitMarginPercent !== undefined
+            ? { profitMarginPercent: toNullableNum(totals.profitMarginPercent) }
+            : {}),
+          ...(totals.unassignedRevenue !== undefined
+            ? { unassignedRevenue: toOptionalNum(totals.unassignedRevenue) }
+            : {}),
+          ...(totals.unassignedCost !== undefined
+            ? { unassignedCost: toOptionalNum(totals.unassignedCost) }
+            : {}),
+          ...(totals.unassignedProfit !== undefined
+            ? { unassignedProfit: toOptionalNum(totals.unassignedProfit) }
+            : {}),
+        }
+      : totals,
+  }
+}
+
+/**
+ * GET /api/aggregation/report/member-lines —— 单个项目（归集对象）在期间内的已过账收支明细。
+ */
+export async function getMemberReportLines(
+  params: MemberReportLinesParams,
+): Promise<MemberReportLinesResponse> {
+  const raw = (await apiClient.get('/api/aggregation/report/member-lines', {
+    params,
+  })) as MemberReportLinesResponse
+  return {
+    ...raw,
+    summary: {
+      ...raw.summary,
+      revenue: toNum(raw.summary?.revenue),
+      cost: toNum(raw.summary?.cost),
+      profit: toNum(raw.summary?.profit),
+      marginPercent: toNullableNum(raw.summary?.marginPercent),
+    },
+    items: (raw?.items ?? []).map((item) => ({
+      ...item,
+      amount: toNum(item.amount),
+    })),
+  }
 }
 
 // ===== 报表口径规则（P2）=====

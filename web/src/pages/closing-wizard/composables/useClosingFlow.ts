@@ -10,7 +10,7 @@
  * （periodCloseChecks/currentStep）由父页传入 Ref 或回调——结账是各域的
  * 汇合点，判定权仍归各域所有，本模块只编排与请求。
  */
-import { ref, type Ref } from 'vue'
+import { getCurrentScope, onScopeDispose, ref, type Ref } from 'vue'
 import { useDialog, useMessage } from 'naive-ui'
 import apiClient from '@/api/client'
 import { createLedgerPdfArchive } from '@/api/backup'
@@ -18,6 +18,7 @@ import { downloadCfoReportPdf, getAIDiagnosis, getCachedAIDiagnosis, getIncomeSt
 import { getTodos } from '@/api/todo'
 import { syncTodoBadgeIfActive } from '@/stores/todoBadge'
 import { buildClosingTodoSummary, type ClosingTodoSummary } from '@/utils/closingTodos'
+import { shouldPollCfoDiagnosis, startCfoDiagnosisPolling } from '@/utils/cfoDiagnosisPolling'
 import { getClosingReadiness, canBatchPostDrafts, summarizeClosedIncomeStatement } from '@/utils/closingReadiness'
 import { reportErrorToast } from '@/utils/errorPresenter'
 import { saveBlobFile } from '@/utils/download'
@@ -134,21 +135,60 @@ export function useClosingFlow(options: {
     }
   }
 
+  let stopCfoDiagnosisPolling: (() => void) | null = null
+
+  function cancelDiagnosisPolling() {
+    stopCfoDiagnosisPolling?.()
+    stopCfoDiagnosisPolling = null
+  }
+
+  function applyDiagnosisReport(report: CfoDiagnosisReport, requestMonth: string) {
+    if (month.value !== requestMonth) return
+    cfoDiagnosis.value = report
+    if (!shouldPollCfoDiagnosis(report)) return
+    cancelDiagnosisPolling()
+    const stop = startCfoDiagnosisPolling(requestMonth, (next) => {
+      if (month.value !== requestMonth) {
+        stop()
+        return
+      }
+      cfoDiagnosis.value = next
+    })
+    stopCfoDiagnosisPolling = stop
+  }
+
+  if (getCurrentScope()) {
+    onScopeDispose(cancelDiagnosisPolling)
+  }
+
   // 已结账月静默拉取已缓存的 CFO 诊断（只读查库，绝不消耗 LLM 额度）
   async function fetchCachedDiagnosis() {
+    cancelDiagnosisPolling()
+    const requestMonth = month.value
     try {
-      const res = await getCachedAIDiagnosis(month.value)
-      cfoDiagnosis.value = res?.exists && res.report ? res.report : null
+      const res = await getCachedAIDiagnosis(requestMonth)
+      if (month.value !== requestMonth) return
+      const report = res?.exists && res.report ? res.report : null
+      if (report) {
+        applyDiagnosisReport(report, requestMonth)
+      } else {
+        cfoDiagnosis.value = null
+      }
     } catch {
+      if (month.value !== requestMonth) return
       cfoDiagnosis.value = null
     }
   }
 
   async function generateDiagnosis(forceRefresh = false): Promise<boolean> {
     if (diagnosisLoading.value) return false
+    cancelDiagnosisPolling()
+    const requestMonth = month.value
     diagnosisLoading.value = true
     try {
-      cfoDiagnosis.value = await getAIDiagnosis(month.value, forceRefresh)
+      const report = await getAIDiagnosis(requestMonth, forceRefresh)
+      if (month.value !== requestMonth) return false
+      applyDiagnosisReport(report, requestMonth)
       return true
     } catch (err) {
       reportErrorToast(message, err, 'AI 诊断生成失败，请稍后重试')

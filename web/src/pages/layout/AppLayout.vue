@@ -19,6 +19,7 @@ import { useFirmStore } from '@/stores/firm'
 import { shouldOpenL0Modal, useGuideStateStore } from '@/stores/guideState'
 import { useTabsStore } from '@/stores/tabs'
 import { resolveActiveTab } from '@/utils/tabPages'
+import { isSettingsPath } from '@/utils/settingsNav'
 import SetupWelcomeModal from '@/components/business/SetupWelcomeModal.vue'
 import Sidebar from './Sidebar.vue'
 import Navbar from './Navbar.vue'
@@ -77,8 +78,17 @@ function viewShell(target: Component | undefined, name: unknown): Component | nu
   return shell
 }
 
+function shellName(name: unknown, path: string): unknown {
+  return isSettingsPath(path) ? 'SettingsLayout' : name
+}
+
 /** 手动刷新某页时 token 变化 → key 变化 → 页面重新挂载、重新拉数据 */
 function viewKey(name: unknown, path: string): string {
+  // 设置中心子页共用外层 SettingsLayout 壳：切换设置子项不重挂载外层壳，
+  // 仅在切换公司（scopeEpoch 推进）时整体重建
+  if (isSettingsPath(path)) {
+    return `SettingsLayout:${tabsStore.scopeEpoch}`
+  }
   // scopeEpoch 由切换公司推进：当前页（含详情页/设置页）必须换 key 重挂载，
   // 否则 reset()+open() 同 tick 完成，KeepAlive 复用旧实例，页面还是上一套账的数据
   return `${String(name ?? path)}:${tabsStore.reloadToken(resolveActiveTab(path))}:${tabsStore.scopeEpoch}`
@@ -209,7 +219,7 @@ onMounted(async () => {
         <router-view v-slot="{ Component, route: current }">
           <keep-alive :include="tabsStore.cachedViews" :max="14">
             <component
-              :is="viewShell(Component, current.name)"
+              :is="viewShell(Component, shellName(current.name, current.path))"
               :key="viewKey(current.name, current.path)"
             />
           </keep-alive>

@@ -19,6 +19,7 @@ from services.accounting_core_service import (
     WRITE_ROLES, _advisory_lock, assert_bank_reconciliable, create_entry, delete_draft, get_journal,
     record_audit, require_role, reverse_journal, serialize_journal, sync_bank_reconciliation,
 )
+from services.invoice_tracking import inferred_document_status
 from services.platform_bill_registry import is_platform_bill_source
 
 logger = logging.getLogger(__name__)
@@ -675,6 +676,9 @@ async def confirm_statement_match(
             "VALUES (:company,:statement,:entry,:billing,:payment,:now) ON CONFLICT DO NOTHING"
         ), {**params, "entry": entry_id, "billing": payload.get("billingStatus"),
             "payment": payload.get("paymentDate"), "now": now})
+        doc_status = inferred_document_status(payload)
+        if doc_status:
+            payload["invoiceTrackingStatus"] = doc_status
         payload["billingStatus"] = "reconciled"
         payload.setdefault("paymentDate", str(statement["transaction_date"])[:10])
         if entry_id in posted_invoice_ids:

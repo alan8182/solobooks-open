@@ -12,9 +12,9 @@ import { FREE_FAQ, HOME_FAQ, faqPageJsonLd } from '@/content/faq'
 // 预渲染器产出每页 TDK 的数据源，改这里即可全站生效。
 export const SITE_URL = 'https://solobooks.cn'
 export const SITE_NAME = '梭罗记账 SoloBooks'
-export const DEFAULT_TITLE = '梭罗记账 SoloBooks｜不做糊涂账，合规用梭罗'
+export const DEFAULT_TITLE = '梭罗记账 SoloBooks｜告别手工账，不交冤枉税 · 小微经营账与财税协同工作台'
 export const DEFAULT_DESCRIPTION =
-  '梭罗记账（SoloBooks），不做糊涂账，合规用梭罗：面向小微企业的驻场 AI 财务官，遵循小企业会计准则，AI 预制入账、老板点一点确认，公私分明、数据 100% 归企业；支持 0 元云端版与自托管。'
+  '小微经营账与财税协同工作台：老板 10 秒标清流水用途，告别 Excel 手工账并提前挡住冤枉税；合作财税机构审账报税，月底交付老板看得懂的经营与税负月报。严格遵循《小企业会计准则》，支持 0 元云端体验与开源自托管。'
 
 export interface SeoMeta {
   /** 搜索结果与浏览器标签标题，自动追加「 · 梭罗记账 SoloBooks」品牌后缀 */
@@ -79,6 +79,12 @@ const PAGE_SEO: Record<string, SeoMeta> = {
     canonical: '/free',
     jsonLd: FREE_SOFTWARE_JSON_LD,
   },
+  ForFirms: {
+    title: '财税机构合作 · 一页纸经营与税负月报升级方案',
+    description:
+      '不替你换掉熟手的批报工具，从 5–10 家重点老客切入经营代账：老板 10 秒标流水拿回业务背景，会计在 /firm 集中审账关账，月底交付老板看得懂的经营与税负月报，跳出低价报税内卷、稳住续费。',
+    canonical: '/for-firms',
+  },
   AuditScan: {
     title: '免费财务健康体检 · 3 分钟自查公私混同与账本风险',
     description:
@@ -87,7 +93,7 @@ const PAGE_SEO: Record<string, SeoMeta> = {
   },
   Login: {
     title: '登录',
-    description: '登录梭罗记账，不做糊涂账，合规用梭罗：面向小微企业的驻场 AI 财务官。',
+    description: '登录梭罗记账：告别手工账，不交冤枉税——你花 10 秒标流水，会计审账出月报。',
     canonical: '/login',
   },
   Agreement: { title: '服务协议', canonical: '/agreement' },
@@ -95,7 +101,7 @@ const PAGE_SEO: Record<string, SeoMeta> = {
   McpSkillsGuide: {
     title: 'AI 连接中心 · 用 MCP 把记账接进 AI 助手',
     description:
-      '梭罗记账 MCP 与 Agent Skills 实战指南：把记账、查账问数接进 Claude、DeepSeek 等 AI 助手，让驻场 AI 财务官融入日常经营。',
+      '梭罗记账 MCP 与 Agent Skills 实战指南：把记账、查账问数接进 Claude、DeepSeek 等 AI 助手，让梭罗记账融入日常经营。',
     canonical: '/ai-connect',
   },
   // 协审链接是按 token 的私有财务视图，禁止收录（robots.txt 已同时 Disallow /share/）

@@ -216,3 +216,32 @@ export function inferEntityTypeFromCompanyName(name?: string | null): SupportedC
   if (/有限责任公司|有限公司/.test(text) && !/股份有限公司/.test(text)) return '有限责任公司'
   return null
 }
+
+export type AcquisitionSourceCode =
+  | 'github'
+  | 'wechat_mp'
+  | 'search'
+  | 'ai_qa'
+  | 'short_video'
+  | 'xiaohongshu'
+  | 'referral'
+  | 'other'
+
+export interface AcquisitionSourceOption {
+  value: AcquisitionSourceCode
+  label: string
+}
+
+export const ACQUISITION_SOURCE_QUESTION = '顺便问一句，你是从哪知道梭罗记账的？'
+
+/** 首次建账引导页可跳过单选选项（GitHub 固定排第一位） */
+export const ACQUISITION_SOURCE_OPTIONS: ReadonlyArray<AcquisitionSourceOption> = [
+  { value: 'github', label: 'GitHub' },
+  { value: 'wechat_mp', label: '公众号（梭罗账本）' },
+  { value: 'search', label: '搜索' },
+  { value: 'ai_qa', label: 'AI 问答' },
+  { value: 'short_video', label: '短视频' },
+  { value: 'xiaohongshu', label: '小红书' },
+  { value: 'referral', label: '朋友或同行推荐' },
+  { value: 'other', label: '其他' },
+]

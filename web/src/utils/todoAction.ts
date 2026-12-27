@@ -305,8 +305,18 @@ function truncateEnd(value: string, max: number): string {
   return value.length <= max ? value : `${value.slice(0, max)}…`
 }
 
-/** 待付款/报销发票的身份行：开票日期、票号、品名，用于区分同供应商同金额的多张发票。 */
+/** 待付款/报销发票与开票确认的身份行：用于区分同客户/同供应商多笔业务。 */
 export function formatInvoiceIdentity(todo: TodoItem): InvoiceIdentityPart[] {
+  if (todo.meta?.ruleId === 'income_invoice') {
+    const parts: InvoiceIdentityPart[] = []
+    const date = String(todo.meta?.occurDate || '').trim()
+    if (date) parts.push({ label: '收款日期', value: date })
+    const summary = String(todo.meta?.businessSummary || '').trim()
+    if (summary) parts.push({ label: '摘要', value: truncateEnd(summary, 20), title: summary })
+    const orderTail = String(todo.meta?.platformOrderTail || '').trim()
+    if (orderTail) parts.push({ label: '订单尾号', value: orderTail, title: `订单尾号 ${orderTail}` })
+    return parts
+  }
   if (todo.meta?.ruleId !== 'invoice_unpaid') return []
   const parts: InvoiceIdentityPart[] = []
   const date = String(todo.meta?.invoiceDate || '').trim()

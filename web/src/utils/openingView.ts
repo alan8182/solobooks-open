@@ -413,3 +413,66 @@ export function clearOpeningBaselineExportReceipt(
     // ignore
   }
 }
+
+export interface OpeningBalanceBossSummary {
+  /** 货币资金净额（1001 + 1002 + 1012*） */
+  cashTotal: number
+  /** 资产总计（1xxx / 4xxx 净借方，已自动扣减 1602 累计折旧等备抵科目贷方） */
+  assetTotal: number
+  /** 负债总计（2xxx 净贷方） */
+  liabilityTotal: number
+  /** 所有者权益总计（3xxx 净贷方） */
+  equityTotal: number
+  /** 已填有金额科目数 */
+  filledCount: number
+}
+
+function round2(val: number): number {
+  return Math.round((Number(val) || 0) * 100) / 100
+}
+
+/**
+ * 老板视角期初概览汇总：把资产负债试算表折叠为「货币资金 / 资产总计 / 负债总计 / 所有者权益」四张核心卡片。
+ * 当借贷平衡时满足 资产总计 = 负债总计 + 所有者权益。
+ */
+export function summarizeOpeningBalances(
+  items: Array<{
+    account_code: string
+    debit_balance?: number | string | null
+    credit_balance?: number | string | null
+  }>,
+): OpeningBalanceBossSummary {
+  let cash = 0
+  let asset = 0
+  let liability = 0
+  let equity = 0
+  let filledCount = 0
+
+  for (const item of items || []) {
+    const code = String(item.account_code || '').trim()
+    if (!code) continue
+    const debit = Number(item.debit_balance) || 0
+    const credit = Number(item.credit_balance) || 0
+    if (Math.abs(debit) < 0.005 && Math.abs(credit) < 0.005) continue
+    filledCount += 1
+
+    if (code.startsWith('1001') || code.startsWith('1002') || code.startsWith('1012')) {
+      cash += debit - credit
+    }
+    if (code.startsWith('1') || code.startsWith('4')) {
+      asset += debit - credit
+    } else if (code.startsWith('2')) {
+      liability += credit - debit
+    } else if (code.startsWith('3')) {
+      equity += credit - debit
+    }
+  }
+
+  return {
+    cashTotal: round2(cash),
+    assetTotal: round2(asset),
+    liabilityTotal: round2(liability),
+    equityTotal: round2(equity),
+    filledCount,
+  }
+}

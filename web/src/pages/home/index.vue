@@ -5,6 +5,7 @@ import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton } from 'naive-ui'
 import { SoloButton } from '@/components/ui'
+import { trackOnboardingEvent } from '@/api/setup'
 import { useAuthStore } from '@/stores/auth'
 import { useEntryStore } from '@/stores/entry'
 import {
@@ -31,6 +32,17 @@ const guideStore = useGuideStateStore()
 const { tasks, loading, partialFailure, reload: reloadTaskInbox } = useTaskInbox()
 const { readiness, loading: readinessLoading, reload: reloadReadiness } = useSetupReadiness()
 const closingStatus = useClosingStatus()
+
+function openDemoWechatHelp() {
+  trackOnboardingEvent('demo_bar_wechat_click', 'demo_tip_bar')
+  window.dispatchEvent(
+    new CustomEvent('solo:open-beta-contact', { detail: { source: 'demo_tip_bar' } }),
+  )
+}
+
+function openPricingSecurity() {
+  window.dispatchEvent(new CustomEvent('solo:open-pricing-security'))
+}
 
 const proLinks = [
   { path: '/vouchers', label: '记账凭证', icon: 'ri-file-list-3-line' },
@@ -89,7 +101,15 @@ const demoTourDoneCount = computed(
 )
 
 function openDemoTourStep(step: DemoTourStep) {
+  const wasVisited = visitedDemoSteps.value.has(step.key)
   guideStore.markDemoTourStep(step.key)
+  if (step.autoSendPrompt && !wasVisited) {
+    router.push({
+      path: step.path,
+      query: { q: step.autoSendPrompt, autoSend: '1' },
+    })
+    return
+  }
   router.push(step.path)
 }
 
@@ -193,7 +213,7 @@ usePageRefresh(() => Promise.all([reloadTaskInbox(), reloadReadiness(), entrySto
 
     <StatsWidget />
 
-    <!-- 演示账套的样本数据会让清单全绿，但那不是用户自己的进度 -->
+    <!-- 演示账套引导卡：上层单行状态与双按钮 + 下层 4 列等宽体验步骤卡 -->
     <div v-if="isDemoCurrent" class="demo-onboarding-tip">
       <div class="demo-tip-top">
         <div class="demo-tip-header">
@@ -202,12 +222,25 @@ usePageRefresh(() => Promise.all([reloadTaskInbox(), reloadReadiness(), entrySto
             <span>演示沙盒</span>
           </div>
           <span class="demo-onboarding-copy">
-            当前正在体验<strong>演示账套</strong>（含 3 个月经营样本与待办），可自由试记与查看。体验满意后，随时开启你的专属企业账套（已有代账也无需先转出，可先导 1 个月流水平行试记对比）。
+            <template v-if="demoTourDoneCount >= DEMO_TOUR_STEPS.length">
+              <strong>{{ DEMO_TOUR_STEPS.length }} 步核心流程已体验完</strong>，现在可以建立你的正式企业账套
+            </template>
+            <template v-else>
+              当前为 3 个月演示样本，按下方 {{ DEMO_TOUR_STEPS.length }} 步快速体验
+            </template>
+          </span>
+          <span class="demo-tour-progress">
+            已体验 {{ demoTourDoneCount }}/{{ DEMO_TOUR_STEPS.length }}
           </span>
         </div>
         <div class="demo-tip-actions">
-          <SoloButton size="small" variant="ghost" @click="router.push('/guide')">
-            上手指南
+          <button type="button" class="demo-trust-link" @click="openPricingSecurity">
+            <i class="ri-shield-check-line" aria-hidden="true" />
+            <span>费用与安全</span>
+          </button>
+          <SoloButton size="small" variant="secondary" @click="openDemoWechatHelp">
+            <i class="ri-wechat-line demo-wechat-icon" aria-hidden="true" />
+            加微信领清单 / 协助建账
           </SoloButton>
           <SoloButton size="small" variant="primary" @click="router.push('/mine/companies?create=new')">
             <i class="ri-add-line" aria-hidden="true" />
@@ -216,27 +249,27 @@ usePageRefresh(() => Promise.all([reloadTaskInbox(), reloadReadiness(), entrySto
         </div>
       </div>
 
-      <div class="demo-tour-bar">
-        <span class="demo-tour-label">
-          3 分钟体验路线 · 已体验 {{ demoTourDoneCount }}/{{ DEMO_TOUR_STEPS.length }}
-        </span>
-        <div class="demo-tour-pills">
-          <button
-            v-for="step in DEMO_TOUR_STEPS"
-            :key="step.key"
-            type="button"
-            class="demo-tour-pill"
-            :class="{ 'is-visited': visitedDemoSteps.has(step.key) }"
-            :title="step.hint"
-            @click="openDemoTourStep(step)"
-          >
-            <i
-              :class="visitedDemoSteps.has(step.key) ? 'ri-check-line' : step.icon"
-              aria-hidden="true"
-            />
-            <span>{{ step.label }}</span>
-          </button>
-        </div>
+      <div class="demo-tour-grid">
+        <button
+          v-for="step in DEMO_TOUR_STEPS"
+          :key="step.key"
+          type="button"
+          class="demo-tour-card"
+          :class="{ 'is-visited': visitedDemoSteps.has(step.key) }"
+          @click="openDemoTourStep(step)"
+        >
+          <div class="demo-tour-card-head">
+            <span class="demo-tour-card-title">
+              <i
+                :class="visitedDemoSteps.has(step.key) ? 'ri-checkbox-circle-fill' : step.icon"
+                aria-hidden="true"
+              />
+              <span>{{ step.label }}</span>
+            </span>
+            <i class="ri-arrow-right-s-line demo-tour-arrow" aria-hidden="true" />
+          </div>
+          <span class="demo-tour-card-hint">{{ step.hint }}</span>
+        </button>
       </div>
     </div>
 
@@ -271,14 +304,14 @@ usePageRefresh(() => Promise.all([reloadTaskInbox(), reloadReadiness(), entrySto
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 10px;
-  padding: 12px 16px;
+  gap: 12px;
+  padding: 14px 16px;
   border: 1px solid var(--solo-border);
   border-radius: var(--solo-radius-lg);
   background: var(--solo-bg-blue-soft);
   color: var(--solo-text-secondary);
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.5;
 }
 
 .demo-tip-top {
@@ -286,14 +319,15 @@ usePageRefresh(() => Promise.all([reloadTaskInbox(), reloadReadiness(), entrySto
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px 16px;
 }
 
 .demo-tip-header {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex: 1 1 480px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
 }
 
 .demo-badge {
@@ -311,13 +345,21 @@ usePageRefresh(() => Promise.all([reloadTaskInbox(), reloadReadiness(), entrySto
 }
 
 .demo-onboarding-copy {
-  flex: 1;
-  min-width: 0;
+  color: var(--solo-text-primary);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .demo-onboarding-copy strong {
   color: var(--solo-text-primary);
+  font-weight: 650;
+}
+
+.demo-tour-progress {
+  color: var(--solo-text-muted);
+  font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .demo-tip-actions {
@@ -327,59 +369,126 @@ usePageRefresh(() => Promise.all([reloadTaskInbox(), reloadReadiness(), entrySto
   white-space: nowrap;
 }
 
-.demo-tour-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--solo-border-light);
-}
-
-.demo-tour-label {
-  color: var(--solo-text-muted);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.demo-tour-pills {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.demo-tour-pill {
+.demo-trust-link {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
+  gap: 4px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--solo-radius-control);
+  background: transparent;
+  color: var(--solo-text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 150ms ease-out, background-color 150ms ease-out;
+}
+
+.demo-trust-link i {
+  color: var(--solo-primary);
+  font-size: 14px;
+}
+
+.demo-trust-link:hover {
+  color: var(--solo-primary);
+  background: var(--solo-bg-card);
+}
+
+.demo-wechat-icon {
+  color: var(--solo-wechat);
+}
+
+.demo-tour-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.demo-tour-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
   border: 1px solid var(--solo-border);
   border-radius: var(--solo-radius-control);
   background: var(--solo-bg-card);
   color: var(--solo-text-primary);
   font: inherit;
-  font-size: 12px;
-  font-weight: 600;
+  text-align: left;
   cursor: pointer;
-  transition: border-color 160ms ease-out, color 160ms ease-out, background-color 160ms ease-out;
+  transition: border-color 160ms ease-out, background-color 160ms ease-out;
 }
 
-.demo-tour-pill:hover {
+.demo-tour-card:hover {
   border-color: var(--solo-primary);
-  color: var(--solo-primary);
 }
 
-.demo-tour-pill:focus-visible {
+.demo-tour-card:focus-visible {
   outline: 2px solid var(--solo-primary);
   outline-offset: 1px;
 }
 
-.demo-tour-pill.is-visited {
+.demo-tour-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.demo-tour-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--solo-text-primary);
+}
+
+.demo-tour-card-title > i {
+  color: var(--solo-primary);
+  font-size: 15px;
+  flex-shrink: 0;
+}
+
+.demo-tour-arrow {
+  color: var(--solo-text-muted);
+  font-size: 16px;
+  flex-shrink: 0;
+  transition: transform 160ms ease-out, color 160ms ease-out;
+}
+
+.demo-tour-card:hover .demo-tour-arrow {
+  color: var(--solo-primary);
+  transform: translateX(2px);
+}
+
+.demo-tour-card-hint {
+  font-size: 12px;
+  color: var(--solo-text-secondary);
+  line-height: 1.4;
+}
+
+.demo-tour-card.is-visited {
   border-color: var(--solo-income);
   background: var(--solo-income-bg);
+}
+
+.demo-tour-card.is-visited .demo-tour-card-title,
+.demo-tour-card.is-visited .demo-tour-card-title > i {
   color: var(--solo-income);
+}
+
+@media (max-width: 1080px) {
+  .demo-tour-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .demo-tour-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 640px) {

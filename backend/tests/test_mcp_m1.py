@@ -99,7 +99,7 @@ class TestWriteToolScopeGate:
         try:
             with caplog.at_level(logging.WARNING, logger="agent.mcp_server"):
                 with pytest.raises(Exception, match="write:draft"):
-                    await _call_mcp_tool(mcp, "propose_voucher", dict(PROPOSAL_ARGS))
+                    await _call_mcp_tool(mcp, "propose_vouchers", {"proposals": [dict(PROPOSAL_ARGS)]})
         finally:
             _mcp_identity.reset(token)
         # 越权尝试留 warning（含 token_id 可对库定位），但不写 mcp_call_logs
@@ -107,7 +107,7 @@ class TestWriteToolScopeGate:
         assert identity.token_id in caplog.text
         # 门禁在前：没有产生任何待确认动作，也没有调用留痕
         assert await _pending_actions("mcp_m1_readonly") == []
-        assert await _latest_call_log("propose_voucher", "mcp_m1_readonly") is None
+        assert await _latest_call_log("propose_vouchers", "mcp_m1_readonly") is None
 
     async def test_write_scope_token_creates_pending_action(self):
         from agent.mcp_server import _mcp_identity, mcp
@@ -115,33 +115,31 @@ class TestWriteToolScopeGate:
         identity = await _validate(await _issue_raw_token("mcp_m1_writer", scopes="read,write:draft"))
         token = _mcp_identity.set(identity)
         try:
-            result = await _call_mcp_tool(mcp, "propose_voucher", dict(PROPOSAL_ARGS))
+            result = await _call_mcp_tool(mcp, "propose_vouchers", {"proposals": [dict(PROPOSAL_ARGS)]})
         finally:
             _mcp_identity.reset(token)
 
         assert result["status"] == "pending"
-        assert "草稿" in result["message"]
+        assert "草稿" in result["message"] or "清单" in result["message"]
         actions = await _pending_actions("mcp_m1_writer")
         assert len(actions) == 1
-        assert actions[0].action_type == "propose_voucher"
+        assert actions[0].action_type == "propose_vouchers"
         assert actions[0].company_id == "c1"
-        assert actions[0].payload["amount"] == 800.0
+        assert actions[0].payload["items"][0]["amount"] == 800.0
         # 调用留痕成功一行
-        log = await _latest_call_log("propose_voucher", "mcp_m1_writer")
+        log = await _latest_call_log("propose_vouchers", "mcp_m1_writer")
         assert log is not None and log.success is True
 
     async def test_closing_previews_are_read_scope(self):
         from agent.mcp_server import _required_scope
 
         assert _required_scope("preview_accruals") == "read"
-        assert _required_scope("preview_asset_actions") == "read"
 
     async def test_closing_repair_drafts_require_write_scope(self):
         from agent.mcp_server import _required_scope
 
-        assert _required_scope("propose_match") == "write:draft"
+        assert _required_scope("propose_closing_bundle") == "write:draft"
         assert _required_scope("propose_accrual") == "write:draft"
-        assert _required_scope("propose_asset_closure") == "write:draft"
 
 
 class TestCallLogging:
@@ -276,7 +274,7 @@ class TestTokenCrudApi:
 
 
 class TestHttpWriteToolCall:
-    """HTTP 全链路：有效 write:draft 令牌经 /mcp 调 propose_voucher 产生草稿。"""
+    """HTTP 全链路：有效 write:draft 令牌经 /mcp 调 propose_vouchers 产生草稿。"""
 
     def test_tools_call_creates_pending_action(self, client):
         raw = asyncio.run(_issue_for("mcp_m1_http", scopes="read,write:draft"))
@@ -286,7 +284,7 @@ class TestHttpWriteToolCall:
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "propose_voucher", "arguments": dict(PROPOSAL_ARGS)},
+                "params": {"name": "propose_vouchers", "arguments": {"proposals": [dict(PROPOSAL_ARGS)]}},
             },
             headers={
                 "Authorization": f"Bearer {raw}",
@@ -296,11 +294,11 @@ class TestHttpWriteToolCall:
         assert resp.status_code == 200
         actions = asyncio.run(_pending_actions("mcp_m1_http"))
         assert len(actions) == 1
-        assert actions[0].payload["title"] == "咨询服务收入"
+        assert actions[0].payload["items"][0]["title"] == "咨询服务收入"
 
 
 async def test_propose_tools_return_confirm_url(monkeypatch):
-    """propose_voucher / propose_vouchers 必须返回不含令牌的窄窗 confirmUrl。"""
+    """propose_vouchers 必须返回不含令牌的窄窗 confirmUrl。"""
     import config
     from agent.mcp_server import _mcp_identity, mcp
 
@@ -310,12 +308,11 @@ async def test_propose_tools_return_confirm_url(monkeypatch):
     assert identity is not None
     token = _mcp_identity.set(identity)
     try:
-        single = await _call_mcp_tool(mcp, "propose_voucher", dict(PROPOSAL_ARGS))
         batch = await _call_mcp_tool(mcp, "propose_vouchers", {"proposals": [dict(PROPOSAL_ARGS)]})
     finally:
         _mcp_identity.reset(token)
 
-    for payload in (single, batch):
+    for payload in (batch,):
         url = payload.get("confirmUrl") or ""
         assert url.startswith("https://solobooks.example.com/pending-actions?")
         assert f"actionId={payload['actionId']}" in url

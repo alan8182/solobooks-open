@@ -11,6 +11,10 @@ export type VoucherAttachmentType =
   | 'reimbursement_form'
   | 'payroll_sheet'
   | 'contract'
+  | 'tax_payment_cert'
+  | 'fiscal_receipt'
+  | 'foreign_invoice'
+  | 'other_receipt'
   | 'other'
 
 export const VOUCHER_ATTACHMENT_TYPE_OPTIONS: Array<{ label: string; value: VoucherAttachmentType }> = [
@@ -18,7 +22,11 @@ export const VOUCHER_ATTACHMENT_TYPE_OPTIONS: Array<{ label: string; value: Vouc
   { label: '支付截图', value: 'payment_screenshot' },
   { label: '报销单', value: 'reimbursement_form' },
   { label: '工资表', value: 'payroll_sheet' },
-  { label: '合同', value: 'contract' },
+  { label: '合同/交付物', value: 'contract' },
+  { label: '完税证明', value: 'tax_payment_cert' },
+  { label: '财政票据', value: 'fiscal_receipt' },
+  { label: '境外形式发票(Invoice)', value: 'foreign_invoice' },
+  { label: '收款凭据/平台账单', value: 'other_receipt' },
   { label: '其他', value: 'other' },
 ]
 
@@ -32,7 +40,11 @@ export const VOUCHER_ATTACHMENT_TYPE_LABELS: Record<string, string> = {
   payment_screenshot: '支付截图',
   reimbursement_form: '报销单',
   payroll_sheet: '工资表',
-  contract: '合同',
+  contract: '合同/交付物',
+  tax_payment_cert: '完税证明',
+  fiscal_receipt: '财政票据',
+  foreign_invoice: '境外形式发票',
+  other_receipt: '收款凭据/账单',
   other: '其他',
 }
 

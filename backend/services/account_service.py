@@ -36,6 +36,13 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _sanitize_attribution(value: Any, max_len: int = 64) -> str:
+    """裁剪并清洗获客来源字段，避免脏参数或超长字符串落库。"""
+    if value is None:
+        return ""
+    return str(value).strip()[:max_len]
+
+
 def _normalize_vat_fields(payload: Dict) -> Dict:
     """把前端传来的增值税配置收敛成可计算的值，不做纳税人身份校验。
 
@@ -101,6 +108,14 @@ async def _ensure_schema() -> None:
                 avatar TEXT NOT NULL DEFAULT '',
                 password_hash TEXT NOT NULL DEFAULT '',
                 password_updated_at TEXT NOT NULL DEFAULT '',
+                is_platform_admin INTEGER NOT NULL DEFAULT 0,
+                is_disabled INTEGER NOT NULL DEFAULT 0,
+                token_balance INTEGER NOT NULL DEFAULT 0,
+                promo_token_balance INTEGER NOT NULL DEFAULT 0,
+                utm_source TEXT NOT NULL DEFAULT '',
+                utm_medium TEXT NOT NULL DEFAULT '',
+                utm_campaign TEXT NOT NULL DEFAULT '',
+                acquisition_source TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 last_login_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT ''
@@ -202,6 +217,7 @@ def _new_id(prefix: str) -> str:
 
 
 def _row_to_user(row) -> Dict:
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
     return {
         "user_id": row["user_id"],
         "openid": row["openid"] or "",
@@ -216,7 +232,11 @@ def _row_to_user(row) -> Dict:
         "avatar": row["avatar"] or "",
         "password_hash": row["password_hash"] or "",
         "password_updated_at": row["password_updated_at"] or "",
-        "is_disabled": bool(row["is_disabled"]),
+        "is_disabled": bool(row["is_disabled"]) if "is_disabled" in keys else False,
+        "utm_source": (row["utm_source"] or "") if "utm_source" in keys else "",
+        "utm_medium": (row["utm_medium"] or "") if "utm_medium" in keys else "",
+        "utm_campaign": (row["utm_campaign"] or "") if "utm_campaign" in keys else "",
+        "acquisition_source": (row["acquisition_source"] or "") if "acquisition_source" in keys else "",
         "created_at": row["created_at"] or "",
         "last_login_at": row["last_login_at"] or "",
         "updated_at": row["updated_at"] or "",
@@ -224,8 +244,9 @@ def _row_to_user(row) -> Dict:
 
 
 async def _persist_user(conn, user: Dict) -> None:
-    # 密码列只随 INSERT 落库、不进 DO UPDATE SET：登录等高频路径都会全量覆盖写用户，
-    # 若纳入更新集，任何一处漏带字段都会把已设密码抹成空。改密码走 set_user_password。
+    # 密码列与获客来源列（utm_* / acquisition_source）只随 INSERT 落库、不进 DO UPDATE SET：
+    # 登录等高频路径都会全量覆盖写用户，若纳入更新集，后续登录会把首次来源或已设密码抹掉。
+    # 改密码走 set_user_password，更新自报来源走 update_user_profile。
     # is_platform_admin/is_disabled 同理只在 INSERT 给默认 0（PG 迁移有 server_default、
     # SQLite create_all 没有，显式写死让两边行为一致），管理后台改标志走 ORM 直写。
     await conn.execute(
@@ -234,8 +255,10 @@ async def _persist_user(conn, user: Dict) -> None:
             user_id, openid, phone, phone_verified_at, wechat_openid_bound_at,
             wechat_web_openid, wechat_unionid, wechat_web_bound_at,
             current_company_id, nickname, avatar, password_hash, password_updated_at,
-            is_platform_admin, is_disabled, created_at, last_login_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,FALSE,FALSE,?,?,?)
+            is_platform_admin, is_disabled,
+            utm_source, utm_medium, utm_campaign, acquisition_source,
+            created_at, last_login_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,FALSE,FALSE,?,?,?,?,?,?,?)
         ON CONFLICT(user_id) DO UPDATE SET
             openid=excluded.openid,
             phone=excluded.phone,
@@ -261,6 +284,10 @@ async def _persist_user(conn, user: Dict) -> None:
             user.get("avatar") or "",
             user.get("password_hash") or "",
             user.get("password_updated_at") or "",
+            _sanitize_attribution(user.get("utm_source")),
+            _sanitize_attribution(user.get("utm_medium")),
+            _sanitize_attribution(user.get("utm_campaign")),
+            _sanitize_attribution(user.get("acquisition_source")),
             user.get("created_at") or _now_iso(),
             user.get("last_login_at") or _now_iso(),
             user.get("updated_at") or "",
@@ -393,7 +420,13 @@ async def _ensure_user_company(conn, user: Dict) -> Dict | None:
     return company
 
 
-async def get_or_create_user(openid: str) -> Tuple[Dict, Dict | None, bool]:
+async def get_or_create_user(
+    openid: str,
+    *,
+    utm_source: str = "",
+    utm_medium: str = "",
+    utm_campaign: str = "",
+) -> Tuple[Dict, Dict | None, bool]:
     """返回 ``(user, company, is_new)``；company 可能为 None（新用户尚未建账套）。"""
     await _ensure_db_ready()
     conn = await get_conn()
@@ -414,6 +447,10 @@ async def get_or_create_user(openid: str) -> Tuple[Dict, Dict | None, bool]:
                 "current_company_id": "",
                 "nickname": "",
                 "avatar": "",
+                "utm_source": _sanitize_attribution(utm_source),
+                "utm_medium": _sanitize_attribution(utm_medium),
+                "utm_campaign": _sanitize_attribution(utm_campaign),
+                "acquisition_source": "",
                 "created_at": _now_iso(),
                 "last_login_at": _now_iso(),
                 "updated_at": "",
@@ -433,7 +470,13 @@ async def get_or_create_user(openid: str) -> Tuple[Dict, Dict | None, bool]:
         await conn.close()
 
 
-async def get_or_create_user_by_phone(phone: str) -> Tuple[Dict, Dict | None, bool]:
+async def get_or_create_user_by_phone(
+    phone: str,
+    *,
+    utm_source: str = "",
+    utm_medium: str = "",
+    utm_campaign: str = "",
+) -> Tuple[Dict, Dict | None, bool]:
     """返回 ``(user, company, is_new)``；company 可能为 None（新用户尚未建账套）。"""
     await _ensure_db_ready()
     conn = await get_conn()
@@ -454,6 +497,10 @@ async def get_or_create_user_by_phone(phone: str) -> Tuple[Dict, Dict | None, bo
                 "current_company_id": "",
                 "nickname": "",
                 "avatar": "",
+                "utm_source": _sanitize_attribution(utm_source),
+                "utm_medium": _sanitize_attribution(utm_medium),
+                "utm_campaign": _sanitize_attribution(utm_campaign),
+                "acquisition_source": "",
                 "created_at": _now_iso(),
                 "last_login_at": _now_iso(),
                 "updated_at": "",
@@ -729,7 +776,13 @@ async def exchange_wechat_login_ticket(token: str) -> Tuple[Dict, Dict | None]:
 
 
 async def bind_phone_with_wechat_web(
-    token: str, phone: str, *, _retry: bool = False
+    token: str,
+    phone: str,
+    *,
+    utm_source: str = "",
+    utm_medium: str = "",
+    utm_campaign: str = "",
+    _retry: bool = False,
 ) -> Tuple[Dict, Dict | None, bool, bool]:
     """短信验证通过后，把网站微信身份绑定到手机号账号（不存在则新建）。
 
@@ -822,6 +875,10 @@ async def bind_phone_with_wechat_web(
                 "current_company_id": "",
                 "nickname": nickname,
                 "avatar": avatar,
+                "utm_source": _sanitize_attribution(utm_source),
+                "utm_medium": _sanitize_attribution(utm_medium),
+                "utm_campaign": _sanitize_attribution(utm_campaign),
+                "acquisition_source": "",
                 "created_at": now,
                 "last_login_at": now,
                 "updated_at": "",
@@ -835,7 +892,14 @@ async def bind_phone_with_wechat_web(
                 if _retry:
                     raise ValueError("手机号绑定冲突，请重试") from exc
                 # 并发下同号先被别人创建：回滚（ticket 未烧）后重走一次合并
-                return await bind_phone_with_wechat_web(token, phone, _retry=True)
+                return await bind_phone_with_wechat_web(
+                    token,
+                    phone,
+                    utm_source=utm_source,
+                    utm_medium=utm_medium,
+                    utm_campaign=utm_campaign,
+                    _retry=True,
+                )
             is_new = True
             merged = False
 
@@ -1065,7 +1129,10 @@ async def set_user_current_company(user_id: str, company_id: str) -> Tuple[Dict,
 
 
 async def update_user_profile(
-    user_id: str, nickname: str | None = None, avatar: str | None = None
+    user_id: str,
+    nickname: str | None = None,
+    avatar: str | None = None,
+    acquisition_source: str | None = None,
 ) -> Dict:
     await _ensure_db_ready()
     conn = await get_conn()
@@ -1079,8 +1146,16 @@ async def update_user_profile(
             user["nickname"] = nickname
         if avatar is not None:
             user["avatar"] = avatar
-        user["updated_at"] = _now_iso()
+        now = _now_iso()
+        user["updated_at"] = now
         await _persist_user(conn, user)
+        if acquisition_source is not None:
+            clean_source = _sanitize_attribution(acquisition_source)
+            user["acquisition_source"] = clean_source
+            await conn.execute(
+                "UPDATE auth_users SET acquisition_source = ?, updated_at = ? WHERE user_id = ?",
+                (clean_source, now, user_id),
+            )
         await conn.commit()
         return user
     finally:

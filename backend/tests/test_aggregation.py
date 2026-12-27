@@ -29,6 +29,7 @@ from services.aggregation_service import (
     clear_line_allocations,
     create_dimension,
     create_member,
+    list_member_report_lines,
     list_pending_lines,
     replace_line_allocations,
     replace_rules,
@@ -476,3 +477,162 @@ async def test_company_without_dimension_still_lists_pending():
     assert pending["total"] == 1
     assert pending["items"][0]["lineId"] == line
     assert pending["items"][0]["state"] == "unallocated"
+
+
+# ── 老板视角：项目收支与盈亏统计 + 单项目明细下钻 ─────────────────────────────
+
+
+async def _make_income_voucher(
+    entry_id: str,
+    *,
+    amount: str = "1000.00",
+    occurred_on: date = date(2026, 10, 18),
+    period_start: date = PERIOD,
+    summary: str = "10月项目回款收入",
+    company_id: str = COMPANY,
+    account_code: str = "5001",
+    account_name: str = "主营业务收入",
+) -> str:
+    """造一张收入凭证（借银行存款、贷主营业务收入），返回贷方收入行 id。"""
+    from db.models import ChartAccount
+    from db.session import session_scope
+
+    async with session_scope() as session:
+        accounts = {}
+        for code in (account_code, "1002"):
+            row = (await session.execute(
+                select(ChartAccount).where(
+                    ChartAccount.company_id == company_id, ChartAccount.code == code,
+                )
+            )).scalar_one_or_none()
+            assert row is not None, f"科目 {code} 未在科目表中"
+            accounts[code] = row.id
+
+        entry = JournalEntry(
+            id=entry_id,
+            company_id=company_id,
+            occurred_on=occurred_on,
+            period_start=period_start,
+            summary=summary,
+            status="posted",
+            entry_type="standard",
+            currency="CNY",
+            created_by="owner-1",
+        )
+        session.add(entry)
+        debit = JournalLine(
+            id=f"{entry_id}-d",
+            journal_entry_id=entry_id,
+            company_id=company_id,
+            line_no=1,
+            account_id=accounts["1002"],
+            account_code="1002",
+            account_name="银行存款",
+            direction="debit",
+            amount=Decimal(amount),
+        )
+        credit = JournalLine(
+            id=f"{entry_id}-c",
+            journal_entry_id=entry_id,
+            company_id=company_id,
+            line_no=2,
+            account_id=accounts[account_code],
+            account_code=account_code,
+            account_name=account_name,
+            direction="credit",
+            amount=Decimal(amount),
+        )
+        session.add_all([debit, credit])
+        await session.flush()
+    return credit.id
+
+
+async def test_report_computes_project_revenue_cost_profit_and_margin():
+    """项目利润口径：收入贷方为正，成本借方为正，净贡献 = 收入 - 支出（赚为正、亏为负）。"""
+    await _reset()
+    dim = await _dimension()
+    p_win = await _member(dim, "P-WIN", name="智慧园区项目")
+    p_loss = await _member(dim, "P-LOSS", name="政企定制项目")
+
+    inc1 = await _make_income_voucher("e-inc-1", amount="1000.00", summary="园区一期收款")
+    exp1 = await _make_voucher("e-exp-1", amount="400.00", summary="园区实施人工")
+    inc2 = await _make_income_voucher("e-inc-2", amount="200.00", summary="政企首款")
+    exp2 = await _make_voucher("e-exp-2", amount="350.00", summary="政企外包采购")
+    await _make_voucher("e-unassigned", amount="150.00", summary="公共办公费")
+
+    await _allocate(inc1, dim, [{"memberId": p_win, "amount": "1000.00"}], complete=True)
+    await _allocate(exp1, dim, [{"memberId": p_win, "amount": "400.00"}], complete=True)
+    await _allocate(inc2, dim, [{"memberId": p_loss, "amount": "200.00"}], complete=True)
+    await _allocate(exp2, dim, [{"memberId": p_loss, "amount": "350.00"}], complete=True)
+
+    from db.session import session_scope
+    async with session_scope() as session:
+        report = await aggregation_report(
+            session, COMPANY, "owner-1", dim, start=PERIOD, end=PERIOD,
+        )
+
+    by_code = {item["code"]: item for item in report["items"]}
+    assert by_code["P-WIN"]["revenue"] == "1000.00"
+    assert by_code["P-WIN"]["cost"] == "400.00"
+    assert by_code["P-WIN"]["profit"] == "600.00"
+    assert by_code["P-WIN"]["marginPercent"] == "60.00"
+    assert by_code["P-WIN"]["incomeCount"] == 1
+    assert by_code["P-WIN"]["costCount"] == 1
+
+    assert by_code["P-LOSS"]["revenue"] == "200.00"
+    assert by_code["P-LOSS"]["cost"] == "350.00"
+    assert by_code["P-LOSS"]["profit"] == "-150.00"
+    assert by_code["P-LOSS"]["marginPercent"] == "-75.00"
+
+    totals = report["totals"]
+    assert totals["balanced"] is True
+    assert totals["totalRevenue"] == "1200.00"
+    assert totals["totalCost"] == "750.00"
+    assert totals["totalProfit"] == "450.00"
+    assert totals["profitMarginPercent"] == "37.50"
+    assert totals["unassignedRevenue"] == "0.00"
+    assert totals["unassignedCost"] == "150.00"
+    assert totals["unassignedProfit"] == "-150.00"
+    assert totals["profitableCount"] == 1
+    assert totals["lossCount"] == 1
+
+
+async def test_list_member_report_lines_returns_income_and_cost_details():
+    """单项目明细下钻：返回该项目在期间内所有已过账收入与支出行及汇总。"""
+    await _reset()
+    dim = await _dimension()
+    p1 = await _member(dim, "P1", name="门店运营项目")
+    p2 = await _member(dim, "P2", name="其他项目")
+
+    inc = await _make_income_voucher("e-m-inc", amount="500.00", summary="门店服务费收入")
+    exp = await _make_voucher("e-m-exp", amount="300.00", summary="门店推广费用")
+    other = await _make_voucher("e-m-other", amount="90.00", summary="其他项目差旅")
+
+    await _allocate(inc, dim, [{"memberId": p1, "amount": "500.00"}], complete=True)
+    await _allocate(exp, dim, [
+        {"memberId": p1, "amount": "180.00", "allocationBasis": "按工时"},
+        {"memberId": p2, "amount": "120.00", "allocationBasis": "按工时"},
+    ], complete=True)
+    await _allocate(other, dim, [{"memberId": p2, "amount": "90.00"}], complete=True)
+
+    from db.session import session_scope
+    async with session_scope() as session:
+        detail = await list_member_report_lines(
+            session, COMPANY, "owner-1", dim, p1, start=PERIOD, end=PERIOD,
+        )
+
+    assert detail["member"]["id"] == p1
+    assert detail["summary"]["revenue"] == "500.00"
+    assert detail["summary"]["cost"] == "180.00"
+    assert detail["summary"]["profit"] == "320.00"
+    assert detail["summary"]["marginPercent"] == "64.00"
+    assert detail["summary"]["incomeCount"] == 1
+    assert detail["summary"]["costCount"] == 1
+    assert len(detail["items"]) == 2
+
+    by_nature = {item["nature"]: item for item in detail["items"]}
+    assert by_nature["income"]["summary"] == "门店服务费收入"
+    assert by_nature["income"]["amount"] == "500.00"
+    assert by_nature["cost"]["summary"] == "门店推广费用"
+    assert by_nature["cost"]["amount"] == "180.00"
+    assert by_nature["cost"]["allocationBasis"] == "按工时"

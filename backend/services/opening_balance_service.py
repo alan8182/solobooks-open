@@ -1071,7 +1071,7 @@ async def save_opening_balances(
     items: list[dict[str, Any]],
     *,
     user_id: str,
-    step_up_token: str | None,
+    step_up_token: str | None = None,
     request_id: str,
     start_period: str | None = None,
     ytd_items: list[dict[str, Any]] | None = None,
@@ -1109,13 +1109,8 @@ async def save_opening_balances(
                 session=owned_session,
             )
     await require_role(session, company_id, user_id, POSTING_ROLES)
-    await consume_step_up_token(
-        session,
-        step_up_token,
-        company_id=company_id,
-        user_id=user_id,
-        action="adjust_opening_balance",
-    )
+    # 首次锁定期初不再强制短信二次验证（仅破坏性的冲销重置 reset_opening_balances 保留 Step-Up）。
+    _ = step_up_token
     existing = await _find_entry(session, company_id, fiscal_year)
     if existing is not None:
         raise AccountingError(

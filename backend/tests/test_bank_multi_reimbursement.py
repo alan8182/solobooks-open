@@ -155,6 +155,66 @@ def _pending_invoice_payload(
     }
 
 
+def _fiscal_receipt_payload(entry_id: str, amount: str, title: str) -> dict:
+    return {
+        "id": entry_id,
+        "source": "receipt_import",
+        "direction": "expense",
+        "amount": amount,
+        "title": title,
+        "category": "主营业务成本",
+        "occurDate": "2026-10-01",
+        "billingStatus": "has_receipt",
+        "documentKind": "fiscal_receipt",
+        "documentKindLabel": "财政非税票据",
+        "voucherLines": {
+            "debit": [{"accountCode": "5602001", "accountName": "管理费用-办公费", "amount": amount}],
+            "credit": [{"accountCode": "2241", "accountName": "其他应付款-待付款", "amount": amount}],
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_reconcile_fiscal_receipt_preserves_invoice_tracking_status(multi_core_sessions):
+    """财政非税票据银行对账后保留 has_receipt，不能只剩 billingStatus=reconciled。"""
+    async with multi_core_sessions() as session:
+        async with session.begin():
+            await ensure_tenant(session, "c-fiscal-receipt", "owner-1")
+            await create_entry(
+                session,
+                _fiscal_receipt_payload("rcpt-trademark-2700", "2700.00", "商标局-受理商标注册费"),
+                company_id="c-fiscal-receipt", user_id="owner-1", request_id="r1", confirm=False,
+            )
+            await import_statements_core(
+                session, company_id="c-fiscal-receipt", user_id="owner-1",
+                rows=[{
+                    "transaction_date": "2026-10-20",
+                    "description": "国家知识产权局商标局 商标注册费",
+                    "amount": "-2700.00",
+                    "balance": "10000.00",
+                }],
+                statement_id="stmt-fiscal-receipt", request_id="b1",
+            )
+            bank = (await session.execute(
+                select(SourceTransaction).where(SourceTransaction.source_type == "bank")
+            )).scalar_one()
+
+            res = await confirm_statement_match(
+                session, company_id="c-fiscal-receipt", user_id="owner-1",
+                statement_id=bank.external_key, entry_ids=["rcpt-trademark-2700"],
+                request_id="match-fiscal",
+            )
+            assert res["status"] == "matched"
+
+            p = await serialize_journal(
+                session,
+                await get_journal(session, "rcpt-trademark-2700", company_id="c-fiscal-receipt"),
+            )
+            assert p["billingStatus"] == "reconciled"
+            assert p["invoiceTrackingStatus"] == "has_receipt"
+            assert p["documentKind"] == "fiscal_receipt"
+
+
 @pytest.mark.asyncio
 async def test_multi_draft_pending_invoices_settle_and_unmatch_atomically(multi_core_sessions):
     async with multi_core_sessions() as session:

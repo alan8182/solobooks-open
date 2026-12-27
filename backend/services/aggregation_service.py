@@ -872,6 +872,30 @@ async def list_pending_lines(
 # ── 归集报表 ────────────────────────────────────────────────────────────────
 
 
+_INCOME_ACCOUNT_PREFIXES = ("5001", "5051", "5111", "5301", "6001", "6051", "6111", "6301")
+
+
+def _pnl_nature(account_code: str) -> str:
+    """区分收入类与成本费用类科目：收入贷方为正，成本费用借方为正。"""
+    code = str(account_code or "")
+    if code.startswith(_INCOME_ACCOUNT_PREFIXES):
+        return "income"
+    return "cost"
+
+
+def _business_amount(amount: Decimal, direction: str, nature: str) -> Decimal:
+    """按经营口径返回带符号金额（收入贷方为正，成本费用借方为正）。"""
+    if nature == "income":
+        return amount if direction == "credit" else -amount
+    return amount if direction == "debit" else -amount
+
+
+def _margin_percent_text(profit: Decimal, revenue: Decimal) -> str | None:
+    if revenue <= ZERO:
+        return None
+    return money_text(money(profit / revenue * Decimal("100")))
+
+
 async def aggregation_report(
     session: AsyncSession,
     company_id: str,
@@ -887,6 +911,7 @@ async def aggregation_report(
 
     口径：只取 status='posted' 的凭证行，才能与总账余额勾稽；默认按记账期间
     period_start 聚合，切 occurDate 仅在管理口径报表开放。
+    同时按经营口径拆出 revenue / cost / profit / marginPercent，供老板视图「项目利润」直接展示。
     """
     await ensure_tenant(session, company_id, user_id)
     dimension = await _require_dimension(session, company_id, dimension_id, allow_archived=True)
@@ -929,12 +954,17 @@ async def aggregation_report(
     line_total = ZERO
     allocated_total = ZERO
     unassigned_total = ZERO
+    total_revenue = ZERO
+    total_cost = ZERO
+    unassigned_revenue = ZERO
+    unassigned_cost = ZERO
     allocated_lines = 0
     partial_lines = 0
     unallocated_lines = 0
 
     for line, _entry in rows:
         signed = _signed(line.amount, line.direction)
+        nature = _pnl_nature(line.account_code)
         line_total += signed
         line_allocs = alloc_by_line.get(line.id, [])
         allocated = sum((a.amount for a in line_allocs), ZERO)
@@ -946,9 +976,16 @@ async def aggregation_report(
         else:
             unallocated_lines += 1
         if state != "allocated":
-            unassigned_total += _signed(line.amount - allocated, line.direction)
+            rem = line.amount - allocated
+            unassigned_total += _signed(rem, line.direction)
+            rem_biz = _business_amount(rem, line.direction, nature)
+            if nature == "income":
+                unassigned_revenue += rem_biz
+            else:
+                unassigned_cost += rem_biz
         for alloc in line_allocs:
             allocated_total += _signed(alloc.amount, line.direction)
+            biz_amt = _business_amount(alloc.amount, line.direction, nature)
             bucket = buckets.setdefault(alloc.member_id, {
                 "memberId": alloc.member_id,
                 "code": member_map[alloc.member_id].code if alloc.member_id in member_map else "",
@@ -956,17 +993,49 @@ async def aggregation_report(
                 "status": member_map[alloc.member_id].status if alloc.member_id in member_map else "",
                 "allocatedAmount": ZERO,
                 "allocatedLineCount": 0,
+                "revenue": ZERO,
+                "cost": ZERO,
+                "incomeCount": 0,
+                "costCount": 0,
             })
             bucket["allocatedAmount"] += _signed(alloc.amount, line.direction)
             bucket["allocatedLineCount"] += 1
+            if nature == "income":
+                bucket["revenue"] += biz_amt
+                bucket["incomeCount"] += 1
+                total_revenue += biz_amt
+            else:
+                bucket["cost"] += biz_amt
+                bucket["costCount"] += 1
+                total_cost += biz_amt
 
     items = []
+    profitable_count = 0
+    loss_count = 0
     for bucket in buckets.values():
+        profit = bucket["revenue"] - bucket["cost"]
+        if profit > ZERO:
+            profitable_count += 1
+        elif profit < ZERO:
+            loss_count += 1
         items.append({
-            **bucket,
+            "memberId": bucket["memberId"],
+            "code": bucket["code"],
+            "name": bucket["name"],
+            "status": bucket["status"],
             "allocatedAmount": money_text(bucket["allocatedAmount"]),
+            "allocatedLineCount": bucket["allocatedLineCount"],
+            "revenue": money_text(bucket["revenue"]),
+            "cost": money_text(bucket["cost"]),
+            "profit": money_text(profit),
+            "marginPercent": _margin_percent_text(profit, bucket["revenue"]),
+            "incomeCount": bucket["incomeCount"],
+            "costCount": bucket["costCount"],
         })
     items.sort(key=lambda x: abs(float(x["allocatedAmount"])), reverse=True)
+
+    total_profit = total_revenue - total_cost
+    unassigned_profit = unassigned_revenue - unassigned_cost
 
     return {
         "dimensionId": dimension.id,
@@ -986,7 +1055,108 @@ async def aggregation_report(
             "partialLineCount": partial_lines,
             "unallocatedLineCount": unallocated_lines,
             "lineCount": len(rows),
+            "totalRevenue": money_text(total_revenue),
+            "totalCost": money_text(total_cost),
+            "totalProfit": money_text(total_profit),
+            "profitMarginPercent": _margin_percent_text(total_profit, total_revenue),
+            "unassignedRevenue": money_text(unassigned_revenue),
+            "unassignedCost": money_text(unassigned_cost),
+            "unassignedProfit": money_text(unassigned_profit),
+            "profitableCount": profitable_count,
+            "lossCount": loss_count,
         },
+    }
+
+
+async def list_member_report_lines(
+    session: AsyncSession,
+    company_id: str,
+    user_id: str,
+    dimension_id: str,
+    member_id: str,
+    *,
+    start: date,
+    end: date,
+    basis: str = "period",
+    prefixes: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """查询单个归集对象（项目）在期间内已过账的收入与支出明细行，供老板抽屉下钻。"""
+    await ensure_tenant(session, company_id, user_id)
+    await _require_dimension(session, company_id, dimension_id, allow_archived=True)
+    member = await session.get(AccountingDimensionMember, member_id)
+    if member is None or member.company_id != company_id or member.dimension_id != dimension_id:
+        raise AccountingError(INVALID_DIMENSION_MEMBER, "归集对象不存在", 404)
+
+    scope = tuple(prefixes) if prefixes else DEFAULT_SCOPE_PREFIXES
+    date_column = JournalEntry.occurred_on if basis == "occurDate" else JournalEntry.period_start
+    query = (
+        select(JournalLineAllocation, JournalLine, JournalEntry)
+        .join(JournalLine, JournalLine.id == JournalLineAllocation.journal_line_id)
+        .join(JournalEntry, JournalEntry.id == JournalLine.journal_entry_id)
+        .where(
+            JournalLineAllocation.company_id == company_id,
+            JournalLineAllocation.dimension_id == dimension_id,
+            JournalLineAllocation.member_id == member_id,
+            JournalLine.company_id == company_id,
+            JournalEntry.company_id == company_id,
+            JournalEntry.status == "posted",
+            JournalEntry.entry_type != "reversal",
+            date_column >= start,
+            date_column <= end,
+        )
+    )
+    query = _scope_filter(query, JournalLine, scope)
+    query = query.order_by(JournalEntry.occurred_on.desc(), JournalEntry.voucher_no.desc(), JournalLine.line_no)
+    rows = (await session.execute(query)).all()
+
+    revenue = ZERO
+    cost = ZERO
+    income_count = 0
+    cost_count = 0
+    items: list[dict[str, Any]] = []
+
+    for alloc, line, entry in rows:
+        nature = _pnl_nature(line.account_code)
+        biz_amt = _business_amount(alloc.amount, line.direction, nature)
+        if nature == "income":
+            revenue += biz_amt
+            income_count += 1
+        else:
+            cost += biz_amt
+            cost_count += 1
+        items.append({
+            "entryId": entry.id,
+            "lineId": line.id,
+            "voucherNo": entry.voucher_no,
+            "occurredOn": entry.occurred_on,
+            "periodStart": entry.period_start,
+            "summary": entry.summary,
+            "accountCode": line.account_code,
+            "accountName": line.account_name,
+            "nature": nature,
+            "amount": money_text(biz_amt),
+            "allocationRate": str(alloc.allocation_rate),
+            "allocationMethod": alloc.allocation_method,
+            "allocationBasis": alloc.allocation_basis,
+        })
+
+    profit = revenue - cost
+    return {
+        "member": {
+            "id": member.id,
+            "code": member.code,
+            "name": member.name,
+            "status": member.status,
+        },
+        "summary": {
+            "revenue": money_text(revenue),
+            "cost": money_text(cost),
+            "profit": money_text(profit),
+            "marginPercent": _margin_percent_text(profit, revenue),
+            "incomeCount": income_count,
+            "costCount": cost_count,
+        },
+        "items": items,
     }
 
 

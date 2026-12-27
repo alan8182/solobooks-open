@@ -105,9 +105,75 @@ async def test_signup_payload_masks_phone_and_includes_source(wecom_http):
     # 手机号必须打码，绝不外发全号
     assert "138****5678" in content
     assert "13812345678" not in content
-    assert "来源：手机验证码登录" in content
+    assert "注册方式：手机验证码登录" in content
+    assert "获客来源：自然访问" in content
     assert "账套：张三的演示账套" in content
     assert "user_id：u_1" in content
+
+
+async def test_wecom_notifications_include_attribution_source(wecom_http, monkeypatch):
+    # 1. 新用户注册：含完整 UTM 三元组
+    await wecom_webhook_service.notify_new_signup(
+        user_id="u_utm",
+        phone="13812345678",
+        nickname="李四",
+        company={"company_id": "c_utm", "name": "李四的演示账套"},
+        source="手机验证码登录",
+        utm_source="wechat_mp",
+        utm_medium="article",
+        utm_campaign="24-tax-compliance",
+    )
+    signup_content = wecom_http.sent[-1][1]["markdown"]["content"]
+    assert "注册方式：手机验证码登录" in signup_content
+    assert "获客来源：wechat_mp / article / 24-tax-compliance" in signup_content
+
+    # 2. 新订单（待支付）：自动查库携带 UTM + 自报来源中文映射
+    async def fake_profile(_user_id: str):
+        return (
+            "138****5678",
+            wecom_webhook_service.format_attribution_label(
+                utm_source="wechat_mp",
+                utm_campaign="24-tax-compliance",
+                acquisition_source="wechat_mp",
+            ),
+        )
+
+    monkeypatch.setattr(wecom_webhook_service, "_lookup_user_profile", fake_profile)
+    await wecom_webhook_service.notify_order_created(
+        user_id="u_utm",
+        order_no="SB20260009",
+        subject="云端标准版（年付）",
+        amount="598.00",
+        channel="wechat",
+    )
+    created_content = wecom_http.sent[-1][1]["markdown"]["content"]
+    assert "获客来源：wechat_mp / 24-tax-compliance（自报：公众号（梭罗账本））" in created_content
+
+    # 3. 收款到账：透传来源，缺省回退「自然访问」
+    await wecom_webhook_service.notify_order_paid(
+        order_no="SB20260009",
+        amount="598.00",
+        subject="云端标准版（年付）",
+        plan_code="standard",
+        order_type="plan",
+        channel="wechat",
+        user_label="138****5678",
+        attribution="自报：GitHub",
+    )
+    paid_content = wecom_http.sent[-1][1]["markdown"]["content"]
+    assert "获客来源：自报：GitHub" in paid_content
+
+    await wecom_webhook_service.notify_order_paid(
+        order_no="SB20260010",
+        amount="598.00",
+        subject="云端标准版（年付）",
+        plan_code="standard",
+        order_type="plan",
+        channel="alipay",
+        user_label="139****0000",
+    )
+    paid_fallback = wecom_http.sent[-1][1]["markdown"]["content"]
+    assert "获客来源：自然访问" in paid_fallback
 
 
 async def test_order_paid_payload_formats_amount_and_falls_back_to_plan_name(wecom_http):

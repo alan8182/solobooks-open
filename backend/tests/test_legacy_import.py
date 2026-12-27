@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select
 
-from core.errors import AccountingError
+from core.errors import AccountingError, ENTRY_POSTED_IMMUTABLE
 from services.accounting_core_service import ensure_tenant
 from services.legacy_import_service import (
     confirm_balance_import,
@@ -145,18 +145,23 @@ async def test_parse_balance_rows_prefers_period_end_over_opening():
 
 
 @pytest.mark.asyncio
-async def test_confirm_balance_requires_step_up_token():
+async def test_confirm_balance_first_lock_needs_no_step_up_and_repeat_is_immutable():
     company_id = "c-legacy-balance-stepup"
     await _setup_company(company_id)
     items = [
         {"accountCode": "1002", "accountName": "银行存款", "debitBalance": "1000.00", "creditBalance": "0"},
         {"accountCode": "3001", "accountName": "实收资本", "debitBalance": "0", "creditBalance": "1000.00"},
     ]
+    # 首次锁定期初不再强制短信二次验证；重复覆盖仍被已过账不可变规则拦截
+    entry = await confirm_balance_import(
+        company_id, "owner-1", items, fiscal_year=2026, step_up_token=None
+    )
+    assert entry["voucherStatus"] == "posted"
     with pytest.raises(AccountingError) as error:
         await confirm_balance_import(
             company_id, "owner-1", items, fiscal_year=2026, step_up_token=None
         )
-    assert error.value.code == "STEP_UP_REQUIRED"
+    assert error.value.code == ENTRY_POSTED_IMMUTABLE
 
 
 @pytest.mark.asyncio

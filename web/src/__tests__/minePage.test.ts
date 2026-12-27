@@ -17,6 +17,11 @@ const mocks = vi.hoisted(() => {
     confirmWechatWebBind: fn(),
     fetchProfile: fn(),
     logout: fn(),
+    firmReset: fn(),
+    usageReset: fn(),
+    todoReset: fn(),
+    routerPush: fn(),
+    routerReplace: fn(),
     message: { success: fn(), error: fn(), info: fn(), warning: fn() },
     authUser: {
       user_id: 'user-1234567890',
@@ -33,12 +38,20 @@ const mocks = vi.hoisted(() => {
 })
 
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ query: {} }),
-  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  useRoute: () => ({ query: {}, hash: '' }),
+  useRouter: () => ({ push: mocks.routerPush, replace: mocks.routerReplace }),
 }))
 
-vi.mock('vue-echarts', () => ({
-  default: { name: 'VChart', template: '<div class="vchart-stub" />' },
+vi.mock('@/stores/firm', () => ({
+  useFirmStore: () => ({ reset: mocks.firmReset }),
+}))
+
+vi.mock('@/stores/todoBadge', () => ({
+  useTodoBadgeStore: () => ({ reset: mocks.todoReset }),
+}))
+
+vi.mock('@/api/firm', () => ({
+  getCurrentCompanyBinding: vi.fn().mockResolvedValue({ bound: false, firm: null, binding: null }),
 }))
 
 vi.mock('@/api/auth', () => ({
@@ -49,11 +62,23 @@ vi.mock('@/api/auth', () => ({
   confirmWechatWebBind: mocks.confirmWechatWebBind,
 }))
 
+const authUserRef = ref({
+  user_id: 'user-1234567890',
+  nickname: '杨会计',
+  phone: '13800138000',
+  phone_bound: true,
+  wechat_bound: false,
+  wechat_web_bound: false,
+  has_password: true,
+  companies: [{ company_id: 'c1', name: '杭州梭罗科技', role: 'owner' }],
+  current_company_id: 'c1',
+})
+
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
     token: 'test-token',
     get user() {
-      return mocks.authUser
+      return authUserRef.value
     },
     companies: [{ company_id: 'c1', name: '杭州梭罗科技', role: 'owner' }],
     currentCompanyId: 'c1',
@@ -61,13 +86,6 @@ vi.mock('@/stores/auth', () => ({
     canManageBilling: true,
     fetchProfile: mocks.fetchProfile,
     logout: mocks.logout,
-  }),
-}))
-
-vi.mock('@/stores/workspaceView', () => ({
-  useWorkspaceViewStore: () => ({
-    mode: 'accounting',
-    setMode: vi.fn(),
   }),
 }))
 
@@ -93,6 +111,7 @@ vi.mock('@/stores/usage', () => ({
       daily: [],
     }),
     ensureLoaded: vi.fn(),
+    reset: mocks.usageReset,
   }),
 }))
 
@@ -150,8 +169,8 @@ async function mountMine(options: {
   wechatWebBound?: boolean
 } = {}) {
   installMatchMedia(options.wide !== false, options.coarse === true)
-  mocks.authUser = {
-    ...mocks.authUser,
+  authUserRef.value = {
+    ...authUserRef.value,
     wechat_bound: false,
     wechat_web_bound: Boolean(options.wechatWebBound),
   }
@@ -171,7 +190,7 @@ beforeEach(() => {
   })
   mocks.confirmWechatWebBind.mockResolvedValue({ success: true, wechat_web_bound: true })
   mocks.fetchProfile.mockImplementation(async () => {
-    mocks.authUser = { ...mocks.authUser, wechat_web_bound: true }
+    authUserRef.value = { ...authUserRef.value, wechat_web_bound: true }
   })
 })
 
@@ -180,12 +199,14 @@ afterEach(() => {
 })
 
 describe('个人设置页 (/mine)', () => {
-  it('移除显示密度与团队协作卡，合并套餐与用量且只保留一个订阅入口，并隐藏未上线的小程序状态', async () => {
+  it('收口为账号与安全轻量页，移除重复的工作台视图与消息提醒入口，只保留一个订阅入口并统一清理退出状态', async () => {
     const wrapper = await mountMine()
 
     const text = wrapper.text()
     expect(text).not.toContain('显示密度')
     expect(text).not.toContain('团队协作')
+    expect(text).not.toContain('工作台视图')
+    expect(text).not.toContain('消息提醒')
     expect(text).not.toContain('小程序')
     expect(text).not.toContain('网页扫码')
 
@@ -195,8 +216,17 @@ describe('个人设置页 (/mine)', () => {
     expect(planButtons).toHaveLength(1)
 
     expect(text).toContain('账号与安全')
-    expect(text).toContain('工作台视图')
+    expect(text).toContain('凭证制单与复核署名')
     expect(text).toContain('杭州梭罗科技')
+
+    const logoutBtn = findButton(wrapper, '退出当前账号')
+    expect(logoutBtn).toBeTruthy()
+    await logoutBtn!.trigger('click')
+    expect(mocks.logout).toHaveBeenCalledTimes(1)
+    expect(mocks.firmReset).toHaveBeenCalledTimes(1)
+    expect(mocks.usageReset).toHaveBeenCalledTimes(1)
+    expect(mocks.todoReset).toHaveBeenCalledTimes(1)
+    expect(mocks.routerPush).toHaveBeenCalledWith('/login')
     wrapper.unmount()
   })
 

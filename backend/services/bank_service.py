@@ -39,6 +39,7 @@ from core.errors import (
     BANK_STATEMENT_PERIOD_CLOSED,
 )
 from core.money import ZERO, money, money_text
+from services.invoice_tracking import inferred_document_status
 from services.json_utils import json_dumps
 from services.platform_bill_common import (
     ALIPAY_CLEARING_CODE,
@@ -6417,20 +6418,56 @@ def _person_name_key(value: Any) -> str:
     return re.sub(r"\s+", "", str(value or ""))
 
 
-async def _person_payable_balances(company_id: str) -> Dict[str, Dict[str, Any]]:
+def _statement_period_cutoff(stmt_meta: Mapping[str, Any]) -> Optional[str]:
+    """返回流水所属月份的月末日期（YYYY-MM-DD），用于截断未来月份的垫付余额。
+
+    同月内允许先付款后补录垫付凭证，但跨到未来月份的垫付（如 11 月流水遇上 12 月垫付）
+    不应混入当月可冲减余额。
+    """
+    import calendar as _calendar
+
+    raw = str(stmt_meta.get("date") or stmt_meta.get("transaction_date") or "").strip()[:10]
+    if len(raw) < 7:
+        return None
+    try:
+        year, month = int(raw[:4]), int(raw[5:7])
+        last_day = _calendar.monthrange(year, month)[1]
+        return f"{year:04d}-{month:02d}-{last_day:02d}"
+    except (ValueError, TypeError):
+        return None
+
+
+async def _person_payable_balances(
+    company_id: str,
+    *,
+    as_of_date: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
     """按往来人汇总 2241 其他应付款的可用贷方余额与来源。
 
     ``journal_entries`` 同时取 posted 与 reversed：被冲销原凭证的明细仍在，冲销凭证
     已经以反方向入账，两者相加才是当前真实余额。期初已入账的 2241 也天然包含在内，
     这正是「建账前已入账、建账后才付款」场景需要的证据。
 
+    传入 ``as_of_date``（YYYY-MM-DD）时，只统计该日期及之前发生的凭证，避免补做历史
+    月份对账时把未来月份的垫付算进当月欠款。
+
     老板不需要看明细账，但需要知道「这笔欠款是哪来的」：sources 给出构成余额的
     凭证（期初显示「建账时带入」），kind=opening 表示余额仍是未动过的建账带入数。
     """
     raw: Dict[str, Dict[str, Any]] = {}
+    cutoff_date: Optional[date] = None
+    if as_of_date:
+        try:
+            cutoff_date = date.fromisoformat(str(as_of_date).strip()[:10])
+        except ValueError:
+            cutoff_date = None
     try:
         from db.session import session_scope
 
+        date_clause = "AND e.occurred_on <= :as_of_date " if cutoff_date is not None else ""
+        params: Dict[str, Any] = {"company_id": company_id}
+        if cutoff_date is not None:
+            params["as_of_date"] = cutoff_date
         async with session_scope() as session:
             result = await session.execute(
                 text(
@@ -6441,9 +6478,10 @@ async def _person_payable_balances(company_id: str) -> Dict[str, Dict[str, Any]]
                     "JOIN journal_entries e ON e.id = l.journal_entry_id "
                     "WHERE e.company_id = :company_id "
                     "AND e.status IN ('posted', 'reversed') "
+                    f"{date_clause}"
                     "AND l.account_code LIKE '2241%'"
                 ),
-                {"company_id": company_id},
+                params,
             )
             rows = result.fetchall()
     except Exception:
@@ -6606,14 +6644,20 @@ async def _enrich_advance_payable_suggestions(
     if not candidates:
         return
 
-    balances = await _person_payable_balances(company_id)
-    if not balances:
-        return
+    balances_by_cutoff: Dict[Optional[str], Dict[str, Dict[str, Any]]] = {}
     if not boss_resolved:
         boss_key = _person_name_key(await _boss_person_name(company_id))
         boss_resolved = True
 
     for sug, desc in candidates:
+        cutoff = _statement_period_cutoff(sug.get("statement") or {})
+        if cutoff not in balances_by_cutoff:
+            balances_by_cutoff[cutoff] = await _person_payable_balances(
+                company_id, as_of_date=cutoff
+            )
+        balances = balances_by_cutoff[cutoff]
+        if not balances:
+            continue
         person_key = _match_payable_person(desc, balances)
         if not person_key:
             continue
@@ -7660,6 +7704,31 @@ async def _delete_reim_entry_fallback(
             await session.execute(sa_delete(JournalLine).where(JournalLine.journal_entry_id == entry_id))
 
 
+async def _mark_entry_reconciled(
+    conn: Any,
+    *,
+    company_id: str,
+    entry_id: str,
+    payload: Mapping[str, Any],
+    payment_date: str | None = None,
+) -> None:
+    """标记银行已对账，同时保留原开票/单据结论，避免 reconciled 覆盖 has_receipt/has_invoice。"""
+    params: list[Any] = []
+    json_args = ["'$.billingStatus'", "'reconciled'"]
+    doc_status = inferred_document_status(dict(payload))
+    if doc_status:
+        json_args.extend(["'$.invoiceTrackingStatus'", "?"])
+        params.append(doc_status)
+    if payment_date:
+        json_args.extend(["'$.paymentDate'", "?"])
+        params.append(payment_date)
+    await conn.execute(
+        f"UPDATE entries SET payload = json_set(payload, {', '.join(json_args)}) "
+        "WHERE company_id = ? AND id = ?",
+        (*params, company_id, entry_id),
+    )
+
+
 async def _restore_entry_status_sqlite(
     conn: Any,
     *,
@@ -8017,11 +8086,19 @@ async def confirm_suggestion_flow(
 
             placeholders = ",".join("?" for _ in requested_ids)
             if idempotent_reim_id:
-                await conn.execute(
-                    f"UPDATE entries SET payload = json_set(payload, '$.billingStatus', 'reconciled') "
-                    f"WHERE company_id = ? AND id IN ({placeholders})",
+                cursor = await conn.execute(
+                    f"SELECT id, payload FROM entries WHERE company_id = ? AND id IN ({placeholders})",
                     (company_id, *requested_ids),
                 )
+                for row in await cursor.fetchall():
+                    row_payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+                    if isinstance(row_payload, dict):
+                        await _mark_entry_reconciled(
+                            conn,
+                            company_id=company_id,
+                            entry_id=str(row["id"]),
+                            payload=row_payload,
+                        )
                 await conn.commit()
                 await sync_core(stmt, [idempotent_reim_id])
                 res_idem: Dict[str, Any] = {"status": "already_matched", "entryId": idempotent_reim_id}
@@ -8181,11 +8258,15 @@ async def confirm_suggestion_flow(
                     "UPDATE bank_statements SET matched_entry_id = ? WHERE id = ? AND company_id = ?",
                     (reim_entry_id, req.statement_id, company_id),
                 )
-                await conn.execute(
-                    f"UPDATE entries SET payload = json_set(payload, '$.billingStatus', 'reconciled', '$.paymentDate', ?) "
-                    f"WHERE company_id = ? AND id IN ({placeholders})",
-                    (str(stmt["transaction_date"][:10]), company_id, *requested_ids),
-                )
+                reim_payment_date = str(stmt["transaction_date"][:10])
+                for entry_id, payload in zip(requested_ids, payloads):
+                    await _mark_entry_reconciled(
+                        conn,
+                        company_id=company_id,
+                        entry_id=entry_id,
+                        payload=payload,
+                        payment_date=reim_payment_date,
+                    )
                 await conn.commit()
                 await sync_core(stmt, [reim_entry_id])
                 res_body: Dict[str, Any] = {"status": "matched", "entryId": reim_entry_id}
@@ -8208,11 +8289,13 @@ async def confirm_suggestion_flow(
             if existing_ids and set(existing_ids) == set(requested_ids):
                 if isinstance(session, AsyncSession):
                     await assert_bank_reconciliable(session, company_id=company_id, entry_ids=requested_ids)
-                await conn.execute(
-                    f"UPDATE entries SET payload = json_set(payload, '$.billingStatus', 'reconciled') "
-                    f"WHERE company_id = ? AND id IN ({placeholders})",
-                    (company_id, *requested_ids),
-                )
+                for entry_id, payload in zip(requested_ids, payloads):
+                    await _mark_entry_reconciled(
+                        conn,
+                        company_id=company_id,
+                        entry_id=entry_id,
+                        payload=payload,
+                    )
                 await conn.commit()
                 await sync_core(stmt, requested_ids)
                 result: Dict[str, Any] = {"status": "already_matched", "entryId": requested_ids[0]}
@@ -8241,11 +8324,15 @@ async def confirm_suggestion_flow(
                 "UPDATE bank_statements SET matched_entry_id = ? WHERE id = ? AND company_id = ?",
                 (requested_ids[0], req.statement_id, company_id),
             )
-            await conn.execute(
-                f"UPDATE entries SET payload = json_set(payload, '$.billingStatus', 'reconciled', '$.paymentDate', ?) "
-                f"WHERE company_id = ? AND id IN ({placeholders})",
-                (str(stmt["transaction_date"][:10]), company_id, *requested_ids),
-            )
+            match_payment_date = str(stmt["transaction_date"][:10])
+            for entry_id, payload in zip(requested_ids, payloads):
+                await _mark_entry_reconciled(
+                    conn,
+                    company_id=company_id,
+                    entry_id=entry_id,
+                    payload=payload,
+                    payment_date=match_payment_date,
+                )
             await conn.commit()
         finally:
             await conn.close()
@@ -8278,10 +8365,24 @@ async def confirm_suggestion_flow(
             if existing_match:
                 if isinstance(session, AsyncSession):
                     await assert_bank_reconciliable(session, company_id=company_id, entry_ids=[existing_match])
-                await conn.execute(
-                    "UPDATE entries SET payload = json_set(payload, '$.billingStatus', 'reconciled') WHERE id = ? AND company_id = ?",
+                cursor = await conn.execute(
+                    "SELECT payload FROM entries WHERE id = ? AND company_id = ?",
                     (existing_match, company_id),
                 )
+                existing_row = await cursor.fetchone()
+                if existing_row is not None:
+                    existing_payload = (
+                        json.loads(existing_row["payload"])
+                        if isinstance(existing_row["payload"], str)
+                        else existing_row["payload"]
+                    )
+                    if isinstance(existing_payload, dict):
+                        await _mark_entry_reconciled(
+                            conn,
+                            company_id=company_id,
+                            entry_id=existing_match,
+                            payload=existing_payload,
+                        )
                 await conn.commit()
                 await sync_core(stmt, [existing_match])
                 return await respond({"status": "already_matched", "entryId": existing_match})

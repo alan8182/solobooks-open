@@ -192,6 +192,44 @@ describe('todo card presentation helpers', () => {
     ])
   })
 
+  it('builds income invoice identity from receipt date and business summary', () => {
+    const item = todo({
+      meta: {
+        ruleId: 'income_invoice',
+        occurDate: '2026-11-20',
+        businessSummary: '商标注册代理服务收款',
+      },
+    })
+    expect(formatInvoiceIdentity(item)).toEqual([
+      { label: '收款日期', value: '2026-11-20' },
+      { label: '摘要', value: '商标注册代理服务收款', title: '商标注册代理服务收款' },
+    ])
+  })
+
+  it('shows platform order tail when income invoice has no counterparty summary', () => {
+    const item = todo({
+      meta: {
+        ruleId: 'income_invoice',
+        occurDate: '2026-10-27',
+        platformOrderTail: '123456',
+      },
+    })
+    expect(formatInvoiceIdentity(item)).toEqual([
+      { label: '收款日期', value: '2026-10-27' },
+      { label: '订单尾号', value: '123456', title: '订单尾号 123456' },
+    ])
+  })
+
+  it('truncates long income business summary with full text in tooltip', () => {
+    const summary = '收取客户商标版权登记及数字存证代理费与年度知识产权顾问服务费'
+    const item = todo({
+      meta: { ruleId: 'income_invoice', businessSummary: summary },
+    })
+    const [part] = formatInvoiceIdentity(item)
+    expect(part.value.endsWith('…')).toBe(true)
+    expect(part.title).toBe(summary)
+  })
+
   it('falls back to the occurrence-date label and omits missing identity fields', () => {
     const item = todo({
       meta: { ruleId: 'invoice_unpaid', invoiceDate: '2026-06-05', invoiceDateLabel: '发生日期' },

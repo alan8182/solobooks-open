@@ -36,6 +36,47 @@ _ORDER_TYPE_LABELS = {
     "first_month_promo": "新人首月体验包",
 }
 
+# acquisition_source → 展示名（与前端 web/src/utils/companyOnboarding.ts 保持一致）
+_ACQUISITION_SOURCE_LABELS = {
+    "github": "GitHub",
+    "wechat_mp": "公众号（梭罗账本）",
+    "search": "搜索",
+    "ai_qa": "AI 问答",
+    "short_video": "短视频",
+    "xiaohongshu": "小红书",
+    "referral": "朋友或同行推荐",
+    "other": "其他",
+}
+
+
+def format_attribution_label(
+    *,
+    utm_source: str = "",
+    utm_medium: str = "",
+    utm_campaign: str = "",
+    acquisition_source: str = "",
+) -> str:
+    """组装获客来源展示文案（UTM 三元组 + 引导页自报来源）。"""
+    utm_parts = [
+        part
+        for part in (
+            (utm_source or "").strip(),
+            (utm_medium or "").strip(),
+            (utm_campaign or "").strip(),
+        )
+        if part
+    ]
+    utm_text = " / ".join(utm_parts)
+    acq_code = (acquisition_source or "").strip()
+    acq_text = _ACQUISITION_SOURCE_LABELS.get(acq_code, acq_code) if acq_code else ""
+    if utm_text and acq_text:
+        return f"{utm_text}（自报：{acq_text}）"
+    if utm_text:
+        return utm_text
+    if acq_text:
+        return f"自报：{acq_text}"
+    return ""
+
 
 def _mask_phone(phone: str) -> str:
     """138****5678；非 11 位纯数字原样返回（只用于运营群展示，不出全号）。"""
@@ -111,15 +152,15 @@ def _assemble(title: str, rows: list[tuple[str, str]]) -> str:
     return "\n".join(lines)
 
 
-async def _lookup_user_label(user_id: str) -> str:
-    """user_id → 展示标签（自开短会话查 auth_users；挂点在事务外用）。"""
+async def _lookup_user_profile(user_id: str) -> tuple[str, str]:
+    """user_id → (展示标签, 获客来源文案)；自开短会话一次查 auth_users。"""
     from sqlalchemy import select
 
     from db.models import AuthUser
     from db.session import session_scope
 
     if not user_id:
-        return ""
+        return "", ""
     try:
         async with session_scope() as session:
             user = (
@@ -127,14 +168,26 @@ async def _lookup_user_label(user_id: str) -> str:
                     select(AuthUser).where(AuthUser.user_id == user_id)
                 )
             ).scalars().first()
-        return user_display_label(
+        label = user_display_label(
             phone=str(getattr(user, "phone", "") or ""),
             nickname=str(getattr(user, "nickname", "") or ""),
             fallback=user_id,
         )
+        attribution = format_attribution_label(
+            utm_source=str(getattr(user, "utm_source", "") or ""),
+            utm_medium=str(getattr(user, "utm_medium", "") or ""),
+            utm_campaign=str(getattr(user, "utm_campaign", "") or ""),
+            acquisition_source=str(getattr(user, "acquisition_source", "") or ""),
+        )
+        return label, attribution
     except Exception:  # noqa: BLE001 — 标签查不到就退回 user_id，不影响推送
         logger.exception("企业微信推送取用户标签失败 user_id=%s", user_id)
-        return user_id
+        return user_id, ""
+
+
+async def _lookup_user_label(user_id: str) -> str:
+    label, _ = await _lookup_user_profile(user_id)
+    return label
 
 
 async def _post_markdown(content: str) -> None:
@@ -160,6 +213,10 @@ async def notify_new_signup(
     nickname: str = "",
     company: Any = None,
     source: str = "",
+    utm_source: str = "",
+    utm_medium: str = "",
+    utm_campaign: str = "",
+    acquisition_source: str = "",
 ) -> None:
     """新用户注册推送（挂点：routers/auth.py _prepare_signup_company，is_new 时）。"""
     try:
@@ -170,10 +227,17 @@ async def notify_new_signup(
         )
         nickname_text = (nickname or "").strip()
         display = f"{who}（昵称：{nickname_text}）" if nickname_text and who != nickname_text else who
+        attribution = format_attribution_label(
+            utm_source=utm_source,
+            utm_medium=utm_medium,
+            utm_campaign=utm_campaign,
+            acquisition_source=acquisition_source,
+        )
         content = _assemble(
             "**🎉 新用户注册**",
             [
-                ("来源", source),
+                ("注册方式", source),
+                ("获客来源", attribution or "自然访问"),
                 ("用户", display),
                 ("账套", _company_name(company)),
                 ("user_id", str(user_id or "")),
@@ -195,11 +259,12 @@ async def notify_order_created(
 ) -> None:
     """订单待支付推送（挂点：billing_service 三个 create_*，网关凭据建成之后）。
 
-    此处挂点在事务外，自开短会话取用户标签。
+    此处挂点在事务外，自开短会话取用户标签与获客来源。
     """
     try:
         if not config.wecom_webhook_enabled():
             return
+        user_label, attribution = await _lookup_user_profile(str(user_id or ""))
         content = _assemble(
             "**🧾 新订单（待支付）**",
             [
@@ -207,7 +272,8 @@ async def notify_order_created(
                 ("金额", _format_amount(amount)),
                 ("渠道", _channel_label(channel)),
                 ("订单号", str(order_no or "")),
-                ("用户", await _lookup_user_label(str(user_id or ""))),
+                ("用户", user_label),
+                ("获客来源", attribution or "自然访问"),
                 ("时间", _now_text()),
             ],
         )
@@ -225,6 +291,7 @@ async def notify_order_paid(
     order_type: str,
     channel: str,
     user_label: str,
+    attribution: str = "",
 ) -> None:
     """收款到账推送（挂点：billing_service._fulfill_paid_order，三路径唯一汇聚点）。"""
     try:
@@ -238,6 +305,7 @@ async def notify_order_paid(
                 ("渠道", _channel_label(channel)),
                 ("订单号", str(order_no or "")),
                 ("用户", (user_label or "").strip()),
+                ("获客来源", (attribution or "").strip() or "自然访问"),
                 ("时间", _now_text()),
             ],
         )

@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { usePageRefresh } from '@/composables/usePageRefresh'
 import { ref, computed, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { NButton, NTabs, NTab, NSpin, useMessage } from 'naive-ui'
 import dayjs from 'dayjs'
 import { formatMoney } from '@/utils/format'
@@ -29,7 +29,20 @@ import TaxCalcModal from './salary/components/TaxCalcModal.vue'
 import RdAllocationModal from './salary/components/RdAllocationModal.vue'
 
 const route = useRoute()
+const router = useRouter()
 const message = useMessage()
+
+const returnTarget = computed(() => {
+  const from = route.query.from
+  if (typeof from === 'string' && from.startsWith('/') && !from.startsWith('//')) return from
+  return ''
+})
+const returnLabel = computed(() =>
+  returnTarget.value.includes('closing-wizard') ? '返回月度结账' : '返回'
+)
+function handleReturn() {
+  if (returnTarget.value) router.push(returnTarget.value)
+}
 const viewStore = useWorkspaceViewStore()
 const authStore = useAuthStore()
 const entityTerms = computed(() => getEntityTerms(authStore.currentCompany?.type))
@@ -263,6 +276,16 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions(),
 
 <template>
   <div class="salary-page">
+    <div v-if="returnTarget" class="closing-return-bar">
+      <div class="closing-return-info">
+        <i class="ri-calendar-check-line" aria-hidden="true" />
+        <span>当前从月度结账进入，调整并确认工资表后可一键返回继续结账</span>
+      </div>
+      <NButton size="small" type="primary" secondary @click="handleReturn">
+        <template #icon><i class="ri-arrow-left-line" /></template>
+        {{ returnLabel }}
+      </NButton>
+    </div>
     <div class="page-header">
       <div class="header-left">
         <h2>{{ viewStore.isBoss ? '工资薪金' : '薪酬与社保管理' }}</h2>
@@ -379,6 +402,29 @@ usePageRefresh(() => Promise.all([fetchSalarySheet(), fetchPaymentSuggestions(),
   padding: 16px 0 88px;
   width: 100%;
   box-sizing: border-box;
+}
+.closing-return-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--solo-radius);
+  background: var(--solo-bg-blue-soft);
+  border: 1px solid var(--solo-border);
+}
+.closing-return-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--solo-text-primary);
+}
+.closing-return-info i {
+  color: var(--solo-primary);
+  font-size: 16px;
 }
 .page-header {
   display: flex;

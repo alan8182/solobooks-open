@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "梭罗记账 SoloBooks",
+  "short_name": "梭罗记账",
+  "description": "小微经营账与财税协同工作台：告别手工账，不交冤枉税",
+  "start_url": "/console?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "background_color": "#F6F7F9",
+  "theme_color": "#1747B0",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

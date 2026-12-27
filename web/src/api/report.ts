@@ -56,6 +56,14 @@ export function getArchiveChecklist(month: string): Promise<ArchiveChecklistResp
   return apiClient.post('/api/report/archive-checklist', { month })
 }
 
+export function downloadArchivePackageZip(month: string): Promise<Blob> {
+  return apiClient.post(
+    '/api/report/archive-package',
+    { month },
+    { responseType: 'blob', timeout: 120_000 },
+  )
+}
+
 export function getBalanceSheet(month: string, periodType: 'month' | 'quarter' = 'month'): Promise<BalanceSheetResponse> {
   return apiClient.post('/api/report/balance-sheet', { month, periodType })
 }
@@ -137,6 +145,132 @@ export interface CfoActionItem {
   routeLabel: string
 }
 
+export type CfoBossTone = 'good' | 'warn' | 'danger' | 'neutral'
+
+export interface CfoBossStatus {
+  periodStatus: string
+  closed: boolean
+  label: string
+  tone: CfoBossTone
+  overdueFilingCount: number
+  upcomingFilingCount: number
+}
+
+export interface CfoBossHero {
+  headline: string
+  summary: string
+  rating: string
+  ratingLabel: string
+}
+
+export interface CfoBossCard {
+  key: string
+  label: string
+  value: number | null
+  valueText: string
+  sub: string
+  tone: CfoBossTone
+  emphasis: boolean
+}
+
+export interface CfoBossCashOverview {
+  inflow: number | null
+  outflow: number | null
+  netProfit: number
+  netMarginPct: number | null
+  endingCash: number
+  runwayMonths: number | null
+  netCashIncrease: number
+  profitCashDiff: number
+  cards: CfoBossCard[]
+  deltaText: string
+  explanation: string
+}
+
+export interface CfoBossReceivableItem {
+  name: string
+  amount: number
+  amountText: string
+  badge: string
+  tone: CfoBossTone
+}
+
+export interface CfoBossReceivables {
+  total: number
+  totalText: string
+  overdueTotal: number
+  overdueTotalText: string
+  items: CfoBossReceivableItem[]
+  emptyText: string
+}
+
+export interface CfoBossAdvances {
+  total: number
+  totalText: string
+  monthCount: number
+  monthAmount: number
+  monthAmountText: string
+  safeReimbursable: number
+  safeReimbursableText: string
+  constrained: boolean
+  estimatedTaxSaving: number | null
+  estimatedTaxSavingText: string
+  taxSavingNote: string
+  detailText: string
+  benefitText: string
+  tone: CfoBossTone
+}
+
+export interface CfoBossTaxRow {
+  key: string
+  applicable: boolean
+  label: string
+  caption: string
+  value: number | null
+  threshold: number | null
+  usedPct: number | null
+  progressPct: number | null
+  valueText: string
+  tone: CfoBossTone
+  tip: string
+}
+
+export interface CfoBossSpendingItem {
+  category: string
+  amount: number
+  amountText: string
+  sharePct: number
+  shareText: string
+  barPct: number
+}
+
+export interface CfoBossTopSpending {
+  items: CfoBossSpendingItem[]
+  emptyText: string
+}
+
+export interface CfoBossReminder {
+  priority: string
+  title: string
+  detail: string
+  impact: string
+  route: string
+  routeLabel: string
+}
+
+export interface CfoBossView {
+  status: CfoBossStatus
+  hero: CfoBossHero
+  cashOverview: CfoBossCashOverview
+  watchItems: {
+    receivables: CfoBossReceivables
+    advances: CfoBossAdvances
+  }
+  taxSafety: CfoBossTaxRow[]
+  topSpending: CfoBossTopSpending
+  reminders: CfoBossReminder[]
+}
+
 export interface CfoDiagnosisReport {
   month: string
   healthRating: 'healthy' | 'attention' | 'warning'
@@ -158,19 +292,36 @@ export interface CfoDiagnosisReport {
   cached?: boolean
   isStale?: boolean
   source?: string
+  /** 后台 AI 深度解读仍在生成，前端轻量轮询缓存接口等待升级 */
+  aiPending?: boolean
+  /** 老板一页纸派生视图（由后端统一从事实包生成，不落库） */
+  bossView?: CfoBossView
 }
 
 export function getCachedAIDiagnosis(
   month: string,
+  light = false,
 ): Promise<{ exists: boolean; report: CfoDiagnosisReport | null }> {
-  return apiClient.get('/api/report/ai-diagnosis', { params: { month } })
+  const params: Record<string, unknown> = { month }
+  if (light) {
+    params.light = true
+  }
+  return apiClient.get('/api/report/ai-diagnosis', { params })
 }
+
+// CFO 简报 POST 快速优先：立即返回确定性事实简报并在后台升级 AI 解读，
+// 只需给事实包构建留余量，不再同步等待 LLM。
+const CFO_GENERATION_TIMEOUT_MS = 60_000
 
 export function getAIDiagnosis(
   month: string,
   forceRefresh = false,
 ): Promise<CfoDiagnosisReport> {
-  return apiClient.post('/api/report/ai-diagnosis', { month, forceRefresh })
+  return apiClient.post(
+    '/api/report/ai-diagnosis',
+    { month, forceRefresh },
+    { timeout: CFO_GENERATION_TIMEOUT_MS },
+  )
 }
 
 export function downloadCfoReportPdf(month: string): Promise<Blob> {

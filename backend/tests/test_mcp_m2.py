@@ -117,7 +117,20 @@ class TestPrompts:
 
         prompts = await mcp.list_prompts()
         names = {p.name for p in prompts}
-        assert {"closing_guide", "reconciliation_review"} <= names
+        assert {"closing_guide", "reconciliation_review", "business_review"} <= names
+
+    async def test_business_review_renders_month(self):
+        from agent.mcp_server import mcp
+
+        result = await mcp.render_prompt("business_review", {"month": "2026-11"})
+        text = result.messages[0].content.text if hasattr(result, "messages") else str(result)
+        assert "2026-11" in text
+        assert "get_income_statement" in text
+        assert "get_balance_sheet" in text
+        assert "get_cash_forecast" in text
+        assert "get_business_attribution" in text
+        assert "get_health_score" in text
+        assert "纯只读" in text
 
     async def test_closing_guide_renders_month(self):
         from agent.mcp_server import mcp
@@ -127,7 +140,7 @@ class TestPrompts:
         assert "2026-09" in text
         assert "run_close_checks" in text
         assert "snapshotHash" in text
-        assert "propose_asset_closure" in text
+        assert "propose_closing_bundle" in text
         assert "待确认" in text
         assert "月度结账" in text
         assert "manualClose.url" in text
@@ -140,7 +153,7 @@ class TestPrompts:
         text = result.messages[0].content.text if hasattr(result, "messages") else str(result)
         assert "2026-10" in text
         assert "list_unmatched" in text
-        assert "propose_match" in text
+        assert "propose_closing_bundle" in text
         assert "write:draft" in text
         assert "锁定账" in text or "锁账" in text
         assert "manualClose.url" in text

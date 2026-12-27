@@ -166,6 +166,98 @@ def test_health_score_non_ltd_uses_business_iit_wording():
     assert "企业所得税汇算清缴" in ltd_texts
 
 
+def test_balance_scan_integration_detects_stock_risks_and_dual_perspectives():
+    """传入实时余额表与客商明细时，应检出 R-01/R-10/R-11/R-15 存量隐患并输出税局/银行双视角。"""
+    entries = [
+        {"id": "inc-1", "direction": "income", "amount": 50000, "category": "主营业务收入", "billingStatus": "has_invoice"},
+        {"id": "exp-1", "direction": "expense", "amount": 10000, "category": "办公费", "billingStatus": "has_invoice"},
+    ]
+    balance_rows = [
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "80000.00", "credit_balance": "0.00"},
+        {"account_code": "1221", "account_name": "其他应收款", "debit_balance": "60000.00", "credit_balance": "0.00"},
+        {"account_code": "1405", "account_name": "库存商品", "debit_balance": "0.00", "credit_balance": "12000.00"},
+        {"account_code": "2202", "account_name": "应付账款", "debit_balance": "5000.00", "credit_balance": "0.00"},
+        {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "100000.00"},
+        {"account_code": "3104", "account_name": "未分配利润", "debit_balance": "0.00", "credit_balance": "33000.00"},
+        {"account_code": "5001", "account_name": "主营业务收入", "debit_balance": "0.00", "credit_balance": "0.00", "ytd_debit": "0.00", "ytd_credit": "200000.00"},
+        {"account_code": "5602002", "account_name": "管理费用-业务招待费", "debit_balance": "0.00", "credit_balance": "0.00", "ytd_debit": "5000.00", "ytd_credit": "0.00"},
+    ]
+    partner_rows = [
+        {"account_code": "2202", "account_name": "应付账款", "partner_name": "某供应商", "debit_balance": "5000.00", "credit_balance": "0.00"},
+    ]
+
+    result = calculate_health_score(
+        entries,
+        target_month="2026-06",
+        checks={"canClose": True, "checks": {"trial_balance": True}},
+        balance_rows=balance_rows,
+        partner_rows=partner_rows,
+        company_profile={"companyType": "LTD", "vatType": "SMALL_SCALE", "accountingStandard": "SMALL_ENTERPRISE"},
+    )
+
+    codes = {p["code"] for p in result["penalties"]}
+    assert "R-01" in codes
+    assert "R-10" in codes
+    assert "R-11" in codes
+    assert "R-15" in codes
+    assert all(p["source"] == "balance" for p in result["penalties"] if p["code"].startswith("R-"))
+
+    # 双视角文案与路由校验
+    r01 = next(p for p in result["penalties"] if p["code"] == "R-01")
+    assert r01["bossTitle"]
+    assert "1221" in r01["accountingTitle"]
+    assert r01["targetRoute"] == "/reports/advance-balances"
+    assert r01["targetRouteAccounting"] == "/reports/sub-ledger"
+    assert r01["amount"] == "¥60,000.00"
+
+    # 税局视角 & 银行视角 & 已通过项
+    assert result["taxBureauView"]["riskLevel"] == "high"
+    assert result["bankFunderView"]["creditLevel"] in ("low", "medium")
+    assert result["balanceScanSummary"]["scannedAccounts"] == len(balance_rows)
+    assert result["balanceScanSummary"]["triggeredCount"] >= 4
+    assert len(result["passedChecks"]) >= 1
+    assert result["engineVersion"] == "UNIFIED-HEALTH-V2"
+
+
+def test_balance_scan_deduplicates_r04_when_monthly_trial_balance_already_failed():
+    """当月结账检查已扣减试算不平（M-TB）时，余额表扫描不得重复扣减 R-04。"""
+    entries = [
+        {"id": "inc-1", "direction": "income", "amount": 10000, "category": "主营业务收入", "billingStatus": "has_invoice"},
+    ]
+    unbalanced_rows = [
+        {"account_code": "1002", "account_name": "银行存款", "debit_balance": "10000.00", "credit_balance": "0.00"},
+        {"account_code": "3001", "account_name": "实收资本", "debit_balance": "0.00", "credit_balance": "9000.00"},
+    ]
+    checks = {"canClose": False, "checks": {"trial_balance": False}}
+    result = calculate_health_score(
+        entries,
+        target_month="2026-06",
+        checks=checks,
+        balance_rows=unbalanced_rows,
+    )
+    codes = [p["code"] for p in result["penalties"]]
+    assert "M-TB" in codes
+    assert "R-04" not in codes
+
+
+def test_monthly_routes_use_plural_reports_prefix():
+    """修复原 /report/cash-flow、/report/aging-list、/report/income-statement 死链。"""
+    loss_entries = [
+        {"id": "inc-1", "direction": "income", "amount": 1000, "category": "主营业务收入", "billingStatus": "has_invoice"},
+        {"id": "exp-1", "direction": "expense", "amount": 5000, "category": "办公费", "billingStatus": "has_invoice"},
+    ]
+    res1 = calculate_health_score(loss_entries, target_month="2026-06")
+    for p in res1["penalties"]:
+        assert not str(p.get("targetRoute") or "").startswith("/report/"), f"Dead route found: {p['targetRoute']}"
+
+    zero_inc_entries = [
+        {"id": "exp-1", "direction": "expense", "amount": 8000, "category": "办公费", "billingStatus": "has_invoice"},
+    ]
+    res2 = calculate_health_score(zero_inc_entries, target_month="2026-06")
+    for p in res2["penalties"]:
+        assert not str(p.get("targetRoute") or "").startswith("/report/"), f"Dead route found: {p['targetRoute']}"
+
+
 if __name__ == "__main__":
     test_clean_healthy_entries()
     test_unbilled_expenses_penalty()
@@ -174,4 +266,7 @@ if __name__ == "__main__":
     test_empty_and_boundaries()
     test_reconciled_invoice_number_and_salary_depreciation_exemptions()
     test_period_close_checks_list_shape_does_not_crash()
+    test_balance_scan_integration_detects_stock_risks_and_dual_perspectives()
+    test_balance_scan_deduplicates_r04_when_monthly_trial_balance_already_failed()
+    test_monthly_routes_use_plural_reports_prefix()
     print("ALL HEALTH SCORE ENGINE UNIT TESTS PASSED!")

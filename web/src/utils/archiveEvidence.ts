@@ -12,19 +12,32 @@ export interface EvidenceTip {
 }
 
 /**
+ * 2026 年 1 月 1 日起按次纳税增值税起征点由 500 元上调至 1000 元（财税公告 2026 年第 10 号）。
+ * 未传入日期时保持历史 500 元兼容口径。
+ */
+export function getSmallExpenseThreshold(dateStr?: string): number {
+  const clean = String(dateStr || '').trim()
+  if (/^\d{4}/.test(clean) && Number(clean.slice(0, 4)) >= 2026) {
+    return 1000
+  }
+  return 500
+}
+
+/**
  * 依据账目分类、摘要、金额和单据形式推导证据链建议与税务避坑指南
  */
 export function getEvidenceTip(item: Partial<ArchiveItem>): EvidenceTip | null {
   const text = `${item.category || ''} ${item.summary || ''}`.toLowerCase()
   const amt = Math.abs(Number(item.amount || 0))
   const isIncome = item.direction === 'income' || text.includes('收入') || text.includes('销售')
+  const threshold = getSmallExpenseThreshold(item.date)
 
   // 1. 无单据优先提示（缺票与小额自查）
   if (item.docType === 'no_document') {
-    if (amt <= 500) {
+    if (amt <= threshold) {
       return {
         tag: '小额凭据',
-        tip: '单笔 500 元以下零星支出，税法允许使用收款凭条及支付流水入账并在所得税前扣除。',
+        tip: `单笔 ${threshold} 元以下向个人零星支出，税法允许使用载明姓名与身份证号的收款凭条及支付流水入账并在所得税前扣除（向单位采购仍须发票）。`,
         level: 'info',
       }
     }

@@ -96,7 +96,9 @@ describe('guide state storage', () => {
     store.markDemoTourStep('closing')
     store.markDemoTourStep('closing')
     expect(store.state.demoTourVisited).toEqual(['closing'])
-    expect(DEMO_TOUR_STEPS.map((s) => s.key)).toEqual(['reports', 'bank', 'closing'])
+    expect(DEMO_TOUR_STEPS.map((s) => s.key)).toEqual(['reports', 'advance', 'closing', 'copilot'])
+    expect(DEMO_TOUR_STEPS[1]?.path).toBe('/reports/advance-balances')
+    expect(DEMO_TOUR_STEPS[3]?.autoSendPrompt).toBeTruthy()
   })
 })
 

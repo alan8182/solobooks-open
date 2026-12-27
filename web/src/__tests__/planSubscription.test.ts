@@ -33,9 +33,13 @@ vi.mock('@/api/billing', () => ({
   createFirstMonthPromoOrder: vi.fn(),
 }))
 
+const authState = { canManageBilling: true }
+
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
-    canManageBilling: true,
+    get canManageBilling() {
+      return authState.canManageBilling
+    },
   }),
 }))
 
@@ -189,7 +193,8 @@ describe('standalone plan subscription page (/mine/plan)', () => {
 
     expect(mockCreate).toHaveBeenCalledWith('standard', 'wechat')
     expect(document.body.textContent).toContain('套餐服务条款')
-    expect(document.body.textContent).toContain('7 日内未启动人工服务可全额退费')
+    expect(document.body.textContent).toContain('180 天无理由退费')
+    expect(document.body.textContent).toContain('500 元/次')
     expect(document.querySelector('img.wxpay-qr')).not.toBeNull()
 
     const switchBtn = document.querySelector('.wxpay-switch-alipay') as HTMLElement | null
@@ -232,6 +237,30 @@ describe('standalone plan subscription page (/mine/plan)', () => {
 
     expect(mockCreate).toHaveBeenCalledWith('standard', 'alipay')
     expect(document.querySelector('img.wxpay-qr')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('协作者（!canManageBilling）禁用开通按钮且不再渲染无效条款勾选框', async () => {
+    authState.canManageBilling = false
+    mockPricing.mockResolvedValue({
+      alipayEnabled: true,
+      wechatEnabled: true,
+      items: [
+        { planCode: 'standard', planName: '云端标准版', period: 'annual', priceAnnual: '598.00' },
+      ],
+    })
+    mockOrders.mockResolvedValue({ items: [] })
+
+    const wrapper = mount(PlanPage)
+    await flushPromises()
+
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false)
+    const disabledBtns = wrapper.findAll('button').filter((b) => b.text().includes('仅企业所有者可开通'))
+    expect(disabledBtns.length).toBeGreaterThanOrEqual(2)
+    for (const btn of disabledBtns) {
+      expect(btn.attributes('disabled')).toBeDefined()
+    }
+    authState.canManageBilling = true
     wrapper.unmount()
   })
 })

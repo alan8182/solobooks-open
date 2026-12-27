@@ -344,7 +344,7 @@ async function handleConfirm() {
       :bordered="false"
       style="margin-bottom: 14px"
     >
-      已自动拦截 {{ vatRejectedCount }} 张增值税发票：此处仅支持非税票据、境外账单、收据等其他入账凭证，增值税发票请返回「1. 导入发票」批量上传税局 Excel。
+      已自动拦截 {{ vatRejectedCount }} 张增值税发票：此处仅支持非税票据、境外账单、收据等其他入账凭证，增值税发票请返回「1. 导入发票与凭证」批量上传税局 Excel。
     </NAlert>
 
     <div

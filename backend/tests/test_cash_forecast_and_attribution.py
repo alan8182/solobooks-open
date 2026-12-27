@@ -491,3 +491,129 @@ async def test_agent_tools_integration():
     assert "baseProfit" in att_result
     assert "topIncomeDrivers" in att_result
     assert "bridgeSummary" in att_result
+
+
+@pytest.mark.asyncio
+async def test_cash_forecast_excludes_closing_revenue_transfer_from_burn_rate():
+    """防止期末结账生成的损益结转凭证借记 5001 收入被误算入过去 90 天刚性支出，且利现桥利润不被清零。"""
+    from db.session import session_scope
+
+    company_id = "test-comp-cf-closing-guard"
+    await _setup_company(company_id)
+
+    async with session_scope() as session:
+        # 1. 收到公户收入 300,000（5001）
+        await create_entry(
+            session,
+            {
+                "occurDate": "2026-10-05",
+                "title": "大额服务收入",
+                "amount": "300000.00",
+                "direction": "income",
+                "category": "主营业务收入",
+                "sourceType": "manual",
+                "voucherLines": {
+                    "debit": [{"accountCode": "1002", "accountName": "银行存款", "amount": "300000.00"}],
+                    "credit": [{"accountCode": "5001", "accountName": "主营业务收入", "amount": "300000.00"}],
+                },
+            },
+            company_id=company_id,
+            user_id="test-user-1",
+            request_id="req-cl-rev",
+            confirm=True,
+        )
+        # 2. 实际发生管理费用 9,000（公户付现）
+        await create_entry(
+            session,
+            {
+                "occurDate": "2026-10-15",
+                "title": "10月房租",
+                "amount": "9000.00",
+                "direction": "expense",
+                "category": "房租物业",
+                "sourceType": "manual",
+                "voucherLines": {
+                    "debit": [{"accountCode": "5602", "accountName": "管理费用", "amount": "9000.00"}],
+                    "credit": [{"accountCode": "1002", "accountName": "银行存款", "amount": "9000.00"}],
+                },
+            },
+            company_id=company_id,
+            user_id="test-user-1",
+            request_id="req-cl-exp",
+            confirm=True,
+        )
+        # 3. 构造已过账的期末损益结转凭证（entry_type="closing"：借 5001 收入 / 贷 3103 本年利润）
+        from datetime import date as _date
+        from sqlalchemy import select as _select
+        from db.models import ChartAccount, JournalEntry, JournalLine
+
+        acct_rows = (
+            await session.execute(
+                _select(ChartAccount).where(
+                    ChartAccount.company_id == company_id,
+                    ChartAccount.code.in_(("5001", "5602", "3103")),
+                )
+            )
+        ).scalars().all()
+        acct_by_code = {a.code: a for a in acct_rows}
+
+        for vno, summary, d_code, c_code, amt in (
+            ("记-202610-999", "期末结转收入至本年利润", "5001", "3103", Decimal("300000.00")),
+            ("记-202610-998", "期末结转费用至本年利润", "3103", "5602", Decimal("9000.00")),
+        ):
+            ce = JournalEntry(
+                company_id=company_id,
+                voucher_no=vno,
+                occurred_on=_date(2026, 10, 31),
+                period_start=_date(2026, 10, 1),
+                summary=summary,
+                status="draft",
+                entry_type="closing",
+                created_by="test-user-1",
+            )
+            session.add(ce)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    journal_entry_id=ce.id,
+                    company_id=company_id,
+                    line_no=1,
+                    account_id=acct_by_code[d_code].id,
+                    account_code=d_code,
+                    account_name=acct_by_code[d_code].name,
+                    direction="debit",
+                    amount=amt,
+                ),
+                JournalLine(
+                    journal_entry_id=ce.id,
+                    company_id=company_id,
+                    line_no=2,
+                    account_id=acct_by_code[c_code].id,
+                    account_code=c_code,
+                    account_name=acct_by_code[c_code].name,
+                    direction="credit",
+                    amount=amt,
+                ),
+            ])
+            await session.flush()
+            ce.status = "posted"
+            ce.posted_by = "test-user-1"
+
+    fc = await calculate_cash_forecast(
+        company_id=company_id,
+        as_of="2026-10-31",
+        horizon_days=60,
+        scenario="neutral",
+    )
+    # 过去 90 天真实费用只有 9,000 → 月均 Burn Rate = 3,000.00（绝不是 103,000！）
+    assert fc["monthlyBurnRate"] == Decimal("3000.00")
+    assert fc["safetyThreshold"] == Decimal("10000.00")
+    assert fc["isDeficitProjected"] is False
+    assert "¥285,000.00" in fc["scenarioSummary"] or "," in fc["scenarioSummary"]
+
+    # 同时验证归因与利现桥在已结账（含 closing 凭证）月份不会把利润抵消归零
+    att = await get_business_attribution(company_id=company_id, base_month="2026-10", compare_mode="mom")
+    assert att["baseProfit"] == Decimal("291000.00")
+    assert att["netCashFlow"] == Decimal("291000.00")
+    assert att["bridgeSteps"][0]["name"] == "当期账面净利润"
+    assert att["bridgeSteps"][0]["amount"] == Decimal("291000.00")

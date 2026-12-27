@@ -25,6 +25,25 @@ from agent.memory import get_profile, save_profile
 
 DEFAULT_AR_DAYS = 30
 DEFAULT_AP_DAYS = 30
+# 仅统计真实成本费用科目，排除 5001/5051/5111/5301/6001 等收入类科目（期末结转会记借方）
+EXPENSE_ACCOUNT_PREFIXES = (
+    "5401", "5402", "5403", "5601", "5602", "5603", "5711", "5801",
+    "6401", "6402", "6403", "6601", "6602", "6603", "6711", "6801",
+)
+
+
+def _is_closing_or_opening(entry: JournalEntry) -> bool:
+    if entry.entry_type in ("closing", "opening"):
+        return True
+    meta = entry.metadata_json if isinstance(entry.metadata_json, dict) else {}
+    return bool(meta.get("isClosingTransfer"))
+
+
+def _fmt_cny(val: Decimal) -> str:
+    amt = money(val)
+    if amt < ZERO:
+        return f"-¥{abs(amt):,.2f}"
+    return f"¥{amt:,.2f}"
 
 
 def _normalize_manual_event(ev: dict[str, Any]) -> dict[str, Any]:
@@ -253,7 +272,7 @@ async def calculate_cash_forecast(
             # 应付刚性兑付
             daily_ap_outflows[expected_pay_date] = daily_ap_outflows.get(expected_pay_date, ZERO) + amt_unpaid
 
-    # 6. 计算月均刚性开销（基于过去 90 天实际过账的 5/6 字头成本费用，客观真实的 Burn Rate）
+    # 6. 计算月均刚性开销（基于过去 90 天实际过账的真实成本费用，排除结转/期初/收入科目）
     # 排除非付现费用（折旧 1602、摊销 1702）以及走 2202 应付账款通道排程兑付的款项（避免双重扣减）
     past_90_days = as_of_date - timedelta(days=90)
     entry_lines_map: dict[str, list[JournalLine]] = {}
@@ -264,7 +283,9 @@ async def calculate_cash_forecast(
     for entry, line in active_rows:
         if not (past_90_days <= entry.occurred_on <= as_of_date):
             continue
-        if line.direction == "debit" and line.account_code.startswith(("5", "6")):
+        if _is_closing_or_opening(entry):
+            continue
+        if line.direction == "debit" and line.account_code.startswith(EXPENSE_ACCOUNT_PREFIXES):
             other_lines = entry_lines_map.get(str(entry.id), [])
             credit_codes = [l.account_code for l in other_lines if l.direction == "credit"]
             # 排除非付现（折旧 1602、摊销 1702）
@@ -494,9 +515,21 @@ async def calculate_cash_forecast(
         scen_text = "基准预测情景："
 
     if is_deficit_projected:
-        scen_text += f"预计将在 {deficit_date} 触及安全警戒线（¥{money_text(safety_threshold)}），最低现金额 ¥{money_text(min_balance)}（{min_balance_date}）。建议优先催收逾期款项。"
+        if overdue_list:
+            advice = "建议优先催收逾期款项。"
+        elif daily_ar_inflows:
+            advice = "建议加快在途应收回款或控制刚性支出。"
+        else:
+            advice = "建议控制刚性支出或提前安排资金储备。"
+        scen_text += (
+            f"预计将在 {deficit_date} 触及安全警戒线（{_fmt_cny(safety_threshold)}），"
+            f"最低现金额 {_fmt_cny(min_balance)}（{min_balance_date}）。{advice}"
+        )
     else:
-        scen_text += f"未来 {horizon_days} 天资金流充裕，最低现金额 ¥{money_text(min_balance)}，均高于安全储备水位。"
+        scen_text += (
+            f"未来 {horizon_days} 天资金流充裕，最低现金额 {_fmt_cny(min_balance)}，"
+            "均高于安全储备水位。"
+        )
 
     return {
         "asOf": as_of_date.isoformat(),

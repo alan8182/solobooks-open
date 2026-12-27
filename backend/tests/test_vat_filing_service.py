@@ -278,3 +278,26 @@ def test_special_invoice_recognized_from_snake_case_invoice_type():
     assert result["specialInvoiceSales"] == Decimal("5841.58")
     assert result["totalVatPayable"] == Decimal("58.42")
     assert result["vatExemption"] == Decimal("0.00")
+
+
+def test_vat_config_accepts_period_and_exposes_account_routing():
+    from datetime import date
+    from services.vat_service import (
+        VAT_PAYABLE_ACCOUNT,
+        VAT_PAYABLE_ACCOUNT_NAME,
+        get_vat_config,
+        normalize_vat_period,
+    )
+
+    assert normalize_vat_period("2026-11") == "2026-11"
+    assert normalize_vat_period("2026-11-29") == "2026-11"
+    assert normalize_vat_period(date(2026, 11, 29)) == "2026-11"
+    assert normalize_vat_period("") is None
+
+    cfg = get_vat_config({"taxpayerType": "small_scale"}, period="2026-11")
+    assert cfg.is_small_scale is True
+    assert cfg.sales_vat_account == VAT_PAYABLE_ACCOUNT
+    assert cfg.sales_vat_account_name == VAT_PAYABLE_ACCOUNT_NAME
+    assert cfg.payment_vat_account == VAT_PAYABLE_ACCOUNT
+    assert cfg.payment_vat_account_name == VAT_PAYABLE_ACCOUNT_NAME
+

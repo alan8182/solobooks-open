@@ -4,44 +4,50 @@ import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NCard, NSpin, useMessage, NSelect, NButton, NRadioGroup, NRadioButton } from 'naive-ui'
 import { useEntryStore } from '@/stores/entry'
+import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { getIncomeStatement } from '@/api/report'
-import { formatMoney, getCurrentMonth } from '@/utils/format'
+import { formatMoney, formatAmountPlain, getCurrentMonth } from '@/utils/format'
 import type {
+  BossIncomeBreakdown,
+  BossIncomeBreakdownItem,
   IncomeStatementBasis,
   IncomeStatementResponse,
   IncomeStatementRow,
   IncomeStatementViewMode,
 } from '@/api/types'
 import ReportScopeNote from '@/components/business/ReportScopeNote.vue'
-import StatementViewToggle from '@/components/business/StatementViewToggle.vue'
 import ProStatementHeader from '@/components/business/ProStatementHeader.vue'
-import { useStatementViewMode } from '@/composables/useStatementViewMode'
-import { formatAmountPlain } from '@/utils/format'
 import { SoloEmpty } from '@/components/ui'
 
-// ponytail: Boss-centric income statement: 3-step formula card, simplified view hiding zero-balance tax rows
-// 会计视图：小企业会计准则利润表全量 32 行（本年累计/本月金额等列），与申报表同构
+// 双视图分流（统一跟随全局 useWorkspaceViewStore）：
+// - 老板视图「赚亏明细」：去掉会计横幅与黑话，直接呈现盈利漏斗 + 按业务分类的收支拆解 + 环比 + 底部轻量税务提醒
+// - 会计视图「利润表」：保留小企业会计准则全量 32 行法定报表结构与口径说明
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const entryStore = useEntryStore()
-const { mode } = useStatementViewMode()
+const viewStore = useWorkspaceViewStore()
 
 const requestedMonth = String(route.query.month || '')
 const hasRequestedMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedMonth)
 const month = ref(hasRequestedMonth ? requestedMonth : getCurrentMonth())
 const viewMode = ref<IncomeStatementViewMode>('summary')
 const basis = ref<IncomeStatementBasis>('posting')
-const hideZeroRows = ref(true)
 const loading = ref(false)
 const result = ref<IncomeStatementResponse | null>(null)
 
-const modeOptions = [
+const isBossView = computed(() => viewStore.isBoss)
+
+const bossModeOptions = [
+  { label: '月度', value: 'summary' },
+  { label: '季度', value: 'quarterly' },
+]
+
+const accountingModeOptions = [
   { label: '总表', value: 'summary' },
   { label: '季报', value: 'quarterly' },
 ]
 
-// 法定口径与账簿、申报表一致；管理口径按业务发生日期归集，只在有跨期补记时才不同
 const basisOptions: { label: string; value: IncomeStatementBasis }[] = [
   { label: '法定口径', value: 'posting' },
   { label: '按业务日期', value: 'business' },
@@ -52,6 +58,10 @@ const backfillImpact = computed(() => result.value?.backfillImpact || null)
 function toggleBasis() {
   basis.value = basis.value === 'posting' ? 'business' : 'posting'
   load()
+}
+
+function switchToAccountingView() {
+  viewStore.setMode('accounting')
 }
 
 const monthOptions = computed(() => {
@@ -71,29 +81,144 @@ const displayPeriod = computed(() => {
   return `${year}年${Number(monthValue)}月`
 })
 
-const primaryColKey = computed(() => result.value?.columns[0]?.key || 'current')
-const primaryColLabel = computed(() => result.value?.columns[0]?.label || '本月数')
-
-const revenueVal = computed(() => {
-  const row = result.value?.rows.find(r => r.key === 'operating_revenue')
-  return row ? (row.values[primaryColKey.value] || 0) : 0
+const proPeriodText = computed(() => {
+  const [year, monthValue] = month.value.split('-').map(Number)
+  if (viewMode.value === 'quarterly') {
+    return `${year}年第${Math.floor((monthValue - 1) / 3) + 1}季度`
+  }
+  return `${year}年${monthValue}月`
 })
 
-const netProfitVal = computed(() => {
-  return result.value?.totals.netProfit?.[primaryColKey.value] ?? 0
-})
-
-const costExpenseVal = computed(() => {
-  return Math.max(0, revenueVal.value - netProfitVal.value)
-})
-
-const currentMargin = computed(() => {
-  if (revenueVal.value <= 0) return null
-  return ((netProfitVal.value / revenueVal.value) * 100).toFixed(1)
-})
-
-// §10 三项常驻字段：让用户看见系统知道自己不知道什么
 const vatSummary = computed(() => result.value?.vatSummary || null)
+
+// 兜底：若旧版后端或测试 mock 未返回 bossBreakdown，从 rows/totals 推导出基础汇总
+const bossBreakdown = computed<BossIncomeBreakdown | null>(() => {
+  if (!result.value) return null
+  if (result.value.bossBreakdown) return result.value.bossBreakdown
+
+  const primaryKey = viewMode.value === 'summary' ? 'current' : 'ytd'
+  const findVal = (key: string, col: string) => {
+    const row = result.value?.rows.find(r => r.key === key)
+    return row ? (row.values[col] || 0) : 0
+  }
+
+  const revenue = findVal('operating_revenue', primaryKey)
+  const otherIncome = findVal('investment_income', primaryKey) + findVal('nonoperating_income', primaryKey)
+  const directCost = findVal('operating_cost', primaryKey)
+  const grossProfit = revenue - directCost
+  const operatingExpense =
+    findVal('selling_expenses', primaryKey) +
+    findVal('admin_expenses', primaryKey) +
+    findVal('finance_expenses', primaryKey)
+  const taxExpense = findVal('tax_surcharges', primaryKey) + findVal('income_tax_expense', primaryKey)
+  const nonOperatingExpense = findVal('nonoperating_expense', primaryKey)
+  const expenseAndTax = operatingExpense + taxExpense + nonOperatingExpense
+  const netProfit = result.value.totals.netProfit?.[primaryKey] ?? (revenue + otherIncome - directCost - expenseAndTax)
+
+  const ytdRevenue = findVal('operating_revenue', 'ytd')
+  const ytdOtherIncome = findVal('investment_income', 'ytd') + findVal('nonoperating_income', 'ytd')
+  const ytdDirectCost = findVal('operating_cost', 'ytd')
+  const ytdGrossProfit = ytdRevenue - ytdDirectCost
+  const ytdOperatingExpense =
+    findVal('selling_expenses', 'ytd') +
+    findVal('admin_expenses', 'ytd') +
+    findVal('finance_expenses', 'ytd')
+  const ytdTaxExpense = findVal('tax_surcharges', 'ytd') + findVal('income_tax_expense', 'ytd')
+  const ytdExpenseAndTax = ytdOperatingExpense + ytdTaxExpense + findVal('nonoperating_expense', 'ytd')
+  const ytdNetProfit = result.value.totals.netProfit?.ytd ?? 0
+
+  return {
+    compareMonth: '',
+    summary: {
+      revenue,
+      otherIncome,
+      totalIncome: revenue + otherIncome,
+      directCost,
+      grossProfit,
+      grossMarginPercent: revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(1)) : null,
+      operatingExpense,
+      taxExpense,
+      nonOperatingExpense,
+      expenseAndTax,
+      totalExpense: directCost + expenseAndTax,
+      netProfit,
+      netMarginPercent: revenue > 0 ? Number(((netProfit / revenue) * 100).toFixed(1)) : null,
+      hasDirectCost: directCost !== 0 || ytdDirectCost !== 0,
+      prevRevenue: 0,
+      prevDirectCost: 0,
+      prevGrossProfit: 0,
+      prevExpenseAndTax: 0,
+      prevTotalExpense: 0,
+      prevNetProfit: 0,
+      revenueChangePercent: null,
+      expenseChangePercent: null,
+      netProfitChangePercent: null,
+      ytdRevenue,
+      ytdOtherIncome,
+      ytdDirectCost,
+      ytdGrossProfit,
+      ytdOperatingExpense,
+      ytdTaxExpense,
+      ytdExpenseAndTax,
+      ytdTotalExpense: ytdDirectCost + ytdExpenseAndTax,
+      ytdNetProfit,
+    },
+    groups: {
+      income: [],
+      directCost: [],
+      operatingExpense: [],
+      taxAndOther: [],
+    },
+  }
+})
+
+const bossSummary = computed(() => bossBreakdown.value?.summary || null)
+const bossGroups = computed(() => bossBreakdown.value?.groups || null)
+
+const compareMonthLabel = computed(() => {
+  const cm = bossBreakdown.value?.compareMonth
+  if (!cm || !cm.includes('-')) return '上月'
+  const [, m] = cm.split('-')
+  return `${Number(m)}月`
+})
+
+const hasAnyBossItems = computed(() => {
+  if (!bossGroups.value) return false
+  return (
+    bossGroups.value.income.length > 0 ||
+    bossGroups.value.directCost.length > 0 ||
+    bossGroups.value.operatingExpense.length > 0 ||
+    bossGroups.value.taxAndOther.length > 0
+  )
+})
+
+function formatSignedMoney(value: number) {
+  if (value > 0) return `+${formatMoney(value)}`
+  return formatMoney(value)
+}
+
+function formatChangePill(pct: number | null | undefined) {
+  if (pct === null || pct === undefined || Number.isNaN(pct)) return null
+  const rounded = Number(pct).toFixed(1)
+  if (pct > 0) return `+${rounded}%`
+  return `${rounded}%`
+}
+
+function changePillClass(pct: number | null | undefined, inverse = false) {
+  if (pct === null || pct === undefined || pct === 0) return 'neutral'
+  const isPositive = inverse ? pct < 0 : pct > 0
+  return isPositive ? 'up' : 'down'
+}
+
+function formatPercent(val: number | null | undefined) {
+  if (val === null || val === undefined || Number.isNaN(val)) return null
+  return `${Number(val).toFixed(1)}%`
+}
+
+function barWidth(sharePercent: number) {
+  const clamped = Math.max(0, Math.min(100, Number(sharePercent || 0)))
+  return `${clamped}%`
+}
 
 function rowLabel(row: IncomeStatementRow) {
   return row.label.trim()
@@ -135,49 +260,22 @@ function drillDown(row: IncomeStatementRow) {
   })
 }
 
-function amountClass(value: number, row?: IncomeStatementRow) {
-  if (value < 0) return 'expense'
-  if (row?.isSubtotal || row?.key === 'operating_revenue') return 'income'
-  return ''
+function drillDownBossItem(item: BossIncomeBreakdownItem) {
+  if (!item.accountCode) return
+  router.push({
+    path: '/reports/sub-ledger',
+    query: {
+      account_code: item.accountCode,
+      account_name: item.accountName || item.name,
+      month: month.value,
+      from: 'income-statement',
+    },
+  })
 }
 
-const visibleRows = computed(() => {
-  if (!result.value) return []
-  if (!hideZeroRows.value) return result.value.rows
-
-  // 必须保留的主干节点
-  const coreKeys = new Set([
-    'operating_revenue',
-    'operating_cost',
-    'tax_surcharges',
-    'selling_expenses',
-    'admin_expenses',
-    'finance_expenses',
-    'operating_profit',
-    'profit_total',
-    'income_tax_expense',
-    'net_profit',
-  ])
-
-  return result.value.rows.filter(row => {
-    if (coreKeys.has(row.key) || row.isSubtotal) return true
-    return result.value?.columns.some(col => Math.abs(row.values[col.key] || 0) > 0.005)
-  })
-})
-
-const hiddenRowsCount = computed(() => {
-  if (!result.value) return 0
-  return result.value.rows.length - visibleRows.value.length
-})
-
-// 会计视图表头的期间文字（总表=月份；季报=所在季度）
-const proPeriodText = computed(() => {
-  const [year, monthValue] = month.value.split('-').map(Number)
-  if (viewMode.value === 'quarterly') {
-    return `${year}年第${Math.floor((monthValue - 1) / 3) + 1}季度`
-  }
-  return `${year}年${monthValue}月`
-})
+function goArchiveChecklist() {
+  router.push({ path: '/reports/archive-checklist', query: { month: month.value } })
+}
 
 function handleMonthChange() {
   router.replace({ query: { ...route.query, month: month.value } })
@@ -211,250 +309,764 @@ onMounted(load)
 
 <template>
   <div class="report-container">
-    <ReportScopeNote
-      :scope="basis === 'business'
-        ? '管理口径：按业务发生日期归集，用于看清每月真实经营，不作为申报口径'
-        : '本表由系统按已过账复式分录自动编制，用于内部经营分析与报税准备'"
-    />
-    <div
-      v-if="backfillImpact && backfillImpact.count > 0"
-      class="backfill-impact-strip"
-      data-testid="backfill-impact-strip"
-    >
-      <i class="ri-information-line" />
-      <span class="backfill-impact-copy">
-        本期有 <strong>{{ backfillImpact.count }}</strong> 笔、金额
-        <strong>{{ formatMoney(backfillImpact.amount) }}</strong> 的凭证补记自
-        <template v-for="(p, i) in backfillImpact.periods" :key="p.originalPeriod">
-          {{ i ? '、' : '' }}{{ p.originalPeriod }}（{{ p.count }} 笔）
-        </template>
-        ，原始单据日期仍保留在原月份。
-      </span>
-      <NButton text type="primary" size="tiny" @click="toggleBasis">
-        {{ basis === 'posting' ? '按业务日期看看' : '回到法定口径' }}
-      </NButton>
-    </div>
-    <div v-if="vatSummary" class="vat-summary-strip" data-testid="vat-summary-strip">
-      <span class="vat-summary-item">
-        不含税收入 <strong>{{ formatMoney(vatSummary.netSales) }}</strong>
-      </span>
-      <span class="vat-summary-divider" />
-      <span class="vat-summary-item">
-        已计提增值税 <strong>{{ formatMoney(vatSummary.vatAccrued) }}</strong>
-      </span>
-      <span class="vat-summary-divider" />
-      <span class="vat-summary-item">
-        待纳税调整
-        <strong>{{ formatMoney(vatSummary.pendingCitAdjustment) }}</strong>
-        <span v-if="vatSummary.pendingCitItems > 0" class="vat-summary-count">
-          （{{ vatSummary.pendingCitItems }} 项，补票后可转回）
-        </span>
-      </span>
-    </div>
-    <div class="report-header">
-      <div class="report-header-left">
-        <NButton text class="report-back-btn" @click="handleBack">
-          <template #icon><i class="ri-arrow-left-line" /></template>
-          返回报表中心
-        </NButton>
-        <div class="report-title-section">
-          <h2>利润表</h2>
-          <p class="report-subtitle">反映企业在特定期间的经营成果与利润形成结构</p>
+    <!-- ==================== 老板视图：赚亏明细 ==================== -->
+    <template v-if="isBossView">
+      <div class="report-header boss-income-header">
+        <div class="report-header-left">
+          <NButton text class="report-back-btn" @click="handleBack">
+            <template #icon><i class="ri-arrow-left-line" /></template>
+            返回经营概览
+          </NButton>
+          <div class="report-title-section">
+            <h2 data-testid="boss-income-title">赚亏明细</h2>
+            <p class="report-subtitle boss-subtitle">看清每笔钱怎么赚进来、花去哪儿，最终落袋多少</p>
+          </div>
+        </div>
+        <div class="report-header-right income-header-actions">
+          <NRadioGroup
+            v-model:value="viewMode"
+            size="small"
+            data-testid="boss-viewmode-toggle"
+            @update:value="load"
+          >
+            <NRadioButton
+              v-for="opt in bossModeOptions"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </NRadioButton>
+          </NRadioGroup>
+          <NSelect
+            v-model:value="month"
+            :options="monthOptions"
+            size="small"
+            style="width: 136px;"
+            @update:value="handleMonthChange"
+          />
         </div>
       </div>
-      <div class="report-header-right income-header-actions">
-        <StatementViewToggle />
-        <NRadioGroup
-          v-model:value="basis"
-          size="small"
-          @update:value="load"
-        >
-          <NRadioButton
-            v-for="opt in basisOptions"
-            :key="opt.value"
-            :value="opt.value"
-          >
-            {{ opt.label }}
-          </NRadioButton>
-        </NRadioGroup>
-        <NRadioGroup
-          v-model:value="viewMode"
-          size="small"
-          @update:value="load"
-        >
-          <NRadioButton
-            v-for="opt in modeOptions"
-            :key="opt.value"
-            :value="opt.value"
-          >
-            {{ opt.label }}
-          </NRadioButton>
-        </NRadioGroup>
-        <NSelect
-          v-model:value="month"
-          :options="monthOptions"
-          size="small"
-          style="width: 140px;"
-          @update:value="handleMonthChange"
-        />
+
+      <!-- 仅当本期存在跨期补记或已切到按业务日期时，轻量展示口径切换条 -->
+      <div
+        v-if="(backfillImpact && backfillImpact.count > 0) || basis === 'business'"
+        class="backfill-impact-strip"
+        data-testid="backfill-impact-strip"
+      >
+        <i class="ri-information-line" />
+        <span class="backfill-impact-copy">
+          <template v-if="backfillImpact && backfillImpact.count > 0">
+            本期有 <strong>{{ backfillImpact.count }}</strong> 笔（{{ formatMoney(backfillImpact.amount) }}）补记自
+            <template v-for="(p, i) in backfillImpact.periods" :key="p.originalPeriod">
+              {{ i ? '、' : '' }}{{ p.originalPeriod }}
+            </template>
+            ，当前按{{ basis === 'business' ? '业务实际发生日期' : '记账期间' }}统计。
+          </template>
+          <template v-else>
+            当前正按业务实际发生日期查看，与记账期间口径可能存在跨月差异。
+          </template>
+        </span>
+        <NButton text type="primary" size="tiny" @click="toggleBasis">
+          {{ basis === 'posting' ? '按业务日期看看' : '切回记账期间' }}
+        </NButton>
       </div>
-    </div>
 
-    <NSpin :show="loading">
-      <template v-if="result">
-        <template v-if="mode === 'boss'">
-        <!-- 老板利润三步公式卡 -->
-        <NCard :bordered="false" class="report-card boss-formula-card mb-4">
-          <div class="formula-head">
-            <div class="formula-title">
-              <i class="ri-calculator-line" />
-              <span>经营盈利速览（{{ displayPeriod }} · {{ primaryColLabel }}）</span>
-            </div>
-            <span class="formula-tip">去会计黑话：直接看开票进账、日常开销与真正净赚</span>
-          </div>
-
-          <div class="formula-steps">
-            <div class="step-card income-step">
-              <div class="step-header">
-                <span class="step-badge income">
-                  <i class="ri-arrow-up-circle-line" />
-                  <span>营业收入</span>
-                </span>
-                <span class="step-alias">开票 / 收款</span>
+      <NSpin :show="loading">
+        <template v-if="result && bossSummary && bossGroups">
+          <!-- 1. 自适应盈利漏斗总览卡 -->
+          <NCard :bordered="false" class="report-card boss-funnel-card mb-4" data-testid="boss-funnel-card">
+            <div class="funnel-head">
+              <div class="funnel-title">
+                <i class="ri-funds-box-line" />
+                <span>盈利概览（{{ displayPeriod }} · {{ viewMode === 'summary' ? '本月' : '本年累计' }}）</span>
               </div>
+              <span class="funnel-meta">单位：元</span>
+            </div>
+
+            <!-- 4 步漏斗：存在直接成本时（收入 -> 毛利 -> 日常费用与税 -> 落袋净赚） -->
+            <div
+              v-if="bossSummary.hasDirectCost"
+              class="funnel-grid funnel-grid-4"
+              data-testid="funnel-4-stage"
+            >
+              <div class="funnel-card">
+                <div class="funnel-card-top">
+                  <span class="funnel-badge income">营业收入</span>
+                  <span
+                    v-if="viewMode === 'summary' && formatChangePill(bossSummary.revenueChangePercent)"
+                    class="mom-pill"
+                    :class="changePillClass(bossSummary.revenueChangePercent)"
+                  >
+                    较{{ compareMonthLabel }} {{ formatChangePill(bossSummary.revenueChangePercent) }}
+                  </span>
+                </div>
+                <div class="funnel-num" :class="bossSummary.revenue > 0 ? 'income' : ''">
+                  {{ formatMoney(bossSummary.revenue) }}
+                </div>
+                <div class="funnel-sub">
+                  本年累计 {{ formatMoney(bossSummary.ytdRevenue) }}
+                </div>
+              </div>
+
+              <div class="funnel-card">
+                <div class="funnel-card-top">
+                  <span class="funnel-badge neutral">毛利</span>
+                  <span v-if="formatPercent(bossSummary.grossMarginPercent)" class="margin-pill pos">
+                    毛利率 {{ formatPercent(bossSummary.grossMarginPercent) }}
+                  </span>
+                </div>
+                <div class="funnel-num">
+                  {{ formatMoney(bossSummary.grossProfit) }}
+                </div>
+                <div class="funnel-sub">
+                  扣直接成本 {{ formatMoney(bossSummary.directCost) }}
+                </div>
+              </div>
+
+              <div class="funnel-card">
+                <div class="funnel-card-top">
+                  <span class="funnel-badge expense">日常费用与税</span>
+                </div>
+                <div class="funnel-num" :class="bossSummary.expenseAndTax > 0 ? 'expense' : ''">
+                  {{ formatMoney(bossSummary.expenseAndTax) }}
+                </div>
+                <div class="funnel-sub">
+                  本年累计 {{ formatMoney(bossSummary.ytdExpenseAndTax) }}
+                </div>
+              </div>
+
               <div
-                class="step-num"
-                :class="revenueVal > 0 ? 'income' : ''"
+                class="funnel-card profit-card"
+                :class="{ 'is-loss': bossSummary.netProfit < 0 }"
               >
-                {{ formatMoney(revenueVal) }}
-              </div>
-              <div class="step-note">日常主营业务与销售总额</div>
-            </div>
-
-            <div class="step-operator">
-              <span class="operator-badge">
-                <i class="ri-subtract-line" />
-              </span>
-            </div>
-
-            <div class="step-card expense-step">
-              <div class="step-header">
-                <span class="step-badge expense">
-                  <i class="ri-arrow-down-circle-line" />
-                  <span>成本与费用</span>
-                </span>
-                <span class="step-alias">采购 / 薪税 / 开销</span>
-              </div>
-              <div
-                class="step-num"
-                :class="costExpenseVal > 0 ? 'expense' : ''"
-              >
-                {{ formatMoney(costExpenseVal) }}
-              </div>
-              <div class="step-note">采购成本、房租、人工与税金费</div>
-            </div>
-
-            <div class="step-operator">
-              <span class="operator-badge">
-                <i class="ri-equal-line" />
-              </span>
-            </div>
-
-            <div class="step-card profit-step" :class="{ 'is-loss': netProfitVal < 0 }">
-              <div class="step-header">
-                <span class="step-badge profit">
-                  <i class="ri-funds-line" />
-                  <span>落袋净利润</span>
-                </span>
-                <span
-                  v-if="currentMargin !== null"
-                  class="margin-pill"
-                  :class="Number(currentMargin) >= 0 ? 'pos' : 'neg'"
+                <div class="funnel-card-top">
+                  <span class="funnel-badge profit">
+                    {{ bossSummary.netProfit < 0 ? '本期净亏' : '落袋净赚' }}
+                  </span>
+                  <span
+                    v-if="formatPercent(bossSummary.netMarginPercent)"
+                    class="margin-pill"
+                    :class="bossSummary.netProfit >= 0 ? 'pos' : 'neg'"
+                  >
+                    净利率 {{ formatPercent(bossSummary.netMarginPercent) }}
+                  </span>
+                </div>
+                <div
+                  class="funnel-num"
+                  :class="bossSummary.netProfit > 0 ? 'income' : (bossSummary.netProfit < 0 ? 'expense' : '')"
                 >
-                  净利率 {{ currentMargin }}%
-                </span>
+                  {{ formatSignedMoney(bossSummary.netProfit) }}
+                </div>
+                <div class="funnel-sub">
+                  本年累计 {{ formatSignedMoney(bossSummary.ytdNetProfit) }}
+                </div>
               </div>
-              <div
-                class="step-num"
-                :class="netProfitVal > 0 ? 'income' : (netProfitVal < 0 ? 'expense' : '')"
-              >
-                {{ (netProfitVal > 0 ? '+' : '') + formatMoney(netProfitVal) }}
-              </div>
-              <div class="step-note">最终属于企业的纯利润</div>
             </div>
-          </div>
-        </NCard>
 
-        <!-- 法定申报明细表（含精简/全量切换） -->
-        <NCard :bordered="false" class="report-card">
-          <div class="income-table-meta">
-            <div class="meta-left">
-              <h3 class="report-section-title mb-0">
-                {{ viewMode === 'summary' ? '小企业会计准则利润表（总表）' : '小企业会计准则利润表（季报）' }}
-              </h3>
-              <div class="view-filter-bar">
-                <NButton
-                  size="tiny"
-                  :type="hideZeroRows ? 'primary' : 'default'"
-                  secondary
-                  @click="hideZeroRows = !hideZeroRows"
+            <!-- 3 步漏斗：无直接成本的轻资产/服务型公司（营业收入 - 日常开支与税 = 落袋净赚） -->
+            <div
+              v-else
+              class="funnel-steps-3"
+              data-testid="funnel-3-stage"
+            >
+              <div class="funnel-card">
+                <div class="funnel-card-top">
+                  <span class="funnel-badge income">营业收入</span>
+                  <span
+                    v-if="viewMode === 'summary' && formatChangePill(bossSummary.revenueChangePercent)"
+                    class="mom-pill"
+                    :class="changePillClass(bossSummary.revenueChangePercent)"
+                  >
+                    较{{ compareMonthLabel }} {{ formatChangePill(bossSummary.revenueChangePercent) }}
+                  </span>
+                </div>
+                <div class="funnel-num" :class="bossSummary.revenue > 0 ? 'income' : ''">
+                  {{ formatMoney(bossSummary.revenue) }}
+                </div>
+                <div class="funnel-sub">
+                  本年累计 {{ formatMoney(bossSummary.ytdRevenue) }}
+                </div>
+              </div>
+
+              <div class="step-operator">
+                <span class="operator-badge"><i class="ri-subtract-line" /></span>
+              </div>
+
+              <div class="funnel-card">
+                <div class="funnel-card-top">
+                  <span class="funnel-badge expense">日常开支与税</span>
+                  <span
+                    v-if="viewMode === 'summary' && formatChangePill(bossSummary.expenseChangePercent)"
+                    class="mom-pill"
+                    :class="changePillClass(bossSummary.expenseChangePercent, true)"
+                  >
+                    较{{ compareMonthLabel }} {{ formatChangePill(bossSummary.expenseChangePercent) }}
+                  </span>
+                </div>
+                <div class="funnel-num" :class="bossSummary.expenseAndTax > 0 ? 'expense' : ''">
+                  {{ formatMoney(bossSummary.expenseAndTax) }}
+                </div>
+                <div class="funnel-sub">
+                  本年累计 {{ formatMoney(bossSummary.ytdExpenseAndTax) }}
+                </div>
+              </div>
+
+              <div class="step-operator">
+                <span class="operator-badge"><i class="ri-equal-line" /></span>
+              </div>
+
+              <div
+                class="funnel-card profit-card"
+                :class="{ 'is-loss': bossSummary.netProfit < 0 }"
+              >
+                <div class="funnel-card-top">
+                  <span class="funnel-badge profit">
+                    {{ bossSummary.netProfit < 0 ? '本期净亏' : '落袋净赚' }}
+                  </span>
+                  <span
+                    v-if="formatPercent(bossSummary.netMarginPercent)"
+                    class="margin-pill"
+                    :class="bossSummary.netProfit >= 0 ? 'pos' : 'neg'"
+                  >
+                    净利率 {{ formatPercent(bossSummary.netMarginPercent) }}
+                  </span>
+                </div>
+                <div
+                  class="funnel-num"
+                  :class="bossSummary.netProfit > 0 ? 'income' : (bossSummary.netProfit < 0 ? 'expense' : '')"
                 >
-                  <template #icon>
-                    <i :class="hideZeroRows ? 'ri-filter-3-line' : 'ri-list-check-2'" />
+                  {{ formatSignedMoney(bossSummary.netProfit) }}
+                </div>
+                <div class="funnel-sub">
+                  本年累计 {{ formatSignedMoney(bossSummary.ytdNetProfit) }}
+                </div>
+              </div>
+            </div>
+          </NCard>
+
+          <!-- 2. 收支明细拆解（按业务分类，告别 32 行法定黑话表） -->
+          <NCard :bordered="false" class="report-card mb-4" data-testid="boss-breakdown-card">
+            <div class="breakdown-head">
+              <div>
+                <h3 class="report-section-title mb-0">收支明细拆解</h3>
+                <p class="breakdown-sub">
+                  按实际业务分类汇总，点击任意项目可下钻查看对应明细账
+                </p>
+              </div>
+              <span class="income-unit">单位：元</span>
+            </div>
+
+            <div v-if="!hasAnyBossItems" class="boss-empty-state" data-testid="boss-empty-breakdown">
+              <SoloEmpty
+                title="本期暂无已过账收支记录"
+                description="记账并过账后，这里会自动按收入来源与开销类别拆解展示。"
+                icon="ri-pie-chart-2-line"
+              />
+            </div>
+
+            <div v-else class="report-table-wrapper boss-table-wrapper">
+              <table class="report-table boss-breakdown-table">
+                <thead>
+                  <tr>
+                    <th class="boss-item-col">业务项目</th>
+                    <th class="boss-share-col">占比</th>
+                    <template v-if="viewMode === 'summary'">
+                      <th class="amount-head">本月金额</th>
+                      <th class="mom-head">较{{ compareMonthLabel }}</th>
+                      <th class="amount-head">本年累计</th>
+                    </template>
+                    <template v-else>
+                      <th
+                        v-for="column in result.columns"
+                        :key="column.key"
+                        class="amount-head"
+                      >
+                        {{ column.label }}
+                      </th>
+                    </template>
+                  </tr>
+                </thead>
+                <tbody>
+                  <!-- 分组一：钱从哪来 -->
+                  <tr class="boss-group-row">
+                    <td :colspan="viewMode === 'summary' ? 2 : 2">
+                      <span class="group-dot income" />
+                      <span class="group-title">一、钱从哪来（收入构成）</span>
+                    </td>
+                    <template v-if="viewMode === 'summary'">
+                      <td class="amount-cell group-total income">
+                        {{ formatMoney(bossSummary.totalIncome) }}
+                      </td>
+                      <td class="mom-cell">—</td>
+                      <td class="amount-cell group-total">
+                        {{ formatMoney(bossSummary.ytdRevenue + bossSummary.ytdOtherIncome) }}
+                      </td>
+                    </template>
+                    <template v-else>
+                      <td
+                        v-for="(column, idx) in result.columns"
+                        :key="column.key"
+                        class="amount-cell group-total"
+                      >
+                        {{ idx === 0 ? formatMoney(bossSummary.totalIncome) : '' }}
+                      </td>
+                    </template>
+                  </tr>
+                  <tr v-if="bossGroups.income.length === 0" class="boss-empty-row">
+                    <td :colspan="viewMode === 'summary' ? 5 : 2 + result.columns.length">
+                      本期暂无收入入账
+                    </td>
+                  </tr>
+                  <tr
+                    v-for="item in bossGroups.income"
+                    :key="item.key"
+                    :class="{ 'clickable-row': Boolean(item.accountCode) }"
+                    @click="item.accountCode ? drillDownBossItem(item) : undefined"
+                  >
+                    <td class="boss-item-cell">
+                      <span class="boss-item-name">{{ item.name }}</span>
+                      <span v-if="item.entryCount > 0" class="entry-count">{{ item.entryCount }} 笔</span>
+                      <span v-if="item.accountCode" class="drill-tag">明细 ↗</span>
+                    </td>
+                    <td class="boss-share-cell">
+                      <div class="share-bar-wrap">
+                        <div class="share-bar-track">
+                          <div class="share-bar-fill income" :style="{ width: barWidth(item.sharePercent) }" />
+                        </div>
+                        <span class="share-text">{{ Number(item.sharePercent).toFixed(0) }}%</span>
+                      </div>
+                    </td>
+                    <template v-if="viewMode === 'summary'">
+                      <td class="amount-cell income">{{ formatMoney(item.currentAmount) }}</td>
+                      <td class="mom-cell">
+                        <span
+                          v-if="formatChangePill(item.changePercent)"
+                          class="mom-pill"
+                          :class="changePillClass(item.changePercent)"
+                        >
+                          {{ formatChangePill(item.changePercent) }}
+                        </span>
+                        <span v-else class="mom-dash">—</span>
+                      </td>
+                      <td class="amount-cell">{{ formatMoney(item.ytdAmount) }}</td>
+                    </template>
+                    <template v-else>
+                      <td
+                        v-for="column in result.columns"
+                        :key="column.key"
+                        class="amount-cell"
+                      >
+                        {{ formatMoney(item.values[column.key] || 0) }}
+                      </td>
+                    </template>
+                  </tr>
+
+                  <!-- 分组二 A：直接成本（仅当有直接成本时展示） -->
+                  <template v-if="bossGroups.directCost.length > 0">
+                    <tr class="boss-group-row">
+                      <td colspan="2">
+                        <span class="group-dot cost" />
+                        <span class="group-title">二、直接业务成本</span>
+                      </td>
+                      <template v-if="viewMode === 'summary'">
+                        <td class="amount-cell group-total expense">
+                          {{ formatMoney(bossSummary.directCost) }}
+                        </td>
+                        <td class="mom-cell">—</td>
+                        <td class="amount-cell group-total">
+                          {{ formatMoney(bossSummary.ytdDirectCost) }}
+                        </td>
+                      </template>
+                      <template v-else>
+                        <td
+                          v-for="(column, idx) in result.columns"
+                          :key="column.key"
+                          class="amount-cell group-total"
+                        >
+                          {{ idx === 0 ? formatMoney(bossSummary.directCost) : '' }}
+                        </td>
+                      </template>
+                    </tr>
+                    <tr
+                      v-for="item in bossGroups.directCost"
+                      :key="item.key"
+                      :class="{ 'clickable-row': Boolean(item.accountCode) }"
+                      @click="item.accountCode ? drillDownBossItem(item) : undefined"
+                    >
+                      <td class="boss-item-cell">
+                        <span class="boss-item-name">{{ item.name }}</span>
+                        <span v-if="item.entryCount > 0" class="entry-count">{{ item.entryCount }} 笔</span>
+                        <span v-if="item.accountCode" class="drill-tag">明细 ↗</span>
+                      </td>
+                      <td class="boss-share-cell">
+                        <div class="share-bar-wrap">
+                          <div class="share-bar-track">
+                            <div class="share-bar-fill cost" :style="{ width: barWidth(item.sharePercent) }" />
+                          </div>
+                          <span class="share-text">{{ Number(item.sharePercent).toFixed(0) }}%</span>
+                        </div>
+                      </td>
+                      <template v-if="viewMode === 'summary'">
+                        <td class="amount-cell">{{ formatMoney(item.currentAmount) }}</td>
+                        <td class="mom-cell">
+                          <span
+                            v-if="formatChangePill(item.changePercent)"
+                            class="mom-pill"
+                            :class="changePillClass(item.changePercent, true)"
+                          >
+                            {{ formatChangePill(item.changePercent) }}
+                          </span>
+                          <span v-else class="mom-dash">—</span>
+                        </td>
+                        <td class="amount-cell">{{ formatMoney(item.ytdAmount) }}</td>
+                      </template>
+                      <template v-else>
+                        <td
+                          v-for="column in result.columns"
+                          :key="column.key"
+                          class="amount-cell"
+                        >
+                          {{ formatMoney(item.values[column.key] || 0) }}
+                        </td>
+                      </template>
+                    </tr>
                   </template>
-                  {{ hideZeroRows ? '精简视图（已隐藏零发生行）' : '税局全量 32 行视图' }}
-                </NButton>
-                <span v-if="hideZeroRows && hiddenRowsCount > 0" class="filter-tip">
-                  已隐藏 {{ hiddenRowsCount }} 项零发生额法定行（如消费税、排污费等）· 审计/申报时可一键切换全量
-                </span>
-              </div>
+
+                  <!-- 分组二 B：钱花哪儿了（日常经营费用） -->
+                  <tr class="boss-group-row">
+                    <td colspan="2">
+                      <span class="group-dot expense" />
+                      <span class="group-title">
+                        {{ bossGroups.directCost.length > 0 ? '三、钱花哪儿了（日常经营费用）' : '二、钱花哪儿了（日常经营费用）' }}
+                      </span>
+                    </td>
+                    <template v-if="viewMode === 'summary'">
+                      <td class="amount-cell group-total expense">
+                        {{ formatMoney(bossSummary.operatingExpense) }}
+                      </td>
+                      <td class="mom-cell">—</td>
+                      <td class="amount-cell group-total">
+                        {{ formatMoney(bossSummary.ytdOperatingExpense) }}
+                      </td>
+                    </template>
+                    <template v-else>
+                      <td
+                        v-for="(column, idx) in result.columns"
+                        :key="column.key"
+                        class="amount-cell group-total"
+                      >
+                        {{ idx === 0 ? formatMoney(bossSummary.operatingExpense) : '' }}
+                      </td>
+                    </template>
+                  </tr>
+                  <tr v-if="bossGroups.operatingExpense.length === 0" class="boss-empty-row">
+                    <td :colspan="viewMode === 'summary' ? 5 : 2 + result.columns.length">
+                      本期暂无日常费用支出
+                    </td>
+                  </tr>
+                  <tr
+                    v-for="item in bossGroups.operatingExpense"
+                    :key="item.key"
+                    :class="{ 'clickable-row': Boolean(item.accountCode) }"
+                    @click="item.accountCode ? drillDownBossItem(item) : undefined"
+                  >
+                    <td class="boss-item-cell">
+                      <span class="boss-item-name">{{ item.name }}</span>
+                      <span v-if="item.entryCount > 0" class="entry-count">{{ item.entryCount }} 笔</span>
+                      <span v-if="item.accountCode" class="drill-tag">明细 ↗</span>
+                    </td>
+                    <td class="boss-share-cell">
+                      <div class="share-bar-wrap">
+                        <div class="share-bar-track">
+                          <div class="share-bar-fill expense" :style="{ width: barWidth(item.sharePercent) }" />
+                        </div>
+                        <span class="share-text">{{ Number(item.sharePercent).toFixed(0) }}%</span>
+                      </div>
+                    </td>
+                    <template v-if="viewMode === 'summary'">
+                      <td class="amount-cell">{{ formatMoney(item.currentAmount) }}</td>
+                      <td class="mom-cell">
+                        <span
+                          v-if="formatChangePill(item.changePercent)"
+                          class="mom-pill"
+                          :class="changePillClass(item.changePercent, true)"
+                        >
+                          {{ formatChangePill(item.changePercent) }}
+                        </span>
+                        <span v-else class="mom-dash">—</span>
+                      </td>
+                      <td class="amount-cell">{{ formatMoney(item.ytdAmount) }}</td>
+                    </template>
+                    <template v-else>
+                      <td
+                        v-for="column in result.columns"
+                        :key="column.key"
+                        class="amount-cell"
+                      >
+                        {{ formatMoney(item.values[column.key] || 0) }}
+                      </td>
+                    </template>
+                  </tr>
+
+                  <!-- 分组三：税费与其他（仅当有发生额时展示） -->
+                  <template v-if="bossGroups.taxAndOther.length > 0">
+                    <tr class="boss-group-row">
+                      <td colspan="2">
+                        <span class="group-dot tax" />
+                        <span class="group-title">
+                          {{ bossGroups.directCost.length > 0 ? '四、税费与其他' : '三、税费与其他' }}
+                        </span>
+                      </td>
+                      <template v-if="viewMode === 'summary'">
+                        <td class="amount-cell group-total">
+                          {{ formatMoney(bossSummary.taxExpense + bossSummary.nonOperatingExpense) }}
+                        </td>
+                        <td class="mom-cell">—</td>
+                        <td class="amount-cell group-total">
+                          {{ formatMoney(bossSummary.ytdTaxExpense) }}
+                        </td>
+                      </template>
+                      <template v-else>
+                        <td
+                          v-for="(column, idx) in result.columns"
+                          :key="column.key"
+                          class="amount-cell group-total"
+                        >
+                          {{ idx === 0 ? formatMoney(bossSummary.taxExpense + bossSummary.nonOperatingExpense) : '' }}
+                        </td>
+                      </template>
+                    </tr>
+                    <tr
+                      v-for="item in bossGroups.taxAndOther"
+                      :key="item.key"
+                      :class="{ 'clickable-row': Boolean(item.accountCode) }"
+                      @click="item.accountCode ? drillDownBossItem(item) : undefined"
+                    >
+                      <td class="boss-item-cell">
+                        <span class="boss-item-name">{{ item.name }}</span>
+                        <span v-if="item.entryCount > 0" class="entry-count">{{ item.entryCount }} 笔</span>
+                        <span v-if="item.accountCode" class="drill-tag">明细 ↗</span>
+                      </td>
+                      <td class="boss-share-cell">
+                        <div class="share-bar-wrap">
+                          <div class="share-bar-track">
+                            <div class="share-bar-fill tax" :style="{ width: barWidth(item.sharePercent) }" />
+                          </div>
+                          <span class="share-text">{{ Number(item.sharePercent).toFixed(0) }}%</span>
+                        </div>
+                      </td>
+                      <template v-if="viewMode === 'summary'">
+                        <td class="amount-cell">{{ formatMoney(item.currentAmount) }}</td>
+                        <td class="mom-cell">
+                          <span
+                            v-if="formatChangePill(item.changePercent)"
+                            class="mom-pill"
+                            :class="changePillClass(item.changePercent, true)"
+                          >
+                            {{ formatChangePill(item.changePercent) }}
+                          </span>
+                          <span v-else class="mom-dash">—</span>
+                        </td>
+                        <td class="amount-cell">{{ formatMoney(item.ytdAmount) }}</td>
+                      </template>
+                      <template v-else>
+                        <td
+                          v-for="column in result.columns"
+                          :key="column.key"
+                          class="amount-cell"
+                        >
+                          {{ formatMoney(item.values[column.key] || 0) }}
+                        </td>
+                      </template>
+                    </tr>
+                  </template>
+
+                  <!-- 最终结余行 -->
+                  <tr class="boss-net-row" data-testid="boss-net-row">
+                    <td colspan="2">
+                      <strong>
+                        {{ viewMode === 'summary'
+                          ? (bossSummary.netProfit < 0 ? '本月净亏' : '本月落袋净赚')
+                          : (bossSummary.netProfit < 0 ? '本年累计净亏' : '本年累计净赚')
+                        }}
+                      </strong>
+                    </td>
+                    <template v-if="viewMode === 'summary'">
+                      <td
+                        class="amount-cell"
+                        :class="bossSummary.netProfit > 0 ? 'income' : (bossSummary.netProfit < 0 ? 'expense' : '')"
+                      >
+                        {{ formatSignedMoney(bossSummary.netProfit) }}
+                      </td>
+                      <td class="mom-cell">
+                        <span
+                          v-if="formatChangePill(bossSummary.netProfitChangePercent)"
+                          class="mom-pill"
+                          :class="changePillClass(bossSummary.netProfitChangePercent)"
+                        >
+                          {{ formatChangePill(bossSummary.netProfitChangePercent) }}
+                        </span>
+                        <span v-else class="mom-dash">—</span>
+                      </td>
+                      <td
+                        class="amount-cell"
+                        :class="bossSummary.ytdNetProfit > 0 ? 'income' : (bossSummary.ytdNetProfit < 0 ? 'expense' : '')"
+                      >
+                        {{ formatSignedMoney(bossSummary.ytdNetProfit) }}
+                      </td>
+                    </template>
+                    <template v-else>
+                      <td
+                        v-for="column in result.columns"
+                        :key="column.key"
+                        class="amount-cell"
+                        :class="(result.totals.netProfit?.[column.key] || 0) > 0 ? 'income' : ((result.totals.netProfit?.[column.key] || 0) < 0 ? 'expense' : '')"
+                      >
+                        {{ formatSignedMoney(result.totals.netProfit?.[column.key] || 0) }}
+                      </td>
+                    </template>
+                  </tr>
+                </tbody>
+              </table>
             </div>
-            <span class="income-unit">单位：元</span>
+          </NCard>
+
+          <!-- 3. 底部轻量税务提醒（仅当存在待纳税调整时显示） -->
+          <div
+            v-if="vatSummary && vatSummary.pendingCitAdjustment > 0"
+            class="boss-tax-reminder mb-4"
+            data-testid="boss-tax-reminder"
+          >
+            <div class="tax-reminder-left">
+              <i class="ri-alarm-warning-line" />
+              <span>
+                税务提醒：本年有 <strong>{{ vatSummary.pendingCitItems }}</strong> 项待纳税调整（共
+                <strong>{{ formatMoney(vatSummary.pendingCitAdjustment) }}</strong>），补齐合规发票后可减少企业所得税。
+              </span>
+            </div>
+            <NButton text type="primary" size="small" @click="goArchiveChecklist">
+              去单据合规检查 →
+            </NButton>
           </div>
 
-          <div class="report-table-wrapper income-table-wrapper">
-            <table class="report-table income-table">
-              <thead>
-                <tr>
-                  <th class="item-col">项目</th>
-                  <th
-                    v-for="column in result.columns"
-                    :key="column.key"
-                    class="amount-head"
-                  >
-                    {{ column.label }}
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr
-                  v-for="row in visibleRows"
-                  :key="row.key"
-                  :class="{ 'subtotal-row': row.isSubtotal, 'clickable-row': Boolean(getDrillDownAccount(row)) }"
-                  @click="getDrillDownAccount(row) ? drillDown(row) : undefined"
-                >
-                  <td class="item-cell" :style="{ paddingLeft: rowPadding(row) }">
-                    <span :class="{ 'account-link': Boolean(getDrillDownAccount(row)) }">{{ rowLabel(row) }}</span>
-                    <span v-if="getDrillDownAccount(row)" class="drill-tag">明细账 ↗</span>
-                  </td>
-                  <td
-                    v-for="column in result.columns"
-                    :key="column.key"
-                    class="amount-cell"
-                    :class="amountClass(row.values[column.key] || 0, row)"
-                  >
-                    {{ formatMoney(row.values[column.key] || 0) }}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <!-- 4. 底部口径脚注 & 切至会计版法定利润表 -->
+          <div class="boss-footer-bar" data-testid="boss-footer-bar">
+            <span class="boss-footer-note">
+              按已过账凭证统计，收入为不含税口径；仅供内部经营参考，正式报税请以法定利润表为准。
+            </span>
+            <NButton
+              secondary
+              type="primary"
+              size="small"
+              data-testid="switch-to-accounting-btn"
+              @click="switchToAccountingView"
+            >
+              查看会计版法定利润表
+            </NButton>
           </div>
-        </NCard>
         </template>
+        <SoloEmpty
+          v-else-if="!loading"
+          title="本期没有收入和费用"
+          description="记几笔账并过账后，这里会自动生成赚亏明细。"
+          icon="ri-file-chart-line"
+        />
+      </NSpin>
+    </template>
 
-        <!-- 会计视图：小企业会计准则利润表全量行次 -->
-        <template v-else>
-          <NCard :bordered="false" class="report-card">
+    <!-- ==================== 会计视图：小企业会计准则法定利润表 ==================== -->
+    <template v-else>
+      <ReportScopeNote
+        :scope="basis === 'business'
+          ? '管理口径：按业务发生日期归集，用于看清每月真实经营，不作为申报口径'
+          : '本表由系统按已过账复式分录自动编制，用于内部经营分析与报税准备'"
+      />
+      <div
+        v-if="backfillImpact && backfillImpact.count > 0"
+        class="backfill-impact-strip"
+        data-testid="backfill-impact-strip"
+      >
+        <i class="ri-information-line" />
+        <span class="backfill-impact-copy">
+          本期有 <strong>{{ backfillImpact.count }}</strong> 笔、金额
+          <strong>{{ formatMoney(backfillImpact.amount) }}</strong> 的凭证补记自
+          <template v-for="(p, i) in backfillImpact.periods" :key="p.originalPeriod">
+            {{ i ? '、' : '' }}{{ p.originalPeriod }}（{{ p.count }} 笔）
+          </template>
+          ，原始单据日期仍保留在原月份。
+        </span>
+        <NButton text type="primary" size="tiny" @click="toggleBasis">
+          {{ basis === 'posting' ? '按业务日期看看' : '回到法定口径' }}
+        </NButton>
+      </div>
+      <div v-if="vatSummary" class="vat-summary-strip" data-testid="vat-summary-strip">
+        <span class="vat-summary-item">
+          不含税收入 <strong>{{ formatMoney(vatSummary.netSales) }}</strong>
+        </span>
+        <span class="vat-summary-divider" />
+        <span class="vat-summary-item">
+          已计提增值税 <strong>{{ formatMoney(vatSummary.vatAccrued) }}</strong>
+        </span>
+        <span class="vat-summary-divider" />
+        <span class="vat-summary-item">
+          待纳税调整
+          <strong>{{ formatMoney(vatSummary.pendingCitAdjustment) }}</strong>
+          <span v-if="vatSummary.pendingCitItems > 0" class="vat-summary-count">
+            （{{ vatSummary.pendingCitItems }} 项，补票后可转回）
+          </span>
+        </span>
+      </div>
+      <div class="report-header">
+        <div class="report-header-left">
+          <NButton text class="report-back-btn" @click="handleBack">
+            <template #icon><i class="ri-arrow-left-line" /></template>
+            返回报表中心
+          </NButton>
+          <div class="report-title-section">
+            <h2 data-testid="accounting-income-title">利润表</h2>
+            <p class="report-subtitle">反映企业在特定期间的经营成果与利润形成结构</p>
+          </div>
+        </div>
+        <div class="report-header-right income-header-actions">
+          <NRadioGroup
+            v-model:value="basis"
+            size="small"
+            @update:value="load"
+          >
+            <NRadioButton
+              v-for="opt in basisOptions"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </NRadioButton>
+          </NRadioGroup>
+          <NRadioGroup
+            v-model:value="viewMode"
+            size="small"
+            @update:value="load"
+          >
+            <NRadioButton
+              v-for="opt in accountingModeOptions"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </NRadioButton>
+          </NRadioGroup>
+          <NSelect
+            v-model:value="month"
+            :options="monthOptions"
+            size="small"
+            style="width: 140px;"
+            @update:value="handleMonthChange"
+          />
+        </div>
+      </div>
+
+      <NSpin :show="loading">
+        <template v-if="result">
+          <NCard :bordered="false" class="report-card" data-testid="accounting-income-table">
             <ProStatementHeader title="利润表" :period-text="proPeriodText" />
             <div class="report-table-wrapper income-table-wrapper">
               <table class="report-table income-table pro-income-table">
@@ -497,15 +1109,14 @@ onMounted(load)
             <p class="pro-compiler-note">编制基础：小企业会计准则；金额单位：元。</p>
           </NCard>
         </template>
-            </template>
-      <SoloEmpty
-        v-else-if="!loading"
-        title="本期没有收入和费用"
-        description="利润表暂时是空的。记几笔账再回来看。"
-        icon="ri-file-chart-line"
-      />
-
-    </NSpin>
+        <SoloEmpty
+          v-else-if="!loading"
+          title="本期没有收入和费用"
+          description="利润表暂时是空的。记几笔账再回来看。"
+          icon="ri-file-chart-line"
+        />
+      </NSpin>
+    </template>
   </div>
 </template>
 
@@ -513,25 +1124,21 @@ onMounted(load)
 .mb-0 { margin-bottom: 0 !important; }
 .mb-4 { margin-bottom: 16px; }
 
-.vat-summary-strip {
+/* ── 公共头部与提示条 ── */
+.income-header-actions {
   display: flex;
   align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
-  gap: 10px;
-  padding: 8px 12px;
-  margin-bottom: 12px;
-  border: 1px dashed rgba(128, 128, 128, 0.35);
-  border-radius: 8px;
-  font-size: 12px;
+  justify-content: flex-end;
 }
 
-.vat-summary-strip strong {
-  font-weight: 600;
-  margin-left: 2px;
+.boss-income-header {
+  align-items: flex-end;
 }
 
-.vat-summary-count {
-  opacity: 0.7;
+.boss-subtitle {
+  white-space: nowrap;
 }
 
 .backfill-impact-strip {
@@ -558,22 +1165,35 @@ onMounted(load)
   flex: 1 1 260px;
 }
 
+.vat-summary-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px dashed rgba(128, 128, 128, 0.35);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.vat-summary-strip strong {
+  font-weight: 600;
+  margin-left: 2px;
+}
+
+.vat-summary-count {
+  opacity: 0.7;
+}
+
 .vat-summary-divider {
   width: 1px;
   height: 14px;
   background: rgba(128, 128, 128, 0.35);
 }
 
-.income-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
-/* 老板利润三步公式卡 */
-.boss-formula-card {
+/* ── 老板视图：自适应盈利漏斗总览卡 ── */
+.boss-funnel-card {
   padding: 18px 22px;
   background: var(--solo-bg-card, #ffffff);
   border: 1px solid var(--solo-border-light, #edf0f4);
@@ -581,18 +1201,17 @@ onMounted(load)
   box-shadow: 0 1px 3px rgba(24, 34, 48, 0.03);
 }
 
-.formula-head {
+.funnel-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
   border-bottom: 1px solid var(--solo-border-light, #edf0f4);
   padding-bottom: 10px;
-  flex-wrap: wrap;
 }
 
-.formula-title {
+.funnel-title {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -601,25 +1220,33 @@ onMounted(load)
   color: var(--solo-text-primary, #182230);
 }
 
-.formula-title i {
+.funnel-title i {
   color: var(--solo-primary, #1747b0);
   font-size: 16px;
 }
 
-.formula-tip {
+.funnel-meta {
   font-size: 12px;
   color: var(--solo-text-muted, #636e7c);
+  white-space: nowrap;
 }
 
-.formula-steps {
+.funnel-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.funnel-steps-3 {
   display: flex;
   align-items: stretch;
   justify-content: space-between;
   gap: 14px;
 }
 
-.step-card {
+.funnel-card {
   flex: 1;
+  min-width: 0;
   padding: 14px 16px;
   background: #ffffff;
   border: 1px solid var(--solo-border, #dde3ea);
@@ -627,72 +1254,71 @@ onMounted(load)
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
-  box-shadow: 0 1px 2px rgba(24, 34, 48, 0.02);
-  transition: all 0.2s ease;
+  gap: 8px;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-.step-card:hover {
+.funnel-card:hover {
   border-color: #c7d2fe;
   box-shadow: 0 4px 12px rgba(23, 71, 176, 0.05);
 }
 
-.step-header {
+.funnel-card.profit-card {
+  background: var(--solo-bg-blue-soft, #edf3ff);
+  border-color: rgba(23, 71, 176, 0.25);
+}
+
+.funnel-card.profit-card.is-loss {
+  background: var(--solo-expense-bg, #fbeeee);
+  border-color: rgba(189, 61, 61, 0.35);
+}
+
+.funnel-card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
-.step-badge {
+.funnel-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   font-size: 12px;
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 6px;
   line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.step-badge.income {
+.funnel-badge.income {
   background: var(--solo-income-bg, #eaf7f1);
   color: var(--solo-income, #0f7354);
 }
 
-.step-badge.expense {
+.funnel-badge.expense {
   background: var(--solo-expense-bg, #fbeeee);
   color: var(--solo-expense, #bd3d3d);
 }
 
-.step-badge.profit {
-  background: var(--solo-bg-blue-soft, #edf3ff);
+.funnel-badge.neutral {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.funnel-badge.profit {
+  background: rgba(23, 71, 176, 0.12);
   color: var(--solo-primary, #1747b0);
 }
 
-.step-alias {
-  font-size: 11px;
-  color: var(--solo-text-muted, #636e7c);
+.profit-card.is-loss .funnel-badge.profit {
+  background: rgba(189, 61, 61, 0.14);
+  color: var(--solo-expense, #bd3d3d);
 }
 
-/* 步骤 3（净利润）：作为计算目标卡片轻度高亮 */
-.step-card.profit-step {
-  background: var(--solo-bg-blue-soft, #edf3ff);
-  border: 1px solid var(--solo-border, #dde3ea);
-}
-
-.step-card.profit-step:hover {
-  border-color: var(--solo-primary, #1747b0);
-  box-shadow: 0 4px 12px rgba(23, 71, 176, 0.06);
-}
-
-.step-card.profit-step.is-loss {
-  background: var(--solo-expense-bg, #fbeeee);
-  border-color: var(--solo-expense, #bd3d3d);
-}
-
-.step-num {
+.funnel-num {
   font-size: 24px;
   font-weight: 700;
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -700,26 +1326,17 @@ onMounted(load)
   line-height: 1.25;
   letter-spacing: -0.5px;
   color: var(--solo-text-primary, #182230);
-  margin: 2px 0;
 }
 
-.step-num.income {
-  color: var(--solo-income, #0f7354);
-}
-
-.step-num.expense {
-  color: var(--solo-expense, #bd3d3d);
-}
-
-.step-note {
-  font-size: 11px;
+.funnel-sub {
+  font-size: 12px;
   color: var(--solo-text-muted, #636e7c);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* 算式连接符：精致居中圆环徽章 */
 .step-operator {
   display: flex;
   align-items: center;
@@ -733,7 +1350,6 @@ onMounted(load)
   border-radius: 999px;
   background: #ffffff;
   border: 1px solid var(--solo-border, #dde3ea);
-  box-shadow: 0 1px 3px rgba(24, 34, 48, 0.04);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -741,52 +1357,229 @@ onMounted(load)
   font-size: 13px;
 }
 
-.margin-pill {
+.margin-pill,
+.mom-pill {
   font-size: 11px;
   font-weight: 600;
-  padding: 2px 8px;
+  padding: 2px 7px;
   border-radius: 999px;
   line-height: 1.3;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
-.margin-pill.pos {
-  background: var(--solo-income-bg, #EAF7F1);
+.margin-pill.pos,
+.mom-pill.up {
+  background: var(--solo-income-bg, #eaf7f1);
   color: var(--solo-income, #0f7354);
 }
 
-.margin-pill.neg {
-  background: var(--solo-expense-bg, #FBEEEE);
+.margin-pill.neg,
+.mom-pill.down {
+  background: var(--solo-expense-bg, #fbeeee);
   color: var(--solo-expense, #bd3d3d);
 }
 
-/* 表格元数据与精简视图条 */
-.income-table-meta {
+.mom-pill.neutral {
+  background: #f1f5f9;
+  color: var(--solo-text-muted, #636e7c);
+}
+
+.mom-dash {
+  color: var(--solo-text-muted, #94a3b8);
+  font-size: 12px;
+}
+
+/* ── 老板视图：收支明细拆解表 ── */
+.breakdown-head {
   display: flex;
   justify-content: space-between;
   align-items: flex-end;
-  gap: 16px;
-  margin-bottom: 12px;
-  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
 }
 
-.meta-left {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.view-filter-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.filter-tip {
+.breakdown-sub {
+  margin: 4px 0 0;
   font-size: 12px;
   color: var(--solo-text-muted, #636e7c);
 }
 
+.boss-empty-state {
+  padding: 12px 0;
+}
+
+.boss-table-wrapper {
+  overflow-x: auto;
+}
+
+.boss-breakdown-table {
+  min-width: 640px;
+}
+
+.boss-item-col {
+  min-width: 210px;
+}
+
+.boss-share-col {
+  width: 140px;
+}
+
+.mom-head,
+.mom-cell {
+  text-align: right;
+  width: 110px;
+  white-space: nowrap;
+}
+
+.boss-group-row td {
+  background: #f8fafc;
+  font-weight: 600;
+  color: var(--solo-text-primary, #182230);
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.group-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-right: 8px;
+  vertical-align: middle;
+}
+
+.group-dot.income { background: var(--solo-income, #0f7354); }
+.group-dot.cost { background: #d97706; }
+.group-dot.expense { background: var(--solo-expense, #bd3d3d); }
+.group-dot.tax { background: #64748b; }
+
+.group-title {
+  font-size: 13px;
+  vertical-align: middle;
+}
+
+.group-total {
+  font-weight: 700;
+}
+
+.boss-empty-row td {
+  color: var(--solo-text-muted, #94a3b8);
+  font-size: 12px;
+  padding-left: 24px;
+}
+
+.boss-item-cell {
+  padding-left: 24px !important;
+  color: var(--solo-text-primary, #182230);
+  white-space: nowrap;
+}
+
+.boss-item-name {
+  font-weight: 500;
+}
+
+.entry-count {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--solo-text-muted, #94a3b8);
+}
+
+.boss-share-cell {
+  vertical-align: middle;
+}
+
+.share-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.share-bar-track {
+  flex: 1;
+  height: 6px;
+  background: #eef2f6;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.share-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.share-bar-fill.income { background: var(--solo-income, #0f7354); }
+.share-bar-fill.cost { background: #d97706; }
+.share-bar-fill.expense { background: #e05252; }
+.share-bar-fill.tax { background: #64748b; }
+
+.share-text {
+  width: 34px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--solo-text-muted, #636e7c);
+  font-variant-numeric: tabular-nums;
+}
+
+.boss-net-row td {
+  background: var(--solo-bg-blue-soft, #edf3ff);
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--solo-text-primary, #182230);
+  border-top: 2px solid rgba(23, 71, 176, 0.18);
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+/* ── 底部税务提醒与脚注 ── */
+.boss-tax-reminder {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  background: var(--solo-warning-bg, #fff5e8);
+  border: 1px solid rgba(160, 92, 16, 0.22);
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--solo-text-secondary, #586474);
+}
+
+.tax-reminder-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tax-reminder-left i {
+  color: var(--solo-warning, #a05c10);
+  font-size: 16px;
+}
+
+.tax-reminder-left strong {
+  color: var(--solo-warning, #a05c10);
+}
+
+.boss-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  background: #f8fafc;
+  border: 1px solid var(--solo-border-light, #edf0f4);
+  border-radius: 10px;
+}
+
+.boss-footer-note {
+  font-size: 12px;
+  color: var(--solo-text-muted, #636e7c);
+}
+
+/* ── 通用表格与会计视图样式 ── */
 .income-unit {
   font-size: 12px;
   color: var(--solo-text-muted, #636e7c);
@@ -807,7 +1600,7 @@ onMounted(load)
 
 .amount-head {
   text-align: right;
-  min-width: 128px;
+  min-width: 120px;
 }
 
 .item-cell {
@@ -830,7 +1623,7 @@ onMounted(load)
 }
 
 .clickable-row:hover {
-  background: rgba(22, 93, 255, 0.05);
+  background: rgba(23, 71, 176, 0.045);
 }
 
 .account-link {
@@ -849,17 +1642,6 @@ onMounted(load)
   opacity: 1;
 }
 
-@media (max-width: 860px) {
-  .formula-steps {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .step-operator {
-    text-align: center;
-  }
-}
-
-/* ── 会计视图 ── */
 .rowno-col,
 .rowno-cell {
   width: 48px;
@@ -879,14 +1661,32 @@ onMounted(load)
   line-height: 1.6;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 1024px) {
+  .funnel-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 860px) {
+  .funnel-steps-3 {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .step-operator {
+    text-align: center;
+  }
+  .boss-subtitle {
+    white-space: normal;
+  }
+}
+
+@media (max-width: 640px) {
+  .funnel-grid-4 {
+    grid-template-columns: 1fr;
+  }
   .income-header-actions {
     justify-content: flex-start;
     width: 100%;
-  }
-  .income-table-meta {
-    flex-direction: column;
-    align-items: flex-start;
   }
 }
 </style>

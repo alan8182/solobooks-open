@@ -273,6 +273,27 @@ def _todo(entry: Dict[str, Any], rule_id: str, type_: str, level: str, title: st
     }
 
 
+def _income_invoice_counterparty(entry: Dict[str, Any]) -> str:
+    for key in ("partnerName", "counterparty", "buyerName", "buyer_name"):
+        value = str(entry.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _income_invoice_display_title(entry: Dict[str, Any]) -> str:
+    """开票确认标题优先展示交易对方；平台账单缺客户时退回平台收款摘要，避免显示商户自身名。"""
+    counterparty = _income_invoice_counterparty(entry)
+    if counterparty:
+        return counterparty
+    source = str(entry.get("source") or "").strip()
+    if entry.get("platform") or source.endswith("_bill"):
+        remark = str(entry.get("remark") or "").strip()
+        merchant = str(entry.get("merchant") or "").strip()
+        return remark or (f"{merchant}收款" if merchant else "平台收款")
+    return str(entry.get("title") or entry.get("merchant") or "收入").strip() or "收入"
+
+
 def _derive_entry_todos(
     entries: List[Dict[str, Any]],
     matched_entry_ids: Set[str] = None,
@@ -327,8 +348,27 @@ def _derive_entry_todos(
 
         # 1. 待补票据 / 2. 待报销发票 / 3. 待开票 的候选池已在上方用共享谓词统一派生。
         if entry_id in income_candidate_ids:
+            income_title = _income_invoice_display_title(entry)
+            counterparty = _income_invoice_counterparty(entry)
+            income_meta: Dict[str, Any] = {}
+            occur_date = str(entry.get("occurDate") or entry.get("date") or "")[:10]
+            if occur_date:
+                income_meta["occurDate"] = occur_date
+            if counterparty:
+                income_meta["counterparty"] = counterparty
+            if entry.get("platform") or source.endswith("_bill"):
+                order_no = str(
+                    entry.get("platform_order_no") or entry.get("platform_merchant_order_no") or ""
+                ).strip()
+                if order_no:
+                    income_meta["platformOrderTail"] = order_no[-6:]
+            else:
+                summary = str(entry.get("title") or "").strip()
+                if summary and summary != income_title:
+                    income_meta["businessSummary"] = summary
             t = _todo(entry, "income_invoice", "tax", "medium",
-                      f"{title} - 开票状态确认", "收入流水需要确认是否已开票，便于后续申报。")
+                      f"{income_title} - 开票状态确认", "收入流水需要确认是否已开票，便于后续申报。",
+                      meta=income_meta)
             t["meta"]["aiSuggestion"] = _default_ai_suggestion(t, entry)
             todos.append(t)
 

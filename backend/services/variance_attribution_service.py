@@ -25,6 +25,20 @@ REVENUE_PREFIXES = ("5001", "5051", "5301", "5111")
 EXPENSE_PREFIXES = ("5401", "5402", "5403", "5601", "5602", "5603", "5711", "5801")
 
 
+def _is_closing_or_opening(entry: JournalEntry) -> bool:
+    if entry.entry_type in ("closing", "opening"):
+        return True
+    meta = entry.metadata_json if isinstance(entry.metadata_json, dict) else {}
+    return bool(meta.get("isClosingTransfer"))
+
+
+def _fmt_cny(val: Decimal) -> str:
+    amt = money(val)
+    if amt < ZERO:
+        return f"-¥{abs(amt):,.2f}"
+    return f"¥{amt:,.2f}"
+
+
 def _month_bounds(month_str: str) -> Tuple[date, date]:
     """返回 YYYY-MM 的首日与末日。"""
     y = int(month_str[:4])
@@ -119,6 +133,9 @@ async def get_business_attribution(
             entry: JournalEntry = e_info["entry"]
             lines: list[JournalLine] = e_info["lines"]
             if not (m_start <= entry.occurred_on <= m_end):
+                continue
+            # 排除期末损益结转与期初建账凭证，避免已结账月份损益被结转抵消归零
+            if _is_closing_or_opening(entry):
                 continue
             entry_amt = sum((money(l.amount) for l in lines if l.direction == "debit"), ZERO)
             entries_list.append({"entry": entry, "lines": lines, "amount": entry_amt})
@@ -259,8 +276,8 @@ async def get_business_attribution(
 
     for entry, line in active_rows:
         amt = money(line.amount)
-        # 货币资金 1001/1002
-        if line.account_code.startswith(("1001", "1002")):
+        # 货币资金 1001 库存现金 / 1002 银行存款 / 1012 其他货币资金（与报表/现金预测同源）
+        if line.account_code.startswith(("1001", "1002", "1012")):
             eff = amt if line.direction == "debit" else -amt
             if entry.occurred_on < base_start:
                 cash_beg += eff
@@ -330,13 +347,13 @@ async def get_business_attribution(
 
     # 大白话总结
     discrepancy = net_cash_flow - base_profit
-    summary_parts = [f"【利现差额】本月账面净利润 ¥{money_text(base_profit)}，实际现金净变动 ¥{money_text(net_cash_flow)}。"]
+    summary_parts = [f"【利现差额】本月账面净利润 {_fmt_cny(base_profit)}，实际现金净变动 {_fmt_cny(net_cash_flow)}。"]
     if ar_change > ZERO and ar_change >= abs(base_profit) * Decimal("0.3"):
-        summary_parts.append(f"主要原因：有 ¥{money_text(ar_change)} 利润被客户应收账款占用（未回款）。")
+        summary_parts.append(f"主要原因：有 {_fmt_cny(ar_change)} 利润被客户应收账款占用（未回款）。")
     if capex > ZERO:
-        summary_parts.append(f"当期采购设备资产消耗现金 ¥{money_text(capex)}。")
+        summary_parts.append(f"当期采购设备资产消耗现金 {_fmt_cny(capex)}。")
     if ap_change > ZERO:
-        summary_parts.append(f"供应商欠款增加 ¥{money_text(ap_change)} 暂时缓解了现金压力。")
+        summary_parts.append(f"供应商欠款增加 {_fmt_cny(ap_change)} 暂时缓解了现金压力。")
     if len(summary_parts) == 1:
         summary_parts.append("账面利润与现金变动基本对齐，无显著资金占用。")
     plain_summary = " ".join(summary_parts)

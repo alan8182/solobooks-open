@@ -399,6 +399,9 @@ class WechatLoginRequest(BaseModel):
     privacy_version: Optional[str] = "v1.0"
     invite_token: Optional[str] = None
     inviteToken: Optional[str] = None
+    utm_source: Optional[str] = None
+    utm_medium: Optional[str] = None
+    utm_campaign: Optional[str] = None
 
 
 class WechatLoginResponse(BaseModel):
@@ -439,6 +442,9 @@ class PhoneLoginRequest(BaseModel):
     bizId: Optional[str] = None
     invite_token: Optional[str] = None
     inviteToken: Optional[str] = None
+    utm_source: Optional[str] = None
+    utm_medium: Optional[str] = None
+    utm_campaign: Optional[str] = None
 
 
 class PhoneBindRequest(BaseModel):
@@ -472,6 +478,9 @@ class WechatWebBindPhoneRequest(BaseModel):
     bizId: Optional[str] = None
     invite_token: Optional[str] = None
     inviteToken: Optional[str] = None
+    utm_source: Optional[str] = None
+    utm_medium: Optional[str] = None
+    utm_campaign: Optional[str] = None
 
 
 class WechatWebExchangeResponse(BaseModel):
@@ -588,6 +597,39 @@ class HealthPenaltyItem(BaseModel):
     severity: Literal["high", "medium", "low"]
     targetRoute: Optional[str] = None
     actionLabel: Optional[str] = None
+    # 双引擎融合扩展字段（全部可选，保持向后兼容）
+    code: Optional[str] = None
+    source: Optional[Literal["monthly", "balance"]] = None
+    amount: Optional[str] = None
+    estimatedExposure: Optional[str] = None
+    legalBasis: Optional[str] = None
+    bossTitle: Optional[str] = None
+    bossDescription: Optional[str] = None
+    accountingTitle: Optional[str] = None
+    accountingDescription: Optional[str] = None
+    targetRouteAccounting: Optional[str] = None
+
+
+class HealthPerspectiveView(BaseModel):
+    ruleId: Optional[str] = None
+    riskLevel: Optional[str] = None
+    creditLevel: Optional[str] = None
+    details: str
+    checkChain: Optional[str] = None
+
+
+class HealthPassedCheckItem(BaseModel):
+    code: str
+    name: str
+    dimension: str
+    observed: str
+    source: Literal["monthly", "balance"] = "balance"
+
+
+class HealthBalanceScanSummary(BaseModel):
+    scannedAccounts: int = 0
+    triggeredCount: int = 0
+    passedCount: int = 0
 
 
 class HealthScoreResponse(BaseModel):
@@ -606,6 +648,12 @@ class HealthScoreResponse(BaseModel):
     taxRiskLevel: Optional[str] = None
     riskItems: Optional[List[str]] = None
     aiDiagnosis: Optional[dict] = None
+    # 双引擎融合扩展字段
+    taxBureauView: Optional[HealthPerspectiveView] = None
+    bankFunderView: Optional[HealthPerspectiveView] = None
+    passedChecks: Optional[List[HealthPassedCheckItem]] = None
+    balanceScanSummary: Optional[HealthBalanceScanSummary] = None
+    engineVersion: Optional[str] = None
 
 
 class VatAssistRequest(StrictRequestModel):
@@ -737,6 +785,30 @@ class CitAdjustmentItem(BaseModel):
 class ArchiveChecklistRequest(StrictRequestModel):
     month: str
 
+class ArchiveEvidenceSlot(BaseModel):
+    key: str
+    label: str
+    required: bool = False
+    status: Literal["satisfied", "missing", "recommended"]
+    satisfiedBy: Optional[str] = None
+    hint: Optional[str] = None
+    uploadKind: Literal["invoice_xml", "bank_receipt", "voucher_attachment"] = "voucher_attachment"
+    suggestedDocType: Optional[str] = None
+
+
+class ArchivePeriodDocumentFile(BaseModel):
+    id: str
+    fileName: str
+
+
+class ArchivePeriodDocument(BaseModel):
+    key: str
+    label: str
+    status: Literal["archived", "missing"]
+    count: int = 0
+    files: List[ArchivePeriodDocumentFile] = []
+
+
 class ArchiveItem(BaseModel):
     id: Optional[str] = None
     voucherNo: Optional[str] = None
@@ -754,16 +826,32 @@ class ArchiveItem(BaseModel):
     attachmentCount: int = 0
     missingReason: Optional[str] = None
     note: Optional[str] = None
+    scenarioCode: Optional[str] = None
+    scenarioLabel: Optional[str] = None
+    policyBasis: Optional[str] = None
+    hasOriginalXml: bool = False
+    hasBankReceipt: bool = False
+    attachedDocTypes: List[str] = []
+    evidenceSlots: List[ArchiveEvidenceSlot] = []
+
 
 class ArchiveChecklistResponse(BaseModel):
     month: str
     items: List[ArchiveItem]
     compliantCount: int
     missingCount: int
+    questionableCount: int = 0
     totalCount: int
     compliantAmount: Decimal = Decimal("0")
     missingAmount: Decimal = Decimal("0")
+    questionableAmount: Decimal = Decimal("0")
     totalAmount: Decimal = Decimal("0")
+    missingXmlCount: int = 0
+    missingBankReceiptCount: int = 0
+    parkedInvoiceCount: int = 0
+    parkedBankReceiptCount: int = 0
+    periodDocuments: List[ArchivePeriodDocument] = []
+    policyMeta: Optional[dict] = None
 
 
 # ── 凭证（后台）──
@@ -919,6 +1007,8 @@ class IncomeStatementResponse(BaseModel):
     # 报表口径与本期补记影响：count/amount/periods（按原期间分组）
     basis: Literal["posting", "business"] = "posting"
     backfillImpact: Optional[dict] = None
+    # 老板视图「赚亏明细」结构化数据（盈利漏斗 + 按业务分类拆解 + 环比）
+    bossBreakdown: Optional[dict] = None
 
 # ── 固定资产（P1 WP-B 现代化：卡片-凭证外键 + 状态机 + 折旧计划）─────────
 
@@ -1846,6 +1936,7 @@ class DemoBookResponse(BaseModel):
     statements: int = 0
     durationMs: int = 0
     reused: bool = False
+    accessToken: Optional[str] = None
 
 
 class DemoBookDeleteResponse(BaseModel):

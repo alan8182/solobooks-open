@@ -33,6 +33,26 @@ export function createDemoCompany(): Promise<DemoBookResponse> {
   return apiClient.post('/api/setup/demo', {}, { timeout: 120_000 })
 }
 
+/** 原地重置演示账套为最新样本数据（不会产生空白「我的账套」）。 */
+export function resetDemoCompany(): Promise<DemoBookResponse> {
+  return apiClient.post('/api/setup/demo/reset', {}, { timeout: 120_000 })
+}
+
 export function deleteDemoCompany(companyId: string): Promise<DemoBookDeleteResponse> {
   return apiClient.delete(`/api/setup/demo/${companyId}`, { timeout: 60_000 })
+}
+
+export type OnboardingEventName =
+  | 'welcome_demo_click'
+  | 'welcome_create_click'
+  | 'welcome_wechat_click'
+  | 'welcome_dismiss'
+  | 'demo_bar_wechat_click'
+  | 'beta_contact_open'
+
+/** 轻量首屏漏斗埋点：静默上报，绝不阻塞页面跳转或弹出报错。 */
+export function trackOnboardingEvent(event: OnboardingEventName, source = ''): void {
+  void apiClient
+    .post('/api/setup/events', { event, source }, { timeout: 5_000 })
+    .catch(() => {})
 }

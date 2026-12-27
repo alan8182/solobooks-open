@@ -408,8 +408,8 @@ describe('closing wizard bulk confirm', () => {
     expect(cards[2].text()).not.toContain('建议分类')
     expect(wrapper.text()).toContain('规则待复核')
 
-    const bulkButton = wrapper.findAll('button').find(button => button.text().includes('已识别流水'))!
-    expect(bulkButton.text()).toContain('2 笔')
+    const bulkButton = wrapper.findAll('button').find(button => button.text().includes('确认所选'))!
+    expect(bulkButton.text()).toContain('(2)')
     await bulkButton.trigger('click')
     await flushPromises()
 
@@ -418,7 +418,7 @@ describe('closing wizard bulk confirm', () => {
     expect(harness.post.mock.calls.some(([url]) => url === '/api/bank/batch-confirm-rules')).toBe(false)
     expect(harness.success).toHaveBeenCalledWith('已确认 2 笔流水')
     // 兜底草稿置信度低，不参与一键确认，仍留在待处理列表里
-    expect(wrapper.text()).toContain('待处理银行流水 (2)')
+    expect(wrapper.text()).toContain('待处理 2 笔')
 
     wrapper.unmount()
   })
@@ -509,8 +509,8 @@ describe('closing wizard bulk confirm', () => {
     expect(cardText).not.toContain('待人工指定')
 
     // 建科类流水不自动纳入「一键批量勾选」，防止批量误建科目
-    const bulkButton = wrapper.findAll('button').find(button => button.text().includes('已识别流水'))!
-    expect(bulkButton.text()).toContain('1 笔')
+    const bulkButton = wrapper.findAll('button').find(button => button.text().includes('确认所选'))!
+    expect(bulkButton.text()).toContain('(1)')
     const subCheckbox = subCard.find('[role="checkbox"]')
     expect(subCheckbox.attributes('aria-checked')).toBe('false')
     expect(subCheckbox.classes()).toContain('n-checkbox--disabled')
@@ -705,7 +705,7 @@ describe('closing wizard unified view', () => {
     await flushPromises()
 
     const text = wrapper.text()
-    expect(text).toContain('导入发票')
+    expect(text).toContain('导入发票与凭证')
     expect(text).toContain('导入平台账单')
     expect(text).toContain('导入银行流水')
     expect(text).toContain('去整页管理')
@@ -957,7 +957,7 @@ describe('closing wizard payroll step', () => {
     await editBtn.trigger('click')
     expect(harness.push).toHaveBeenCalledWith({
       path: '/mine/salary',
-      query: { month },
+      query: { month, from: `/closing-wizard?month=${month}&step=2` },
     })
 
     wrapper.unmount()
@@ -1018,10 +1018,10 @@ describe('closing wizard tiered matching and rule memory', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('记忆规则 98%')
-    expect(wrapper.text()).toContain('疑义待定 (1)')
+    expect(wrapper.text()).toContain('需要你拍板 (1)')
 
-    // 点击「疑义待定」分流胶囊，仅展示低置信度待人工指定流水
-    const attentionPill = wrapper.findAll('.tier-pill').find(btn => btn.text().includes('疑义待定'))!
+    // 点击「需要你拍板」分流胶囊，仅展示低置信度待人工指定流水
+    const attentionPill = wrapper.findAll('.tier-pill').find(btn => btn.text().includes('需要你拍板'))!
     await attentionPill.trigger('click')
     expect(wrapper.findAll('.feed-card')).toHaveLength(1)
     expect(wrapper.findAll('.feed-card')[0]!.text()).toContain('未知外部转账')
@@ -7019,7 +7019,7 @@ describe('closing wizard cross-period backfilled documents visibility', () => {
 
     const triageBtn = wrapper
       .findAll('button')
-      .find((b) => b.text().includes('AI 帮我对这 1 笔疑难项'))
+      .find((b) => b.text().includes('AI 帮对 (1)'))
     expect(triageBtn).toBeTruthy()
     await triageBtn!.trigger('click')
     await flushPromises()

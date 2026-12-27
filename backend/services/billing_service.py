@@ -364,6 +364,7 @@ async def _notify_wecom_order_paid(session: Any, order: Any) -> None:
     from services import wecom_webhook_service
 
     user_label = str(order.user_id or "")
+    attribution = ""
     try:
         user = (
             await session.execute(
@@ -375,6 +376,12 @@ async def _notify_wecom_order_paid(session: Any, order: Any) -> None:
             nickname=str(getattr(user, "nickname", "") or ""),
             fallback=user_label,
         )
+        attribution = wecom_webhook_service.format_attribution_label(
+            utm_source=str(getattr(user, "utm_source", "") or ""),
+            utm_medium=str(getattr(user, "utm_medium", "") or ""),
+            utm_campaign=str(getattr(user, "utm_campaign", "") or ""),
+            acquisition_source=str(getattr(user, "acquisition_source", "") or ""),
+        )
     except Exception:  # noqa: BLE001 — 标签查不到就退回 user_id，不影响推送
         logger.exception("收款推送取用户标签失败 order=%s", getattr(order, "out_trade_no", ""))
     await wecom_webhook_service.notify_order_paid(
@@ -385,6 +392,7 @@ async def _notify_wecom_order_paid(session: Any, order: Any) -> None:
         order_type=str(getattr(order, "order_type", "plan") or "plan"),
         channel=str(getattr(order, "payment_channel", "") or ""),
         user_label=user_label,
+        attribution=attribution,
     )
 
 

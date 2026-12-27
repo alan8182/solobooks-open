@@ -1379,3 +1379,100 @@ async def test_rule_tier3_difference_match_populates_suggested_entry(monkeypatch
     assert Decimal(str(sug["amountDifference"])) == Decimal("20.00")
     assert sug["suggestedEntry"]["category"] == "信息技术服务费"
     assert sug["requiresReview"] is True
+
+
+@pytest.mark.asyncio
+async def test_advance_payable_ignores_future_month_advances():
+    """历史月份报销流水不得捞出未来月份的垫付凭证：11 月流水只计入 <= 11-30 的垫付余额。"""
+    from sqlalchemy import select
+    from db.models import ChartAccount, JournalEntry, JournalLine
+    from db.session import session_scope
+    from services.bank_service import _enrich_advance_payable_suggestions
+
+    company_id = "c-adv-payable-cutoff"
+    await _setup_company(company_id)
+
+    async with session_scope() as session:
+        expense = (
+            await session.execute(
+                select(ChartAccount).where(
+                    ChartAccount.company_id == company_id,
+                    ChartAccount.code == "5602003",
+                )
+            )
+        ).scalar_one()
+        payable = (
+            await session.execute(
+                select(ChartAccount).where(
+                    ChartAccount.company_id == company_id,
+                    ChartAccount.code == "2241",
+                )
+            )
+        ).scalar_one()
+
+        for eid, vno, occ, period, amt in (
+            ("adv-nov-480", "VOU-202611-0001", date(2026, 11, 18), date(2026, 11, 1), Decimal("480.00")),
+            ("adv-dec-680", "VOU-202612-0001", date(2026, 12, 19), date(2026, 12, 1), Decimal("680.00")),
+        ):
+            je = JournalEntry(
+                id=eid,
+                company_id=company_id,
+                voucher_no=vno,
+                occurred_on=occ,
+                period_start=period,
+                summary=f"陈默垫付 {amt}",
+                status="posted",
+                entry_type="standard",
+                created_by="owner-1",
+                metadata_json={},
+            )
+            session.add(je)
+            await session.flush()
+            session.add_all([
+                JournalLine(
+                    journal_entry_id=je.id,
+                    company_id=company_id,
+                    line_no=1,
+                    account_id=expense.id,
+                    account_code="5602003",
+                    account_name="管理费用-办公费",
+                    direction="debit",
+                    amount=amt,
+                    auxiliary={},
+                ),
+                JournalLine(
+                    journal_entry_id=je.id,
+                    company_id=company_id,
+                    line_no=2,
+                    account_id=payable.id,
+                    account_code="2241",
+                    account_name="其他应付款",
+                    direction="credit",
+                    amount=amt,
+                    auxiliary={"partner_id": "p-chenmo", "partner_name": "陈默"},
+                ),
+            ])
+
+    suggestions = [{
+        "statementId": "stmt-nov-reim",
+        "statement": {
+            "date": "2026-11-29",
+            "description": "跨行转账-陈默（差旅及办公采购报销）",
+            "amount": Decimal("-480.00"),
+        },
+        "type": "new",
+        "suggestedEntry": {
+            "direction": "expense",
+            "category": "员工报销",
+            "accountCode": "122103",
+            "accountName": "其他应收款-员工往来",
+            "title": "报销",
+        },
+        "confidence": 0.9,
+    }]
+    await _enrich_advance_payable_suggestions(company_id, suggestions)
+
+    adv = suggestions[0]["advancePayable"]
+    assert adv["available"] == "480.00"
+    assert [s["voucherRef"] for s in adv["sources"]] == ["VOU-202611-0001"]
+

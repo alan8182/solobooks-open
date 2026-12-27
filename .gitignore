@@ -131,6 +131,7 @@ __MACOSX/
 /软件著作权申请资料/
 /promo-video/out/
 /promo-video-v2/out/
+/promo-video-v3/
 
 # 本地开发补充说明虽匹配用户级 *.local.md 规则，但仍需入库
 !/README.local.md

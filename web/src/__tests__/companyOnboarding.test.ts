@@ -5,6 +5,8 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  ACQUISITION_SOURCE_OPTIONS,
+  ACQUISITION_SOURCE_QUESTION,
   assessBookStartMonth,
   companyCreateLandingPath,
   createSuccessSwitchNotice,
@@ -178,5 +180,23 @@ describe('根据公司名称推断主体类型', () => {
     expect(inferEntityTypeFromCompanyName('张记百货经营部')).toBeNull()
     expect(inferEntityTypeFromCompanyName('   ')).toBeNull()
     expect(inferEntityTypeFromCompanyName(null)).toBeNull()
+  })
+})
+
+describe('首次建账来源单选选项', () => {
+  it('使用指定问题文案，且 GitHub 排第一位、包含全部 8 个渠道选项', () => {
+    expect(ACQUISITION_SOURCE_QUESTION).toBe('顺便问一句，你是从哪知道梭罗记账的？')
+    expect(ACQUISITION_SOURCE_OPTIONS.map((o) => o.label)).toEqual([
+      'GitHub',
+      '公众号（梭罗账本）',
+      '搜索',
+      'AI 问答',
+      '短视频',
+      '小红书',
+      '朋友或同行推荐',
+      '其他',
+    ])
+    const values = ACQUISITION_SOURCE_OPTIONS.map((o) => o.value)
+    expect(new Set(values).size).toBe(values.length)
   })
 })

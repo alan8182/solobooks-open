@@ -35,6 +35,7 @@ from services.aggregation_service import (
     create_dimension,
     create_member,
     list_dimensions,
+    list_member_report_lines,
     list_members,
     list_pending_lines,
     list_rules,
@@ -239,6 +240,26 @@ async def report(
 ):
     return await aggregation_report(
         session, ctx.company_id, ctx.user_id, dimension_id,
+        start=period_start_for(start),
+        end=period_start_for(end),
+        basis=basis,
+        prefixes=_prefixes(scope_prefixes),
+    )
+
+
+@router.get("/report/member-lines")
+async def report_member_lines(
+    dimension_id: str = Query(alias="dimensionId"),
+    member_id: str = Query(alias="memberId"),
+    start: str = Query(description="YYYY-MM"),
+    end: str = Query(description="YYYY-MM"),
+    basis: Literal["period", "occurDate"] = Query(default="period"),
+    scope_prefixes: str | None = Query(default=None, alias="scopePrefixes"),
+    ctx: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await list_member_report_lines(
+        session, ctx.company_id, ctx.user_id, dimension_id, member_id,
         start=period_start_for(start),
         end=period_start_for(end),
         basis=basis,

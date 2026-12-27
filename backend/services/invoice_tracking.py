@@ -26,6 +26,12 @@ INVOICE_TRACKING_VALUES = frozenset(
 # 仅收入使用的开票结论（has_receipt 只用于支出单据）
 INCOME_INVOICE_STATUSES = frozenset({"no_document", "no_invoice", "has_invoice", "issued"})
 DOCUMENT_STATUSES = INVOICE_TRACKING_VALUES
+# 不属于增值税应税项目/境外支出的合规外部凭证（国家税务总局公告2018年第28号）
+COMPLIANT_EXPENSE_DOCUMENT_KINDS = frozenset({
+    "fiscal_receipt",
+    "tax_payment_cert",
+    "foreign_invoice",
+})
 
 # ponytail: 平台提现、银行结息、注资及往来款不属于增值税应税销售收入，静默豁免开票确认，避免误导无财务背景老板
 NON_INVOICING_INCOME_CATEGORIES: Set[str] = {
@@ -132,6 +138,37 @@ def effective_document_status(entry: Dict[str, Any]) -> str:
     return effective_invoice_status(entry)
 
 
+def has_compliant_expense_document(entry: Dict[str, Any]) -> bool:
+    """支出是否已取得合规扣除凭证：发票、财政非税票据/完税证明/境外账单或有效收据结论。"""
+    kind = str(entry.get("documentKind") or "").strip()
+    if kind == "informal_receipt":
+        return False
+    status = effective_document_status(entry)
+    if status in {"has_invoice", "has_receipt", "issued"}:
+        return True
+    if kind in COMPLIANT_EXPENSE_DOCUMENT_KINDS:
+        return True
+    return bool(str(entry.get("invoiceNumber") or "").strip())
+
+
+def inferred_document_status(entry: Dict[str, Any]) -> str:
+    """推断应随银行对账保留的开票/单据结论，避免 billingStatus=reconciled 抹掉凭证状态。"""
+    status = effective_invoice_status(entry)
+    if status:
+        return status
+    kind = str(entry.get("documentKind") or "").strip()
+    source = str(entry.get("source") or "").strip()
+    if kind == "informal_receipt":
+        return "no_invoice"
+    if kind in COMPLIANT_EXPENSE_DOCUMENT_KINDS:
+        return "has_receipt"
+    if source == "receipt_import":
+        return "has_receipt"
+    if source == "invoice_import" or entry.get("invoiceNumber"):
+        return "has_invoice"
+    return ""
+
+
 def has_document(entry: Dict[str, Any]) -> bool:
     status = effective_document_status(entry)
     if status in {"issued", "has_invoice", "has_receipt", "no_invoice"}:
@@ -163,6 +200,8 @@ def silent_non_invoice_income_reason(entry: Dict[str, Any]) -> Optional[str]:
         or re.search(r"银行结息|存款利息", title)
     ):
         return "属于银行存款结息收入，无需向银行开具发票，已自动静默核验"
+    if category == "收回客户欠款":
+        return "属于收回客户前期应收欠款，不重复确认收入，无需再确认开票"
     if (
         category in NON_INVOICING_INCOME_CATEGORIES
         or account_code.startswith(NON_INVOICING_ACCOUNT_PREFIXES)

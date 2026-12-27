@@ -27,6 +27,7 @@ import type { AuthResponse, WechatWebExchangeResult } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { safeRedirectTarget } from '@/router/guards'
 import { apiDetail, createCountdown, isValidPhone } from '@/utils/phoneAuth'
+import { readStoredAttribution } from '@/utils/attribution'
 
 // ICP 备案号，页脚自动展示并链接工信部网站
 const ICP_LICENSE = '浙ICP备2025195764号-7'
@@ -180,6 +181,7 @@ async function handleCodeLogin() {
         phone: phone.value,
         code: code.value,
         invite_token: inviteToken.value || undefined,
+        ...readStoredAttribution(),
       }),
     )
   } catch (err: unknown) {
@@ -429,6 +431,7 @@ async function handleBindSubmit() {
       code: bindCode.value,
       biz_id: bindBizId.value || undefined,
       invite_token: inviteToken.value || undefined,
+      ...readStoredAttribution(),
     })
     bindVisible.value = false
     await finishLogin(resp)
@@ -574,7 +577,7 @@ async function handleForgotReset() {
             <img src="/solo-logo.png" alt="梭罗记账" class="hero-logo" />
           </div>
           <h1 class="auth-title">登录梭罗记账</h1>
-          <p class="auth-subtitle">不做糊涂账，合规用梭罗</p>
+          <p class="auth-subtitle">告别手工账，不交冤枉税</p>
         </div>
 
         <NAlert v-if="errorMsg" type="error" closable class="auth-alert" @close="errorMsg = ''">

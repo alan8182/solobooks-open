@@ -81,8 +81,8 @@ describe('LandingPage（官网首页）移动端适配与交互', () => {
 
     const hero = wrapper.find('.hero')
     expect(hero.find('.hero-cta').exists()).toBe(true)
-    expect(hero.text()).toContain('免费开启干净账本')
-    expect(hero.text()).toContain('90秒自查财税风险')
+    expect(hero.text()).toContain('0元体验经营账')
+    expect(hero.text()).toContain('90秒查账本风险')
 
     // AI 连接入口保留，指向 /ai-connect
     const aiLink = hero.find('.hero-ai-link')
@@ -90,19 +90,20 @@ describe('LandingPage（官网首页）移动端适配与交互', () => {
     expect(aiLink.text()).toContain('MCP & Skills')
   })
 
-  it('顶部导航收敛为 5 项，低频入口不再占用导航', () => {
+  it('顶部导航收敛为 6 项（含财税机构合作入口）', () => {
     const wrapper = mount(LandingPage, { attachTo: document.body })
     wrappers.push(wrapper)
 
     const navLinks = wrapper.findAll('.nav-links a')
-    expect(navLinks.length).toBe(5)
-    expect(navLinks.map((link) => link.text())).toEqual(['核心优势', '功能展台', '方案对比', '定价', '常见问题'])
+    expect(navLinks.length).toBe(6)
+    expect(navLinks.map((link) => link.text())).toEqual(['核心优势', '功能展台', '方案对比', '定价', '常见问题', '财税机构合作'])
     expect(navLinks.map((link) => link.attributes('href'))).toEqual([
       '#pillars',
       '#showcase',
       '#compare',
       '#pricing',
       '#faq',
+      '/for-firms',
     ])
   })
 
@@ -111,13 +112,13 @@ describe('LandingPage（官网首页）移动端适配与交互', () => {
     wrappers.push(wrapper)
 
     // 顶部胶囊
-    expect(wrapper.find('.hero-kicker-pill').text()).toContain('AI 财务官')
+    expect(wrapper.find('.hero-kicker-pill').text()).toContain('财税协同工作台')
 
     // 四大支柱精炼标题
     expect(wrapper.text()).toContain('四个底气，告别外包糊涂账')
 
-    // 对比表精炼标题
-    expect(wrapper.text()).toContain('为什么不用传统代账？')
+    // 对比表精炼标题（去拉踩版）
+    expect(wrapper.text()).toContain('不同管账方式，差在哪？')
 
     // 账本迁移精炼标题
     expect(wrapper.text()).toContain('前任代账账套，一键导入洗干净')

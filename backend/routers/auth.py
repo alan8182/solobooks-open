@@ -117,6 +117,10 @@ async def _notify_new_signup(user: dict, company: dict, source: str) -> None:
         nickname=str(user.get("nickname") or ""),
         company=company,
         source=source,
+        utm_source=str(user.get("utm_source") or ""),
+        utm_medium=str(user.get("utm_medium") or ""),
+        utm_campaign=str(user.get("utm_campaign") or ""),
+        acquisition_source=str(user.get("acquisition_source") or ""),
     )
 
 
@@ -357,7 +361,12 @@ async def wechat_login(req: WechatLoginRequest, request: Request):
     logger.info("wechat login start, trace_id=%s client_ip=%s", trace_id, client_ip)
     session = await _exchange_wechat_session(req.code, request, trace_id)
     openid = session["openid"]
-    user, company, is_new = await get_or_create_user(openid)
+    user, company, is_new = await get_or_create_user(
+        openid,
+        utm_source=req.utm_source or "",
+        utm_medium=req.utm_medium or "",
+        utm_campaign=req.utm_campaign or "",
+    )
     invite_token = req.invite_token or req.inviteToken
     company = await _prepare_signup_company(
         user, company, is_new, source="小程序登录", invite_token=invite_token
@@ -426,7 +435,12 @@ async def phone_login(req: PhoneLoginRequest, request: Request):
             register_failure(*keys)
             raise
         clear_failures(*keys)
-    user, company, is_new = await get_or_create_user_by_phone(req.phone)
+    user, company, is_new = await get_or_create_user_by_phone(
+        req.phone,
+        utm_source=req.utm_source or "",
+        utm_medium=req.utm_medium or "",
+        utm_campaign=req.utm_campaign or "",
+    )
     invite_token = req.invite_token or req.inviteToken
     company = await _prepare_signup_company(
         user, company, is_new, source="手机验证码登录", invite_token=invite_token
@@ -596,6 +610,8 @@ async def auth_me(ctx: AuthContext = Depends(require_user_auth)):
         # 网站应用（开放平台扫码）绑定状态；与小程序 wechat_bound 严格分开
         "wechat_web_bound": bool(user.get("wechat_web_openid")),
         "has_password": bool(user.get("password_hash")),
+        "utm_source": user.get("utm_source", ""),
+        "acquisition_source": user.get("acquisition_source", ""),
         "current_company_id": company_id,
         "current_role": current_company.get("role") if company_id else None,
         "current_posting_policy": (
@@ -948,7 +964,13 @@ async def wechat_web_bind_phone(req: WechatWebBindPhoneRequest, request: Request
         clear_failures(*keys)
 
     try:
-        user, company, is_new, merged = await bind_phone_with_wechat_web(pending, phone)
+        user, company, is_new, merged = await bind_phone_with_wechat_web(
+            pending,
+            phone,
+            utm_source=req.utm_source or "",
+            utm_medium=req.utm_medium or "",
+            utm_campaign=req.utm_campaign or "",
+        )
     except ValueError as exc:
         message = str(exc)
         status = 400 if ("失效" in message or "重新扫码" in message) else 409
@@ -1019,14 +1041,21 @@ async def switch_company(req: SwitchCompanyRequest, ctx: AuthContext = Depends(r
 
 @router.post("/profile")
 async def update_profile(req: dict, ctx: AuthContext = Depends(require_user_auth)):
-    """Update user's nickname or avatar."""
+    """Update user's nickname, avatar, or self-reported acquisition source."""
     nickname = req.get("nickname")
     avatar = req.get("avatar")
-    user = await update_user_profile(ctx.user_id, nickname=nickname, avatar=avatar)
+    acquisition_source = req.get("acquisition_source")
+    user = await update_user_profile(
+        ctx.user_id,
+        nickname=nickname,
+        avatar=avatar,
+        acquisition_source=acquisition_source,
+    )
     return {
         "success": True,
         "nickname": user.get("nickname", ""),
         "avatar": user.get("avatar", ""),
+        "acquisition_source": user.get("acquisition_source", ""),
     }
 
 @router.post("/companies")

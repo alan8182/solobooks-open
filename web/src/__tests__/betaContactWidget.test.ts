@@ -3,10 +3,14 @@
  * Licensed under the SoloBooks License v2.0.
  */
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import BetaContactWidget from '@/components/business/BetaContactWidget.vue'
+
+vi.mock('@/api/setup', () => ({
+  trackOnboardingEvent: vi.fn(),
+}))
 
 const wrappers: ReturnType<typeof mount>[] = []
 
@@ -16,7 +20,7 @@ afterEach(() => {
 })
 
 describe('BetaContactWidget', () => {
-  it('不再渲染悬浮按钮，监听全局事件打开公测群弹窗', async () => {
+  it('不再渲染悬浮按钮，监听全局事件打开创始人微信与公测群弹窗', async () => {
     const wrapper = mount(BetaContactWidget, { attachTo: document.body })
     wrappers.push(wrapper)
 
@@ -25,7 +29,8 @@ describe('BetaContactWidget', () => {
     window.dispatchEvent(new CustomEvent('solo:open-beta-contact'))
     await nextTick()
 
-    expect(document.body.textContent).toContain('梭罗记账 · 公测群')
+    expect(document.body.textContent).toContain('梭罗记账 · 创始人微信与公测群')
+    expect(document.body.textContent).toContain('1 对 1 协助建账')
     expect(document.body.textContent).toContain('备注「记账」')
     const qr = document.body.querySelector('img[alt="微信公测群二维码"]') as HTMLImageElement | null
     expect(qr).not.toBeNull()

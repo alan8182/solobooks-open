@@ -31,6 +31,7 @@ from db.models import (
     AccountingPeriod,
     AuthUser,
     Company,
+    FilingDeadline,
     FixedAsset,
     Invoice,
     JournalEntry,
@@ -44,13 +45,13 @@ from services.account_service import create_company, set_user_current_company
 from services.bank_service import ensure_bank_schema, import_statements_core, import_statements_json
 from services.company_delete_service import find_fallback_company, purge_company
 from services.entry_service import list_entries, save_entry
-from services import tax_registration_service
+from services import filing_deadline_service, tax_registration_service
 
 logger = logging.getLogger(__name__)
 
 DEMO_NAME = "【演示】杭州南山科技有限公司"
 EMPTY_COMPANY_NAME = "我的账套"
-DEMO_SEED_VERSION = 5
+DEMO_SEED_VERSION = 7
 MAX_MONTHS = 6
 COOLDOWN_SECONDS = 60
 DEMO_OWNER_NAME = "陈默"
@@ -64,7 +65,9 @@ _DEMO_STATEMENTS_FLAG = "demo_statements_seeded"
 _DEMO_AUXILIARY_FLAG = "demo_auxiliary_seeded"
 _DEMO_ASSETS_FLAG = "demo_assets_seeded"
 _DEMO_RD_FLAG = "demo_rd_seeded"
+_DEMO_PLATFORM_BILLS_FLAG = "demo_platform_bills_seeded"
 _DEMO_PERIOD_CLOSE_FLAG = "demo_period_closed_seeded"
+_DEMO_FILINGS_FLAG = "demo_filings_seeded"
 _BANK_ACCOUNT_PREFIX = "1002"
 
 _CLIENTS = (
@@ -73,15 +76,16 @@ _CLIENTS = (
     "上海临溪信息技术有限公司",
 )
 _REVENUE_DAYS = (8, 15, 24)
-# 每个营业月的三笔收入：(金额, 开票状态)。按月份递增取尾部，模拟经营波动。
+# 每个营业月的三笔收入：(金额, 开票状态)。按月份递增取尾部，模拟健康盈利的小微科技公司。
+# 季度收入控制在 30 万小规模免税线以内，同时保证覆盖老板薪酬与日常费用后呈稳健正利润。
 # 开票状态只用系统认可的取值：has_invoice（有票）/ no_invoice（无票收入）。
 _REVENUE = (
-    ((12000, "has_invoice"), (6800, "has_invoice"), (4500, "has_invoice")),
-    ((15000, "has_invoice"), (5200, "no_invoice"), (3800, "has_invoice")),
-    ((9600, "no_invoice"), (6400, "no_invoice"), (3200, "has_invoice")),
-    ((13500, "has_invoice"), (4800, "has_invoice"), (2600, "no_invoice")),
-    ((11200, "has_invoice"), (5600, "has_invoice"), (3000, "no_invoice")),
-    ((14800, "has_invoice"), (5400, "no_invoice"), (3300, "has_invoice")),
+    ((18000, "has_invoice"), (12500, "has_invoice"), (8500, "has_invoice")),
+    ((22000, "has_invoice"), (11000, "no_invoice"), (9000, "has_invoice")),
+    ((16500, "no_invoice"), (13500, "has_invoice"), (8000, "has_invoice")),
+    ((21000, "has_invoice"), (12800, "has_invoice"), (7200, "no_invoice")),
+    ((18500, "has_invoice"), (11600, "has_invoice"), (6800, "no_invoice")),
+    ((22800, "has_invoice"), (12400, "no_invoice"), (8300, "has_invoice")),
 )
 _CLOUD = (360.0, 360.0, 412.5, 431.25, 431.25, 431.25)
 _TRAFFIC: tuple[float | None, ...] = (None, 128.0, 86.0, 214.0, 96.0, 140.0)
@@ -316,8 +320,13 @@ def build_demo_book(
 
     if len(window) >= 2:
         prev_month = window[-2]
-        # 上月（M-1）保留一笔已开票待收应收款、一笔已收票待付应付款：
-        # 既丰富「应收与应付 / 往来账龄」页面，又与当月待认领 +6200 尾款流水自然呼应。
+        prev_year, prev_month_no = prev_month
+        prev_last_day = calendar.monthrange(prev_year, prev_month_no)[1]
+        # 上月（M-1）作为「一键月度结账」体验主舞台：
+        # 1) 保留一笔已确认未收的 1122 应收款、一笔已确认未付的 2202 应付款（带 paymentStatus=unpaid，
+        #    让上方「应收/应付」汇总卡片有真实数字，且不重复追问去向）；
+        # 2) 保留 1 笔待确认款项的进项发票（老板垫付体验）；
+        # 3) 保留 3 笔待认领银行流水（回款自动匹配应收 + AI 高置信费用 + 报销拍板），让用户进入结账向导能完整体验 AI 对账闭环。
         add(
             prev_month,
             25,
@@ -329,6 +338,7 @@ def build_demo_book(
             source="invoice_import",
             counterparty="杭州白鹭文化传媒有限公司",
             match=False,
+            extra_meta={"paymentStatus": "unpaid"},
             voucher_lines={
                 "debit": [
                     {
@@ -362,6 +372,7 @@ def build_demo_book(
             source="manual",
             counterparty="上海临溪信息技术有限公司",
             match=False,
+            extra_meta={"paymentStatus": "unpaid"},
             voucher_lines={
                 "debit": [
                     {
@@ -379,9 +390,55 @@ def build_demo_book(
                 ],
             },
         )
+        add(
+            prev_month,
+            24,
+            "办公宽带及软件订阅费-杭州电信",
+            380.00,
+            "expense",
+            "信息技术服务费",
+            billing="has_invoice",
+            source="invoice_import",
+            counterparty="中国电信股份有限公司杭州分公司",
+            match=False,
+            voucher_lines={
+                "debit": [
+                    {
+                        "accountCode": "5602015",
+                        "accountName": "管理费用-信息技术服务费",
+                        "amount": 380.00,
+                    }
+                ],
+                "credit": [
+                    {"accountCode": "2241", "accountName": "其他应付款", "amount": 380.00}
+                ],
+            },
+        )
+        statements.extend(
+            [
+                {
+                    "id": "bs-demo-m1-u001",
+                    "transaction_date": f"{prev_year:04d}-{prev_month_no:02d}-{min(28, prev_last_day):02d}",
+                    "description": "招行对公 | 转入-项目尾款(杭州白鹭文化传媒有限公司)",
+                    "amount": 6200,
+                },
+                {
+                    "id": "bs-demo-m1-u002",
+                    "transaction_date": f"{prev_year:04d}-{prev_month_no:02d}-{min(27, prev_last_day):02d}",
+                    "description": "招行对公 | 转出-阿里云服务器续费",
+                    "amount": -1280,
+                },
+                {
+                    "id": "bs-demo-m1-u003",
+                    "transaction_date": f"{prev_year:04d}-{prev_month_no:02d}-{min(29, prev_last_day):02d}",
+                    "description": f"招行对公 | 跨行转账-{DEMO_OWNER_NAME}（差旅及办公采购报销）",
+                    "amount": -480,
+                },
+            ]
+        )
 
     last_year, last_month = window[-1]
-    # 最后一个月：发票已收到、尚未付款 → 「待付款/智能撮合」演示；两笔已到账未记账 → 「待处理流水」演示
+    # 当月（M0）：发票已收到、尚未付款 → 「待付款/智能撮合」演示；两笔已到账未记账 → 银行流水独立对账演示
     # 日期不能落到未来：流水不可能来自明天，所以当月末两笔按「今天」封顶。
     day_cap = today.day if (last_year, last_month) == (today.year, today.month) else 28
     add(
@@ -413,13 +470,13 @@ def build_demo_book(
         [
             {
                 "id": "bs-demo-u001",
-                "transaction_date": f"{last_year:04d}-{last_month:02d}-{min(28, day_cap):02d}",
-                "description": "招行对公 | 转入-项目尾款(杭州白鹭文化传媒有限公司)",
-                "amount": 6200,
+                "transaction_date": f"{last_year:04d}-{last_month:02d}-{min(26, day_cap):02d}",
+                "description": "招行对公 | 转入-系统运维服务费(杭州云启贸易有限公司)",
+                "amount": 3500,
             },
             {
                 "id": "bs-demo-u002",
-                "transaction_date": f"{last_year:04d}-{last_month:02d}-{min(29, day_cap):02d}",
+                "transaction_date": f"{last_year:04d}-{last_month:02d}-{min(28, day_cap):02d}",
                 "description": "招行对公 | 转入-技术服务预付款(个人客户)",
                 "amount": 2400,
             },
@@ -556,6 +613,8 @@ def _demo_invoice_seller(title: str) -> str:
         return "杭州西湖科技园物业管理有限公司"
     if "上海临溪" in title:
         return "上海临溪信息技术有限公司"
+    if "杭州电信" in title or "宽带" in title:
+        return "中国电信股份有限公司杭州分公司"
     return _DEMO_INVOICE_COMPANY
 
 
@@ -581,6 +640,7 @@ def _demo_invoice_candidate(entry: dict[str, Any]) -> bool:
                 "办公用品采购",
                 "腾讯云服务器费用",
                 "UI组件库及设计外包-上海临溪信息技术有限公司",
+                "办公宽带及软件订阅费-杭州电信",
                 "研发测试云算力与API服务费",
             }
             or title.startswith("发票-腾讯云")
@@ -1295,10 +1355,7 @@ async def _derive_missing_statements(company_id: str, user_id: str) -> tuple[lis
 
 
 async def _demo_unclaimed_statements(company_id: str, user_id: str) -> list[dict[str, Any]]:
-    """「已到账但还没记账」的两笔流水——演示里唯一需要老板动手认领的场景。
-
-    日期按最近一笔业务所在月、且不晚于今天（流水不可能来自未来）。
-    """
+    """「已到账但还没记账」的待认领流水：M-1（一键结账主舞台）3 笔 + M0（日常对账）2 笔。"""
     entries = await list_entries(user_id, company_id)
     months = sorted(
         {
@@ -1309,25 +1366,53 @@ async def _demo_unclaimed_statements(company_id: str, user_id: str) -> list[dict
     )
     if not months:
         return []
-    last_month = months[-1]
     today = date.today()
+    rows: list[dict[str, Any]] = []
+    if len(months) >= 2:
+        prev_month = months[-2]
+        py, pm = map(int, prev_month.split("-"))
+        prev_last_day = calendar.monthrange(py, pm)[1]
+        rows.extend(
+            [
+                {
+                    "transaction_date": f"{prev_month}-{min(28, prev_last_day):02d}",
+                    "description": "招行对公 | 转入-项目尾款(杭州白鹭文化传媒有限公司)",
+                    "amount": 6200.0,
+                    "balance": 0.0,
+                },
+                {
+                    "transaction_date": f"{prev_month}-{min(27, prev_last_day):02d}",
+                    "description": "招行对公 | 转出-阿里云服务器续费",
+                    "amount": -1280.0,
+                    "balance": 0.0,
+                },
+                {
+                    "transaction_date": f"{prev_month}-{min(29, prev_last_day):02d}",
+                    "description": f"招行对公 | 跨行转账-{DEMO_OWNER_NAME}（差旅及办公采购报销）",
+                    "amount": -480.0,
+                    "balance": 0.0,
+                },
+            ]
+        )
+    last_month = months[-1]
     day_cap = today.day if last_month == today.strftime("%Y-%m") else 28
-    first_day = min(28, day_cap)
-    second_day = min(29, day_cap)
-    return [
-        {
-            "transaction_date": f"{last_month}-{first_day:02d}",
-            "description": "招行对公 | 转入-项目尾款(杭州白鹭文化传媒有限公司)",
-            "amount": 6200.0,
-            "balance": 0.0,
-        },
-        {
-            "transaction_date": f"{last_month}-{second_day:02d}",
-            "description": "招行对公 | 转入-技术服务预付款(个人客户)",
-            "amount": 2400.0,
-            "balance": 0.0,
-        },
-    ]
+    rows.extend(
+        [
+            {
+                "transaction_date": f"{last_month}-{min(26, day_cap):02d}",
+                "description": "招行对公 | 转入-系统运维服务费(杭州云启贸易有限公司)",
+                "amount": 3500.0,
+                "balance": 0.0,
+            },
+            {
+                "transaction_date": f"{last_month}-{min(28, day_cap):02d}",
+                "description": "招行对公 | 转入-技术服务预付款(个人客户)",
+                "amount": 2400.0,
+                "balance": 0.0,
+            },
+        ]
+    )
+    return rows
 
 
 async def ensure_demo_statements(
@@ -1791,8 +1876,10 @@ async def ensure_demo_rd(company_id: str) -> dict[str, Any]:
             if row is not None
         }
         m1_entry_id = f"{company_id}-demo-rd-m1"
+        m1_boss_adv_id = f"{company_id}-demo-boss-adv-m1"
         m0_entry_id = f"{company_id}-demo-rd-m0-unalloc"
         m1_exists = await session.get(JournalEntry, m1_entry_id) is not None
+        m1_boss_adv_exists = await session.get(JournalEntry, m1_boss_adv_id) is not None
         m0_exists = await session.get(JournalEntry, m0_entry_id) is not None
 
     depts = (
@@ -1848,6 +1935,34 @@ async def ensure_demo_rd(company_id: str) -> dict[str, Any]:
                 trusted_voucher=True,
             )
             created_entries += 1
+        # 上月（M-1）补一笔 480 元老板个人垫付凭证：与月末 -480 元报销流水在日期、摘要、金额上 1:1 对应，
+        # 既不时间倒挂冲 12 月的 680 元研发垫付，也不影响 12 月垫付台账里的 680 元待还余额展示。
+        if not m1_boss_adv_exists and m1_period not in closed_periods:
+            await save_entry(
+                {
+                    "id": m1_boss_adv_id,
+                    "title": f"差旅及办公采购垫付-{DEMO_OWNER_NAME}",
+                    "amount": "480.00",
+                    "direction": "expense",
+                    "category": "办公费",
+                    "payer": "boss_personal",
+                    "billingStatus": "has_invoice",
+                    "occurDate": f"{m1_period}-18",
+                    "voucherLines": {
+                        "debit": [
+                            {"accountCode": "5602003", "accountName": "管理费用-办公费", "amount": 480.00}
+                        ],
+                        "credit": [
+                            {"accountCode": "2241", "accountName": "其他应付款", "amount": 480.00}
+                        ],
+                    },
+                },
+                user_id=owner_user_id,
+                company_id=company_id,
+                confirm=True,
+                trusted_voucher=True,
+            )
+            created_entries += 1
 
     m0_period = months[-1]
     if not m0_exists and m0_period not in closed_periods:
@@ -1889,6 +2004,227 @@ async def ensure_demo_rd(company_id: str) -> dict[str, Any]:
                 company.payload = updated_payload
 
     return {"createdEntries": created_entries, "skipped": False}
+
+
+async def ensure_demo_platform_bills(company_id: str) -> dict[str, Any]:
+    """为演示账套补齐微信商户平台账单与提现结算凭证（幂等）。
+
+    - M-2（已结账月）：2 笔小额 SaaS/咨询微信收款（¥600 + ¥800，0.6% 手续费 ¥8.40）+ 1 笔提现结算（¥1,391.60），期末 1012001 清零。
+    - M-1（月结体验月）：2 笔月中收款 + 提现结算（¥1,391.60），外加 1 笔月末 ¥500 收款（净额 ¥497.00）留作 T+1 在途款。
+    - M0（当前月）：承接上月在途提现（¥497.00）+ 当月 2 笔收款及提现结算（¥1,391.60）。
+    """
+    from services.wechat_bill_service import import_wechat_bill
+
+    async with session_scope() as session:
+        company = await session.get(Company, company_id)
+        payload = (company.payload if company is not None else None) or {}
+        if not payload.get("isDemo"):
+            return {"imported": 0, "withdrawals": 0, "skipped": True}
+        if payload.get(_DEMO_PLATFORM_BILLS_FLAG) == DEMO_SEED_VERSION:
+            return {"imported": 0, "withdrawals": 0, "skipped": True}
+        owner_user_id = str(company.owner_user_id or "")
+        months = await _demo_book_months(session, company_id)
+        if not months:
+            months = [f"{y:04d}-{m:02d}" for y, m in _month_sequence(date.today(), 3)]
+        closed_periods = {
+            row.strftime("%Y-%m")
+            for row in (
+                await session.execute(
+                    select(AccountingPeriod.period_start).where(
+                        AccountingPeriod.company_id == company_id,
+                        AccountingPeriod.status == "closed",
+                    )
+                )
+            ).scalars().all()
+            if row is not None
+        }
+
+    def _order_row(
+        month_str: str,
+        day: int,
+        seq: int,
+        product_name: str,
+        order_amount: Decimal,
+        fee: Decimal,
+    ) -> dict[str, Any]:
+        ym_compact = month_str.replace("-", "")
+        date_str = f"{month_str}-{day:02d}"
+        return {
+            "status": "SUCCESS",
+            "date": date_str,
+            "product_name": product_name,
+            "order_amount": order_amount,
+            "fee": fee,
+            "fee_rate": "0.60%",
+            "settled_amount": order_amount - fee,
+            "order_no": f"42000026{ym_compact}{seq:04d}",
+            "merchant_order_no": f"NS{ym_compact}{seq:04d}",
+        }
+
+    wechat_rows: list[dict[str, Any]] = []
+    withdrawal_specs: list[tuple[str, str, str, Decimal]] = []  # (entry_id, occur_date, title, amount)
+    today = date.today()
+
+    # M-2（若有 3 个月且未结账）
+    if len(months) >= 3:
+        m2 = months[-3]
+        if m2 not in closed_periods:
+            wechat_rows.extend(
+                [
+                    _order_row(m2, 9, 1, "南山智能财税 SaaS 月度订阅", Decimal("600.00"), Decimal("3.60")),
+                    _order_row(m2, 17, 2, "财税合规轻咨询服务", Decimal("800.00"), Decimal("4.80")),
+                ]
+            )
+            withdrawal_specs.append(
+                (
+                    f"{company_id}-demo-wx-wd-{m2}",
+                    f"{m2}-19",
+                    "财付通支付科技有限公司-微信商户提现",
+                    Decimal("1391.60"),
+                )
+            )
+
+    # M-1（月结体验主舞台）
+    has_m1_in_transit = False
+    if len(months) >= 2:
+        m1 = months[-2]
+        if m1 not in closed_periods:
+            m1_year, m1_month_no = map(int, m1.split("-"))
+            m1_last_day = calendar.monthrange(m1_year, m1_month_no)[1]
+            wechat_rows.extend(
+                [
+                    _order_row(m1, 8, 1, "南山智能财税 SaaS 月度订阅", Decimal("600.00"), Decimal("3.60")),
+                    _order_row(m1, 16, 2, "财税合规轻咨询服务", Decimal("800.00"), Decimal("4.80")),
+                    # 月末 T+1 在途款：次月月初到账，展示 1012001 微信支付待结算在途余额
+                    _order_row(
+                        m1,
+                        min(30, m1_last_day),
+                        3,
+                        "南山智能财税 SaaS 季度订阅",
+                        Decimal("500.00"),
+                        Decimal("3.00"),
+                    ),
+                ]
+            )
+            withdrawal_specs.append(
+                (
+                    f"{company_id}-demo-wx-wd-{m1}",
+                    f"{m1}-18",
+                    "财付通支付科技有限公司-微信商户提现",
+                    Decimal("1391.60"),
+                )
+            )
+            has_m1_in_transit = True
+
+    # M0（当前月）
+    m0 = months[-1]
+    if m0 not in closed_periods:
+        m0_year, m0_month_no = map(int, m0.split("-"))
+        m0_last_day = calendar.monthrange(m0_year, m0_month_no)[1]
+        m0_cap = today.day if m0 == today.strftime("%Y-%m") else min(28, m0_last_day)
+        if has_m1_in_transit:
+            withdrawal_specs.append(
+                (
+                    f"{company_id}-demo-wx-wd-{m0}-carry",
+                    f"{m0}-{min(2, m0_cap):02d}",
+                    "财付通支付科技有限公司-微信商户提现（上月在途结算）",
+                    Decimal("497.00"),
+                )
+            )
+        wechat_rows.extend(
+            [
+                _order_row(m0, min(6, m0_cap), 1, "南山智能财税 SaaS 月度订阅", Decimal("600.00"), Decimal("3.60")),
+                _order_row(m0, min(12, m0_cap), 2, "财税合规轻咨询服务", Decimal("800.00"), Decimal("4.80")),
+            ]
+        )
+        withdrawal_specs.append(
+            (
+                f"{company_id}-demo-wx-wd-{m0}",
+                f"{m0}-{min(14, m0_cap):02d}",
+                "财付通支付科技有限公司-微信商户提现",
+                Decimal("1391.60"),
+            )
+        )
+
+    imported_orders = 0
+    if wechat_rows:
+        from services.accounting_core_service import post_journal
+
+        import_res = await import_wechat_bill(company_id, owner_user_id, wechat_rows)
+        imported_orders = int(import_res.get("imported") or 0)
+        # import_wechat_bill 默认落草稿凭证；演示账套样本应自动过账，避免月结校验误报未过账阻断
+        async with session_scope() as session:
+            draft_entries = (
+                await session.execute(
+                    select(JournalEntry).where(
+                        JournalEntry.company_id == company_id,
+                        JournalEntry.status == "draft",
+                    )
+                )
+            ).scalars().all()
+            for draft in draft_entries:
+                meta = draft.metadata_json or {}
+                if meta.get("source") == "wechat_bill":
+                    await post_journal(
+                        session,
+                        draft.id,
+                        company_id=company_id,
+                        user_id=owner_user_id,
+                        request_id=f"demo-post-wx-{draft.id}",
+                    )
+
+    created_withdrawals = 0
+    for entry_id, occur_date, title, amt in withdrawal_specs:
+        async with session_scope() as session:
+            exists = await session.get(JournalEntry, entry_id) is not None
+        if exists:
+            continue
+        await save_entry(
+            {
+                "id": entry_id,
+                "title": title,
+                "amount": money_text(amt),
+                "direction": "owner_transfer",
+                "category": "微信提现",
+                "payer": "company_account",
+                "source": "bank_import",
+                "occurDate": occur_date,
+                "paymentDate": occur_date,
+                "counterparty": "财付通支付科技有限公司",
+                "voucherLines": {
+                    "debit": [
+                        {"accountCode": "1002", "accountName": "银行存款", "amount": float(amt)}
+                    ],
+                    "credit": [
+                        {
+                            "accountCode": "1012001",
+                            "accountName": "其他货币资金-微信支付待结算",
+                            "amount": float(amt),
+                        }
+                    ],
+                },
+            },
+            user_id=owner_user_id,
+            company_id=company_id,
+            confirm=True,
+            trusted_voucher=True,
+        )
+        created_withdrawals += 1
+
+    async with session_scope() as session:
+        company = await session.get(Company, company_id)
+        if company is not None:
+            updated_payload = dict(company.payload or {})
+            if updated_payload.get("isDemo"):
+                updated_payload[_DEMO_PLATFORM_BILLS_FLAG] = DEMO_SEED_VERSION
+                updated_payload["demoSeedVersion"] = DEMO_SEED_VERSION
+                company.payload = updated_payload
+
+    return {
+        "imported": imported_orders,
+        "withdrawals": created_withdrawals,
+        "skipped": False,
+    }
 
 
 async def ensure_demo_period_close(company_id: str) -> dict[str, Any]:
@@ -1942,45 +2278,105 @@ async def ensure_demo_period_close(company_id: str) -> dict[str, Any]:
         return {"closed": closed_now, "period": m2_period, "skipped": not closed_now}
 
 
-async def create_demo_company(user_id: str, *, months: int = 3) -> dict[str, Any]:
-    started = time.monotonic()
-    existing = await _find_demo_company(user_id)
-    if existing:
-        company_id = existing["companyId"]
-        await ensure_demo_auxiliary(company_id)
-        await ensure_demo_assets(company_id)
-        await ensure_demo_rd(company_id)
-        try:
-            await ensure_demo_invoices(company_id)
-        except Exception:  # noqa: BLE001 - 发票样本是增强项，不阻断复用
-            logger.warning("演示账套：虚拟发票补齐跳过（company=%s）", company_id, exc_info=True)
-        try:
-            await ensure_demo_private_expenses(company_id)
-        except Exception:  # noqa: BLE001 - 私账样本是增强项，不阻断复用
-            logger.warning("演示账套：小私账补齐跳过（company=%s）", company_id, exc_info=True)
-        # 历史演示账套可能一条流水都没有（Decimal 绑定失败被静默吞掉），
-        # 复用路径必须顺手把它修好，否则用户点进来看到的还是「有账无流水」。
-        repaired = await ensure_demo_statements(company_id)
-        await ensure_demo_period_close(company_id)
-        return {
-            "companyId": company_id,
-            "name": existing["name"],
-            "entries": 0,
-            "statements": 0,
-            "repairedStatements": repaired.get("derived", 0),
-            "durationMs": 0,
-            "reused": True,
-        }
+async def ensure_demo_filing_deadlines(company_id: str) -> dict[str, Any]:
+    """刷新演示账套的申报征期，并将已过截止日的历史征期标为「已申报」，避免首页满屏红色逾期告警。"""
+    async with session_scope() as session:
+        company = await session.get(Company, company_id)
+        payload = (company.payload if company is not None else None) or {}
+        if not payload.get("isDemo"):
+            return {"marked": 0, "skipped": True}
+        if payload.get(_DEMO_FILINGS_FLAG) == DEMO_SEED_VERSION:
+            return {"marked": 0, "skipped": True}
+        start_raw = str(payload.get("startDate") or "")[:4]
 
-    now = time.monotonic()
-    last = _COOLDOWN.get(user_id)
-    if last is not None and now - last < COOLDOWN_SECONDS:
-        raise AccountingError(
-            "DEMO_COOLDOWN",
-            "演示账套刚刚生成过，请稍后再试",
-            429,
-        )
-    _COOLDOWN[user_id] = now
+    today = date.today()
+    years = {today.year}
+    if start_raw.isdigit():
+        years.add(int(start_raw))
+    for year in sorted(years):
+        await filing_deadline_service.refresh_deadlines(company_id, year=year)
+
+    now = datetime.now(timezone.utc)
+    marked = 0
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(FilingDeadline).where(
+                    FilingDeadline.company_id == company_id,
+                    FilingDeadline.status == "pending",
+                    FilingDeadline.due_date < today,
+                )
+            )
+        ).scalars().all()
+        for row in rows:
+            row.status = "filed"
+            row.filed_at = now
+            row.filed_evidence = {
+                "source": "demo_seed",
+                "note": "演示账套历史征期已按期申报",
+            }
+            marked += 1
+        company = await session.get(Company, company_id)
+        if company is not None:
+            updated_payload = dict(company.payload or {})
+            if updated_payload.get("isDemo"):
+                updated_payload[_DEMO_FILINGS_FLAG] = DEMO_SEED_VERSION
+                updated_payload["demoSeedVersion"] = DEMO_SEED_VERSION
+                company.payload = updated_payload
+
+    return {"marked": marked, "skipped": False}
+
+
+async def create_demo_company(
+    user_id: str, *, months: int = 3, force_new: bool = False
+) -> dict[str, Any]:
+    started = time.monotonic()
+    if not force_new:
+        existing = await _find_demo_company(user_id)
+        if existing:
+            company_id = existing["companyId"]
+            await ensure_demo_auxiliary(company_id)
+            await ensure_demo_assets(company_id)
+            await ensure_demo_rd(company_id)
+            try:
+                await ensure_demo_platform_bills(company_id)
+            except Exception:  # noqa: BLE001 - 平台账单样本是增强项，不阻断复用
+                logger.warning("演示账套：平台交易单补齐跳过（company=%s）", company_id, exc_info=True)
+            try:
+                await ensure_demo_invoices(company_id)
+            except Exception:  # noqa: BLE001 - 发票样本是增强项，不阻断复用
+                logger.warning("演示账套：虚拟发票补齐跳过（company=%s）", company_id, exc_info=True)
+            try:
+                await ensure_demo_private_expenses(company_id)
+            except Exception:  # noqa: BLE001 - 私账样本是增强项，不阻断复用
+                logger.warning("演示账套：小私账补齐跳过（company=%s）", company_id, exc_info=True)
+            # 历史演示账套可能一条流水都没有（Decimal 绑定失败被静默吞掉），
+            # 复用路径必须顺手把它修好，否则用户点进来看到的还是「有账无流水」。
+            repaired = await ensure_demo_statements(company_id)
+            await ensure_demo_period_close(company_id)
+            try:
+                await ensure_demo_filing_deadlines(company_id)
+            except Exception:  # noqa: BLE001 - 历史征期清理不阻断复用
+                logger.warning("演示账套：历史申报征期初始化跳过（company=%s）", company_id, exc_info=True)
+            return {
+                "companyId": company_id,
+                "name": existing["name"],
+                "entries": 0,
+                "statements": 0,
+                "repairedStatements": repaired.get("derived", 0),
+                "durationMs": 0,
+                "reused": True,
+            }
+
+        now = time.monotonic()
+        last = _COOLDOWN.get(user_id)
+        if last is not None and now - last < COOLDOWN_SECONDS:
+            raise AccountingError(
+                "DEMO_COOLDOWN",
+                "演示账套刚刚生成过，请稍后再试",
+                429,
+            )
+        _COOLDOWN[user_id] = now
 
     # 记下当前正在用的账套：演示账套只是样本，不该顶替用户本来在用的那本
     async with session_scope() as session:
@@ -2071,6 +2467,11 @@ async def create_demo_company(user_id: str, *, months: int = 3) -> dict[str, Any
     await ensure_demo_auxiliary(company_id)
     asset_result = await ensure_demo_assets(company_id)
     rd_result = await ensure_demo_rd(company_id)
+    platform_result: dict[str, Any] = {"imported": 0, "withdrawals": 0}
+    try:
+        platform_result = await ensure_demo_platform_bills(company_id)
+    except Exception:  # noqa: BLE001 - 平台账单样本是增强项，不该让整本演示账失败
+        logger.warning("演示账套：平台交易单生成跳过（company=%s）", company_id, exc_info=True)
 
     try:
         await ensure_demo_invoices(company_id)
@@ -2098,6 +2499,7 @@ async def create_demo_company(user_id: str, *, months: int = 3) -> dict[str, Any
                 mode="merge",
                 source="template",
             )
+            await ensure_demo_filing_deadlines(company_id)
         except Exception:  # noqa: BLE001 - 认定表是增强项，失败不该清掉整本演示账
             logger.warning("演示账套：税费种认定导入跳过（company=%s）", company_id, exc_info=True)
 
@@ -2111,6 +2513,8 @@ async def create_demo_company(user_id: str, *, months: int = 3) -> dict[str, Any
                 + payroll_vouchers
                 + int(asset_result.get("depreciatedEntries") or 0)
                 + int(rd_result.get("createdEntries") or 0)
+                + int(platform_result.get("imported") or 0) * 2
+                + int(platform_result.get("withdrawals") or 0)
             ),
             "statements": int(statement_result.get("imported") or 0)
             + int(statement_result.get("derived") or 0),
@@ -2122,6 +2526,34 @@ async def create_demo_company(user_id: str, *, months: int = 3) -> dict[str, Any
         # 这里显式恢复，避免用户生成演示账套后被静默切走（生成失败时同样要恢复）
         if previous_company_id and previous_company_id != company_id:
             await set_user_current_company(user_id, previous_company_id)
+
+
+async def reset_demo_company(user_id: str, *, months: int = 3) -> dict[str, Any]:
+    """原地重置演示账套：先建新演示账套 → 切会话 → 删旧演示账套，全程不产生空白「我的账套」。"""
+    from services.token_service import create_access_token
+
+    existing = await _find_demo_company(user_id)
+    async with session_scope() as session:
+        user = await session.get(AuthUser, user_id)
+        current_company_id = (user.current_company_id if user is not None else "") or ""
+    was_current = bool(existing and current_company_id == existing["companyId"])
+
+    # 先完整创建新演示账套：若创建失败，旧演示账套完好无损
+    created = await create_demo_company(user_id, months=months, force_new=True)
+    new_company_id = str(created["companyId"])
+
+    access_token: str | None = None
+    if was_current or not current_company_id:
+        await set_user_current_company(user_id, new_company_id)
+        access_token = create_access_token({"sub": user_id, "company_id": new_company_id})
+
+    if existing and existing["companyId"] != new_company_id:
+        await purge_company(user_id, existing["companyId"], existing["name"])
+
+    return {
+        **created,
+        "accessToken": access_token,
+    }
 
 
 async def delete_demo_company(user_id: str, company_id: str) -> dict[str, Any]:

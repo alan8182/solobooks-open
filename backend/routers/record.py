@@ -5,6 +5,7 @@
 import asyncio
 import base64
 import ipaddress
+import os
 import socket
 from urllib.parse import urlparse
 import httpx
@@ -406,11 +407,47 @@ async def record_receipt_url(req: CloudFileRequest, ctx: AuthContext = Depends(r
     return await _parse_receipt_from_bytes(content, filename, content_type, ctx)
 
 
-async def _require_paid_speech_member(ctx: AuthContext) -> None:
-    if not await is_paid_plan_active(ctx.user_id):
+_TRIAL_DAILY_SPEECH_LIMIT = int(os.getenv("TRIAL_DAILY_SPEECH_LIMIT", "10"))
+
+
+async def _ensure_speech_allowed(ctx: AuthContext) -> None:
+    """语音转写权限与试用限额校验：付费会员不限次，试用用户每日放开限额体验。"""
+    if await is_paid_plan_active(ctx.user_id):
+        return
+    if _TRIAL_DAILY_SPEECH_LIMIT <= 0:
         raise HTTPException(
             status_code=403,
             detail="语音提问为付费会员专属功能，请升级套餐后使用",
+        )
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import func, select
+    from db.models import LlmUsage
+    from db.session import session_scope
+
+    # 按北京时间（UTC+8）自然日统计今日已成功转写次数
+    cn_tz = timezone(timedelta(hours=8))
+    now_cn = datetime.now(cn_tz)
+    day_start_utc = datetime(now_cn.year, now_cn.month, now_cn.day, tzinfo=cn_tz).astimezone(timezone.utc)
+    async with session_scope() as session:
+        used_today = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(LlmUsage)
+                    .where(
+                        LlmUsage.user_id == ctx.user_id,
+                        LlmUsage.scene == "asr",
+                        LlmUsage.status == "ok",
+                        LlmUsage.created_at >= day_start_utc,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+    if used_today >= _TRIAL_DAILY_SPEECH_LIMIT:
+        raise HTTPException(
+            status_code=403,
+            detail=f"试用版每日可免费语音记账 {_TRIAL_DAILY_SPEECH_LIMIT} 次，今日已用完，升级云端标准版即可不限次使用",
         )
 
 
@@ -420,7 +457,7 @@ async def record_speech(audio: UploadFile = File(...), ctx: AuthContext = Depend
     语音转文字：接收小程序 RecorderManager 等上传的短音频，调用 DashScope Paraformer。
     个人主体小程序无需微信同声传译插件。
     """
-    await _require_paid_speech_member(ctx)
+    await _ensure_speech_allowed(ctx)
     content = await audio.read()
     try:
         text = await asyncio.to_thread(
@@ -439,7 +476,7 @@ async def record_speech(audio: UploadFile = File(...), ctx: AuthContext = Depend
 @router.post("/speech-url", response_model=SpeechTextResponse)
 async def record_speech_url(req: CloudFileRequest, ctx: AuthContext = Depends(require_write_role)):
     """语音转文字（云存储 URL 版）：下载临时文件后调用 ASR。"""
-    await _require_paid_speech_member(ctx)
+    await _ensure_speech_allowed(ctx)
     content, resp_ct = await _fetch_cloud_file(req.fileUrl)
     filename = req.filename or "speech.wav"
     content_type = req.contentType or resp_ct

@@ -252,6 +252,45 @@ def test_chat_text_logs_truncation_when_finish_reason_length(monkeypatch, caplog
     assert any("max_tokens=4096" in r.getMessage() and "截断" in r.getMessage() for r in caplog.records)
 
 
+def test_chat_text_applies_per_call_timeout_and_sdk_retry_budget(monkeypatch):
+    """同步长请求可显式收紧单次超时并关闭 SDK 自动重试，避免多层重试叠加拖过网关。"""
+    from types import SimpleNamespace
+
+    from services import llm
+
+    seen: dict = {}
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content='{"ok": true}'),
+                    finish_reason="stop",
+                )]
+            )
+
+    class _FakeClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+        def with_options(self, **kwargs):
+            seen["options"] = kwargs
+            return self
+
+    monkeypatch.setattr(llm, "_oai", lambda: _FakeClient())
+    monkeypatch.setattr(llm, "_record_usage", lambda **kwargs: None)
+
+    assert llm.chat_text(
+        "系统提示",
+        "用户消息",
+        timeout=60,
+        sdk_max_retries=0,
+        max_retries=1,
+        scene="report",
+    ) == '{"ok": true}'
+    assert seen["options"] == {"timeout": 60, "max_retries": 0}
+
+
 def test_chat_text_failure_logs_warning_with_message(monkeypatch, caplog):
     """失败留可见日志（含异常消息与 scene）：llm_usage 只存异常类型，
     容器日志是排查供应商故障的唯一现场（2026-11-18 事件的盲点）。"""

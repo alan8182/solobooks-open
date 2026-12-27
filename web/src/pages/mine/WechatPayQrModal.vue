@@ -23,6 +23,8 @@ const props = defineProps<{
   /** 弹窗底部展示的购买/充值服务条款 */
   termsTitle?: string
   termsLines?: string[]
+  /** 支付成功后的提示文案（区分套餐、新人体验包、点数充值） */
+  successMessage?: string
 }>()
 
 const emit = defineEmits<{
@@ -105,7 +107,7 @@ function markPaid() {
   phase.value = 'success'
   if (!paidNotified) {
     paidNotified = true
-    message.success('支付成功，套餐已生效')
+    message.success(props.successMessage || '支付成功，套餐已生效')
     emit('success')
   }
 }
@@ -242,7 +244,7 @@ onBeforeUnmount(stopTimers)
 
       <div v-else-if="phase === 'success'" class="wxpay-result success">
         <i class="ri-checkbox-circle-fill" />
-        <p>支付成功，套餐已生效</p>
+        <p>{{ successMessage || '支付成功，套餐已生效' }}</p>
         <NButton type="primary" block @click="handleClose">完成</NButton>
       </div>
 

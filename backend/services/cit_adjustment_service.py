@@ -23,7 +23,10 @@ from decimal import Decimal
 from typing import Any
 
 from core.money import ZERO, money
-from services.invoice_tracking import effective_invoice_status
+from services.invoice_tracking import (
+    COMPLIANT_EXPENSE_DOCUMENT_KINDS,
+    effective_invoice_status,
+)
 
 ENTERTAINMENT_RATE = Decimal("0.6")
 ENTERTAINMENT_REVENUE_CAP = Decimal("0.005")  # 5‰
@@ -81,15 +84,36 @@ def _is_fine(entry: dict[str, Any]) -> bool:
     return any(keyword in text for keyword in FINE_KEYWORDS)
 
 
-def _missing_document(entry: dict[str, Any]) -> bool:
+def _is_payroll_non_invoice_exempt(entry: dict[str, Any]) -> bool:
+    """工资/年终奖模块生成的薪酬凭证凭工资表、申报记录与银行回单入账，无需发票。"""
+    source_type = str(entry.get("sourceType") or "").strip()
+    if source_type.startswith(("salary_", "annual_bonus_")):
+        return True
+    category = str(entry.get("category") or "").strip()
+    return category in {"工资薪金", "工资发放", "社保公积金", "住房公积金"}
+
+
+def _missing_document(
+    entry: dict[str, Any],
+    entries_by_id: dict[str, dict[str, Any]] | None = None,
+) -> bool:
     if entry.get("direction") != "expense":
         return False
-    if str(entry.get("documentKind") or "") == "informal_receipt":
+    kind = str(entry.get("documentKind") or "")
+    if kind == "informal_receipt":
         return True
+    if _is_payroll_non_invoice_exempt(entry):
+        return False
+    if entries_by_id and str(entry.get("entryType") or "") == "reversal":
+        original = entries_by_id.get(str(entry.get("reversalOf") or ""))
+        if original and _is_payroll_non_invoice_exempt(original):
+            return False
     tracking = effective_invoice_status(entry)
     if tracking:
         # 开票/单据结论优先：reconciled 只表示银行对账，不能掩盖「不开票/无票」。
         return tracking not in {"has_invoice", "has_receipt", "issued"}
+    if kind in COMPLIANT_EXPENSE_DOCUMENT_KINDS:
+        return False
     # 历史凭证没有跟踪结论时，保留旧语义：已对账视为已有付款证据。
     billing = str(entry.get("billingStatus") or "")
     if billing in {"has_invoice", "has_receipt", "reconciled", "issued"}:
@@ -209,6 +233,11 @@ def build_cit_adjustments(
     fine_detail: list[dict[str, Any]] = []
     no_document_detail: list[dict[str, Any]] = []
     mixed_use_detail: list[dict[str, Any]] = []
+    entries_by_id = {
+        str(entry.get("id")): entry
+        for entry in entries
+        if entry.get("id")
+    }
 
     for entry in entries:
         if entry.get("direction") != "expense" or not _in_period(entry, period_start, period_end):
@@ -227,7 +256,7 @@ def build_cit_adjustments(
                 "amount": amount,
             })
             continue
-        if _missing_document(entry):
+        if _missing_document(entry, entries_by_id):
             undocumented += amount
             no_document_detail.append({
                 "entryId": str(entry.get("id") or ""),

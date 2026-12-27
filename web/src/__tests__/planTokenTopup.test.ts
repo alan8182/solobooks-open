@@ -106,9 +106,10 @@ describe('订阅页 · AI 点数充值', () => {
     expect(text).toContain('AI 点数充值')
     expect(text).toContain('1 元 = 10,000 点')
     expect(text).toContain('当前点数余额')
-    expect(text).toContain('5.0w')
+    expect(text).toContain('永久充值点数')
+    expect(text).toContain('5.0 万')
     // 套餐剩余按「套餐额度」展示，不把充值余额混进本周期用量
-    expect(text).toContain('本期剩余 8.0w tokens')
+    expect(text).toContain('本期剩余 8.0 万 tokens')
   })
 
   it('快捷金额与自定义金额联动到账点数预览', async () => {
@@ -117,7 +118,7 @@ describe('订阅页 · AI 点数充值', () => {
     expect(quickButtons.map((b) => b.text())).toEqual(['10 元', '30 元', '100 元', '300 元'])
 
     await quickButtons[2].trigger('click')
-    expect(wrapper.find('.topup-preview').text()).toContain('100.0w')
+    expect(wrapper.find('.topup-preview').text()).toContain('100.0 万')
   })
 
   it('目录关闭充值（自部署/自带 Key）时不渲染入口', async () => {

@@ -262,6 +262,13 @@ def test_cit_deductibility_matrix_for_receipt_kinds():
             "billingStatus": "has_receipt",
             "documentKind": kind,
         }) is False
+        # 银行对账覆盖 billingStatus 后，合规财政/境外票据仍不是缺票
+        assert cit_adjustment_service._missing_document({
+            "direction": "expense",
+            "source": "receipt_import",
+            "billingStatus": "reconciled",
+            "documentKind": kind,
+        }) is False
 
     # Informal receipt / payment screenshot: NOT deductible, triggers A105000-30 add-back
     assert tax_rules.is_tax_deductible("办公费", "expense", "no_invoice", False, document_kind="informal_receipt") is False
@@ -276,6 +283,34 @@ def test_cit_deductibility_matrix_for_receipt_kinds():
         "billingStatus": "reconciled",
         "documentKind": "informal_receipt",
     }) is True
+
+
+@pytest.mark.asyncio
+async def test_bank_mark_reconciled_preserves_invoice_tracking_status():
+    """银行确认配对辅助函数写 reconciled 时同步保留原 has_receipt/has_invoice 结论。"""
+    from services.bank_service import _mark_entry_reconciled
+
+    calls = []
+
+    class _FakeConn:
+        async def execute(self, sql, params):
+            calls.append((sql, params))
+
+    await _mark_entry_reconciled(
+        _FakeConn(),
+        company_id="c1",
+        entry_id="e1",
+        payload={
+            "source": "receipt_import",
+            "documentKind": "fiscal_receipt",
+            "billingStatus": "has_receipt",
+        },
+        payment_date="2026-10-20",
+    )
+    assert len(calls) == 1
+    sql, params = calls[0]
+    assert "'$.invoiceTrackingStatus'" in sql
+    assert params == ("has_receipt", "2026-10-20", "c1", "e1")
 
 
 @pytest.mark.asyncio

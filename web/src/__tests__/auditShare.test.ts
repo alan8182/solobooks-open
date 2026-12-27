@@ -122,7 +122,9 @@ describe('audit share 路由', () => {
   it('/mine/audit-share 管理页需要登录', () => {
     const root = routes.find((r) => r.path === '/')
     const workbenchShell = root?.children?.find((r) => r.path === '')
-    const child = workbenchShell?.children?.find((r) => r.name === 'AuditShareManage')
+    const flatten = (list: typeof routes): typeof routes =>
+      list.flatMap((r) => [r, ...(r.children ? flatten(r.children) : [])])
+    const child = flatten(workbenchShell?.children ?? []).find((r) => r.name === 'AuditShareManage')
     expect(child?.path).toBe('mine/audit-share')
     expect(workbenchShell?.meta?.requiresAuth).toBe(true)
   })

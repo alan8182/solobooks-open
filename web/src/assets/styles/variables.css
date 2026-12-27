@@ -6,6 +6,8 @@
   --solo-primary-glow: rgba(23, 71, 176, 0.08);
   --solo-ai: #1747b0;
   --solo-ai-glow: rgba(23, 71, 176, 0.08);
+  /* 微信官方品牌绿：只用于「加微信」类入口的图标识别，不作语义色（语义成功色用 --solo-income） */
+  --solo-wechat: #07c160;
 
   /* Backgrounds */
   --solo-bg-page: #f6f7f9;

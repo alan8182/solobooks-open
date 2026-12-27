@@ -158,24 +158,12 @@ export const NAV_ITEMS: NavItem[] = [
     ],
   },
   {
-    // 不再限制 workspace：老板视图默认首页，藏掉设置会让「税费种认定 / 上手引导」无从进入。
-    // 组内仍然按 workspace 过滤，会计科目、期初、备份这类专业项在老板视图看不到。
+    // 设置中心统一入口：侧边栏不再展开 10 项二级子菜单，进入后由 SettingsLayout 左侧导航承载全部分组。
+    path: '/mine',
     label: '设置',
     icon: 'ri-settings-4-line',
     group: '工具',
     bossGroup: '设置',
-    children: [
-      { path: '/tax-registration', label: '税费种认定', icon: 'ri-government-line' },
-      { path: '/mine/members', label: '成员与权限', icon: 'ri-team-line' },
-      { path: '/mine/audit-share', label: '专家协审', icon: 'ri-shield-check-line' },
-      { path: '/mine/accounts', label: '会计科目', icon: 'ri-node-tree', workspace: ['accounting'] },
-      { path: '/mine/contacts', label: '辅助核算档案', icon: 'ri-contacts-book-line', workspace: ['accounting'] },
-      { path: '/mine/opening', label: '期初建账', icon: 'ri-calendar-check-line', workspace: ['accounting'] },
-      { path: '/mine/backup', label: '备份与归档', icon: 'ri-archive-drawer-line', workspace: ['accounting'] },
-      { path: '/mine/mcp', label: 'AI 连接（MCP）', icon: 'ri-plug-line', workspace: ['accounting'] },
-      { path: '/mine/notifications', label: '消息提醒', icon: 'ri-notification-3-line' },
-      { path: '/mine', label: '个人设置', icon: 'ri-user-settings-line' },
-    ],
   },
 ]
 

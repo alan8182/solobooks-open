@@ -16,11 +16,10 @@ function shouldIncludeExportNode(node: HTMLElement): boolean {
   return !(node instanceof HTMLElement && node.dataset?.exportExclude === 'true')
 }
 
-export async function saveWorkpaperImage(
+export async function saveElementImage(
   node: HTMLElement,
-  serial: string,
+  filename: string,
   pixelRatio = DEFAULT_PIXEL_RATIO,
-  prefix = 'SoloBooks财税穿透底稿',
 ): Promise<void> {
   const { toPng } = await import('html-to-image')
   const dataUrl = await toPng(node, {
@@ -30,9 +29,18 @@ export async function saveWorkpaperImage(
   })
 
   const link = document.createElement('a')
-  link.download = `${prefix}_${serial}.png`
+  link.download = filename
   link.href = dataUrl
   link.click()
+}
+
+export async function saveWorkpaperImage(
+  node: HTMLElement,
+  serial: string,
+  pixelRatio = DEFAULT_PIXEL_RATIO,
+  prefix = 'SoloBooks财税穿透底稿',
+): Promise<void> {
+  await saveElementImage(node, `${prefix}_${serial}.png`, pixelRatio)
 }
 
 export async function saveWorkpaperPdf(

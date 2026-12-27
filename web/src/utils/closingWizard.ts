@@ -2327,3 +2327,54 @@ export function previewWarningDialogTitle(warnings: Array<{ code?: string }>): s
   }
   return '请确认后继续入账'
 }
+
+const NON_CASH_INTERNAL_TYPES = new Set([
+  'depreciation',
+  'amortization',
+  'closing',
+  'vat_exempt_transfer',
+  'income_tax_accrual',
+])
+
+const NON_CASH_INTERNAL_CATEGORIES = new Set([
+  '折旧',
+  '摊销',
+  '固定资产折旧',
+  '无形资产摊销',
+  '长期待摊费用摊销',
+  '计提折旧',
+  '计提摊销',
+  '折旧与摊销',
+])
+
+const NON_CASH_CONTRA_PREFIXES = ['1602', '1702', '1801']
+
+/**
+ * 判断凭证是否属于「非付现内部计提/摊销/结转」凭证（如固定资产折旧、无形资产摊销等）。
+ * 这类凭证不涉及银行资金收付或个人垫付，绝不应进入月度结账「待确认款项的单据」列表追问谁付的钱。
+ */
+export function isNonCashInternalEntry(entry: any): boolean {
+  if (!entry || typeof entry !== 'object') return false
+  const entryType = String(entry.entryType || entry.entry_type || '').trim().toLowerCase()
+  if (NON_CASH_INTERNAL_TYPES.has(entryType) || Boolean(entry.isClosingTransfer)) {
+    return true
+  }
+  const category = String(entry.category || '').trim()
+  if (NON_CASH_INTERNAL_CATEGORIES.has(category)) {
+    return true
+  }
+  const title = String(entry.title || '').trim()
+  if (/^(计提折旧|计提摊销|长期待摊费用摊销|无形资产摊销)/.test(title)) {
+    return true
+  }
+  const creditLines: any[] = entry.voucherLines?.credit || entry.credit || []
+  if (Array.isArray(creditLines) && creditLines.length > 0) {
+    const allNonCashContra = creditLines.every((line) => {
+      const code = String(line?.accountCode || '').trim()
+      return NON_CASH_CONTRA_PREFIXES.some((prefix) => code.startsWith(prefix))
+    })
+    if (allNonCashContra) return true
+  }
+  return false
+}
+

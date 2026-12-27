@@ -345,6 +345,9 @@ def _serialize(invoice: Invoice) -> dict[str, Any]:
         # 电子税务局查验状态（用户人工标记，财会〔2020〕6号「查验合法真实」）
         "verifyStatus": getattr(invoice, "verify_status", "unverified") or "unverified",
         "verifiedAt": invoice.verified_at.isoformat() if getattr(invoice, "verified_at", None) else "",
+        # 一般纳税人进项抵扣与认证属期预留字段
+        "deductionStatus": getattr(invoice, "deduction_status", "not_applicable") or "not_applicable",
+        "certifiedPeriod": getattr(invoice, "certified_period", None) or "",
     }
 
 

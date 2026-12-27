@@ -80,7 +80,7 @@ footer a { color: var(--muted); margin-right: 14px; }
 <body>
 <header><div class="header-inner">
 <a class="brand" href="/"><img src="/solo-logo.png" alt="梭罗记账" />梭罗记账 SoloBooks</a>
-<nav><a href="/learn">学习中心</a><a href="/ai-connect">AI 连接</a><a href="/">官网首页</a></nav>
+<nav><a href="/learn">学习中心</a><a href="https://solobooks.cn/ai-connect" target="_blank" rel="noopener">AI 连接</a><a href="/">官网首页</a></nav>
 </div></header>
 <main>
 ${content}

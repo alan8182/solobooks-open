@@ -63,6 +63,7 @@ import {
   parseBankStatementDisplay,
   classifyMultiMatchCandidate,
   collectSuggestedMatchedEntryIds,
+  isNonCashInternalEntry,
   isFallbackInvoiceCategory,
   detectStatementPlatformFeeHint,
   batchDispositionBlockReason,
@@ -2645,6 +2646,18 @@ const filteredUnmatchedStatements = computed(() => {
 })
 
 watch(
+  [() => readyStatements.value.length, () => attentionStatements.value.length],
+  ([readyLen, attentionLen]) => {
+    if (
+      (statementTierFilter.value === 'ready' && readyLen === 0) ||
+      (statementTierFilter.value === 'attention' && attentionLen === 0)
+    ) {
+      statementTierFilter.value = 'all'
+    }
+  }
+)
+
+watch(
   [unmatchedStatements, aiSuggestions],
   () => {
     const validSelectable = new Set(selectableBatchStatements.value.map((s: any) => s.id))
@@ -3046,7 +3059,13 @@ function promptPayrollSettlementIntercept(
     positiveText: '前往工资模块',
     negativeText: '关闭',
     onPositiveClick: () => {
-      router.push('/mine/salary')
+      router.push({
+        path: '/mine/salary',
+        query: {
+          ...(targetMonth.value ? { month: targetMonth.value } : {}),
+          from: `/closing-wizard?month=${targetMonth.value}&step=2`,
+        },
+      })
     },
   })
   return true
@@ -3064,7 +3083,10 @@ async function handlePayrollSettlementAction(stmt: any) {
     const recMonth = payroll.diagnosis?.recommendedMonth || payroll.suggestedMonth
     router.push({
       path: '/mine/salary',
-      query: recMonth ? { month: recMonth } : {},
+      query: {
+        ...(recMonth ? { month: recMonth } : {}),
+        from: `/closing-wizard?month=${targetMonth.value}&step=2`,
+      },
     })
     return
   }
@@ -3898,6 +3920,8 @@ const aiSuggestedMatchedEntryIds = computed(() =>
 
 const allPendingEntryCandidates = computed(() =>
   unmatchedEntries.value.filter((entry: any) => {
+    // 折旧、摊销等非付现内部凭证不涉及资金收付，绝不进入「待确认款项」队列
+    if (isNonCashInternalEntry(entry)) return false
     const isInvoice = entry.source === 'invoice_import' || entry.source === 'receipt_import' || !!entry.invoiceNumber
     if (isInvoice) return true
     // 银行导入的账目本身就是公户流水，去向已确定，应走「待处理银行流水」的关联疑似流水，

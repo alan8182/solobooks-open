@@ -73,6 +73,14 @@ vi.mock('@/api/report', () => ({
   getCashForecastConfig: harness.getCashForecastConfig,
   updateCashForecastConfig: harness.updateCashForecastConfig,
   getBusinessAttribution: harness.getBusinessAttribution,
+  getHealthScore: vi.fn(async () => ({
+    totalScore: 92,
+    level: '优秀',
+    levelCode: 'excellent',
+    levelLabel: '优秀',
+    summary: '财务健康优秀',
+    penalties: [],
+  })),
 }))
 
 vi.mock('@/api/accounting', () => ({

@@ -107,6 +107,59 @@ class TestFineAndMissingDocument:
         )
         assert result["totalIncrease"] == Decimal("0.00")
 
+    def test_reconciled_fiscal_receipt_is_not_missing_document(self):
+        """商标局财政非税票据银行对账后 billingStatus=reconciled，不应进入无票调增。"""
+        entry = _expense("trademark-2700", "2700.00", "商标局-受理商标注册费", billing="reconciled")
+        entry.update({
+            "source": "receipt_import",
+            "documentKind": "fiscal_receipt",
+            "occurDate": "2026-10-01",
+        })
+        result = build_cit_adjustments([entry], _profit("100000.00"))
+        assert result["totalIncrease"] == Decimal("0.00")
+        assert all(item["code"] != "A105000-30" for item in result["items"])
+
+    def test_payroll_accrual_and_reversal_chain_not_added_back(self):
+        """工资计提无供应商发票，连同冲销重记链都不应被误算作无票支出调增。"""
+        entries = [
+            {
+                "id": "sal-new",
+                "direction": "expense",
+                "amount": "3800.00",
+                "title": "2026-10月计提员工工资及社保",
+                "category": "人力成本",
+                "sourceType": "salary_accrual",
+                "occurDate": "2026-10-31",
+            },
+            {
+                "id": "sal-old",
+                "direction": "expense",
+                "amount": "3890.89",
+                "title": "2026-10月计提员工工资及社保",
+                "category": "人力成本",
+                "sourceType": "salary_accrual",
+                "occurDate": "2026-10-31",
+            },
+            {
+                "id": "sal-reversal",
+                "entryType": "reversal",
+                "reversalOf": "sal-old",
+                "direction": "expense",
+                "amount": "-3890.89",
+                "title": "冲销：2026-10月计提员工工资及社保",
+                "category": "人力成本",
+                "occurDate": "2026-10-31",
+            },
+        ]
+        result = build_cit_adjustments(
+            entries,
+            _profit("100000.00"),
+            period_start="2026-01-01",
+            period_end="2026-12-31",
+        )
+        assert result["totalIncrease"] == Decimal("0.00")
+        assert all(item["code"] != "A105000-30" for item in result["items"])
+
 
 class TestEvaluateDeductibility:
     """三态判定：True 可扣除 / False 不得扣除 / None 待确认，绝不默认 True。"""

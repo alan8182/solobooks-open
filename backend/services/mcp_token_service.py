@@ -174,10 +174,11 @@ async def validate_token(raw: str) -> PatIdentity | None:
         )
 
 
-async def verify_token_alive(token_id: str) -> bool:
-    """复核已签发 token_id 是否仍然有效（未吊销/未过期/用户未禁用/公司未错绑），并刷新 last_used_at。
+async def verify_token_alive_role(token_id: str) -> str | None:
+    """复核已签发 token_id 是否仍然有效，并返回持有人在绑定公司的最新角色（失效返回 None）。
 
-    用于 stdio 模式等长驻进程在工具调用时复核（避免启动后吊销失效）。
+    用于 stdio 模式等长驻进程在工具调用时复核（避免启动后吊销、禁用或角色降级仍被滥用），
+    同时刷新 last_used_at。
     """
     from sqlalchemy import select
 
@@ -187,7 +188,7 @@ async def verify_token_alive(token_id: str) -> bool:
     async with session_scope() as session:
         row = await session.get(MCPAccessToken, token_id)
         if not _is_active_token_row(row):
-            return False
+            return None
 
         flags = (
             await session.execute(
@@ -195,41 +196,50 @@ async def verify_token_alive(token_id: str) -> bool:
             )
         ).first()
         if flags is None or flags[0]:
-            return False
+            return None
 
-        if not await has_company_access(session=session, user_id=row.user_id, company_id=row.company_id):
-            return False
+        role = await get_company_role(session=session, user_id=row.user_id, company_id=row.company_id)
+        if role is None:
+            return None
 
         row.last_used_at = _utcnow()
-        return True
+        return role
+
+
+async def verify_token_alive(token_id: str) -> bool:
+    """复核已签发 token_id 是否仍然有效（未吊销/未过期/用户未禁用/公司未错绑），并刷新 last_used_at。"""
+    return (await verify_token_alive_role(token_id)) is not None
 
 
 async def list_tokens(*, user_id: str) -> list[dict]:
-    """列出用户自己的令牌（不含 hash），按创建时间倒序。"""
+    """列出用户自己的令牌（不含 hash），按创建时间倒序，附带绑定公司名称。"""
     from sqlalchemy import select
 
+    from db.models import Company
     from db.session import session_scope
 
     async with session_scope() as session:
         rows = (
             await session.execute(
-                select(MCPAccessToken)
+                select(MCPAccessToken, Company.payload)
+                .outerjoin(Company, Company.company_id == MCPAccessToken.company_id)
                 .where(MCPAccessToken.user_id == user_id)
                 .order_by(MCPAccessToken.created_at.desc())
             )
-        ).scalars().all()
+        ).all()
         return [
             {
                 "id": row.id,
                 "name": row.name,
                 "companyId": row.company_id,
+                "companyName": str(company_payload.get("name") or "") if isinstance(company_payload, dict) else "",
                 "scopes": row.scopes,
                 "lastUsedAt": row.last_used_at.isoformat() if row.last_used_at else None,
                 "expiresAt": row.expires_at.isoformat() if row.expires_at else None,
                 "revokedAt": row.revoked_at.isoformat() if row.revoked_at else None,
                 "createdAt": row.created_at.isoformat() if row.created_at else None,
             }
-            for row in rows
+            for row, company_payload in rows
         ]
 
 

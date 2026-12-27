@@ -426,7 +426,7 @@ const complianceEvidence = [
             </div>
             <div class="proof-val text-gradient">MCP & Skills</div>
             <div class="proof-title">Claude / Cursor / Agent 直连</div>
-            <p class="proof-desc">27 项原生 MCP 账务工具 + 报税/结账等专属 Skills 技能包，开箱即用，人机双签安全闭环。</p>
+            <p class="proof-desc">39 项原生 MCP 账务工具 + 报税/结账等专属 Skills 技能包，开箱即用，人机双签安全闭环。</p>
           </div>
 
           <div class="proof-card">
@@ -838,7 +838,7 @@ const complianceEvidence = [
                   全面支持 Model Context Protocol 协议与 Agent Skills 规范。不仅能在 Claude、Cursor 中对话查账起草凭证，更可挂载专属财税技能包，驱动半自动报税核对等端到端高阶工作流。
                 </p>
                 <div class="stage-bullets">
-                  <div class="stage-bullet"><i class="ri-check-line" /><span><b>27 个原生 MCP 工具</b>：覆盖记账起草、三方流水对账、结账五项检查、申报作业包与资产台账</span></div>
+                  <div class="stage-bullet"><i class="ri-check-line" /><span><b>39 个原生 MCP 工具</b>：覆盖三大报表、科目明细账、记账起草、三方流水对账、结账检查与申报作业包</span></div>
                   <div class="stage-bullet"><i class="ri-check-line" /><span><b>专属 Agent Skills 技能包</b>：挂载半自动报税伴侣，一键生成报税数据、识别无票收入、引导申报表填写</span></div>
                   <div class="stage-bullet"><i class="ri-check-line" /><span><b>人机双签安全红线</b>：AI 只产生待确认草稿不直接入账、不碰税局密码与提交按钮，数据可审计</span></div>
                 </div>
@@ -849,7 +849,7 @@ const complianceEvidence = [
                   </button>
                   <button
                     class="stage-cta-ghost"
-                    @click="router.push(isLoggedIn ? '/mine/mcp' : '/login')"
+                    @click="router.push(isLoggedIn ? '/mine/mcp' : '/login?redirect=/mine/mcp')"
                   >
                     <i class="ri-key-2-line" />
                     签发 MCP 令牌
@@ -861,7 +861,7 @@ const complianceEvidence = [
                   <div class="window-bar dark-bar">
                     <div class="window-dots"><span class="dot red" /><span class="dot yellow" /><span class="dot green" /></div>
                     <span class="window-title">Claude Desktop / Agent · SoloBooks MCP + Tax Filing Skill</span>
-                    <span class="window-status text-emerald"><i class="ri-broadcast-fill" /> Connected (24 Tools + Skills)</span>
+                    <span class="window-status text-emerald"><i class="ri-broadcast-fill" /> Connected (39 Tools + Skills)</span>
                   </div>
                   <div class="mcp-terminal-body">
                     <!-- 用户提问 -->

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -83,6 +84,12 @@ class VatConfig:
     rate: Decimal = REDUCED_RATE
     filing_cycle: str = "quarter"
     threshold: Decimal = QUARTER_THRESHOLD
+    # 科目路由预留：小规模统一走 2221026；未来一般纳税人按期间切换为
+    # sales_vat_account=222100105（销项税额）、payment_vat_account=2221002（未交增值税）。
+    sales_vat_account: str = VAT_PAYABLE_ACCOUNT
+    sales_vat_account_name: str = VAT_PAYABLE_ACCOUNT_NAME
+    payment_vat_account: str = VAT_PAYABLE_ACCOUNT
+    payment_vat_account_name: str = VAT_PAYABLE_ACCOUNT_NAME
 
     @property
     def is_small_scale(self) -> bool:
@@ -100,6 +107,18 @@ def normalize_taxpayer_type(value: Any) -> str:
     return _TAXPAYER_ALIASES.get(text.lower(), _TAXPAYER_ALIASES.get(text, SMALL_SCALE))
 
 
+def normalize_vat_period(period: str | date | None) -> str | None:
+    """把会计期间或业务日期规整为 YYYY-MM，供按期间解析纳税人身份时复用。"""
+    if period is None:
+        return None
+    if isinstance(period, date):
+        return period.strftime("%Y-%m")
+    text = str(period).strip()
+    if len(text) >= 7 and text[4] == "-" and text[:4].isdigit() and text[5:7].isdigit():
+        return text[:7]
+    return None
+
+
 def _normalize_cycle(value: Any) -> str:
     text = str(value or "").strip().lower()
     if text.startswith("month") or text in {"月", "月报", "月度"}:
@@ -107,8 +126,17 @@ def _normalize_cycle(value: Any) -> str:
     return "quarter"
 
 
-def get_vat_config(company: dict[str, Any] | None) -> VatConfig:
-    """从公司档案推导增值税配置。缺省即小规模、1%、季报。"""
+def get_vat_config(
+    company: dict[str, Any] | None,
+    *,
+    period: str | date | None = None,
+) -> VatConfig:
+    """从公司档案推导增值税配置。缺省即小规模、1%、季报。
+
+    ``period``（YYYY-MM 或 date）为未来按生效期间切换纳税人身份（小规模→一般纳税人）
+    的预留入口；当前版本统一按公司档案口径返回小规模配置。
+    """
+    _ = normalize_vat_period(period)
     payload = company or {}
     taxpayer_type = normalize_taxpayer_type(payload.get("taxpayerType"))
     if taxpayer_type == GENERAL:
@@ -130,6 +158,10 @@ def get_vat_config(company: dict[str, Any] | None) -> VatConfig:
         rate=configured_rate,
         filing_cycle=_normalize_cycle(payload.get("vatFilingCycle")),
         threshold=QUARTER_THRESHOLD,
+        sales_vat_account=VAT_PAYABLE_ACCOUNT,
+        sales_vat_account_name=VAT_PAYABLE_ACCOUNT_NAME,
+        payment_vat_account=VAT_PAYABLE_ACCOUNT,
+        payment_vat_account_name=VAT_PAYABLE_ACCOUNT_NAME,
     )
 
 
@@ -164,7 +196,12 @@ def is_vat_sales_entry(category: Any, account_code: Any = None) -> bool:
     return True
 
 
-async def get_vat_config_from_session(session: Any, company_id: str) -> VatConfig:
+async def get_vat_config_from_session(
+    session: Any,
+    company_id: str,
+    *,
+    period: str | date | None = None,
+) -> VatConfig:
     """在已打开的事务会话内读公司档案，避免额外连接导致 SQLite 锁竞争。"""
     from sqlalchemy import select
 
@@ -173,13 +210,17 @@ async def get_vat_config_from_session(session: Any, company_id: str) -> VatConfi
     company = (
         await session.execute(select(Company).where(Company.company_id == company_id))
     ).scalar_one_or_none()
-    return get_vat_config(company.payload if company else None)
+    return get_vat_config(company.payload if company else None, period=period)
 
 
-async def get_vat_config_by_id(company_id: str) -> VatConfig:
+async def get_vat_config_by_id(
+    company_id: str,
+    *,
+    period: str | date | None = None,
+) -> VatConfig:
     from services.account_service import get_company
 
-    return get_vat_config(await get_company(company_id))
+    return get_vat_config(await get_company(company_id), period=period)
 
 
 def split_income_vat(
@@ -207,19 +248,23 @@ def split_income_vat(
     return net, money(gross - net)
 
 
-def vat_amount_from_voucher_lines(voucher: dict[str, Any] | None) -> Decimal:
-    """从凭证行里取已计提的小规模增值税额（用于免税转出与申报取数）。"""
+def vat_amount_from_voucher_lines(
+    voucher: dict[str, Any] | None,
+    *,
+    vat_account_code: str = VAT_PAYABLE_ACCOUNT,
+) -> Decimal:
+    """从凭证行里取已计提的增值税额（默认取小规模 2221026，支持按科目路由指定）。"""
     lines = (voucher or {}).get("credit") or []
     if isinstance(lines, str):
         return ZERO
     total = sum(
         (money(line.get("amount") or ZERO) for line in lines
-         if str(line.get("accountCode") or "") == VAT_PAYABLE_ACCOUNT),
+         if str(line.get("accountCode") or "") == vat_account_code),
         ZERO,
     )
     debit_side = sum(
         (money(line.get("amount") or ZERO) for line in (voucher or {}).get("debit") or []
-         if str(line.get("accountCode") or "") == VAT_PAYABLE_ACCOUNT),
+         if str(line.get("accountCode") or "") == vat_account_code),
         ZERO,
     )
     return money(total - debit_side)

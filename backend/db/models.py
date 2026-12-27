@@ -85,6 +85,13 @@ class AuthUser(Base):
     # 付费套餐到期日（ISO 日期串，同 plan_anchor_at 惯例）；None = 不适用（trial/管理员调整）
     # 过期后 quota_service._effective_plan 惰性按 trial 口径生效，无需 cron
     plan_expires_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 获客来源归因（首次落库写一次，不随后续登录覆盖）：
+    # - utm_source / utm_medium / utm_campaign：注册时从 URL/前端静默带入
+    # - acquisition_source：初始化引导页用户自报单选（可跳过）
+    utm_source: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    utm_medium: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    utm_campaign: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    acquisition_source: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
     last_login_at: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -1173,6 +1180,12 @@ class Invoice(Base):
         String(16), nullable=False, default="unverified", server_default="unverified"
     )
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 一般纳税人进项抵扣与认证属期预留字段（小规模默认 not_applicable / None，
+    # 未来开启一般纳税人 MVP 时直接复用，避免存量发票迁移）
+    deduction_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_applicable", server_default="not_applicable"
+    )
+    certified_period: Mapped[str | None] = mapped_column(String(7))
     partner_id: Mapped[str | None] = mapped_column(String(128))
     # 去重指纹：发票号存在时等于发票号，缺失时退化为 日期+对方+金额+方向
     dedup_fingerprint: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
@@ -1187,10 +1200,15 @@ class Invoice(Base):
     __table_args__ = (
         CheckConstraint("direction IN ('income','expense')", name="ck_invoice_direction"),
         CheckConstraint("invoice_status IN ('normal','red','reversed')", name="ck_invoice_status"),
+        CheckConstraint(
+            "deduction_status IN ('not_applicable','pending_cert','certified','non_deductible','transferred_out')",
+            name="ck_invoice_deduction_status",
+        ),
         UniqueConstraint("company_id", "dedup_fingerprint", name="uq_invoice_company_fingerprint"),
         Index("ix_invoice_company_number", "company_id", "invoice_number"),
         Index("ix_invoice_company_date", "company_id", "invoice_date"),
         Index("ix_invoice_company_direction_date", "company_id", "direction", "invoice_date"),
+        Index("ix_invoice_company_certified_period", "company_id", "certified_period"),
     )
 
 
@@ -2851,6 +2869,32 @@ class FirmClient(Base):
             name="ck_firm_clients_onboarding_source",
         ),
         CheckConstraint("status IN ('active','unbound')", name="ck_firm_clients_status"),
+    )
+
+
+class OnboardingEvent(Base):
+    """Lightweight funnel event log for post-signup welcome & WeChat hook tracking."""
+
+    __tablename__ = "onboarding_events"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("auth_users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    company_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    event: Mapped[str] = mapped_column(String(48), nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(48), nullable=False, default="", server_default=""
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_onboarding_events_event_created", "event", "created_at"),
+        Index("ix_onboarding_events_user_event", "user_id", "event"),
     )
 
 

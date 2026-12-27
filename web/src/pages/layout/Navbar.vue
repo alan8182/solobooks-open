@@ -1,15 +1,18 @@
 <!-- Copyright (c) 2026 芥子星辰（杭州）智能科技有限公司. Licensed under the SoloBooks License v2.0. -->
 <script setup lang="ts">
-import { computed, h, onMounted } from 'vue'
+import { computed, h, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { NDropdown, NTooltip, useMessage } from 'naive-ui'
 import type { DropdownOption } from 'naive-ui'
 import { useAuthStore } from '@/stores/auth'
 import { useFirmStore } from '@/stores/firm'
 import { useUsageStore } from '@/stores/usage'
-import { useTodoBadgeStore } from '@/stores/todoBadge'
 import { SoloStatusBadge } from '@/components/ui'
 import WorkspaceViewSwitch from '@/components/layout/WorkspaceViewSwitch.vue'
+import PricingAndSecurityModal from '@/components/business/PricingAndSecurityModal.vue'
+import DesktopInstallModal from '@/components/business/DesktopInstallModal.vue'
+import { usePwaInstall } from '@/composables/usePwaInstall'
+import { useLogout } from '@/composables/useLogout'
 import { ROLE_LABELS, normalizeRole } from '@/utils/permissions'
 
 const emit = defineEmits<{ toggleSidebar: []; openSearch: [] }>()
@@ -19,12 +22,27 @@ const message = useMessage()
 const authStore = useAuthStore()
 const firmStore = useFirmStore()
 const usageStore = useUsageStore()
-const todoBadgeStore = useTodoBadgeStore()
+const { logout } = useLogout()
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
+const showPricingSecurity = ref(false)
+const hidePricingCreateCta = ref(false)
+const showDesktopInstall = ref(false)
+const { showDesktopInstallEntry, canDirectInstall, triggerInstall } = usePwaInstall()
+
+function onOpenPricingSecurity(event: Event) {
+  const detail = (event as CustomEvent<{ hideCreateCta?: boolean }>).detail
+  hidePricingCreateCta.value = Boolean(detail?.hideCreateCta)
+  showPricingSecurity.value = true
+}
 
 // 导航栏摘要只读缓存；个人设置页会强制刷新
 onMounted(() => {
   usageStore.ensureLoaded()
+  window.addEventListener('solo:open-pricing-security', onOpenPricingSecurity)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('solo:open-pricing-security', onOpenPricingSecurity)
 })
 
 function formatTokens(n: number): string {
@@ -85,6 +103,7 @@ const userOptions = computed<DropdownOption[]>(() => {
         ]),
     },
     { type: 'divider' as const },
+    ...(showDesktopInstallEntry.value ? [{ label: '安装桌面版', key: 'install-desktop' }] : []),
     { label: '上手引导', key: 'guide' },
     { label: '个人设置', key: 'mine' },
     { label: '公司管理', key: 'companies' },
@@ -114,13 +133,11 @@ async function handleCompanyAction(key: string) {
 
 function handleUserAction(key: string) {
   if (key === 'logout') {
-    authStore.logout()
-    firmStore.reset()
-    usageStore.reset()
-    todoBadgeStore.reset()
-    router.push('/login')
+    logout()
   } else if (key === 'usage') {
-    router.push('/mine')
+    router.push('/mine/plan#ai-usage')
+  } else if (key === 'install-desktop') {
+    void handleDesktopInstallClick()
   } else if (key === 'guide') {
     router.push('/guide')
   } else if (key === 'mine') {
@@ -128,6 +145,18 @@ function handleUserAction(key: string) {
   } else if (key === 'companies') {
     router.push('/mine/companies')
   }
+}
+
+async function handleDesktopInstallClick() {
+  if (canDirectInstall.value) {
+    const result = await triggerInstall()
+    if (result === 'accepted') {
+      message.success('已安装到桌面，之后可直接双击桌面图标打开')
+      return
+    }
+    if (result === 'dismissed') return
+  }
+  showDesktopInstall.value = true
 }
 
 function openBetaContact() {
@@ -211,6 +240,18 @@ function openBetaContact() {
       </button>
 
       <button
+        v-if="showDesktopInstallEntry"
+        type="button"
+        class="trust-entry desktop-install-entry no-print"
+        aria-label="安装梭罗记账到电脑桌面"
+        @click="handleDesktopInstallClick"
+      >
+        <i class="ri-computer-line" aria-hidden="true" />
+        <span>桌面版</span>
+      </button>
+
+
+      <button
         type="button"
         class="beta-entry no-print"
         aria-label="查看公测群联系方式"
@@ -234,6 +275,12 @@ function openBetaContact() {
       </NDropdown>
     </div>
   </header>
+
+  <PricingAndSecurityModal
+    v-model:show="showPricingSecurity"
+    :hide-create-cta="hidePricingCreateCta"
+  />
+  <DesktopInstallModal v-model:show="showDesktopInstall" />
 </template>
 
 <style scoped>
@@ -404,6 +451,34 @@ function openBetaContact() {
   border-color: var(--solo-primary, #165dff);
 }
 
+.trust-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--solo-border);
+  border-radius: 999px;
+  background: var(--solo-bg-card);
+  color: var(--solo-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+}
+
+.trust-entry i {
+  font-size: 14px;
+  color: var(--solo-primary);
+}
+
+.trust-entry:hover {
+  color: var(--solo-primary);
+  border-color: rgba(22, 93, 255, 0.32);
+  background: var(--solo-bg-blue-soft);
+}
+
 .beta-entry {
   display: inline-flex;
   align-items: center;
@@ -520,6 +595,7 @@ function openBetaContact() {
   .company-name {
     max-width: 120px;
   }
+  .trust-entry,
   .beta-entry-action {
     display: none;
   }

@@ -7,6 +7,7 @@ import apiClient from '@/api/client'
 import { formatMoney } from '@/utils/format'
 import { useWorkspaceViewStore } from '@/stores/workspaceView'
 import { NAV_ITEMS } from '@/utils/constants'
+import { SETTINGS_NAV_GROUPS } from '@/utils/settingsNav'
 import { itemVisible } from '@/utils/workspace'
 import SoloStatusBadge from '@/components/ui/SoloStatusBadge.vue'
 
@@ -113,7 +114,11 @@ const DEFAULT_ACTIONS: CommandAction[] = [
 const allPages = computed<CommandPage[]>(() => {
   const pages: CommandPage[] = []
 
+  const seenPaths = new Set<string>()
+
   function addPage(title: string, path: string, icon: string, group: string, keywords: string[] = []) {
+    if (seenPaths.has(path)) return
+    seenPaths.add(path)
     pages.push({
       id: `page-${path}`,
       type: 'page',
@@ -140,6 +145,13 @@ const allPages = computed<CommandPage[]>(() => {
       if (!allowed) continue
       const childLabel = viewStore.isBoss && child.bossLabel ? child.bossLabel : child.label
       addPage(`${label} · ${childLabel}`, child.path, child.icon, item.group, [child.label, childLabel, child.path, label])
+    }
+  }
+
+  // 设置中心 12 项收口到统一二级导航后，命令面板仍保持全部直达可搜
+  for (const group of SETTINGS_NAV_GROUPS) {
+    for (const item of group.items) {
+      addPage(`设置 · ${item.label}`, item.path, item.icon, '设置', [item.label, item.path, group.label, '设置'])
     }
   }
   return pages

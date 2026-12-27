@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useTodoBadgeStore } from '@/stores/todoBadge'
 import { itemVisible } from '@/utils/workspace'
 import { canAuditShare, canManageMcpTokens } from '@/utils/permissions'
+import { isSettingsPath } from '@/utils/settingsNav'
 import { useClosingStatus } from '@/composables/useClosingStatus'
 
 const props = withDefaults(defineProps<{ collapsed: boolean; mobile?: boolean }>(), {
@@ -77,6 +78,17 @@ const moreSections = computed<MoreSection[]>(() => {
   for (const item of NAV_ITEMS) {
     // 只跳过真正在主航的项；设置虽然带 bossGroup='设置'，仍要进「更多」
     if (item.bossGroup && BOSS_GROUPS.includes(item.bossGroup as BossGroup)) continue
+    if (item.bossGroup === '设置' && item.path === '/mine') {
+      sections.push({
+        label: '设置',
+        items: [
+          { path: '/mine', label: '设置中心', icon: 'ri-settings-4-line' },
+          { path: '/tax-registration', label: '税费种认定', icon: 'ri-government-line' },
+          { path: '/mine/notifications', label: '消息提醒', icon: 'ri-notification-3-line' },
+        ],
+      })
+      continue
+    }
     const links: MoreLink[] = item.path
       ? [{ path: item.path, label: item.label, icon: item.icon }]
       : (item.children ?? [])
@@ -99,7 +111,9 @@ const showMoreLauncher = computed(() => !props.mobile && viewStore.isBoss)
 const moreOpen = ref(false)
 const moreAnchorRef = ref<HTMLElement | null>(null)
 const moreActive = computed(
-  () => moreSections.value.some((section) => section.items.some((link) => isActive(link.path))),
+  () =>
+    isSettingsPath(route.path) ||
+    moreSections.value.some((section) => section.items.some((link) => isActive(link.path))),
 )
 
 // 菜单只由点击开关（不再悬停触发）；点别处或按 Esc 都收起。
@@ -144,7 +158,8 @@ const navGroups = computed(() => {
 })
 
 function isActive(path: string) {
-  if (path === '/' || path === '/mine') return route.path === path
+  if (path === '/') return route.path === path
+  if (path === '/mine') return isSettingsPath(route.path)
   if (viewStore.isBoss) {
     if (path === '/bank' || path === '/private-expenses') {
       return (

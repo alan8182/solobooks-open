@@ -361,4 +361,75 @@ describe('reconciliation ambiguity group', () => {
     // 模糊组分类不沉淀规则
     expect(payload.rememberRule).toBeUndefined()
   })
+
+  it('resets statementTierFilter to all when the active bucket drains while the other bucket remains', async () => {
+    await loadAccountMapping()
+    const ws = useReconciliationWorkspace({
+      month: ref('2026-10'),
+      currentStep: ref(2),
+      entryPeriod: () => '2026-10',
+      entryStore: { activeEntries: [] } as any,
+      backfillConfirm: { withBackfill: (fn: any) => fn(false, undefined) } as any,
+      openVoucherModal: async () => {},
+      scrollIntoBank: () => {},
+      employees: ref([]),
+      currentVoucherEntry: ref(null),
+      reloadAll: async () => {},
+      apiErrorMessage: (_e: unknown, fallback: string) => fallback,
+    })
+
+    const readyStmt = {
+      id: 'stmt-ready-1',
+      amount: -100,
+      description: '顺丰速运寄件费',
+      transaction_date: '2026-10-08',
+      matched_entry_id: '',
+    }
+    const attentionStmt = {
+      id: 'stmt-attn-1',
+      amount: -880,
+      description: '未知外部转账',
+      transaction_date: '2026-10-09',
+      matched_entry_id: '',
+    }
+    ws.bankStatements.value = [readyStmt, attentionStmt]
+    ws.aiSuggestions.value = [
+      {
+        statementId: readyStmt.id,
+        type: 'new',
+        confidence: 0.98,
+        suggestedEntry: {
+          category: '快递费',
+          direction: 'expense',
+          accountCode: '560101',
+          accountName: '销售费用-快递费',
+          title: '顺丰快递费',
+        },
+      },
+      {
+        statementId: attentionStmt.id,
+        type: 'new',
+        confidence: 0.3,
+        suggestedEntry: {
+          category: '其他支出',
+          direction: 'expense',
+          title: '未知外部转账',
+        },
+      },
+    ]
+    await nextTick()
+
+    expect(ws.readyStatements.value.map((s: any) => s.id)).toEqual([readyStmt.id])
+    expect(ws.attentionStatements.value.map((s: any) => s.id)).toEqual([attentionStmt.id])
+
+    ws.statementTierFilter.value = 'ready'
+    expect(ws.filteredUnmatchedStatements.value.map((s: any) => s.id)).toEqual([readyStmt.id])
+
+    // 模拟最后一笔「系统有把握」流水已核销出列
+    ws.bankStatements.value = [attentionStmt]
+    await nextTick()
+
+    expect(ws.statementTierFilter.value).toBe('all')
+    expect(ws.filteredUnmatchedStatements.value.map((s: any) => s.id)).toEqual([attentionStmt.id])
+  })
 })

@@ -41,6 +41,8 @@ vi.mock('naive-ui', () => ({
 vi.mock('@/api/report', () => ({
   getIncomeStatement: harness.incomeStatement,
   getAIDiagnosis: vi.fn(),
+  getCachedAIDiagnosis: vi.fn(),
+  downloadCfoReportPdf: vi.fn(),
 }))
 vi.mock('@/api/todo', () => ({
   getTodos: harness.getTodos,

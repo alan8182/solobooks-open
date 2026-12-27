@@ -4,6 +4,7 @@
 """Category persistence service (async SQLite)."""
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -78,6 +79,12 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _system_category_id(company_id: str, name: str) -> str:
+    """系统分类稳定主键：不依赖 Python 进程随机盐 hash，避免批量播种时意外撞 id。"""
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    return f"sys-{company_id}-{digest}"
+
+
 async def _ensure_schema() -> None:
     conn = await get_conn()
     try:
@@ -123,7 +130,7 @@ async def _seed_system_categories(company_id: str) -> None:
                 direction = info.get("accountType", "损益-费用")
                 cat_dir = _cat_direction(name)
                 sort_order = _cat_sort(name, _DEFAULT_SORT.get(cat_dir, 200))
-                cid = f"sys-{company_id}-{hash(name) % 100000}"
+                cid = _system_category_id(company_id, name)
                 await conn.execute(
                     "INSERT INTO categories (id, company_id, name, direction, parent_id, sort_order, is_system, is_active, created_at, updated_at) "
                     "VALUES (?, ?, ?, ?, None, ?, 1, 1, ?, ?)",
@@ -142,7 +149,7 @@ async def _seed_system_categories(company_id: str) -> None:
             direction = info.get("accountType", "损益-费用")
             cat_dir = _cat_direction(name)
             sort_order = _cat_sort(name, _DEFAULT_SORT.get(cat_dir, 200))
-            cid = f"sys-{company_id}-{hash(name) % 100000}"
+            cid = _system_category_id(company_id, name)
             rows.append((
                 cid, company_id, name, cat_dir,
                 None, sort_order, 1, 1, now, now,

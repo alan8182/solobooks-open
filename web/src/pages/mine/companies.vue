@@ -19,6 +19,7 @@ import {
   deleteCompany as apiDeleteCompany,
   recognizeCompanyLicense,
   requestStepUp,
+  updateProfile,
 } from '@/api/auth'
 import { deleteDemoCompany } from '@/api/setup'
 import { leaveCompany } from '@/api/members'
@@ -28,6 +29,8 @@ import { listTaxRegistrations, type TaxRegistrationRow } from '@/api/tax-registr
 import { reportErrorToast, errorSummary } from '@/utils/errorPresenter'
 import { restrictedIndustryFor, filterIndustryGroups } from '@/utils/industryTax'
 import {
+  ACQUISITION_SOURCE_OPTIONS,
+  ACQUISITION_SOURCE_QUESTION,
   assessBookStartMonth,
   companyCreateLandingPath,
   createSuccessSwitchNotice,
@@ -87,6 +90,21 @@ function defaultCreateForm() {
 const showCreate = ref(false)
 const createForm = ref(defaultCreateForm())
 const creating = ref(false)
+// 首次建账兜底来源单选：非强制、可一键跳过；已有来源后不再重复打扰
+const selectedAcquisitionSource = ref('')
+const acquisitionSkipped = ref(false)
+const showAcquisitionQuestion = computed(
+  () => !authStore.user?.acquisition_source && !acquisitionSkipped.value,
+)
+
+function toggleAcquisitionSource(value: string) {
+  selectedAcquisitionSource.value = selectedAcquisitionSource.value === value ? '' : value
+}
+
+function skipAcquisitionQuestion() {
+  acquisitionSkipped.value = true
+  selectedAcquisitionSource.value = ''
+}
 
 // ---- 营业执照识别：只预填，落库仍走「创建主体」，用户核对后才提交 ----
 // 本地状态下拉默认值「有限责任公司」不算用户的选择：只有亲手改过才保护
@@ -217,6 +235,12 @@ function closeSuccessModal() {
   showCreate.value = false
   createSuccessState.value = null
   companyCreateGuideStore.clear()
+}
+
+function openPricingSecurityFromCreate() {
+  window.dispatchEvent(
+    new CustomEvent('solo:open-pricing-security', { detail: { hideCreateCta: true } }),
+  )
 }
 
 // Edit dialog
@@ -422,6 +446,8 @@ watch(showCreate, (visible) => {
   createFromOnboarding.value = false
   createForm.value.onboardingType = 'new'
   createSuccessState.value = null
+  selectedAcquisitionSource.value = ''
+  acquisitionSkipped.value = false
   companyCreateGuideStore.clear()
 })
 
@@ -519,6 +545,7 @@ async function submitCreate(rawTaxId: string) {
   const onboardingType = createForm.value.onboardingType
   // 落点要带启用月，重置表单前先留住
   const startDate = createForm.value.startDate
+  const chosenAcquisitionSource = selectedAcquisitionSource.value.trim()
   // 建账即切换：创建账套的本意就是开始用它。2026-11-21 事故里「主体管理直接
   // 新建正式账套」不切换，用户带着旧账套的心智去结账、同步税费种认定，数据落错账。
   const prevCompanyName =
@@ -538,6 +565,17 @@ async function submitCreate(rawTaxId: string) {
       industryCode: createForm.value.industryCode || undefined,
       taxCollectionMethod: createForm.value.type !== '有限责任公司' ? 'audit' : undefined,
     })
+    if (chosenAcquisitionSource) {
+      await updateProfile({ acquisition_source: chosenAcquisitionSource })
+        .then(() => {
+          if (authStore.user) {
+            authStore.user.acquisition_source = chosenAcquisitionSource
+          }
+        })
+        .catch(() => {
+          // 客户来源为兜底统计字段，上报失败绝不阻断主体创建流程
+        })
+    }
     let switched = false
     // 自动切换账套会让 PageTabs 推进 scopeEpoch、把本页重挂载，页面内的成功面板会被
     // 一起冲掉。先把引导托管到页面外，重挂后由 onMounted 取回并重新打开。
@@ -1586,9 +1624,53 @@ async function handleUnbindFirm() {
                 />
               </NFormItem>
             </NGi>
+            <NGi v-if="showAcquisitionQuestion" :span="2">
+              <div class="acquisition-row">
+                <div class="acquisition-header">
+                  <span class="acquisition-title">
+                    {{ ACQUISITION_SOURCE_QUESTION }}
+                    <span class="acquisition-optional">选填</span>
+                  </span>
+                  <button
+                    type="button"
+                    class="acquisition-skip"
+                    @click="skipAcquisitionQuestion"
+                  >
+                    跳过
+                  </button>
+                </div>
+                <div
+                  class="acquisition-tags"
+                  role="radiogroup"
+                  :aria-label="ACQUISITION_SOURCE_QUESTION"
+                >
+                  <button
+                    v-for="opt in ACQUISITION_SOURCE_OPTIONS"
+                    :key="opt.value"
+                    type="button"
+                    role="radio"
+                    class="acquisition-tag"
+                    :class="{ active: selectedAcquisitionSource === opt.value }"
+                    :aria-checked="selectedAcquisitionSource === opt.value"
+                    @click="toggleAcquisitionSource(opt.value)"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+              </div>
+            </NGi>
           </NGrid>
       </NForm>
-      <div class="form-tip"><i class="ri-information-line" />目前仅支持小规模纳税人，一般纳税人暂不支持</div>
+      <div class="create-bottom-notes">
+        <div class="form-tip"><i class="ri-information-line" />目前仅支持小规模纳税人，一般纳税人暂不支持</div>
+        <div class="create-trust-bar">
+          <i class="ri-shield-check-line" aria-hidden="true" />
+          <span>基础版免费可用（最多 3 套账）· AI 不用数据训练 · 凭证报表随时导出</span>
+          <button type="button" class="create-trust-link" @click="openPricingSecurityFromCreate">
+            费用与安全说明
+          </button>
+        </div>
+      </div>
       </template>
       <template #footer>
         <div v-if="createSuccessState" class="success-modal-footer">
@@ -1954,6 +2036,41 @@ async function handleUnbindFirm() {
   color: var(--solo-text-muted);
   margin-top: 4px;
 }
+.create-bottom-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.create-trust-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--solo-radius-control, 8px);
+  background: var(--solo-bg-soft);
+  border: 1px solid var(--solo-border-light);
+  font-size: 12px;
+  color: var(--solo-text-secondary);
+}
+.create-trust-bar i {
+  color: var(--solo-income, #0f7354);
+  font-size: 14px;
+  flex-shrink: 0;
+}
+.create-trust-link {
+  margin-left: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-weight: 500;
+  color: var(--solo-primary);
+  cursor: pointer;
+}
+.create-trust-link:hover {
+  text-decoration: underline;
+}
 /* NFormItem 总会预留一行反馈区；没有校验提示时这 24px 是纯空白。 */
 .create-form :deep(.n-form-item-feedback-wrapper:empty) {
   display: none;
@@ -2077,6 +2194,70 @@ async function handleUnbindFirm() {
 }
 .onboarding-option.active .onboarding-check {
   opacity: 1;
+}
+.acquisition-row {
+  margin-top: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--solo-border-light);
+  border-radius: var(--solo-radius);
+  background: var(--solo-bg-soft);
+}
+.acquisition-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.acquisition-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--solo-text-primary);
+}
+.acquisition-optional {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--solo-text-muted);
+}
+.acquisition-skip {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 12px;
+  color: var(--solo-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 150ms ease-out;
+}
+.acquisition-skip:hover {
+  color: var(--solo-primary);
+}
+.acquisition-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.acquisition-tag {
+  border: 1px solid var(--solo-border);
+  border-radius: 999px;
+  background: var(--solo-bg-card);
+  padding: 5px 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--solo-text-secondary);
+  cursor: pointer;
+  transition: border-color 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out;
+}
+.acquisition-tag:hover {
+  border-color: var(--solo-primary);
+  color: var(--solo-primary);
+}
+.acquisition-tag.active {
+  border-color: var(--solo-primary);
+  background: var(--solo-bg-blue-soft);
+  color: var(--solo-primary);
+  font-weight: 600;
 }
 @media (max-width: 560px) {
   .onboarding-choice {
